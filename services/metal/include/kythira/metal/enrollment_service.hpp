@@ -46,14 +46,25 @@
 /// since hull's proxy quotes PCRs the host's own renewal checks. Its
 /// renewal caller is the certificate's one
 /// `urn:kythira:metal:host:<id>:service:s3_storage` name.
+///
+/// Service VMs and hosts whose helm runs on the host itself (profile
+/// `kvm`, custody `tpm` / `software`) are served only in a build with
+/// cardless antikythera hosts (`build_options.hpp`, antikythera's
+/// cardless-host-option Requirement 3.2). Without them the service VM
+/// paths are compiled out, and every call for a service VM or for such a
+/// host is refused with `cardless_hosts_off`, before anything is
+/// recorded; the registry's records and codecs are the same either way.
 
 #include <kythira/metal/boot_layer.hpp>
+#include <kythira/metal/build_options.hpp>
 #include <kythira/metal/enrollment.hpp>
 #include <kythira/metal/enrollment_issuer.hpp>
 #include <kythira/metal/enrollment_json.hpp>
 #include <kythira/metal/metal_api.hpp>
 #include <kythira/metal/registry.hpp>
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 #include <kythira/metal/service_vm_enrollment.hpp>
+#endif
 
 #include <raft/certificate_authority.hpp>
 
@@ -349,6 +360,26 @@ inline auto unavailable() -> enrollment_answer {
     return refuse(503, "unavailable", "the registry is unreachable; try again");
 }
 
+/// In a build without cardless antikythera hosts, the refusal for a host
+/// whose helm runs on the host itself (custody `tpm` / `software`, or a
+/// recorded helm report of profile `kvm`); otherwise nothing.
+inline auto cardless_refusal(const host_record& h) -> std::optional<enrollment_answer> {
+    if (cardless_hosts_built || h.kind != host_kind::antikythera) {
+        return std::nullopt;
+    }
+    if (h.custody != key_custody::none || (h.helm && h.helm->profile == "kvm")) {
+        return refuse(
+            403, "not_allowed",
+            "the host's helm runs on the host (profile kvm): " + std::string(cardless_hosts_off));
+    }
+    return std::nullopt;
+}
+
+/// The same for a service VM, which runs only beside helm on such a host.
+inline auto service_vm_refusal() -> enrollment_answer {
+    return refuse(403, "not_allowed", "a service VM: " + std::string(cardless_hosts_off));
+}
+
 inline auto actor_for(std::uint64_t host_id, const std::optional<std::string>& boot_node)
     -> std::string {
     auto a = "host/" + std::to_string(host_id);
@@ -380,6 +411,7 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
     });
 }
 
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 /// A service VM's host and, when it may enroll now, its policy (task 7c).
 struct service_view {
     host_record host;
@@ -577,6 +609,7 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
     }
     return std::nullopt;
 }
+#endif  // KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 
 }  // namespace detail
 
@@ -592,7 +625,11 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
         return detail::refuse(400, "bad_request", req.error());
     }
     if (!req->service.empty()) {
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
         return detail::service_enroll_begin(registry, *req, boot_node, now_ms, random);
+#else
+        return detail::service_vm_refusal();
+#endif
     }
     std::optional<detail::enrollment_view> v;
     if (!detail::read_view(registry, req->host_id, v)) {
@@ -603,6 +640,9 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
     }
     if (boot_node && v->host.boot_node != *boot_node) {
         return detail::refuse(403, "not_allowed", "the host is not this boot node's");
+    }
+    if (auto refused = detail::cardless_refusal(v->host)) {
+        return *refused;
     }
     const auto actor = detail::actor_for(req->host_id, boot_node);
     if (v->host.state == host_state::booting) {
@@ -689,7 +729,11 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
         return detail::refuse(400, "bad_request", req.error());
     }
     if (!req->service.empty()) {
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
         return detail::service_enroll_finish(registry, issuer, *req, boot_node, now_ms);
+#else
+        return detail::service_vm_refusal();
+#endif
     }
     std::optional<detail::enrollment_view> v;
     if (!detail::read_view(registry, req->host_id, v)) {
@@ -701,6 +745,9 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
     const auto& h = v->host;
     if (boot_node && h.boot_node != *boot_node) {
         return detail::refuse(403, "not_allowed", "the host is not this boot node's");
+    }
+    if (auto refused = detail::cardless_refusal(h)) {
+        return *refused;
     }
     const bool again = holds_certificate(h.state);
     if ((h.state != host_state::enrolling && !again) || !h.enrollment || h.enrollment->renewal) {
@@ -808,6 +855,7 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
         return detail::refuse(403, "not_allowed", "a host renews only its own certificate");
     }
     if (!caller.service.empty()) {
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
         std::optional<detail::service_view> sv;
         if (auto refused = detail::service_renewal_view(registry, caller, sv)) {
             return *refused;
@@ -825,6 +873,9 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
         return detail::commit_service_session(
             registry, caller.host_id, service, challenge, session,
             detail::service_actor(caller.host_id, caller.service, std::nullopt), now_ms);
+#else
+        return detail::service_vm_refusal();
+#endif
     }
     std::optional<detail::enrollment_view> v;
     if (!detail::read_view(registry, rb->host_id, v)) {
@@ -837,6 +888,9 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
     if (!same_serial(h.certificate_serial, caller.serial_hex)) {
         return detail::refuse(403, "not_allowed",
                               "the certificate presented is not the host's current one");
+    }
+    if (auto refused = detail::cardless_refusal(h)) {
+        return *refused;
     }
     if (h.ak_public.empty()) {
         return detail::refuse(409, "not_allowed",
@@ -880,6 +934,7 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
         return detail::refuse(403, "not_allowed", "a host renews only its own certificate");
     }
     if (!caller.service.empty()) {
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
         std::optional<detail::service_view> sv;
         if (auto refused = detail::service_renewal_view(registry, caller, sv)) {
             return *refused;
@@ -887,6 +942,9 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
         return detail::finish_service_session(
             registry, issuer, *sv, caller.service, req->evidence, req->host_frame, true,
             detail::service_actor(caller.host_id, caller.service, std::nullopt), now_ms);
+#else
+        return detail::service_vm_refusal();
+#endif
     }
     std::optional<detail::enrollment_view> v;
     if (!detail::read_view(registry, req->host_id, v)) {
@@ -899,6 +957,9 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
     if (!same_serial(h.certificate_serial, caller.serial_hex)) {
         return detail::refuse(403, "not_allowed",
                               "the certificate presented is not the host's current one");
+    }
+    if (auto refused = detail::cardless_refusal(h)) {
+        return *refused;
     }
     if (!h.enrollment || !h.enrollment->renewal) {
         return detail::refuse(409, "no_session", "no renewal session is open; begin again");
@@ -1030,6 +1091,9 @@ inline constexpr std::string_view host_renew_window_path = "/kythira-metal/v1/ho
     if (boot_node && h->boot_node != *boot_node) {
         return detail::refuse(403, "not_allowed", "the host is not this boot node's");
     }
+    if (auto refused = detail::cardless_refusal(*h)) {
+        return *refused;
+    }
     if (h->window_expires_ms == 0 || now_ms >= h->window_expires_ms) {
         return detail::refuse(403, "not_allowed",
                               "no enrollment window is open for the host (OpenEnrollmentWindow)");
@@ -1160,6 +1224,9 @@ inline constexpr std::string_view host_renew_window_path = "/kythira-metal/v1/ho
     }
     if (!same_serial(h->certificate_serial, caller.serial_hex)) {
         return detail::refuse(403, "not_allowed", "renewal needs the host's current certificate");
+    }
+    if (auto refused = detail::cardless_refusal(*h)) {
+        return *refused;
     }
     if (h->trust_level != trust::window && h->trust_level != trust::hosted_software) {
         return detail::refuse(403, "not_allowed",

@@ -1,0 +1,42 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# ci_no_cardless_defconfig — ci_full_defconfig without support for
+# antikythera hosts that have no helm card (antikythera's
+# .kiro/specs/cardless-host-option/, Requirements 3 and 4), which is the
+# default. metal-module.yml configures with it, shows that the service VM
+# targets and tests are not configured, then builds and runs the metal and
+# EC2 tests that check what such a build refuses: a host whose helm runs
+# on the host itself, its service VMs, and the power and service VM
+# orders EC2 would relay to hull. Written, like ci_full_defconfig, against
+# `-DKYTHIRA_KCONFIG_STRICT=ON`; see that file's header for the reasoning
+# behind every other line, which must stay verbatim from it.
+#
+#   ANTIKYTHERA_CARDLESS_HOSTS — the point of the file.
+# CONFIG_ANTIKYTHERA_CARDLESS_HOSTS is not set
+CONFIG_EDHOC=y
+CONFIG_STDEXEC_BACKEND=y
+CONFIG_BOOST_FUTURE_BACKEND=y
+CONFIG_BOOST_BEAST_TRANSPORT=y
+CONFIG_PROXYGEN_TRANSPORT=y
+CONFIG_REDIS_GATEWAY=y
+CONFIG_REDIS_GATEWAY_TRANSACTIONS=y
+CONFIG_REDIS_MIGRATION=y
+CONFIG_PROTOBUF_SERIALIZER=y
+# CONFIG_GCP_SDK is not set
+# CONFIG_GCP_PRIVATECA is not set
+# CONFIG_GCP_STORAGE is not set
+# CONFIG_GCP_STORAGE_PERSISTENCE is not set
+# CONFIG_DNS_DISCOVERY is not set
+# CONFIG_POCO_DISCOVERY is not set
+CONFIG_IAM=y
+CONFIG_KINESIS=y
+CONFIG_DYNAMODB=y
+CONFIG_HSM=y
+CONFIG_KMS=y
+CONFIG_SQS=y
+CONFIG_SNS=y
+CONFIG_S3=y
+CONFIG_EC2=y
+CONFIG_METAL=y
+CONFIG_KHOLD=y

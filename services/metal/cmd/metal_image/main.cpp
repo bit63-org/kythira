@@ -72,12 +72,15 @@
 // PID 1, reboots) when a cached copy must make way for a netboot or a
 // rollback; 1 otherwise.
 
+#include <kythira/metal/build_options.hpp>
 #include <kythira/metal/image_init.hpp>
 #include <kythira/metal/image_boot_cache.hpp>
 #include <kythira/metal/image_checks.hpp>
 #include <kythira/metal/image_data_drives.hpp>
 #include <kythira/metal/image_heartbeat.hpp>
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 #include <kythira/metal/image_khold_vm.hpp>
+#endif
 #include <kythira/metal/image_wipe.hpp>
 
 #include <fcntl.h>
@@ -118,6 +121,17 @@ namespace {
 /// What `run` returns when the machine must boot again (a cached copy
 /// that is not what its boot node serves): PID 1 reboots.
 constexpr int reboot_code = 3;
+
+/// What the build has, kept in the binary for images/uki/build.sh, which
+/// builds a service VM image only from an init that can run one and says
+/// so in its log (antikythera's cardless-host-option, Requirement 4.3).
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
+[[gnu::used]] const char build_options_marker[] =
+    "kythira-metal-image build: ANTIKYTHERA_CARDLESS_HOSTS=y";
+#else
+[[gnu::used]] const char build_options_marker[] =
+    "kythira-metal-image build: ANTIKYTHERA_CARDLESS_HOSTS=n";
+#endif
 
 void say(const std::string& s) {
     std::fprintf(stdout, "kythira-metal-image: %s\n", s.c_str());
@@ -231,10 +245,12 @@ auto run_service(const std::vector<std::string>& argv,
                  bool heartbeat) -> int;
 auto run_wipe(const options& o, const m::host_tpm::transport& tpm, const init::host_provisioning& p)
     -> int;
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 auto run_service_vm(const options& o, const m::host_tpm::transport& tpm, const std::string& file,
                     const std::string& service) -> int;
 auto run_khold_vm(const options& o, const m::host_tpm::transport& tpm, const std::string& file)
     -> int;
+#endif
 auto run_program(const std::vector<std::string>& arguments) -> m::tpm2::decoded<int>;
 
 /// A role image's provisioning file, its boot node reached at
@@ -279,6 +295,11 @@ auto run(options o) -> int {
             return 1;
         }
         service_vm = *service;
+#if !KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
+        // Service VMs run only beside helm on a cardless host.
+        say("a " + service_vm + " service VM image: " + std::string(m::cardless_hosts_off));
+        return 1;
+#endif
         if (!o.provisioning_given) {
             o.provisioning = (std::filesystem::path(o.root) /
                               std::string(init::service_vm_provisioning).substr(1))
@@ -307,6 +328,7 @@ auto run(options o) -> int {
         }
         tpm = tpm_device->as_transport();
     }
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
     if (service_vm == m::khold_vm::service) {
         // No virtual TPM: its certificate comes through helm (task 32).
         return run_khold_vm(o, tpm, file);
@@ -324,6 +346,7 @@ auto run(options o) -> int {
         }
         return run_service_vm(o, tpm, file, service_vm);
     }
+#endif
     if (tpm && o.measured) {
         print_pcr(tpm, m::image_pcr);
         print_pcr(tpm, m::provisioning_pcr);
@@ -1013,6 +1036,7 @@ auto run_service(const std::vector<std::string>& argv,
     return code;
 }
 
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 /// A service VM's host: from hull's frame, the boot node the image's
 /// command line (or `--boot-url`) names; or metal's text file, as the
 /// QEMU check hands it.
@@ -1205,6 +1229,7 @@ auto run_khold_vm(const options& o, const m::host_tpm::transport& tpm, const std
     // ak-khold beats hull while its node runs; the init does not.
     return run_service(run.argv, env, o, false);
 }
+#endif  // KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 
 auto run_wipe(const options& o, const m::host_tpm::transport& tpm, const init::host_provisioning& p)
     -> int {

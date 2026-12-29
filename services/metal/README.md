@@ -16,6 +16,19 @@ Built when `CONFIG_METAL=y` (`services/metal/Kconfig`, off by default).
 `configs/ci_no_metal_defconfig` is the module-off configuration
 `.github/workflows/metal-module.yml` checks. Its module number is 13.
 
+Antikythera hosts without a helm card (helm in KVM guests on the host,
+profile `kvm`; antikythera's `.kiro/specs/cardless-host-option/`) are
+served only with `CONFIG_ANTIKYTHERA_CARDLESS_HOSTS=y` (top-level
+`Kconfig`, "Service Modules", off by default; the same symbol gates EC2's
+relay of their power and service VM orders). Without it metal refuses,
+naming the option, to record a hosted key custody, the hosted_software
+flag or a layout with service VMs, to enroll a host whose helm runs on
+the host or any service VM, and to sanitize through service VMs, and
+`kythira-metal-image` will not run a service VM image
+(`build_options.hpp`). `configs/ci_full_defconfig` turns it on;
+`configs/ci_no_cardless_defconfig` is the default the metal workflow
+checks those refusals with.
+
 ## Layers
 
 A node runs any non-empty subset of `gateway`, `front_end`, `data` and

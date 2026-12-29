@@ -41,6 +41,7 @@
 /// use), 429 (the unclaimed table is full), or 503 (the registry could not
 /// commit: the change may still have happened; retry with the same token).
 
+#include <kythira/metal/build_options.hpp>
 #include <kythira/metal/enrollment_json.hpp>
 #include <kythira/metal/metal_actions.hpp>
 #include <kythira/metal/registry.hpp>
@@ -1132,6 +1133,10 @@ private:
             if (!k) {
                 return invalid("KeyCustody is not none, tpm or software");
             }
+            if (*k != key_custody::none && !cardless_hosts_built) {
+                return invalid("KeyCustody " + std::string(to_string(*k)) + ": " +
+                               std::string(cardless_hosts_off));
+            }
             op.custody = *k;
         }
         if (auto e = c.in.finish(); !e.empty()) {
@@ -1203,10 +1208,17 @@ private:
             if (!k) {
                 return invalid("KeyCustody is not none, tpm or software");
             }
+            if (*k != key_custody::none && !cardless_hosts_built) {
+                return invalid("KeyCustody " + std::string(to_string(*k)) + ": " +
+                               std::string(cardless_hosts_off));
+            }
             op.custody = k;
         }
         if (c.in.has("AllowHostedSoftware")) {
             op.allow_hosted_software = c.in.boolean("AllowHostedSoftware", false);
+            if (*op.allow_hosted_software && !cardless_hosts_built) {
+                return invalid("AllowHostedSoftware: " + std::string(cardless_hosts_off));
+            }
         }
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);
@@ -1688,6 +1700,10 @@ private:
         out = {};
         out.mixed = f.boolean("Mixed", false);
         if (const auto* vms = f.array("ServiceVms")) {
+            if (!vms->empty() && !cardless_hosts_built) {
+                // hull runs service VMs only beside helm on a cardless host.
+                return "Layout.ServiceVms: " + std::string(cardless_hosts_off);
+            }
             if (vms->size() > layout_limits::vms) {
                 return "a host runs at most one service VM per service";
             }

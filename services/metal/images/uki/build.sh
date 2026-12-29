@@ -220,6 +220,12 @@ if [[ "${image}" == service_vm ]]; then
     for tool in readelf sha256sum python3 openssl make; do
         command -v "${tool}" >/dev/null || die "${tool} not found (DEPENDENCIES.md, metal boot images)"
     done
+    # Service VMs run only beside helm on a cardless antikythera host, and
+    # an init built without CONFIG_ANTIKYTHERA_CARDLESS_HOSTS refuses to
+    # run one: say what the init was built with (main.cpp's marker).
+    grep -qa 'kythira-metal-image build: ANTIKYTHERA_CARDLESS_HOSTS=y' "${init}" ||
+        die "${init} was built without CONFIG_ANTIKYTHERA_CARDLESS_HOSTS: it cannot run a service VM"
+    log "service VM image: ${init} built with ANTIKYTHERA_CARDLESS_HOSTS=y"
 else
     [[ -z "${boot_url}${heartbeat}" ]] || die "--boot-url and --heartbeat are for --image service_vm"
     [[ -z "${ak_khold}" ]] || die "--ak-khold is for --image service_vm --service-vm khold"

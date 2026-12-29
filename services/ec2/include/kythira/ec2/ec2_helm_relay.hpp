@@ -67,12 +67,20 @@
 ///   what the fleet sends, not what helm took: helm answers nothing.
 ///
 /// Errors are `{"Error":"...","Message":"..."}`: 400 `InvalidRequest`,
-/// 404 `UnknownServer`, 409 `ServerLost`, 503 `Unavailable` (nothing was
+/// 404 `UnknownServer`, 409 `ServerLost`, 409 `NotEnabled` (a cardless
+/// host's order in a build without them, below), 503 `Unavailable` (nothing was
 /// committed; retry). Only metal may call it: the daemon serves it on the
 /// EC2 data layer's internal mTLS listener to metal's client identity
 /// (not wired yet: `ec2_node`'s data layer hosts no server groups yet).
 ///
 /// Built only under `KYTHIRA_EC2_FLEET`.
+///
+/// Hosts without a helm card (helm profile `kvm`, antikythera's
+/// cardless-host-option spec) are served only when the build has
+/// `KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS`: without it `ServiceVm` is
+/// refused (service VMs run only beside helm on such a host), and so is
+/// a `Power` cycle or off for a server whose helm reports profile `kvm`,
+/// which helm would hand to hull. A card's power path is unchanged.
 
 #include <kythira/ec2/ec2_fleet.hpp>
 #include <kythira/ec2/ec2_server_group.hpp>
@@ -96,7 +104,18 @@
 #include <utility>
 #include <vector>
 
+#ifndef KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
+#error "KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS is not defined: link kythira_ec2"
+#endif
+
 namespace kythira::ec2 {
+
+/// Whether this build serves antikythera hosts without a helm card, and
+/// the reason it gives when it does not (the same words as metal's).
+inline constexpr bool k_cardless_hosts_built = KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS != 0;
+inline constexpr std::string_view k_cardless_hosts_off =
+    "cardless antikythera hosts are not enabled in this build "
+    "(CONFIG_ANTIKYTHERA_CARDLESS_HOSTS)";
 
 inline constexpr std::string_view k_helm_relay_path = "/kythira-ec2/v1/helm";
 /// Longest `Origin` accepted: a workflow step name, not data.
@@ -391,10 +410,24 @@ template<std::size_t N> [[nodiscard]] auto text(const std::array<char, N>& a) ->
     if (!a) {
         return error(400, "InvalidRequest", "Action is one of on, off, cycle, hold");
     }
+    if constexpr (!k_cardless_hosts_built) {
+        // On a kvm host helm hands cycle and off to hull (task 16b).
+        if (*a == ak::proto::HostPowerAction::cycle || *a == ak::proto::HostPowerAction::off) {
+            if (const auto rec = ctx._read(*server)) {
+                if (const auto id = hardware_identity_of(*rec);
+                    id && id->profile == ak::proto::Profile::kvm) {
+                    return error(409, "NotEnabled",
+                                 "the server's helm runs on the host (profile kvm): " +
+                                     std::string(k_cardless_hosts_off));
+                }
+            }
+        }
+    }
     return record_order(ctx, *server, k_host_power_command,
                         host_power_body(*a, force != nullptr && force->get_bool()), *origin);
 }
 
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 [[nodiscard]] inline auto service_vm(const helm_relay_context& ctx, const boost::json::object& o)
     -> helm_relay_response {
     namespace mb = ak::helm::mailbox;
@@ -417,6 +450,7 @@ template<std::size_t N> [[nodiscard]] auto text(const std::array<char, N>& a) ->
     return record_order(ctx, *server, static_cast<std::uint16_t>(mb::Type::service_vm),
                         std::move(body), *origin);
 }
+#endif
 
 /// A member that must be an unsigned integer of at most `max`.
 [[nodiscard]] inline auto uint_at(const boost::json::object& o, std::string_view key,
@@ -650,7 +684,11 @@ template<std::size_t N> [[nodiscard]] auto text(const std::array<char, N>& a) ->
         return d::power(ctx, o);
     }
     if (*op == "ServiceVm") {
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
         return d::service_vm(ctx, o);
+#else
+        return d::error(409, "NotEnabled", "ServiceVm: " + std::string(k_cardless_hosts_off));
+#endif
     }
     if (*op == "PowerPolicy") {
         return d::power_policy(ctx, o);

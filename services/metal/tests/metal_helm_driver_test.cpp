@@ -268,6 +268,7 @@ BOOST_AUTO_TEST_CASE(the_relays_errors_and_malformed_answers_fail) {
              .has_value());
 }
 
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 BOOST_AUTO_TEST_CASE(the_sanitizer_orders_each_affected_service_vm_once_and_waits_for_hull) {
     fake_relay relay;
     m::helm_relay r(relay.transport());
@@ -312,6 +313,7 @@ BOOST_AUTO_TEST_CASE(the_sanitizer_refuses_what_hull_or_the_layout_refuses) {
     relay.force_answer = std::pair<unsigned, std::string>{0, ""};
     BOOST_TEST((s.sanitize(h, {"S0"}).status == m::link_status::pending));
 }
+#endif  // KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 
 BOOST_AUTO_TEST_CASE(a_fresh_step_powers_an_off_card_host_on) {
     fake_relay relay;

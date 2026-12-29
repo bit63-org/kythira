@@ -506,8 +506,11 @@ private:
     std::map<std::uint64_t, std::unique_ptr<helm_power_driver>> _drivers;
 };
 
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 /// Sanitizes released drives through the host's helm (task 19's
-/// `drive_sanitizer`, hull-host-agent Requirement 11.6).
+/// `drive_sanitizer`, hull-host-agent Requirement 11.6). Service VMs run
+/// only on cardless hosts, so it is built only with them
+/// (`build_options.hpp`).
 class helm_drive_sanitizer final : public drive_sanitizer {
 public:
     explicit helm_drive_sanitizer(helm_relay& relay) : _relay(relay) {}
@@ -596,6 +599,7 @@ private:
 
     helm_relay& _relay;
 };
+#endif  // KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 
 /// What a relay status says helm reported, as the registry keeps it, or
 /// nothing when helm reported no identity yet.
