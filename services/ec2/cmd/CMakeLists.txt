@@ -41,7 +41,18 @@ if(KYTHIRA_EC2_FLEET AND TARGET network_simulator AND TARGET kythira_host_node_i
         OpenSSL::SSL
         Threads::Threads
         ${CMAKE_DL_LIBS})       # the PKCS#11 signer dlopens its module
-    target_link_libraries(ec2_node PRIVATE kythira_ec2_node_common)
+    # ec2_module<kythira_node_host>, compiled once for ec2_node and
+    # ec2_module_test (ec2_module.hpp's extern template;
+    # .kiro/specs/heavy-translation-unit-split/). Instantiating it in each
+    # made both of them among the build's largest translation units, and
+    # with the other pooled ones beside them the stdexec leg ran out of
+    # memory. An OBJECT library, linked into both. Pooled: it is the whole
+    # EC2 stack with its multi_raft host.
+    add_library(kythira_ec2_module_stack OBJECT ec2_node/ec2_module_kythira_node.cpp)
+    target_link_libraries(kythira_ec2_module_stack PRIVATE kythira_ec2_node_common)
+    target_compile_features(kythira_ec2_module_stack PRIVATE cxx_std_23)
+    set_target_properties(kythira_ec2_module_stack PROPERTIES JOB_POOL_COMPILE heavy_tu)
+    target_link_libraries(ec2_node PRIVATE kythira_ec2_node_common kythira_ec2_module_stack)
     target_compile_definitions(ec2_node PRIVATE KYTHIRA_EC2_DATA_LAYER=1)
     set_target_properties(ec2_node PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set(KYTHIRA_EC2_DATA_LAYER_AVAILABLE ON PARENT_SCOPE)

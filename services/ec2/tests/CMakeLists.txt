@@ -222,7 +222,8 @@ find_program(KYTHIRA_EC2_SOFTHSM2_UTIL softhsm2-util)
 # helper, defined before this directory, and pools the compile in heavy_tu.
 if(KYTHIRA_EC2_DATA_LAYER_AVAILABLE)
     add_beast_test(ec2_module_test ec2_module_test.cpp)
-    target_link_libraries(ec2_module_test PRIVATE kythira_ec2_node_common kythira_test_support)
+    target_link_libraries(ec2_module_test PRIVATE kythira_ec2_node_common
+        kythira_ec2_module_stack kythira_test_support)
     set_target_properties(ec2_module_test PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
     set_tests_properties(ec2_module_test PROPERTIES
