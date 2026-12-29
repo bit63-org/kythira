@@ -24,6 +24,31 @@ if(NOT KYTHIRA_EC2_FLEET)
     return()
 endif()
 
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+# Task 1, Requirement 11: the harness driver (README.md here).
+add_executable(ec2_sim_fleet ec2_sim_fleet.cpp)
+target_link_libraries(ec2_sim_fleet PRIVATE kythira_ec2_fleet)
+set_target_properties(ec2_sim_fleet PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+
+# Task 1: scenarios, slices and merges, JSON, the baseline world, and
+# each mode against it (VPC streams, the usage stream, the silence
+# brake).
+kythira_ec2_test(ec2_scale_harness_test "${_ec2_dir}tests/ec2_scale_harness_test.cpp")
+target_link_libraries(ec2_scale_harness_test PRIVATE kythira_ec2_fleet)
+
+# Task 1, Requirement 11.3: CI's scale row. ci-smoke runs in seconds and
+# its counts are deterministic, so baseline.json holds it to them; a
+# change that moves a number on purpose records the new baseline
+# (tools/scale_compare.py --update) in the same commit.
+add_test(NAME ec2_scale_baseline
+    COMMAND "${Python3_EXECUTABLE}" "${_ec2_dir}tools/scale_compare.py"
+            --baseline "${CMAKE_CURRENT_SOURCE_DIR}/baseline.json"
+            --run "$<TARGET_FILE:ec2_sim_fleet>"
+            --scenario "${CMAKE_CURRENT_SOURCE_DIR}/scenarios/ci-smoke.yaml")
+set_tests_properties(ec2_scale_baseline PROPERTIES
+    LABELS "unit;scale;ec2;ec2-module" TIMEOUT 300)
+
 # Task 4, Requirements 2.1-2.4 (the kythira side): antikythera's vectors
 # 100-101 through the module's signer, batches closed at 4,096 frames or
 # 20 ms, every trailer verified and every tampering refused, refused

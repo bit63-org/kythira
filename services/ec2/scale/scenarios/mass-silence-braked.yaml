@@ -1,0 +1,25 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Requirement 11.3 and 8.2: mass-silence.yaml with the silence tracker
+# (task 11) in front of declaring servers lost: the cell enters mass
+# silence and nothing is declared lost. Compare its silence_actions
+# with mass-silence.yaml's. Not run in CI (minutes).
+name: mass-silence-braked
+servers: 20000
+processes: 2
+duration_s: 30
+lost_after_s: 15
+vpcs:
+  - count: 200
+    nics: 10
+churn:
+  launch_per_s: 20
+  terminate_per_s: 20
+usage_interval_s: 10
+events:
+  - at_s: 5
+    kind: mass_silence
+    fraction: 0.1
+    duration_s: 60
+silence_brake: true

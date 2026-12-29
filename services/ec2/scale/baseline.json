@@ -1,0 +1,63 @@
+{
+  "ci-smoke": {
+    "ignore": [
+      "wall_s",
+      "placement_p50_ms",
+      "placement_p99_ms"
+    ],
+    "lower_is_worse": [
+      "placements",
+      "terminations",
+      "changes",
+      "usage_reports",
+      "usage_reports_per_s",
+      "placements_per_s"
+    ],
+    "max_ratio": 1.1,
+    "metrics": {
+      "catalog_bytes": 0,
+      "catalog_writes": 0,
+      "catalog_writes_per_s": 0,
+      "changes": 400,
+      "changes_not_live": 128,
+      "committed_bytes": 153989454,
+      "committed_bytes_per_s": 3849736.35,
+      "committed_commands": 43769,
+      "duration_s": 40,
+      "frame_store_bytes": 0,
+      "helm_encode_failures": 0,
+      "inventories_kept": 0,
+      "link_bytes_to_helms": 113594064,
+      "live_everywhere_max_ms": 27600,
+      "live_everywhere_p50_ms": 3200,
+      "live_everywhere_p99_ms": 26000,
+      "mass_silence_entered": 0,
+      "network_group_bytes": 39600,
+      "placement_p50_ms": 0.069606,
+      "placement_p99_ms": 0.121696,
+      "placements": 200,
+      "placements_insufficient": 0,
+      "placements_per_s": 5,
+      "processes": 2,
+      "reconnects": 440,
+      "server_group_bytes": 153949854,
+      "servers": 400,
+      "signatures": 19582,
+      "signatures_max_per_change": 200,
+      "signatures_per_s": 489.55,
+      "silence_actions": 40,
+      "silence_refused": 0,
+      "stream_cuts": 0,
+      "stream_references": 0,
+      "stream_skips": 0,
+      "stream_snapshots": 0,
+      "terminations": 200,
+      "usage_committed_bytes": 140800,
+      "usage_reports": 1600,
+      "usage_reports_per_s": 40,
+      "usage_stream_records": 0,
+      "wall_s": 3.827918816
+    },
+    "recorded": "2026-12-29"
+  }
+}
