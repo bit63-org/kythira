@@ -65,6 +65,7 @@
 
 #include <raft/beast_https_server.hpp>
 #include <raft/host_node_id.hpp>
+#include <raft/kythira_node_host.hpp>
 #include <raft/mtls_https_client.hpp>
 #include <raft/multi_raft_impl.hpp>
 #include <raft/multi_raft_transport_handles.hpp>
@@ -781,5 +782,12 @@ private:
     std::atomic<std::uint64_t> _signed{0};
     std::atomic<std::uint64_t> _certificates{0};
 };
+
+/// Compiled once, in ec2_module_kythira_node.cpp: main.cpp and
+/// ec2_module_test use the module on kythira_node's host without
+/// instantiating it (with the multi_raft host under it) again, which is
+/// what made each of them one of the build's largest translation units
+/// (.kiro/specs/heavy-translation-unit-split/).
+extern template class ec2_module<service_node::kythira_node_host>;
 
 }  // namespace kythira::ec2_node
