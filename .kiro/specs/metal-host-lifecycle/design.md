@@ -309,6 +309,26 @@ retries a 503 or a failed connection five more times with a doubling
 pause, and powers off whatever happened: the next netboot tries again. A
 machine without a TPM reports no EK hash.
 
+Released images name the cell, not a boot node (image-release-pipeline
+task 11). The provisioning file's `boot_url` names one boot node, but a
+service VM image built by the release pipeline bakes its boot URL in,
+and one release serves every boot node of a cell. So the fleet
+profile's `boot-url` must be the cell's boot name,
+`https://boot.<cell>.<zone>/` (`releases/fleet_profile.py` refuses an
+IP literal, a name not starting `boot.`, or one without a cell and a
+zone label), and every boot node of the cell answers for it:
+
+- each boot node's certificate (`KYTHIRA_METAL_TLS_CERT`) carries
+  `DNS:boot.<cell>.<zone>` as a SAN beside its own address, issued by
+  the CA the fleet profile's `boot-ca` names, because `image_https.hpp`
+  checks a DNS SAN when the URL holds a name;
+- the cell's resolver gives that name the boot nodes' addresses (any of
+  them serves, since each serves from the same registry snapshot).
+
+The limit that follows: a release is per fleet and its service VM image
+per cell, so a fleet with more than one cell needs one service VM image
+per cell, or the boot name moves into hull's frame (open question 5).
+
 As built (task 6b-2), the provisioning file does not reach the image as
 an iPXE initrd: systemd-stub (v255, and v258 still) installs the UKI's
 embedded root as the Linux initrd and stops with `EFI_ALREADY_STARTED`
@@ -1121,3 +1141,17 @@ where there is one, Requirement 14).
    same, but its identity changes (the certificate gains the service) and
    any key bound to the host's measurements would change with the image.
    Phase 1 moves the data by drain and re-placement (Requirement 12.4).
+5. One service VM image per cell (image-release-pipeline open question
+   2): the image bakes the cell's boot name. Carrying the name in hull's
+   provisioning frame instead would let one image serve every cell; that
+   is a frame change in antikythera hull-host-agent, not needed while a
+   fleet has one cell.
+6. Kythira host image hosts have no Secure Boot `db` enrollment step.
+   server-provisioning enrolls `db` through Redfish on BF2 hosts, and the
+   release pipeline signs UKIs with a `db` key (its tasks 4 and 10, with
+   `releases/dbx_entry.py` for revocations), but metal has no step that
+   puts the fleet's `db` certificate, or a `dbx` update, on a `khold` or
+   `s3_storage` host before its first Secure Boot. Until it does, an
+   operator enrolls the certificate by hand from
+   `releases/fleets/<fleet>.conf`'s `db-cert`, and a rotation (pipeline
+   `releases/ROTATION.md`) reaches those hosts only that way.

@@ -22,8 +22,9 @@ A profile is a text file of `key value` lines (`#` starts a comment):
   storage-ca            CERT          the khold VM's storage CA
   boot-ca               CERT          the CA boot nodes' certificates
                                       chain to (UKIs' and iPXE's --ca)
-  boot-url              https://...   the cell boot name service VM images
-                                      carry (design "Boot URL")
+  boot-url              URL           the cell boot name service VM images
+                                      carry, https://boot.<cell>.<zone>/
+                                      (design "Boot URL")
   khold-vm-env          KEY=VALUE     a KYTHIRA_KHOLD_VM_* setting of the
                                       khold VM; repeatable
   channels              N=C ...       rollout channel names to numbers
@@ -76,6 +77,7 @@ RUN_KEY_IDS = {"image-keys": 0xFF01, "controller-keys": 0xFF02, "khold-controlle
 KHOLD_VM_ENV = re.compile(r"^KYTHIRA_KHOLD_VM_[A-Z_]+=[A-Za-z0-9:._/,-]+$")
 FLEET_NAME = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 BOOT_URL = re.compile(r"^https://[A-Za-z0-9._-]+(:[0-9]+)?(/[A-Za-z0-9._/-]*)?$")
+CELL_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 KEY_ENTRY = re.compile(r"^([0-9]{1,5}):([0-9a-f]{64})$")
 
 
@@ -171,6 +173,16 @@ def check(raw, lines):
 
     if not BOOT_URL.match(raw["boot-url"]):
         raise ProfileError(lines.get("boot-url"), "boot-url: https://HOST[:PORT][/PATH]")
+    # A service VM image carries this name (design "Boot URL"), so it must
+    # be one every boot node of the cell answers for, boot.<cell>.<zone>,
+    # never one boot node's address: an IP literal or a node's own name
+    # would tie the release to that node.
+    host = raw["boot-url"][len("https://"):].split("/", 1)[0].split(":", 1)[0]
+    labels = host.split(".")
+    if (labels[0] != "boot" or len(labels) < 3 or any(not CELL_LABEL.match(x) for x in labels)
+            or all(x.isdigit() for x in labels[1:])):
+        raise ProfileError(lines.get("boot-url"),
+                           "boot-url: the cell's boot name, https://boot.<cell>.<zone>/")
     p["boot-url"] = raw["boot-url"]
 
     env = []
