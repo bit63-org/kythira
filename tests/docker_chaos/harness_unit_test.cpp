@@ -587,3 +587,77 @@ BOOST_AUTO_TEST_CASE(cairn_compose_matches_node_table) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+// Which commands make real_exec pin Podman's bridge MACs (os_faults.hpp).
+BOOST_AUTO_TEST_SUITE(podman_bridge_pin_unit)
+
+namespace os = docker_chaos::os;
+const std::vector<std::string> k_compose{"podman", "compose"};
+
+BOOST_AUTO_TEST_CASE(compose_subcommands_that_start_containers_count) {
+    for (const char* sub : {"up", "run", "start", "restart", "create"}) {
+        BOOST_TEST(os::starts_containers({"podman", "compose", "-f", "c.yml", "-p", "x", sub},
+                                         "podman", k_compose),
+                   sub);
+    }
+    BOOST_TEST(os::starts_containers(
+        {"podman", "compose", "--profile", "kcl", "-f", "c.yml", "up", "-d", "kcl-1"}, "podman",
+        k_compose));
+    BOOST_TEST(os::starts_containers({"podman", "compose", "--file=c.yml", "up", "-d"}, "podman",
+                                     k_compose));
+}
+
+BOOST_AUTO_TEST_CASE(other_compose_subcommands_do_not) {
+    BOOST_TEST(
+        !os::starts_containers({"podman", "compose", "-f", "c.yml", "down"}, "podman", k_compose));
+    BOOST_TEST(!os::starts_containers(
+        {"podman", "compose", "-f", "c.yml", "kill", "-s", "KILL", "n1"}, "podman", k_compose));
+    // A flag's value named like a subcommand is not the subcommand.
+    BOOST_TEST(
+        !os::starts_containers({"podman", "compose", "-p", "up", "logs"}, "podman", k_compose));
+    // An exec whose own arguments say start is not a start.
+    BOOST_TEST(!os::starts_containers({"podman", "compose", "exec", "-T", "n1", "start"}, "podman",
+                                      k_compose));
+}
+
+BOOST_AUTO_TEST_CASE(runtime_subcommands) {
+    BOOST_TEST(os::starts_containers({"podman", "start", "c1"}, "podman", k_compose));
+    BOOST_TEST(os::starts_containers({"podman", "run", "--rm", "img"}, "podman", k_compose));
+    BOOST_TEST(
+        os::starts_containers({"podman", "network", "connect", "net", "c1"}, "podman", k_compose));
+    BOOST_TEST(!os::starts_containers({"podman", "network", "disconnect", "net", "c1"}, "podman",
+                                      k_compose));
+    BOOST_TEST(!os::starts_containers({"podman", "kill", "c1"}, "podman", k_compose));
+    BOOST_TEST(!os::starts_containers({"podman", "exec", "c1", "start"}, "podman", k_compose));
+    BOOST_TEST(!os::starts_containers({"tc", "qdisc", "add"}, "podman", k_compose));
+}
+
+BOOST_AUTO_TEST_CASE(a_standalone_compose_command_counts) {
+    const std::vector<std::string> pc{"podman-compose"};
+    BOOST_TEST(os::starts_containers({"podman-compose", "-f", "c.yml", "up", "-d"}, "podman", pc));
+    BOOST_TEST(!os::starts_containers({"podman-compose", "-f", "c.yml", "down"}, "podman", pc));
+}
+
+BOOST_AUTO_TEST_CASE(pin_lists_the_bridges_and_sets_each_mac) {
+    std::vector<std::vector<std::string>> calls;
+    auto exec = [&](const std::vector<std::string>& argv) -> os::CmdResult {
+        calls.push_back(argv);
+        if (argv.size() > 2 && argv[1] == "network" && argv[2] == "ls") {
+            return {0, "podman1\npodman2\n\n"};
+        }
+        if (argv.size() > 1 && argv[1] == "info") {
+            return {0, "true\n"};
+        }
+        return {0, ""};
+    };
+    os::pin_podman_bridge_macs(exec);
+    BOOST_REQUIRE(!calls.empty());
+    const auto& pin = calls.back();
+    BOOST_REQUIRE(pin.size() >= 3);
+    BOOST_TEST(pin[1] == "unshare");
+    BOOST_TEST(pin[2] == "--rootless-netns");
+    BOOST_TEST(pin[pin.size() - 2] == "podman1");
+    BOOST_TEST(pin.back() == "podman2");
+}
+
+BOOST_AUTO_TEST_SUITE_END()

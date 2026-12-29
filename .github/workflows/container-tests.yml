@@ -51,6 +51,9 @@ on:
       - docker/container_api_proxy/**
       - docker/cairn/**
       - scripts/cairn/**
+      # Every scenario runs its containers through this header's real_exec,
+      # which also pins Podman's bridge MACs.
+      - tests/docker_chaos/os_faults.hpp
 
 permissions:
   contents: read
