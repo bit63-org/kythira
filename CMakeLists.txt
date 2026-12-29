@@ -2255,6 +2255,25 @@ endif()
 # the httplib one. The tests stay pooled until the after measurement
 # (heavy-translation-unit-split task 8) gives their new RSS.
 #
+# ── Two IAM replicas outside the pool (December 29, 2026) ────────────────────
+#
+# The stdexec leg's pod (32 GiB limit) was killed twice on PR #1392. A
+# sampler on the pod caught the three compiles running at the kill, g++-13
+# Release stdexec:
+#
+#       redis run_cbor_file.cpp (pooled)                  14,560 MiB
+#       kinesis_gateway_node/iam_auth.cpp (NOT pooled)     9,209 MiB
+#       dynamodb_gateway_node/iam_auth.cpp (NOT pooled)    8,305 MiB
+#
+# Each iam_auth.cpp instantiates the IAM replica's Raft stack. Redis pooled
+# its own; the Kinesis and DynamoDB node_common libraries, which add theirs
+# with target_sources, did not, so a cold build could put both beside the
+# pool's largest member. Both libraries are pooled now. The PR made it
+# show because it edits a core header every module includes, so every one
+# of these compiled cold. The same PR compiles ec2_module<kythira_node_host>
+# once (measured locally one at a time: kythira_ec2_module_stack 9,420 MiB;
+# ec2_node's main.cpp 5,540 and ec2_module_test 5,920 MiB; all pooled).
+#
 # ── The four that were never in the table (September 9, 2026) ────────────────
 #
 # multi_raft_http_benchmark_test, multi_raft_performance_report and
