@@ -973,6 +973,7 @@ BOOST_AUTO_TEST_CASE(snapshot_ops_cut_the_group_and_hold_answers_until_commit) {
     const auto stale = outcome(c, 1);
     BOOST_REQUIRE(stale.has_value());
     BOOST_TEST((stale->status == proto::OpStatus::stale_epoch));
+    BOOST_TEST(stale->detail == 0U);
     auto other = snapshot_op(leader, 2, proto::SnapshotPrepare{.cut_id = 7, .timeout_ms = 2000});
     other.volume_id = khold_test::volume_id + 1;
     c.servers[leader]->accept_volume_op(other);
@@ -1012,6 +1013,7 @@ BOOST_AUTO_TEST_CASE(snapshot_ops_cut_the_group_and_hold_answers_until_commit) {
     const auto aborted = outcome(c, 5);
     BOOST_REQUIRE(aborted.has_value());
     BOOST_TEST((aborted->status == proto::OpStatus::ok));
+    BOOST_TEST(aborted->detail == 1U);
     BOOST_REQUIRE(krg::wait_until([&] { return open(leader).empty() && open(follower).empty(); }));
 
     // A hold that times out releases by itself, gives the cut up, and
@@ -1145,10 +1147,17 @@ BOOST_AUTO_TEST_CASE(snapshot_upload_stores_the_column_and_ends_the_cut) {
             return p != nullptr && p->cut_id == 8 && p->chunks_total == 1;
         }));
     }
-    // An upload of a cut already ended finds nothing to upload.
+    // An upload of a cut this group already ended answers ok at once (the
+    // controller resends to every leader after a partial failure); an
+    // older cut is no longer there to upload.
     const auto again = upload(leader, 8);
     BOOST_REQUIRE(again.has_value());
-    BOOST_TEST((again->status == proto::OpStatus::unknown_cut));
+    BOOST_TEST((again->status == proto::OpStatus::ok));
+    BOOST_TEST(again->detail == 1U);
+    const auto older = upload(leader, 7);
+    BOOST_REQUIRE(older.has_value());
+    BOOST_TEST((older->status == proto::OpStatus::unknown_cut));
+    BOOST_TEST(older->detail == 0U);
 }
 #endif
 

@@ -174,7 +174,8 @@ using FaultReport = std::function<void(proto::GroupFault)>;
 enum class CutStatus : std::uint8_t {
     ok,
     not_leader,  // not the leader, or no longer in the prepare's term
-    busy,        // another cut is being prepared
+    busy,        // another cut is being prepared (abort: another end of
+                 // this cut is being proposed)
     failed,      // the marker did not commit, the hold timed out, or the
                  // cut was given up: the controller aborts and retries
 };
@@ -591,8 +592,13 @@ public:
     }
 
     // Gives a cut up: releases a hold on it and, on the leader, ends it
-    // with `cut_done(failed)` if its marker is in the log.
-    auto abort_cut(std::uint64_t cut_id) -> CutAnswer {
+    // with `cut_done(failed)` if its marker is in the log. `done` hears
+    // `ok` once the group no longer has the cut open (at once when it
+    // never had it), so an `ok` means no replica keeps the cut's frozen
+    // view; `busy` while another end of it is being proposed, and
+    // `not_leader` off the leader or when the proposal fails: the
+    // controller asks again.
+    auto abort_cut(std::uint64_t cut_id, CutDone done) -> void {
         const auto term = _node.get_current_term();
         if (_hold && _hold->cut_id == cut_id) {
             for (auto& w : std::exchange(_hold->waiting, {})) {
@@ -601,11 +607,22 @@ public:
             release(false);
         }
         _committed.erase(cut_id);
-        give_up(cut_id);
         if (!_node.is_leader() || _group->is_witness()) {
-            return {CutStatus::not_leader, term, 0};
+            _given_up.insert(cut_id);
+            done({CutStatus::not_leader, term, 0});
+            return;
         }
-        return {CutStatus::ok, term, 0};
+        if (_ending.contains(cut_id)) {
+            _given_up.insert(cut_id);
+            done({CutStatus::busy, term, 0});
+            return;
+        }
+        if (!_group->open_cuts().contains(cut_id)) {
+            give_up(cut_id);  // a marker still in flight is given up when it lands
+            done({CutStatus::ok, term, 0});
+            return;
+        }
+        give_up(cut_id, std::move(done));
     }
 
     // Ends an uploaded cut (task 27e): on the leader, proposes
@@ -876,31 +893,43 @@ private:
 
     // Refuses later commits of `cut_id` and, on the leader, proposes its
     // `cut_done(failed)` once its marker is in the group.
-    auto give_up(std::uint64_t cut_id) -> void {
+    // `done`, when given, hears how the proposal ended (abort_cut).
+    auto give_up(std::uint64_t cut_id, CutDone done = {}) -> void {
         _given_up.insert(cut_id);
+        const auto term = _node.get_current_term();
         if (!_node.is_leader() || _group->is_witness() || !_group->open_cuts().contains(cut_id) ||
             _ending.contains(cut_id)) {
+            if (done) {
+                done({CutStatus::not_leader, term, 0});
+            }
             return;
         }
         _ending.insert(cut_id);
+        auto shared = std::make_shared<CutDone>(std::move(done));
         _node
             .submit_command(encode_command(cut_done_command({cut_id, CutOutcome::failed, {}})),
                             _options.attempt_timeout)
-            .thenValue([post = _post, self = this->weak_from_this(), cut_id](auto&&) {
-                post([self, cut_id] {
+            .thenValue([post = _post, self = this->weak_from_this(), cut_id, term, shared](auto&&) {
+                post([self, cut_id, term, shared] {
                     if (auto s = self.lock()) {
                         s->_ending.erase(cut_id);
                     }
+                    if (*shared) {
+                        (*shared)({CutStatus::ok, term, 0});
+                    }
                 });
             })
-            .thenError(
-                [post = _post, self = this->weak_from_this(), cut_id](const std::exception_ptr&) {
-                    post([self, cut_id] {
-                        if (auto s = self.lock()) {
-                            s->_ending.erase(cut_id);  // the controller's abort retries
-                        }
-                    });
-                })
+            .thenError([post = _post, self = this->weak_from_this(), cut_id, term,
+                        shared](const std::exception_ptr&) {
+                post([self, cut_id, term, shared] {
+                    if (auto s = self.lock()) {
+                        s->_ending.erase(cut_id);  // the controller's abort retries
+                    }
+                    if (*shared) {
+                        (*shared)({CutStatus::not_leader, term, 0});
+                    }
+                });
+            })
             .detach();
     }
 
