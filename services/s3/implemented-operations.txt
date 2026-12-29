@@ -24,6 +24,7 @@ DeleteObject
 DeleteObjectTagging
 DeleteObjects
 DeletePublicAccessBlock
+GetBucketAbac
 GetBucketAcl
 GetBucketCors
 GetBucketEncryption
@@ -57,6 +58,7 @@ ListObjectVersions
 ListObjects
 ListObjectsV2
 ListParts
+PutBucketAbac
 PutBucketAcl
 PutBucketCors
 PutBucketEncryption

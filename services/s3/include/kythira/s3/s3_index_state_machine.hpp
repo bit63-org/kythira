@@ -224,6 +224,10 @@ struct index_command {
         /// Set (`document`) or delete (no `document`) one bucket
         /// sub-resource. `versioning` takes `Enabled` or `Suspended`;
         /// `object-lock` turns object lock on for a versioned bucket.
+        /// With `conditions`, only if the sub-resource is still the
+        /// document `if_match` names (`if_none_match_star`: still absent),
+        /// else `412 PreconditionFailed`: a read-modify-write such as
+        /// `TagResource` merging into the bucket's tags.
         put_bucket_config = 3,
         put_object = 4,
         /// Without `version_id`: by the bucket's versioning state. With
@@ -308,8 +312,8 @@ struct index_command {
     std::optional<std::string> document;
     std::optional<std::string> version_id;  ///< delete_object, copy source
     object_content content;                 ///< put, copy (replacement metadata), create_upload
-    write_conditions conditions;
-    bucket_ref source;  ///< copy_object
+    write_conditions conditions;            ///< object writes; put_bucket_config (see there)
+    bucket_ref source;                      ///< copy_object
     std::string source_key;
     source_conditions source_if;
     bool replace_metadata = false;  ///< copy_object: COPY or REPLACE
@@ -1455,6 +1459,14 @@ private:
             return no_such_bucket();
         }
         auto b = codec::decode_bucket(*existing);
+        if (c.conditions.if_match || c.conditions.if_none_match_star) {
+            const auto it = b.config.find(c.config_name);
+            const bool present = it != b.config.end();
+            if ((c.conditions.if_none_match_star && present) ||
+                (c.conditions.if_match && (!present || it->second != *c.conditions.if_match))) {
+                return stale_version();
+            }
+        }
         if (c.config_name == "versioning") {
             if (!c.document || (*c.document != "Enabled" && *c.document != "Suspended")) {
                 return fail(400, "IllegalVersioningConfigurationException",

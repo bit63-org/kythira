@@ -13,8 +13,8 @@ implement: the XML error `NotImplemented` ("A header you provided implies
 functionality that is not implemented") with HTTP status 501, which every
 SDK surfaces as a non-retryable service error (`s3_service.hpp`).
 
-The model has 116 operations. 76 are implemented; of the other 40, 2 are
-planned in a spec task and 38 (`none`) are out of the spec's scope.
+The model has 116 operations. 78 are implemented; the other 38 (`none`)
+are out of the spec's scope.
 
 | Operation | Planned | Reason | Error |
 |---|---|---|---|
@@ -28,7 +28,6 @@ planned in a spec task and 38 (`none`) are out of the spec's scope.
 | `DeleteBucketMetadataTableConfiguration` | none | Out of scope: S3 Metadata, which keeps its tables in S3 Tables. | `NotImplemented`, HTTP 501 |
 | `DeleteBucketMetricsConfiguration` | none | Not in the spec: CloudWatch request-metrics filters. Kythira exports its own metrics instead. | `NotImplemented`, HTTP 501 |
 | `DeleteObjectAnnotation` | none | Out of scope (owner's decision, December 1, 2026): object annotations, added to S3 after the spec was written. A second per-object storage surface for a feature with little client use. | `NotImplemented`, HTTP 501 |
-| `GetBucketAbac` | task 26 | Not built yet (bucket ABAC: tag-based access to general purpose buckets, added to S3 after the spec was written). | `NotImplemented`, HTTP 501 |
 | `GetBucketAccelerateConfiguration` | none | Out of scope: Transfer Acceleration. | `NotImplemented`, HTTP 501 |
 | `GetBucketAnalyticsConfiguration` | none | Out of scope: S3 Analytics (storage class analysis). | `NotImplemented`, HTTP 501 |
 | `GetBucketIntelligentTieringConfiguration` | none | Not in the spec: the Intelligent-Tiering archive tiers. Storage classes map to Kythira tiers through lifecycle (task 13). | `NotImplemented`, HTTP 501 |
@@ -44,7 +43,6 @@ planned in a spec task and 38 (`none`) are out of the spec's scope.
 | `ListBucketMetricsConfigurations` | none | Not in the spec: CloudWatch request-metrics filters. Kythira exports its own metrics instead. | `NotImplemented`, HTTP 501 |
 | `ListDirectoryBuckets` | none | Out of scope: S3 Express One Zone directory buckets. | `NotImplemented`, HTTP 501 |
 | `ListObjectAnnotations` | none | Out of scope (owner's decision, December 1, 2026): object annotations, added to S3 after the spec was written. A second per-object storage surface for a feature with little client use. | `NotImplemented`, HTTP 501 |
-| `PutBucketAbac` | task 26 | Not built yet (bucket ABAC: tag-based access to general purpose buckets, added to S3 after the spec was written). | `NotImplemented`, HTTP 501 |
 | `PutBucketAccelerateConfiguration` | none | Out of scope: Transfer Acceleration. | `NotImplemented`, HTTP 501 |
 | `PutBucketAnalyticsConfiguration` | none | Out of scope: S3 Analytics (storage class analysis). | `NotImplemented`, HTTP 501 |
 | `PutBucketIntelligentTieringConfiguration` | none | Not in the spec: the Intelligent-Tiering archive tiers. Storage classes map to Kythira tiers through lifecycle (task 13). | `NotImplemented`, HTTP 501 |

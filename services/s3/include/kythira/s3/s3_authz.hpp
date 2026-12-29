@@ -45,9 +45,12 @@
 /// `s3:delimiter` and `s3:max-keys` from the query (`s3:prefix` is empty
 /// when absent, as S3 sets it), `s3:versionid`, `s3:if-match`,
 /// `s3:if-none-match`, the object lock headers, request and existing object
-/// tags, bucket tags, and the authentication facts (`s3:authType`,
-/// `s3:signatureversion`, `s3:signatureAge`, `s3:TlsVersion`,
-/// `s3:ResourceAccount`). Global keys (`aws:SourceIp`,
+/// tags, bucket tags (`s3:BucketTag/*`, and `aws:ResourceTag/*` through
+/// the check's `resource_tags`, only on a bucket with ABAC on), request
+/// tags (`aws:RequestTag/*` and `aws:TagKeys` through `request_tags`:
+/// CreateBucket and S3 Control's tagging), and the authentication facts
+/// (`s3:authType`, `s3:signatureversion`, `s3:signatureAge`,
+/// `s3:TlsVersion`, `s3:ResourceAccount`). Global keys (`aws:SourceIp`,
 /// `aws:SecureTransport`, ...) are the authorizer's to add.
 
 #include <kythira/s3/s3_actions.hpp>
@@ -71,6 +74,13 @@ struct authz_check {
     std::string action;    ///< `s3:GetObject`
     std::string resource;  ///< an ARN, or `*`
     std::vector<std::pair<std::string, std::vector<std::string>>> keys;
+    /// The global tag keys, which the authorizer makes from these
+    /// (`aws_auth::authz_request`): `aws:ResourceTag/*` from the bucket's
+    /// tags on a bucket with ABAC on, `aws:RequestTag/*` and `aws:TagKeys`
+    /// from the tags a CreateBucket or TagResource sets. Each only where
+    /// the action declares the key.
+    std::vector<std::pair<std::string, std::string>> resource_tags;
+    std::optional<std::vector<std::pair<std::string, std::string>>> request_tags;
 };
 
 /// What `checks_for` reads from a request. The front end fills it after
@@ -99,6 +109,12 @@ struct request_facts {
     /// The object's tags, when the front end has read them.
     std::vector<std::pair<std::string, std::string>> existing_tags;
     std::vector<std::pair<std::string, std::string>> bucket_tags;
+    /// The bucket has ABAC on (task 26): only then do its tags count, as
+    /// `aws:ResourceTag/<key>` and `s3:BucketTag/<key>`, as on S3.
+    bool abac = false;
+    /// `aws:TagKeys` when the request names keys without values
+    /// (`UntagResource`); else the keys of the request's tags.
+    std::optional<std::vector<std::string>> tag_keys;
     std::optional<std::string> location_constraint;  ///< CreateBucket's body
     /// `UpdateObjectEncryption`'s body: the encryption and key it asks for,
     /// as the `s3:x-amz-server-side-encryption*` keys (no header carries
@@ -272,7 +288,16 @@ struct action_info {
         } else if (key == "s3:ExistingObjectTag/<key>") {
             add_tags("s3:ExistingObjectTag/", f.existing_tags);
         } else if (key == "s3:BucketTag/${TagKey}") {
-            add_tags("s3:BucketTag/", f.bucket_tags);
+            if (f.abac) {
+                add_tags("s3:BucketTag/", f.bucket_tags);
+            }
+        } else if (key == "aws:TagKeys") {
+            // Keys without values (UntagResource); tags with values go as
+            // the check's `request_tags`, from which the authorizer makes
+            // `aws:RequestTag/*` and `aws:TagKeys` itself.
+            if (f.tag_keys) {
+                out.emplace_back(key, *f.tag_keys);
+            }
         } else if (key == "s3:authType") {
             if (!f.auth_type.empty()) {
                 add(key, f.auth_type);
@@ -296,6 +321,30 @@ struct action_info {
         }
     }
     return out;
+}
+
+/// The check for `action` on `resource`, with the keys the action
+/// declares and the request supplies.
+[[nodiscard]] inline auto make_check(std::string_view action, std::string resource,
+                                     const request_facts& f) -> authz_check {
+    authz_check c{"s3:" + std::string(action),
+                  std::move(resource),
+                  condition_keys_for(action, f),
+                  {},
+                  std::nullopt};
+    const auto& infos = authz_detail::action_infos();
+    if (const auto it = infos.find(action); it != infos.end()) {
+        const auto declares = [&](std::string_view key) {
+            return std::ranges::find(it->second.keys, key) != it->second.keys.end();
+        };
+        if (f.abac && declares("aws:ResourceTag/${TagKey}")) {
+            c.resource_tags = f.bucket_tags;
+        }
+        if (declares("aws:RequestTag/${TagKey}")) {
+            c.request_tags = authz_detail::header_tags(f);
+        }
+    }
+    return c;
 }
 
 /// Every check the request needs, primary action first. Empty for an
@@ -329,7 +378,7 @@ struct action_info {
                                 [&](const authz_check& c) { return c.action == "s3:" + name; })) {
             return;
         }
-        out.push_back({"s3:" + name, resource_for(name, bucket, key), condition_keys_for(name, f)});
+        out.push_back(make_check(name, resource_for(name, bucket, key), f));
     };
 
     // The primary action.
@@ -416,9 +465,7 @@ struct action_info {
         const std::string_view read = f.source_version_id && lists(*op, "GetObjectVersion")
                                           ? "GetObjectVersion"
                                           : "GetObject";
-        out.push_back({"s3:" + std::string(read),
-                       object_arn(f.partition, f.source_bucket, f.source_key),
-                       condition_keys_for(read, f)});
+        out.push_back(make_check(read, object_arn(f.partition, f.source_bucket, f.source_key), f));
     }
     return out;
 }

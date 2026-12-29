@@ -609,6 +609,28 @@ BOOST_AUTO_TEST_CASE(objects_round_trip_through_a_gateway) {
     BOOST_TEST(c.total_calls() == 5);  // the forged one never left the gateway
 }
 
+BOOST_AUTO_TEST_CASE(s3_control_tagging_goes_through_a_gateway) {
+    cluster c;
+    BOOST_TEST(c.send("PUT", "/bkt").status == 200U);
+    const std::string arn = "/v20180820/tags/arn%3Aaws%3As3%3A%3A%3Abkt";
+    const s3::header_list account{{"x-amz-account-id", std::string(k_owner)}};
+    const auto tagged = c.send("POST", arn,
+                               "<TagResourceRequest><Tags><Tag><Key>team</Key><Value>blue</Value>"
+                               "</Tag></Tags></TagResourceRequest>",
+                               account);
+    BOOST_TEST_REQUIRE(tagged.status == 204U, tagged.body);
+    const auto listed = c.send("GET", arn, {}, account);
+    BOOST_TEST(listed.status == 200U);
+    BOOST_TEST(listed.body.find("<Key>team</Key><Value>blue</Value>") != std::string::npos);
+    BOOST_TEST(c.send("GET", "/bkt?tagging").body.find("<Key>team</Key>") != std::string::npos);
+    // Refused at the gateway: never handed over.
+    const auto calls = c.total_calls();
+    BOOST_TEST(c.send("GET", "/v20180820/tags/arn%3Aaws%3As3%3Aus-east-1%3A1%3Aaccesspoint%2Fa", {},
+                      account)
+                   .code() == "NotImplemented");
+    BOOST_TEST(c.total_calls() == calls);
+}
+
 BOOST_AUTO_TEST_CASE(a_body_that_fails_its_signature_midway_commits_nothing) {
     cluster c;
     BOOST_TEST(c.send("PUT", "/bkt").status == 200U);

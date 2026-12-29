@@ -157,6 +157,7 @@ template<metadata_access M>
         return body.error();
     }
     std::optional<std::string> constraint;
+    std::optional<std::vector<std::pair<std::string, std::string>>> tags;
     if (!body->empty()) {
         auto doc = aws_rest_xml::parse_xml(*body);
         if (!doc) {
@@ -166,6 +167,16 @@ template<metadata_access M>
             return aws_rest_xml::errors::malformed_xml("root is not CreateBucketConfiguration");
         }
         constraint = doc->child_text("LocationConstraint");
+        if (const auto* list = doc->child("Tags")) {
+            auto t = parse_tag_list(*list);
+            if (!t) {
+                return t.error();
+            }
+            if (auto e = check_tags(*t, 50)) {
+                return *e;
+            }
+            tags = std::move(*t);
+        }
     }
     const bool us_east_1 = opts.region == "us-east-1";
     if (constraint && !constraint->empty()) {
@@ -236,6 +247,9 @@ template<metadata_access M>
     c.config["public-access-block"] = public_access_block_xml(bpa);
     if (acl != owner_only(account)) {
         c.config["acl"] = acl_xml(acl);
+    }
+    if (tags && !tags->empty()) {
+        c.config["tagging"] = tagging_xml(*tags);
     }
     auto r = ctx.meta.propose(c);
     if (!r.ok()) {

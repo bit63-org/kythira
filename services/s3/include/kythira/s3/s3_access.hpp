@@ -820,6 +820,8 @@ template<aws_auth::aws_request_authorizer A>
     req.resource = check.resource;
     req.resource_account = ctx.bucket_owner;
     req.keys = check.keys;
+    req.resource_tags = check.resource_tags;
+    req.request_tags = check.request_tags;
     if (policy_usable) {
         req.resource_policy = ctx.bucket_policy;
     }

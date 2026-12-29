@@ -16,7 +16,7 @@
 /// | `ownership-controls` | `<OwnershipControls>` | `ObjectWriter`, as an S3 bucket from before
 /// 2023 | | `public-access-block` | `<PublicAccessBlockConfiguration>` | every flag off | | `acl` |
 /// `<AccessControlPolicy>` | the owner alone, `FULL_CONTROL` | | `policy` | the policy JSON | no
-/// policy | | `tagging` | `<Tagging>` | no tags |
+/// policy | | `tagging` | `<Tagging>` | no tags | | `abac` | `<AbacStatus>` | ABAC disabled |
 ///
 /// CreateBucket stores the cluster's defaults for the first two (on a new
 /// bucket, BucketOwnerEnforced and every Block Public Access flag on, as
@@ -208,6 +208,12 @@ template<metadata_access M> struct handler_context {
     return *o;
 }
 
+/// Whether a stored `abac` sub-resource (`<AbacStatus>`) says `Enabled`.
+[[nodiscard]] inline auto abac_enabled(std::string_view xml) -> bool {
+    auto doc = aws_rest_xml::parse_xml(xml);
+    return doc && doc->name == "AbacStatus" && doc->child_text("Status") == "Enabled";
+}
+
 struct bucket_state {
     bucket_descriptor desc;
     std::string client_name;
@@ -215,6 +221,10 @@ struct bucket_state {
     public_access_block bucket_public_access_block{false, false, false, false};
     access_control_list acl;
     std::vector<std::pair<std::string, std::string>> tags;
+    /// `PutBucketAbac` `Enabled` (task 26): the tags feed the authorizer's
+    /// `aws:ResourceTag/*` and `s3:BucketTag/*` keys, and tagging goes
+    /// through S3 Control's `TagResource` and `UntagResource`.
+    bool abac = false;
     /// Default encryption (`PutBucketEncryption`); SSE-S3 when none is set.
     bucket_encryption encryption;
     /// `PutBucketLifecycleConfiguration`; none when not set.
@@ -262,6 +272,9 @@ void load_bucket_state(const handler_context<M>& ctx, bucket_descriptor desc, bu
         if (auto t = parse_tagging(it->second)) {
             out.tags = std::move(*t);
         }
+    }
+    if (auto it = cfg.find("abac"); it != cfg.end()) {
+        out.abac = abac_enabled(it->second);
     }
     if (auto it = cfg.find("encryption"); it != cfg.end()) {
         if (auto e = parse_bucket_encryption(it->second)) {

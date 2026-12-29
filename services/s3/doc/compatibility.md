@@ -50,6 +50,17 @@ yet, so a deployment relaxes limits per bucket.
   object store; Intelligent-Tiering's archive tiers are not offered.
 - **Signatures**: SigV4 only (header and presigned, every payload mode);
   SigV2 and SigV4a are refused.
+- **Bucket ABAC**: with ABAC on, `PutBucketTagging` and
+  `DeleteBucketTagging` answer `InvalidRequest` (use `TagResource` and
+  `UntagResource`); AWS documents only that they stop taking effect, not
+  the error. `GetBucketAbac` on a bucket that never set it answers
+  `Disabled`.
+- **S3 Control** is served only for tagging general purpose buckets
+  (`TagResource`, `UntagResource`, `ListTagsForResource`), on the S3
+  endpoint itself: a request under `/v20180820/` with `x-amz-account-id`
+  is S3 Control's, whatever its host. Its other operations and resources
+  (access points, Storage Lens, Access Grants, Batch Operations) answer
+  `NotImplemented`.
 
 ## How compatibility is checked
 
