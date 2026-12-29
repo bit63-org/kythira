@@ -46,6 +46,7 @@
 #include "proto/envelope.hpp"
 #include "proto/host_lifecycle.hpp"
 #include "proto/link.hpp"
+#include "proto/power_policy.hpp"
 #include "proto/report.hpp"
 
 #include <cstdint>
@@ -216,6 +217,12 @@ public:
     [[nodiscard]] auto received() const -> const std::vector<ak::proto::Record>& {
         return _received;
     }
+    /// The power policy helm keeps (az-cold-start task 2c), if one came:
+    /// like antikythera's `PowerPolicyKeeper`, only a verified policy of a
+    /// newer version replaces it, and helm answers nothing.
+    [[nodiscard]] auto power_policy() const -> const std::optional<ak::proto::PowerPolicy>& {
+        return _power_policy;
+    }
     [[nodiscard]] auto outcomes() const -> const std::vector<ak::proto::CommandOutcome>& {
         return _outcomes;
     }
@@ -312,7 +319,25 @@ private:
             run_envelope(rec.payload);
         } else if (rec.type == p::RecordType::host_power) {
             run_host_power(rec.payload);
+        } else if (rec.type == p::RecordType::power_policy) {
+            keep_power_policy(rec.payload);
         }
+    }
+
+    auto keep_power_policy(std::span<const std::byte> payload) -> void {
+        namespace p = ak::proto;
+        const auto policy = p::decode_power_policy(payload);
+        if (!policy || policy->server_id != _server ||
+            (_power_policy && policy->policy_version <= _power_policy->policy_version)) {
+            return;
+        }
+        const auto key = _keys.find(policy->key_id);
+        if (key == _keys.end() ||
+            !ed25519_verify(key->second, p::power_policy_signed_bytes(payload),
+                            policy->signature)) {
+            return;
+        }
+        _power_policy = *policy;
     }
 
     /// helm's own host_power handling (antikythera `apply_host_power`): it
@@ -532,6 +557,7 @@ private:
     std::string _close_reason{};
     sim_hull _hull;
     std::vector<ak::proto::Record> _received{};
+    std::optional<ak::proto::PowerPolicy> _power_policy{};
     std::vector<ak::proto::CommandOutcome> _outcomes{};
 };
 
