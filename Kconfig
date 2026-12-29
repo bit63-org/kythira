@@ -655,6 +655,32 @@ source "services/s3/Kconfig"
 source "services/metal/Kconfig"
 source "services/khold/Kconfig"
 
+# antikythera's .kiro/specs/cardless-host-option/ (Requirement 3). One symbol
+# for the three modules a cardless host touches, since they cannot include
+# each other (scripts/check_module_boundaries.py); each reads it as the
+# KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS compile definition on its target.
+config ANTIKYTHERA_CARDLESS_HOSTS
+	bool "Support antikythera hosts without a helm card"
+	default n
+	depends on METAL
+	help
+	  Lets the control plane serve antikythera hosts that run helm in
+	  KVM guests on the host itself (helm profile kvm) instead of on a
+	  helm card. With it on, metal enrolls such hosts with the host's
+	  TPM (trust hosted_tpm) or through a window with helm's keys in
+	  software (hosted_software), enrolls the service VMs hull runs
+	  beside helm and checks the layout they run, and builds the
+	  antikythera service VM images; EC2 relays host power cycle and
+	  off to hull; khold builds its service VM image.
+
+	  With it off, metal refuses to enroll a host that reports profile
+	  kvm or a hosted key custody, and to record one, with the reason
+	  "cardless antikythera hosts are not enabled in this build".
+	  Kythira's own linux storage hosts and antikythera hosts with a
+	  card are not affected, and every record codec stays built.
+
+	  Matches antikythera's AK_CARDLESS_HOSTS. Off by default.
+
 endmenu # Service Modules
 
 # (mainmenu close is implicit at EOF)

@@ -20,6 +20,12 @@ add_library(kythira_khold INTERFACE)
 target_include_directories(kythira_khold INTERFACE "${KYTHIRA_KHOLD_INCLUDE_DIR}")
 target_link_libraries(kythira_khold INTERFACE kythira_core_headers antikythera::proto)
 target_compile_features(kythira_khold INTERFACE cxx_std_23)
+# Support for antikythera hosts without a helm card (top-level
+# CMakeLists.txt). The khold service VM image, the one piece of it khold
+# has, is built by metal's image init (image_khold_vm.hpp, gated there);
+# the module carries the definition so every module reads the same value.
+target_compile_definitions(
+    kythira_khold INTERFACE KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS=$<BOOL:${KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS}>)
 
 # antikythera's object store client (task 27b), compiled here from the
 # sources the overlay port installs, for the same reason as the EC2

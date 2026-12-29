@@ -22,6 +22,10 @@ target_include_directories(kythira_ec2 INTERFACE "${KYTHIRA_EC2_INCLUDE_DIR}")
 target_link_libraries(kythira_ec2 INTERFACE kythira_core_headers OpenSSL::Crypto
                                             antikythera::proto)
 target_compile_features(kythira_ec2 INTERFACE cxx_std_23)
+# Support for antikythera hosts without a helm card (top-level
+# CMakeLists.txt; ec2_helm_relay.hpp).
+target_compile_definitions(
+    kythira_ec2 INTERFACE KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS=$<BOOL:${KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS}>)
 
 # KYTHIRA_EC2_FLEET (top-level CMakeLists.txt): the toolchain has
 # std::expected, so antikythera's link codecs compile. The headers that use

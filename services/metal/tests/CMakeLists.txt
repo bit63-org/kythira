@@ -329,10 +329,14 @@ set_tests_properties(metal_image_drives_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 60)
 
 # khold-block-service task 32, Requirement 22.1: the khold service VM
-# image's settings and the ak-khold command its init runs.
-kythira_metal_test(metal_image_khold_vm_test metal_image_khold_vm_test.cpp)
-set_tests_properties(metal_image_khold_vm_test PROPERTIES
-    LABELS "unit;metal;metal-module" TIMEOUT 60)
+# image's settings and the ak-khold command its init runs. Service VMs run
+# only on cardless antikythera hosts, so only a build with them has it
+# (CONFIG_ANTIKYTHERA_CARDLESS_HOSTS, antikythera's cardless-host-option).
+if(KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS)
+    kythira_metal_test(metal_image_khold_vm_test metal_image_khold_vm_test.cpp)
+    set_tests_properties(metal_image_khold_vm_test PROPERTIES
+        LABELS "unit;metal;metal-module" TIMEOUT 60)
+endif()
 
 # az-cold-start task 4, Requirements 4.1-4.4: a host image's last-known-
 # good copy (the drive 0 layout, its record, the boot node's answer, the
@@ -430,12 +434,14 @@ endif()
 # KYTHIRA_METAL_SERVICE_VM_NODE a node binary to put in the image (any
 # that serves TLS from KYTHIRA_NODE_TLS_*, e.g. khold_node, which is
 # another module's and so named by path); the Metal Module workflow's
-# service-vm job runs it directly.
+# service-vm job runs it directly. Only with cardless antikythera hosts,
+# beside whose helm service VMs run (CONFIG_ANTIKYTHERA_CARDLESS_HOSTS).
 set(KYTHIRA_METAL_KERNEL_SRC "" CACHE PATH
     "Linux source tree for metal_service_vm_boot (images/kernel/build.sh --src)")
 set(KYTHIRA_METAL_SERVICE_VM_NODE "" CACHE FILEPATH
     "Node binary for metal_service_vm_boot's image")
-if(KYTHIRA_METAL_KERNEL_SRC AND KYTHIRA_METAL_SERVICE_VM_NODE AND KYTHIRA_METAL_QEMU
+if(KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
+   AND KYTHIRA_METAL_KERNEL_SRC AND KYTHIRA_METAL_SERVICE_VM_NODE AND KYTHIRA_METAL_QEMU
    AND KYTHIRA_METAL_SWTPM AND TARGET metal_node AND TARGET kythira-metal
    AND TARGET kythira-metal-tpm)
     add_test(NAME metal_service_vm_boot

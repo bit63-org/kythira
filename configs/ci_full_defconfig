@@ -160,3 +160,9 @@ CONFIG_METAL=y
 # with a status line (top-level CMakeLists.txt).
 # configs/ci_no_khold_defconfig is this file without it.
 CONFIG_KHOLD=y
+# Support for antikythera hosts without a helm card in the metal, EC2 and
+# khold modules (antikythera's .kiro/specs/cardless-host-option/). Off by
+# default; on here so every leg builds and tests that code.
+# configs/ci_no_cardless_defconfig is this file without it, and shows the
+# refusals a default build gives.
+CONFIG_ANTIKYTHERA_CARDLESS_HOSTS=y

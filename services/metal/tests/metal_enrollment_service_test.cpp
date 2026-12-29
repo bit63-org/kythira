@@ -195,7 +195,8 @@ struct world {
 };
 
 /// antikythera's AKPV frame, version 3, as helm builds it for one boot.
-auto akpv_v3(std::uint64_t server, std::uint64_t epoch, std::string_view layout) -> std::string {
+[[maybe_unused]] auto akpv_v3(std::uint64_t server, std::uint64_t epoch, std::string_view layout)
+    -> std::string {
     std::string f;
     auto le = [&f](std::uint64_t v, int n) {
         for (int i = 0; i < n; ++i) {
@@ -400,8 +401,13 @@ BOOST_AUTO_TEST_CASE(refusals_move_nothing_and_the_host_may_begin_again) {
                                  .ak_public = m::tpm2b_public(w.tpm.ak_public()),
                                  .service = "s3_storage"}),
         "bn-1", ++w.now);
-    BOOST_TEST(a.status == 409U, a.body);
-    BOOST_TEST(has(error_of(a), "records no PCR 13"), error_of(a));
+    if (m::cardless_hosts_built) {
+        BOOST_TEST(a.status == 409U, a.body);
+        BOOST_TEST(has(error_of(a), "records no PCR 13"), error_of(a));
+    } else {
+        BOOST_TEST(a.status == 403U, a.body);
+        BOOST_TEST(has(error_of(a), m::cardless_hosts_off), error_of(a));
+    }
     a = m::accept_enroll_begin(
         w.registry,
         m::encode_begin_request({.host_id = 99,
@@ -646,6 +652,7 @@ BOOST_AUTO_TEST_CASE(simulated_hosts_enroll_through_the_data_layer) {
     BOOST_TEST(w.host(stranger).certificate_serial.empty());
 }
 
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 // Task 7c: an S3 service VM on a storage vm_host enrolls through the same
 // calls once its host has enrolled in this boot, against the host's PCRs
 // plus the PCR 13 its hull image records; its credentials stay apart from
@@ -860,7 +867,9 @@ BOOST_AUTO_TEST_CASE(an_s3_service_vm_enrolls_after_its_host_and_renews_apart_fr
     BOOST_TEST((std::ranges::find(h.revoked_serials, vm_renewed) != h.revoked_serials.end()));
     BOOST_TEST((std::ranges::find(h.revoked_serials, host_serial) != h.revoked_serials.end()));
 }
+#endif  // KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 // Task 21, Requirements 6.7-6.9: where an antikythera host's helm keeps
 // its keys decides how it may enroll and what trust it earns. In the
 // host's TPM (helm in KVM guests through hull's proxy) it enrolls by quote
@@ -987,6 +996,7 @@ BOOST_AUTO_TEST_CASE(a_kvm_hosts_key_custody_decides_how_it_enrolls_and_its_trus
     BOOST_TEST((h.trust_level == m::trust::tpm));
     BOOST_TEST(m::service_view(h, nullptr).eligible(true));
 }
+#endif  // KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 
 // Task 21b: a host the operator opened a window for enrolls with only a
 // CSR from one of its MACs, the window is used up, and the certificate's
@@ -1236,6 +1246,7 @@ BOOST_AUTO_TEST_CASE(a_window_host_enrolls_again_through_a_new_window_in_place) 
     BOOST_TEST((r->status == m::registry_status::wrong_state), r->detail);
 }
 
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 // An antikythera host whose helm keeps its keys in software enrolls only
 // through a window, and is hosted_software, which placement asks for.
 BOOST_AUTO_TEST_CASE(a_software_custody_kvm_host_enrolls_through_a_window_as_hosted_software) {
@@ -1278,3 +1289,81 @@ BOOST_AUTO_TEST_CASE(a_software_custody_kvm_host_enrolls_through_a_window_as_hos
     BOOST_TEST(!view.eligible(false));  // until the operator allows it
     BOOST_TEST(!view.eligible(true));
 }
+#endif  // KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
+
+#if !KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
+// antikythera's cardless-host-option, Requirement 3.2: a build without
+// cardless hosts refuses to enroll a host whose helm runs on the host
+// (a hosted key custody, or a helm that reported profile kvm), by quote
+// or through a window, naming the option, and records nothing. A host
+// with helm on a card enrolls as before (the cases above).
+BOOST_AUTO_TEST_CASE(a_build_without_cardless_hosts_refuses_to_enroll_one) {
+    world w;
+    const auto image = w.put(m::put_image_command{.name = "hull-1",
+                                                  .role = m::host_role::vm_host,
+                                                  .kind = m::host_kind::antikythera,
+                                                  .s3_bucket = "images",
+                                                  .s3_key = "hull-1.efi",
+                                                  .digest = m::bytes(32, 8),
+                                                  .pcr11 = w.tpm.pcr(m::image_pcr),
+                                                  .pcr13 = w.tpm.pcr(m::extra_files_pcr)})
+                           .id;
+    auto antikythera_host = [&](m::key_custody custody, std::uint8_t ek, std::string mac) {
+        m::register_host_command c;
+        c.cls = m::host_class::diskless;
+        c.role = m::host_role::vm_host;
+        c.kind = m::host_kind::antikythera;
+        c.identity = {.ek_hash = m::bytes(32, ek), .macs = {mac}, .serial = "SN-" + mac};
+        c.power.driver = m::power_driver::simulated;
+        c.image_id = image;
+        c.boot_node = "bn-1";
+        c.custody = custody;
+        return w.put(c).id;
+    };
+    const auto refused = [](const m::enrollment_answer& a) {
+        BOOST_TEST(a.status == 403U, a.body);
+        BOOST_TEST(has(error_of(a), m::cardless_hosts_off), error_of(a));
+    };
+
+    // Helm's keys in the host's TPM: no TPM enrollment, nothing moves.
+    const auto hosted = antikythera_host(m::key_custody::tpm, 0x51, "02:00:00:00:31:01");
+    w.boot_role_image(hosted);
+    refused(w.begin(hosted));
+    auto h = w.host(hosted);
+    BOOST_TEST(h.state == booting);
+    BOOST_TEST(!h.enrollment.has_value());
+    BOOST_TEST((h.trust_level == m::trust::none));
+
+    // In software: no window enrollment either.
+    const auto soft = antikythera_host(m::key_custody::software, 0x52, "02:00:00:00:31:02");
+    w.put(m::open_window_command{
+        .host_id = soft, .duration_ms = 60'000, .confirm_fingerprint = false});
+    w.boot_role_image(soft);
+    refused(m::accept_window_enroll(
+        w.registry, w.issuer,
+        m::encode_window_request({.host_id = soft,
+                                  .mac = "02:00:00:00:31:02",
+                                  .csr_pem = w.tpm.csr(m::host_common_name(soft))}),
+        "bn-1", ++w.now));
+    BOOST_TEST(w.host(soft).certificate_serial.empty());
+    BOOST_TEST((w.host(soft).trust_level == m::trust::none));
+
+    // A host the operator registered as a card host whose helm says it
+    // runs on the host (profile kvm).
+    const auto reported = antikythera_host(m::key_custody::none, 0x53, "02:00:00:00:31:03");
+    w.boot_role_image(reported);
+    w.put(m::report_helm_command{.host_id = reported,
+                                 .report = {.profile = "kvm", .custody = m::key_custody::tpm}});
+    refused(w.begin(reported));
+    BOOST_TEST(w.host(reported).state == booting);
+
+    // A service VM is refused whatever its host.
+    refused(m::accept_enroll_begin(
+        w.registry,
+        m::encode_begin_request({.host_id = hosted,
+                                 .ek_public = m::tpm2b_public(w.tpm.ek_public()),
+                                 .ak_public = m::tpm2b_public(w.tpm.ak_public()),
+                                 .service = "s3_storage"}),
+        "bn-1", ++w.now));
+}
+#endif  // !KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS

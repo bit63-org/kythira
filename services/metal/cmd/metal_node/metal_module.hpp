@@ -910,7 +910,13 @@ public:
                 if (h.kind != m::host_kind::antikythera || helm() == nullptr) {
                     return nullptr;
                 }
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
                 return _helm_sanitizer.get();
+#else
+                // Only service VMs hold drives to sanitize, and they run
+                // only on cardless hosts, which this build does not serve.
+                return nullptr;
+#endif
             },
             "sanitize@" + kythira::host_node_id_text(_settings.node_id));
         (void)helm();  // and helm's reports into the records, on the leader
@@ -935,7 +941,9 @@ public:
                                              std::string(m::helm_relay_path), std::move(body),
                                              "application/json", "kythira-metal");
             });
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
             _helm_sanitizer = std::make_unique<m::helm_drive_sanitizer>(_helm->relay());
+#endif
             if (_registry) {
                 _helm_reports = std::make_unique<m::helm_report_agent>(
                     *_registry, _helm->relay(),
@@ -1636,7 +1644,9 @@ private:
     std::unique_ptr<m::sanitize_agent> _sanitize_agent;
     std::unique_ptr<kythira::mtls::client> _helm_client;
     std::unique_ptr<m::helm_drivers> _helm;
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
     std::unique_ptr<m::helm_drive_sanitizer> _helm_sanitizer;
+#endif
     std::unique_ptr<m::helm_report_agent> _helm_reports;
     std::unique_ptr<api_type> _api;
     std::unique_ptr<kythira::https::server> _server;

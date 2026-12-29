@@ -15,6 +15,9 @@
 #     elsewhere it reports skipped;
 #   - a module-off configure (configs/ci_no_metal_defconfig) that asserts
 #     no metal target or metal-module test exists with the switch off;
+#   - a build without support for antikythera hosts that have no helm
+#     card (configs/ci_no_cardless_defconfig, the default): no service VM
+#     test is configured, and the tests of what it refuses pass;
 #   - the container scenario (services/metal/tests/docker/, task 4c): every
 #     workflow through the admin API on three metal_node containers with
 #     simulated hosts, members killed on the way, under rootful Docker and
@@ -48,6 +51,7 @@ on:
       - "scripts/tests/test_check_module_boundaries.py"
       - "configs/ci_full_defconfig"
       - "configs/ci_no_metal_defconfig"
+      - "configs/ci_no_cardless_defconfig"
       - "Kconfig"
       - "CMakeLists.txt"
       - ".github/workflows/metal-module.yml"
@@ -64,6 +68,7 @@ on:
       - "scripts/tests/test_check_module_boundaries.py"
       - "configs/ci_full_defconfig"
       - "configs/ci_no_metal_defconfig"
+      - "configs/ci_no_cardless_defconfig"
       - "Kconfig"
       - "CMakeLists.txt"
       - ".github/workflows/metal-module.yml"
@@ -336,6 +341,54 @@ jobs:
           fi
           exit $rc
 
+      # antikythera's cardless-host-option (Requirements 3.2, 4.1-4.2): the
+      # module as a default build has it, without support for antikythera
+      # hosts whose helm runs on the host itself. g++-13, as khold_node
+      # above, so EC2's fleet layer (std::expected) and its helm relay are
+      # built too. No service VM test may be configured, and the metal and
+      # EC2 tests that check each refusal (a hosted key custody or profile
+      # kvm at enrollment and in the admin API, service VM enrollment,
+      # sanitize, power cycle/off and service VM orders) build and pass.
+      - name: Configure (cardless hosts off, ci_no_cardless_defconfig, strict)
+        run: |
+          cmake -B build-nocardless -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DKYTHIRA_KCONFIG=configs/ci_no_cardless_defconfig \
+            -DKYTHIRA_KCONFIG_STRICT=ON \
+            -DKYTHIRA_COMPILER_LAUNCHER=${{ steps.sccache.outputs.launcher || 'none' }} \
+            -DKYTHIRA_LINKER=mold \
+            -DCMAKE_PREFIX_PATH=${{ github.workspace }}/vcpkg_installed/${{ steps.triplet.outputs.value }}
+          scripts/check-build-config.py --build-dir build-nocardless \
+            --defconfig configs/ci_no_cardless_defconfig --compiler g++-13
+
+      - name: Assert no service VM test is configured with cardless hosts off
+        run: |
+          rc=0
+          service_vm_tests='^(metal_image_khold_vm_test|metal_service_vm_boot)$'
+          if ctest --test-dir build -N -R "$service_vm_tests" | grep -q '^ *Test *#'; then :; else
+            echo "::error::no service VM test in the build with them on, so the check below proves nothing"
+            rc=1
+          fi
+          if ctest --test-dir build-nocardless -N -R "$service_vm_tests" | grep -q '^ *Test *#'; then
+            echo "::error::a service VM test exists with CONFIG_ANTIKYTHERA_CARDLESS_HOSTS off"
+            rc=1
+          fi
+          exit $rc
+
+      - name: Build and run the refusal tests (cardless hosts off)
+        run: |
+          tests=(metal_enrollment_service_test metal_api_test metal_helm_driver_test
+                 ec2_helm_relay_test)
+          # The daemon and the init too, which compile their cardless paths out.
+          cmake --build build-nocardless -j"$(nproc)" --target "${tests[@]}" metal_node \
+            kythira-metal-image
+          ctest --test-dir build-nocardless -R "^($(IFS='|'; echo "${tests[*]}"))\$" \
+            --output-on-failure --no-tests=error
+          # images/uki/build.sh builds no service VM image from this init.
+          grep -qa 'kythira-metal-image build: ANTIKYTHERA_CARDLESS_HOSTS=n' \
+            build-nocardless/kythira-metal-image
+
   container:
     # Task 4c (Requirement 16.3): every workflow in containers, addressed by
     # service name only. The build job's metal_node and kythira-metal are
@@ -529,8 +582,12 @@ jobs:
         run: |
           # The init includes nothing of Raft (discovery_report.hpp), so it
           # needs no future backend: Ubuntu's Boost.JSON and OpenSSL do.
+          # Built as a default build has it, without cardless antikythera
+          # hosts, as the discovery, host and lifecycle images need nothing
+          # of them (main.cpp's build_options_marker records which).
           g++-13 -std=c++23 -O2 -Iinclude -Igenerated -Iservices/metal/include \
             -DKYTHIRA_HAS_OPENSSL \
+            -DKYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS=0 \
             services/metal/cmd/metal_image/main.cpp -o "$RUNNER_TEMP/kythira-metal-image" \
             -lboost_json -lssl -lcrypto
 
@@ -622,6 +679,7 @@ jobs:
         run: |
           g++-13 -std=c++23 -O2 -Iinclude -Igenerated -Iservices/metal/include \
             -DKYTHIRA_HAS_OPENSSL \
+            -DKYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS=0 \
             services/metal/cmd/metal_image/main.cpp -o "$RUNNER_TEMP/kythira-metal-image" \
             -lboost_json -lssl -lcrypto
 
@@ -719,6 +777,7 @@ jobs:
         run: |
           g++-13 -std=c++23 -O2 -Iinclude -Igenerated -Iservices/metal/include \
             -DKYTHIRA_HAS_OPENSSL \
+            -DKYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS=0 \
             services/metal/cmd/metal_image/main.cpp -o "$RUNNER_TEMP/kythira-metal-image" \
             -lboost_json -lssl -lcrypto
 
@@ -809,8 +868,12 @@ jobs:
 
       - name: Build the image's init
         run: |
+          # With cardless antikythera hosts, beside whose helm service VMs
+          # run: images/uki/build.sh builds a service VM image only from
+          # such an init, and says so in this job's log.
           g++-13 -std=c++23 -O2 -Iinclude -Igenerated -Iservices/metal/include \
             -DKYTHIRA_HAS_OPENSSL \
+            -DKYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS=1 \
             services/metal/cmd/metal_image/main.cpp -o "$RUNNER_TEMP/kythira-metal-image" \
             -lboost_json -lssl -lcrypto
 
@@ -916,8 +979,12 @@ jobs:
 
       - name: Build the image's init
         run: |
+          # With cardless antikythera hosts, beside whose helm service VMs
+          # run: images/uki/build.sh builds a service VM image only from
+          # such an init, and says so in this job's log.
           g++-13 -std=c++23 -O2 -Iinclude -Igenerated -Iservices/metal/include \
             -DKYTHIRA_HAS_OPENSSL \
+            -DKYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS=1 \
             services/metal/cmd/metal_image/main.cpp -o "$RUNNER_TEMP/kythira-metal-image" \
             -lboost_json -lssl -lcrypto
 

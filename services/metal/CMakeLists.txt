@@ -20,6 +20,9 @@ add_library(kythira_metal INTERFACE)
 target_include_directories(kythira_metal INTERFACE "${KYTHIRA_METAL_INCLUDE_DIR}")
 target_link_libraries(kythira_metal INTERFACE kythira_core_headers boost_json OpenSSL::Crypto)
 target_compile_features(kythira_metal INTERFACE cxx_std_23)
+# Support for antikythera hosts without a helm card (build_options.hpp).
+target_compile_definitions(
+    kythira_metal INTERFACE KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS=$<BOOL:${KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS}>)
 
 # metal_node, the daemon, and kythira-metal, the CLI (cmd/), before
 # the tests, which run it.

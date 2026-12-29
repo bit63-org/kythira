@@ -391,6 +391,7 @@ BOOST_AUTO_TEST_CASE(racks_and_the_failure_domains_a_host_shows) {
                "r1");
 }
 
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 // Task 18, Requirements 2.2 and 17.1-17.7: layouts through RegisterHost,
 // UpdateHostLayout and ProvisionHost, and shown by DescribeHosts.
 BOOST_AUTO_TEST_CASE(service_layouts_through_the_api) {
@@ -472,6 +473,7 @@ BOOST_AUTO_TEST_CASE(service_layouts_through_the_api) {
     BOOST_TEST(h.at("PendingLayout").as_object().at("ServiceVms").as_array().empty());
     BOOST_TEST(h.at("Layout").as_object().at("ServiceVms").as_array().size() == 1U);
 }
+#endif  // KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 
 // Task 10c, Requirement 5.5: a manual host's power step is an operator
 // task, shown by DescribeHosts and finished by ConfirmPowerTask.
@@ -745,6 +747,7 @@ BOOST_AUTO_TEST_CASE(a_vm_host_image_records_its_pcr13) {
     BOOST_TEST(found);
 }
 
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 // Task 21: an antikythera host's key custody, what its enrollment proved
 // and the operator's hosted_software flag, through the API.
 BOOST_AUTO_TEST_CASE(a_kvm_hosts_custody_trust_and_flag_through_the_api) {
@@ -795,6 +798,61 @@ BOOST_AUTO_TEST_CASE(a_kvm_hosts_custody_trust_and_flag_through_the_api) {
     r = f.send("UpdateHost", {{"HostId", plain}, {"KeyCustody", "tpm"}});
     BOOST_TEST(r.status == 400, r.raw);
 }
+#else
+// antikythera's cardless-host-option, Requirement 3.2: without cardless
+// hosts the API records no hosted key custody and no hosted_software
+// flag, naming the option; a card host registers as before.
+BOOST_AUTO_TEST_CASE(a_build_without_cardless_hosts_records_no_hosted_custody) {
+    fixture f;
+    f.put_boot_node();
+    json::object body{{"Class", "diskless"},
+                      {"Role", "vm_host"},
+                      {"Kind", "antikythera"},
+                      {"Identity",
+                       {{"EkHash", std::string(64, 'a')},
+                        {"Macs", json::array{"02:00:00:00:21:01"}},
+                        {"Serial", "SN-21"}}},
+                      {"Power", {{"Driver", "manual"}}},
+                      {"KeyCustody", "software"}};
+    const auto names_option = [](const auto& r) {
+        return r.raw.find(std::string(m::cardless_hosts_off)) != std::string::npos;
+    };
+    auto r = f.send("RegisterHost", body);
+    BOOST_TEST(r.status == 400, r.raw);
+    BOOST_TEST(names_option(r), r.raw);
+    body["KeyCustody"] = "tpm";
+    r = f.send("RegisterHost", body);
+    BOOST_TEST(r.status == 400, r.raw);
+    BOOST_TEST(names_option(r), r.raw);
+    body["KeyCustody"] = "none";
+    r = f.send("RegisterHost", body);
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto id = r.body.at("HostId").to_number<std::uint64_t>();
+    r = f.send("UpdateHost", {{"HostId", id}, {"KeyCustody", "software"}});
+    BOOST_TEST(r.status == 400, r.raw);
+    BOOST_TEST(names_option(r), r.raw);
+    r = f.send("UpdateHost", {{"HostId", id}, {"AllowHostedSoftware", true}});
+    BOOST_TEST(r.status == 400, r.raw);
+    BOOST_TEST(names_option(r), r.raw);
+    // Nor a layout with service VMs, which hull runs only beside helm on
+    // such a host; an empty one is still a layout.
+    const json::object khold_vm{{"Service", "khold"},
+                                {"Drives", json::array{"NVME-A", "NVME-B"}},
+                                {"Cpus", "8-10"},
+                                {"MemoryMiB", 8192},
+                                {"NetworkFunction", "vf 0000:41:00.0/3"}};
+    r = f.send("UpdateHostLayout",
+               {{"HostId", id}, {"Layout", {{"ServiceVms", json::array{khold_vm}}}}});
+    BOOST_TEST(r.status == 400, r.raw);
+    BOOST_TEST(names_option(r), r.raw);
+    body["Identity"].as_object()["Macs"] = json::array{"02:00:00:00:21:02"};
+    body["Identity"].as_object()["EkHash"] = std::string(64, 'b');
+    body["Layout"] = json::object{{"ServiceVms", json::array{khold_vm}}};
+    r = f.send("RegisterHost", body);
+    BOOST_TEST(r.status == 400, r.raw);
+    BOOST_TEST(names_option(r), r.raw);
+}
+#endif  // KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 
 BOOST_AUTO_TEST_CASE(authentication_and_authorization) {
     fixture f;

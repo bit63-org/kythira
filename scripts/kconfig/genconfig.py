@@ -28,6 +28,10 @@ MACRO_MAP = {
     "AWS_SDK": "KYTHIRA_HAS_AWS_SDK",
     "AWS_ACM_PCA": "KYTHIRA_HAS_AWS_ACM_PCA",
     "CHAOS_TESTS": "FIU_ENABLE",
+    # antikythera's cardless-host-option spec. Read by the metal, EC2 and
+    # khold modules through their targets' compile definition (always 0 or
+    # 1 there); recorded here so the header says what the build has.
+    "ANTIKYTHERA_CARDLESS_HOSTS": "KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS",
     # The KYTHIRA_NODE_ID_KIND choice. Read by include/raft/host_node_id.hpp
     # through the kythira_host_node_id CMake target's compile definition,
     # like every macro here; recorded in the header so it says which kind

@@ -360,6 +360,7 @@ BOOST_AUTO_TEST_CASE(the_relay_records_signs_and_answers_power_orders) {
     BOOST_TEST(pending[1].at("Command").as_int64() == ec2::k_host_power_command);
 }
 
+#if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 BOOST_AUTO_TEST_CASE(the_relay_sanitizes_a_service_vm_and_reports_what_helm_said) {
     relay_world w;
     auto backend = w.g.backend();
@@ -435,6 +436,44 @@ BOOST_AUTO_TEST_CASE(the_relay_sanitizes_a_service_vm_and_reports_what_helm_said
     BOOST_TEST(st2 == 200);
     BOOST_TEST(s2.at("Sanitized").as_array().empty());
 }
+#else
+// Without cardless host support (antikythera's cardless-host-option,
+// Requirement 3.2): no service VM order, and no power cycle or off that
+// helm on a kvm host would hand to hull. A card's power path stays.
+BOOST_AUTO_TEST_CASE(a_build_without_cardless_hosts_refuses_their_orders) {
+    relay_world w;
+    auto backend = w.g.backend();
+    ec2::sim_helm helm{s7, controller_keys()};
+    helm.connect(*backend, 0);
+    helm.report(kvm_identity());
+    helm.pump(1);
+    const auto refused = [&w](const boost::json::object& o) {
+        const auto [st, body] = w.call(o);
+        BOOST_TEST(st == 409);
+        BOOST_TEST(body.at("Error").as_string() == "NotEnabled");
+        BOOST_TEST(
+            std::string_view(body.at("Message").as_string()).find(ec2::k_cardless_hosts_off) !=
+            std::string_view::npos);
+    };
+    refused({{"Op", "ServiceVm"},
+             {"Server", s7},
+             {"Service", "s3_storage"},
+             {"Action", "status"},
+             {"Origin", "metal:host:7:status"}});
+    refused({{"Op", "Power"}, {"Server", s7}, {"Action", "cycle"}, {"Origin", "metal:cycle"}});
+    refused({{"Op", "Power"}, {"Server", s7}, {"Action", "off"}, {"Origin", "metal:off"}});
+    BOOST_TEST(w.g.leader.server(s7)->_commands.empty());
+    // Power on and hold go to helm itself, as on a card.
+    BOOST_TEST(
+        w.call({{"Op", "Power"}, {"Server", s7}, {"Action", "on"}, {"Origin", "metal:on"}}).first ==
+        200);
+    // A server whose helm is on a card (no identity reported here) cycles.
+    w.g.run(register_cmd(s8));
+    BOOST_TEST(
+        w.call({{"Op", "Power"}, {"Server", s8}, {"Action", "cycle"}, {"Origin", "metal:8:cycle"}})
+            .first == 200);
+}
+#endif
 
 BOOST_AUTO_TEST_CASE(the_relay_refuses_what_it_cannot_record) {
     relay_world w;
@@ -466,16 +505,18 @@ BOOST_AUTO_TEST_CASE(the_relay_refuses_what_it_cannot_record) {
     BOOST_TEST(code({{"Op", "Power"}, {"Server", 0}, {"Action", "on"}, {"Origin", "o"}}) == 400);
     BOOST_TEST(code({{"Op", "Power"}, {"Server", -7}, {"Action", "on"}, {"Origin", "o"}}) == 400);
     BOOST_TEST(code({{"Op", "Power"}, {"Server", "7"}, {"Action", "on"}, {"Origin", "o"}}) == 400);
+    // Refused as unknown with cardless hosts built, as not enabled without.
+    constexpr int bad_service_vm = ec2::k_cardless_hosts_built ? 400 : 409;
     BOOST_TEST(code({{"Op", "ServiceVm"},
                      {"Server", s7},
                      {"Service", "hold"},
                      {"Action", "stop"},
-                     {"Origin", "o"}}) == 400);
+                     {"Origin", "o"}}) == bad_service_vm);
     BOOST_TEST(code({{"Op", "ServiceVm"},
                      {"Server", s7},
                      {"Service", "khold"},
                      {"Action", "wipe"},
-                     {"Origin", "o"}}) == 400);
+                     {"Origin", "o"}}) == bad_service_vm);
     BOOST_TEST(code({{"Op", "Status"}, {"Server", s7}, {"OriginPrefix", 3}}) == 400);
     BOOST_TEST(code({{"Op", "Status"}, {"Server", s8}}) == 404);
     BOOST_TEST(code({{"Op", "Power"}, {"Server", s8}, {"Action", "on"}, {"Origin", "o"}}) == 404);

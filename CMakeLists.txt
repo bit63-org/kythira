@@ -1031,6 +1031,21 @@ else()
 endif()
 kythira_kconfig_require(METAL KYTHIRA_BUILD_METAL "OpenSSL and Boost")
 
+# antikythera's cardless-host-option spec (Requirement 3): support for
+# antikythera hosts without a helm card, in the metal, EC2 and khold
+# modules. Off unless CONFIG_ANTIKYTHERA_CARDLESS_HOSTS=y, which depends on
+# METAL; without kconfiglib it is off, since nothing needs to be found for
+# it. Each module puts it on its target as the compile definition
+# KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS=0|1, always defined, so a test of it
+# never reads an undefined macro as 0.
+if(KYTHIRA_BUILD_METAL AND KCONFIG_ANTIKYTHERA_CARDLESS_HOSTS)
+    set(KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS TRUE)
+    message(STATUS "Cardless antikythera hosts: supported (CONFIG_ANTIKYTHERA_CARDLESS_HOSTS=y)")
+else()
+    set(KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS FALSE)
+    message(STATUS "Cardless antikythera hosts: not supported (CONFIG_ANTIKYTHERA_CARDLESS_HOSTS=n)")
+endif()
+
 # sqs-compatible-queues spec: the services/sqs/ module (an Amazon
 # SQS-compatible message queue service). Off unless CONFIG_SQS=y, like every
 # new module; needs OpenSSL (SigV4, MD5 digests, receipt-handle HMACs) and

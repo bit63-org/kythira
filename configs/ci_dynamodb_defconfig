@@ -91,3 +91,4 @@ CONFIG_METAL=y
 # with a status line (top-level CMakeLists.txt).
 # configs/ci_no_khold_defconfig is this file without it.
 CONFIG_KHOLD=y
+CONFIG_ANTIKYTHERA_CARDLESS_HOSTS=y
