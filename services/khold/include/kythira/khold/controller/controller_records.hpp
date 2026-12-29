@@ -22,6 +22,10 @@
 //   l/<server>     declared lost (empty)
 //   c/<server>     cordoned (empty)
 //   m/<migration>  a MigrationRecord, with the attachments it started with
+//   s/<snapshot>   a SnapshotRecord (task 27f)
+//   n/0            the next free cut ID (u64), absent while it is 1
+//   f/<volume>     the volume's part floor: its newest completed cut (u64)
+//   o/<lineage>    the store may hold objects of the lineage (empty)
 //
 // Values are little-endian with a leading format byte, decoded strictly
 // with ak::wire: every field in range, nothing left over, a key that
@@ -469,6 +473,104 @@ inline auto get_end(Fields& f) -> MirrorEnd {
     return m;
 }
 
+[[nodiscard]] inline auto encode_snapshot(const SnapshotRecord& r) -> std::vector<std::byte> {
+    std::vector<std::byte> out;
+    ak::wire::Writer w{out};
+    w.u8(record_format);
+    w.le64(r.id);
+    w.le64(r.volume_id);
+    w.le64(r.lineage_id);
+    w.le64(r.set_id);
+    w.u8(static_cast<std::uint8_t>(r.state));
+    w.le64(r.cut_id);
+    w.le32(r.attempts);
+    w.le64(r.geometry.capacity_blocks);
+    w.le32(r.geometry.block_size);
+    w.le32(r.geometry.stripe_unit);
+    w.le16(r.geometry.width);
+    w.u8(r.geometry.chunk_shift);
+    w.bytes(std::span<const std::byte>{r.parent.data(), r.parent.size()});
+    w.bytes(std::span<const std::byte>{r.name.data(), r.name.size()});
+    return out;
+}
+
+// Refused unless the fields fit the state: a cut from cutting on, a
+// geometry exactly from uploading on (a snapshot that failed at its cut
+// has none), a name exactly when completed (and kept when deleting).
+[[nodiscard]] inline auto decode_snapshot(std::span<const std::byte> bytes)
+    -> std::expected<SnapshotRecord, RecordError> {
+    records_detail::Fields f{bytes};
+    if (f.u8() != record_format && f.ok()) {
+        return std::unexpected(RecordError::bad_format);
+    }
+    SnapshotRecord r;
+    r.id = f.u64();
+    r.volume_id = f.u64();
+    r.lineage_id = f.u64();
+    r.set_id = f.u64();
+    const auto state = f.u8();
+    r.cut_id = f.u64();
+    r.attempts = f.u32();
+    r.geometry.capacity_blocks = f.u64();
+    r.geometry.block_size = f.u32();
+    r.geometry.stripe_unit = f.u32();
+    r.geometry.width = f.u16();
+    r.geometry.chunk_shift = f.u8();
+    const auto parent = f.span(r.parent.size());
+    const auto name = f.span(r.name.size());
+    if (auto done = f.finish(); !done) {
+        return std::unexpected(done.error());
+    }
+    std::ranges::copy(parent, r.parent.begin());
+    std::ranges::copy(name, r.name.begin());
+    if (state < static_cast<std::uint8_t>(SnapshotState::queued) ||
+        state > static_cast<std::uint8_t>(SnapshotState::deleting)) {
+        return std::unexpected(RecordError::bad_value);
+    }
+    r.state = static_cast<SnapshotState>(state);
+    using S = SnapshotState;
+    const bool queued = r.state == S::queued;
+    const bool before_upload = queued || r.state == S::cutting;
+    const bool has_geometry = r.geometry != SnapshotGeometry{};
+    const bool named = r.name != proto::ManifestName{};
+    const bool geometry_ok =
+        !has_geometry ||
+        SnapshotGeometry::make(r.geometry.capacity_blocks, r.geometry.block_size,
+                               r.geometry.stripe_unit, r.geometry.width, r.geometry.chunk_shift)
+            .has_value();
+    if (r.id == 0 || r.volume_id == 0 || r.lineage_id == 0 || r.set_id == 0 ||
+        (r.cut_id == 0) != queued || r.attempts > 31 || !geometry_ok ||
+        (before_upload && has_geometry) ||
+        ((r.state == S::uploading || r.state == S::completed) && !has_geometry) ||
+        (before_upload && r.parent != proto::ManifestName{}) ||
+        (r.state == S::completed && !named) ||
+        (r.state != S::completed && r.state != S::deleting && named)) {
+        return std::unexpected(RecordError::bad_value);
+    }
+    return r;
+}
+
+[[nodiscard]] inline auto encode_u64(std::uint64_t v) -> std::vector<std::byte> {
+    std::vector<std::byte> out;
+    ak::wire::Writer w{out};
+    w.u8(record_format);
+    w.le64(v);
+    return out;
+}
+
+[[nodiscard]] inline auto decode_u64(std::span<const std::byte> bytes)
+    -> std::expected<std::uint64_t, RecordError> {
+    records_detail::Fields f{bytes};
+    if (f.u8() != record_format && f.ok()) {
+        return std::unexpected(RecordError::bad_format);
+    }
+    const auto v = f.u64();
+    if (auto done = f.finish(); !done) {
+        return std::unexpected(done.error());
+    }
+    return v;
+}
+
 // ---- the whole state -----------------------------------------------------
 
 // The records of `s`. Refused only when a layout does not encode, which
@@ -501,6 +603,18 @@ inline auto get_end(Fields& f) -> MirrorEnd {
     }
     for (const auto& m : s.controller.migrations) {
         out.emplace(key('m', m.id), encode_migration(m));
+    }
+    for (const auto& r : s.controller.snapshots) {
+        out.emplace(key('s', r.id), encode_snapshot(r));
+    }
+    if (s.controller.next_cut_id > 1) {
+        out.emplace(key('n', 0), encode_u64(s.controller.next_cut_id));
+    }
+    for (const auto& [volume, cut] : s.controller.part_floors) {
+        out.emplace(key('f', volume), encode_u64(cut));
+    }
+    for (const auto lineage : s.controller.stored) {
+        out.emplace(key('o', lineage), std::vector<std::byte>{});
     }
     return out;
 }
@@ -575,12 +689,63 @@ inline auto get_end(Fields& f) -> MirrorEnd {
                 s.controller.migrations.push_back(*r);
                 break;
             }
+            case 's': {
+                auto r = decode_snapshot(value);
+                if (!r) {
+                    return std::unexpected(r.error());
+                }
+                if (r->id != *id) {
+                    return std::unexpected(RecordError::bad_key);
+                }
+                s.controller.snapshots.push_back(*r);
+                break;
+            }
+            case 'n': {
+                auto r = decode_u64(value);
+                if (!r) {
+                    return std::unexpected(r.error());
+                }
+                if (*id != 0) {
+                    return std::unexpected(RecordError::bad_key);
+                }
+                if (*r <= 1) {
+                    return std::unexpected(RecordError::bad_value);  // 1 is written as absence
+                }
+                s.controller.next_cut_id = *r;
+                break;
+            }
+            case 'f': {
+                auto r = decode_u64(value);
+                if (!r) {
+                    return std::unexpected(r.error());
+                }
+                if (*r == 0) {
+                    return std::unexpected(RecordError::bad_value);
+                }
+                s.controller.part_floors.emplace_back(*id, *r);
+                break;
+            }
+            case 'o':
+                ok = flag(s.controller.stored);
+                break;
             default:
                 return std::unexpected(RecordError::bad_key);
         }
         if (!ok) {
             return std::unexpected(ok.error());
         }
+    }
+    // Cut IDs are taken below next_cut_id; floors belong to volumes.
+    const auto& c = s.controller;
+    if (std::ranges::any_of(c.snapshots,
+                            [&](const SnapshotRecord& r) { return r.cut_id >= c.next_cut_id; }) ||
+        std::ranges::any_of(c.part_floors, [&](const auto& f) {
+            return f.second >= c.next_cut_id ||
+                   std::ranges::none_of(c.volumes, [&](const VolumeRecord& v) {
+                       return v.layout.volume_id == f.first;
+                   });
+        })) {
+        return std::unexpected(RecordError::bad_value);
     }
     return s;
 }

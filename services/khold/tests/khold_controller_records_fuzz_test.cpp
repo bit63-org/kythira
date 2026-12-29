@@ -53,8 +53,8 @@ struct Quiet final : kc::Transport {
 };
 
 // Records with every prefix: servers, volumes of both classes with an
-// attachment, a drained server, a deleted volume's erased lineage, and a
-// migration from hold with its attachment.
+// attachment, a drained server, a deleted volume's erased lineage, a
+// migration from hold with its attachment, and snapshots.
 auto sample_records() -> kythira::record_map {
     kythira::record_view view;
     Quiet sink;
@@ -115,7 +115,40 @@ auto sample_records() -> kythira::record_map {
                                  now);
     }));
     BOOST_REQUIRE(view._records.contains("m/0000000000000001"));
-    return view._records;
+    // Snapshot records (task 27f): a completed snapshot of volume 1 with
+    // its cut as the volume's part floor, a queued one, the next cut ID
+    // and the lineage's stored flag.
+    auto records = view._records;
+    const auto geometry =
+        kythira::khold::SnapshotGeometry::of(host.controller()->volume(1)->layout);
+    BOOST_REQUIRE(geometry.has_value());
+    kc::SnapshotRecord done{.id = 50,
+                            .volume_id = 1,
+                            .lineage_id = 1001,
+                            .set_id = 50,
+                            .state = kc::SnapshotState::completed,
+                            .cut_id = 5,
+                            .attempts = 1,
+                            .geometry = *geometry,
+                            .parent = {},
+                            .name = {}};
+    done.name.fill(std::byte{0x5A});
+    kc::SnapshotRecord queued{.id = 51,
+                              .volume_id = 2,
+                              .lineage_id = 1002,
+                              .set_id = 51,
+                              .state = kc::SnapshotState::queued,
+                              .cut_id = 0,
+                              .attempts = 0,
+                              .geometry = {},
+                              .parent = {},
+                              .name = {}};
+    records.emplace("s/0000000000000032", kc::encode_snapshot(done));
+    records.emplace("s/0000000000000033", kc::encode_snapshot(queued));
+    records.emplace("n/0000000000000000", kc::encode_u64(6));
+    records.emplace("f/0000000000000001", kc::encode_u64(5));
+    records.emplace("o/00000000000003e9", std::vector<std::byte>{});
+    return records;
 }
 
 }  // namespace

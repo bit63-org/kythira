@@ -35,6 +35,14 @@
 // A call that decided nothing (a report, a tick that only resent layouts)
 // commits nothing and releases at once.
 //
+// ### Snapshots (task 27f)
+//
+// Snapshot ops, manifest assemblies and lineage sweeps wait in the buffer
+// like layouts: a cut's prepare leaves only once its cut ID is committed.
+// The host answers assemblies and sweeps through call() (the controller's
+// manifest_assembled and lineage_swept), and op outcomes and snapshot
+// progress arrive as reports.
+//
 // ### No leases (design "Layouts, authority and fencing")
 //
 // khold's stripe groups elect their own leaders, so the controller grants
@@ -156,8 +164,9 @@ public:
         });
     }
 
-    // Group status, group faults and capacity go to the controller; every
-    // other report kind, and one that does not decode, is not khold's.
+    // Group status, group faults, capacity, op outcomes and snapshot
+    // progress go to the controller; every other report kind, and one that
+    // does not decode, is not khold's.
     auto on_report(std::span<const std::byte> bytes, time now) -> void override {
         auto report = proto::decode_report(bytes);
         if (!report) {
@@ -168,7 +177,9 @@ public:
     auto on_report(const proto::Report& report, time now) -> void {
         if (!std::holds_alternative<proto::GroupStatus>(report.body) &&
             !std::holds_alternative<proto::GroupFault>(report.body) &&
-            !std::holds_alternative<proto::Capacity>(report.body)) {
+            !std::holds_alternative<proto::Capacity>(report.body) &&
+            !std::holds_alternative<proto::OpOutcome>(report.body) &&
+            !std::holds_alternative<proto::SnapshotProgress>(report.body)) {
             return;
         }
         (void)run(now, [&](Controller& c) {
@@ -357,7 +368,8 @@ public:
 
 private:
     using output = std::variant<proto::VolumeLayout, std::pair<std::uint64_t, std::uint64_t>,
-                                KeyGrant, std::uint64_t, std::pair<MigrationRecord, bool>>;
+                                KeyGrant, std::uint64_t, std::pair<MigrationRecord, bool>,
+                                proto::VolumeOp, AssembleRequest, SweepRequest>;
 
     // The controller's transport: decisions wait to be committed, the rest
     // until the decisions behind it are.
@@ -377,6 +389,9 @@ private:
         auto migration_changed(const MigrationRecord& m, bool done) -> void override {
             out.emplace_back(std::pair{m, done});
         }
+        auto send_volume_op(const proto::VolumeOp& op) -> void override { out.emplace_back(op); }
+        auto assemble_manifest(const AssembleRequest& r) -> void override { out.emplace_back(r); }
+        auto sweep_lineage(const SweepRequest& r) -> void override { out.emplace_back(r); }
         auto clear() -> void {
             proposed.clear();
             out.clear();
@@ -476,6 +491,12 @@ private:
                 _sink->destroy_lineage_key(*lineage);
             } else if (auto* m = std::get_if<std::pair<MigrationRecord, bool>>(&o)) {
                 _sink->migration_changed(m->first, m->second);
+            } else if (auto* op = std::get_if<proto::VolumeOp>(&o)) {
+                _sink->send_volume_op(*op);
+            } else if (auto* a = std::get_if<AssembleRequest>(&o)) {
+                _sink->assemble_manifest(*a);
+            } else if (auto* w = std::get_if<SweepRequest>(&o)) {
+                _sink->sweep_lineage(*w);
             }
         }
     }

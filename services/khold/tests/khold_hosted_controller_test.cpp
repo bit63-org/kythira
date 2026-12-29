@@ -69,6 +69,12 @@ struct Sink final : kc::Transport {
     }
     auto send_volume_key(const kc::KeyGrant& g) -> void override { keys.push_back(g); }
     auto destroy_lineage_key(std::uint64_t l) -> void override { destroyed.push_back(l); }
+    std::vector<proto::VolumeOp> ops;
+    std::vector<kc::AssembleRequest> assembles;
+    auto send_volume_op(const proto::VolumeOp& op) -> void override { ops.push_back(op); }
+    auto assemble_manifest(const kc::AssembleRequest& r) -> void override {
+        assembles.push_back(r);
+    }
 };
 
 auto server(std::uint64_t id) -> kc::StorageServer {
@@ -349,4 +355,87 @@ BOOST_AUTO_TEST_CASE(the_records_round_trip, *boost::unit_test::timeout(30)) {
     Leader c{corrupt};
     BOOST_TEST(!c.host.take_leadership(c.now));
     BOOST_TEST(!c.host.leading());
+}
+
+// Task 27f: a snapshot's ops leave only once the decision behind them is
+// committed (the cut ID before its prepare), outcomes arrive as reports,
+// and its records survive a new leader.
+BOOST_AUTO_TEST_CASE(snapshot_ops_leave_only_once_committed, *boost::unit_test::timeout(30)) {
+    Group g;
+    Leader l{g};
+    BOOST_REQUIRE(l.host.take_leadership(l.now));
+    l.register_servers(6);
+    BOOST_REQUIRE((l.host.create(gp3(1)) == block_volume_refusal::none));
+    l.report_all(1);
+    const kc::SnapshotSpec spec{.snapshot_id = 50, .volume_id = 1};
+    BOOST_REQUIRE(l.host.call(
+        l.now, [&](kc::Controller& c) { return c.create_snapshots({&spec, 1}, l.now); }));
+    BOOST_TEST(g.view._records.contains("s/0000000000000032"));
+
+    // The cut's batch fails: no prepare leaves, and the snapshot is still
+    // queued on the rebuilt leader.
+    g.fail_next = true;
+    l.host.tick(l.now);
+    BOOST_TEST(l.sink.ops.empty());
+    BOOST_REQUIRE(l.host.leading());
+    BOOST_TEST((l.host.controller()->snapshot(50)->state == kc::SnapshotState::queued));
+    l.report_all(1);
+    l.host.tick(l.now);
+    BOOST_TEST((l.host.controller()->snapshot(50)->state == kc::SnapshotState::cutting));
+    BOOST_TEST(g.view._records.contains("n/0000000000000000"));
+    BOOST_REQUIRE(!l.sink.ops.empty());
+    const auto answer = [&](std::uint64_t detail) {
+        auto ops = std::move(l.sink.ops);
+        l.sink.ops.clear();
+        for (const auto& op : ops) {
+            proto::Report r;
+            r.server_id = op.server_id;
+            r.report_seq = ++l.seq;
+            r.body = proto::OpOutcome{.volume_id = op.volume_id,
+                                      .op_id = op.op_id,
+                                      .epoch = op.epoch,
+                                      .detail = detail,
+                                      .kind = proto::volume_op_kind(op.args),
+                                      .status = proto::OpStatus::ok,
+                                      .slot = 0};
+            auto bytes = proto::encode_report(r);
+            BOOST_REQUIRE(bytes.has_value());
+            l.host.on_report(*bytes, l.now);
+        }
+    };
+    // Every group answers (each op covers all of them here: a superset is
+    // as good), the commit goes out, then the upload.
+    answer(~std::uint64_t{0});
+    answer(~std::uint64_t{0});
+    BOOST_TEST((l.host.controller()->snapshot(50)->state == kc::SnapshotState::uploading));
+    BOOST_TEST(g.view._records.contains("o/00000000000003e9"));
+    l.host.tick(l.now);
+    answer(~std::uint64_t{0});
+    BOOST_REQUIRE(l.sink.assembles.size() == 1U);
+    proto::ManifestName name{};
+    name.fill(std::byte{9});
+    const auto cut = l.sink.assembles.front().cut_id;
+    BOOST_REQUIRE(l.host.call(l.now, [&](kc::Controller& c) {
+        c.manifest_assembled(50, cut, name, l.now);
+        return std::expected<void, kc::Error>{};
+    }));
+    BOOST_TEST((l.host.controller()->snapshot(50)->state == kc::SnapshotState::completed));
+    BOOST_TEST(g.view._records.contains("f/0000000000000001"));
+
+    // The records round trip, and a new leader has the snapshot.
+    auto state = kc::hosted_state_of(g.view._records);
+    BOOST_REQUIRE(state.has_value());
+    BOOST_TEST((state->controller == l.host.controller()->export_state()));
+    auto again = kc::hosted_records(*state);
+    BOOST_REQUIRE(again.has_value());
+    BOOST_TEST((*again == g.view._records));
+    Leader next{g};
+    BOOST_REQUIRE(next.host.take_leadership(next.now));
+    BOOST_TEST((next.host.controller()->snapshot(50)->name == name));
+
+    // A snapshot record that contradicts its state is corruption.
+    auto bad = g.view._records;
+    auto& value = bad.at("s/0000000000000032");
+    value[1 + 8 + 8 + 8 + 8] = std::byte{1};  // completed -> queued, with a cut and a name
+    BOOST_TEST((kc::hosted_state_of(bad).error() == kc::RecordError::bad_value));
 }
