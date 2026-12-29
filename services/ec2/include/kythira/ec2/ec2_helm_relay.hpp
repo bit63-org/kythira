@@ -69,9 +69,9 @@
 /// Errors are `{"Error":"...","Message":"..."}`: 400 `InvalidRequest`,
 /// 404 `UnknownServer`, 409 `ServerLost`, 409 `NotEnabled` (a cardless
 /// host's order in a build without them, below), 503 `Unavailable` (nothing was
-/// committed; retry). Only metal may call it: the daemon serves it on the
-/// EC2 data layer's internal mTLS listener to metal's client identity
-/// (not wired yet: `ec2_node`'s data layer hosts no server groups yet).
+/// committed; retry). Only metal may call it: `ec2_node` serves it on the
+/// data layer's admin listener (`EC2_ADMIN_PORT`) to the URI SANs
+/// `EC2_HELM_CLIENTS` lists (cmd/ec2_node/ec2_module.hpp, task 12a-2b).
 ///
 /// Built only under `KYTHIRA_EC2_FLEET`.
 ///

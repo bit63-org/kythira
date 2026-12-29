@@ -42,6 +42,13 @@
 ///                           calls, to the URI SANs EC2_ADMIN_CLIENTS lists
 ///                           (comma-separated) whose certificates chain to
 ///                           EC2_ADMIN_CA [KYTHIRA_NODE_TLS_CA]
+///   EC2_HELM_CLIENTS        the URI SANs (comma-separated) that may call
+///                           the helm relay (ec2_helm_relay.hpp) on the
+///                           admin listener: kythira metal's nodes, whose
+///                           certificates must chain to EC2_ADMIN_CA too.
+///                           The two lists are separate: an admin client
+///                           cannot order host power, nor metal register
+///                           servers or rotate keys
 ///   EC2_SIGNER_PKCS11_URI   the PKCS#11 token of the controller's Ed25519
 ///                           keys (module-path, token, pin-value or
 ///                           pin-source); without it nothing is signed
@@ -57,6 +64,7 @@
 #include <kythira/ec2/ec2_fleet.hpp>
 #include <kythira/ec2/ec2_fleet_layer.hpp>
 #include <kythira/ec2/ec2_forward.hpp>
+#include <kythira/ec2/ec2_helm_relay.hpp>
 #include <kythira/ec2/ec2_link_listener.hpp>
 #include <kythira/ec2/ec2_listener.hpp>
 #include <kythira/ec2/ec2_node_options.hpp>
@@ -206,6 +214,7 @@ struct data_settings {
     std::optional<std::uint16_t> admin_port;  ///< the internal mutual-TLS listener
     std::string admin_ca;
     std::vector<std::string> admin_clients;  ///< URI SANs allowed to call it
+    std::vector<std::string> helm_clients;   ///< URI SANs allowed the helm relay
     std::string signer_uri;                  ///< PKCS#11 token of the controller keys
     std::string storage_ca_cert;
     std::string storage_ca_key;
@@ -288,12 +297,18 @@ struct data_settings {
         s.admin_port = md::port("EC2_ADMIN_PORT", *v);
         s.admin_ca = env("EC2_ADMIN_CA").value_or(node.tls_ca);
         s.admin_clients = md::list(env("EC2_ADMIN_CLIENTS").value_or(""));
-        if (s.admin_clients.empty() || s.admin_ca.empty() || s.tls_cert.empty()) {
+        s.helm_clients = md::list(env("EC2_HELM_CLIENTS").value_or(""));
+        if ((s.admin_clients.empty() && s.helm_clients.empty()) || s.admin_ca.empty() ||
+            s.tls_cert.empty()) {
             throw std::invalid_argument(
-                "EC2_ADMIN_PORT needs EC2_ADMIN_CLIENTS (the URI SANs allowed to call it), a CA "
-                "their certificates chain to (EC2_ADMIN_CA, default KYTHIRA_NODE_TLS_CA) and "
-                "KYTHIRA_NODE_TLS_CERT");
+                "EC2_ADMIN_PORT needs EC2_ADMIN_CLIENTS or EC2_HELM_CLIENTS (the URI SANs "
+                "allowed to call it), a CA their certificates chain to (EC2_ADMIN_CA, default "
+                "KYTHIRA_NODE_TLS_CA) and KYTHIRA_NODE_TLS_CERT");
         }
+    } else if (env("EC2_HELM_CLIENTS")) {
+        throw std::invalid_argument(
+            "EC2_HELM_CLIENTS needs EC2_ADMIN_PORT: the helm relay is served on the admin "
+            "listener");
     }
     s.signer_uri = env("EC2_SIGNER_PKCS11_URI").value_or("");
     s.storage_ca_cert = env("EC2_STORAGE_CA_CERT").value_or("");
@@ -534,6 +549,7 @@ public:
         out.push_back({"envelopes_signed", static_cast<double>(_signed.load()), {}});
         out.push_back(
             {"role_certificates_answered", static_cast<double>(_certificates.load()), {}});
+        out.push_back({"helm_relay_calls", static_cast<double>(_relayed.load()), {}});
         return out;
     }
 
@@ -623,25 +639,48 @@ private:
     [[nodiscard]] auto handle_admin(const kythira::https::request& req,
                                     const kythira::https::request_context& ctx)
         -> kythira::https::response {
-        const bool listed =
-            ctx.client_verified &&
-            std::ranges::any_of(ctx.client_uri_sans, [this](const std::string& uri) {
-                return std::ranges::find(_settings.admin_clients, uri) !=
-                       _settings.admin_clients.end();
-            });
-        if (!listed) {
+        const auto in = [&ctx](const std::vector<std::string>& allowed) {
+            return ctx.client_verified &&
+                   std::ranges::any_of(ctx.client_uri_sans, [&allowed](const std::string& uri) {
+                       return std::ranges::find(allowed, uri) != allowed.end();
+                   });
+        };
+        const bool admin = in(_settings.admin_clients);
+        const bool helm = in(_settings.helm_clients);
+        if (!admin && !helm) {
             return json_reply(
                 403, R"({"Error":"AccessDenied","Message":"no listed client certificate"})",
                 req.version());
         }
         const auto target = std::string_view(req.target());
-        if (target.substr(0, target.find('?')) != e::k_admin_path) {
+        const auto path = target.substr(0, target.find('?'));
+        const bool relay = path == e::k_helm_relay_path;
+        if (!relay && path != e::k_admin_path) {
             return json_reply(404, R"({"Error":"NotFound","Message":"no such path"})",
                               req.version());
+        }
+        // Each list opens its own path only.
+        if (relay ? !helm : !admin) {
+            return json_reply(
+                403,
+                R"({"Error":"AccessDenied","Message":"this client certificate is not listed for this path"})",
+                req.version());
         }
         if (req.method() != boost::beast::http::verb::post) {
             return json_reply(405, R"({"Error":"InvalidRequest","Message":"POST only"})",
                               req.version());
+        }
+        if (relay) {
+            auto& servers = *_groups.at(e::group_kind::server);
+            auto* catalog = _groups.at(e::group_kind::catalog).get();
+            const e::helm_relay_context hc{
+                ._propose = e::server_group_proposer(servers),
+                ._read = e::server_group_reader(servers),
+                ._signing_key = [catalog] { return e::signing_key_of(*catalog); },
+                ._signer = _signer.get()};
+            ++_relayed;
+            auto a = e::accept_helm_relay(req.body(), hc);
+            return json_reply(static_cast<unsigned>(a._status), std::move(a._body), req.version());
         }
         const e::admin_context ac{
             ._servers = _groups.at(e::group_kind::server).get(),
@@ -781,6 +820,7 @@ private:
     std::thread _fleet;
     std::atomic<std::uint64_t> _signed{0};
     std::atomic<std::uint64_t> _certificates{0};
+    std::atomic<std::uint64_t> _relayed{0};
 };
 
 /// Compiled once, in ec2_module_kythira_node.cpp: main.cpp and

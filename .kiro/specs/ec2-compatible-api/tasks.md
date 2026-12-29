@@ -441,9 +441,15 @@ is one PR unless noted.
     (`CKM_EDDSA`, key generation, the public point). In-process
     three-member test: register on one member, helm links to another,
     a recorded command signed on a SoftHSM2 key reaches helm.
-  - 12a-2b. Metal's helm relay (`ec2_helm_relay.hpp`, metal task 16b,
-    kythira #1381) served on the admin listener to metal's identity, once
-    that PR lands.
+  - 12a-2b. Metal's helm relay (`ec2_helm_relay.hpp`, metal task 16b)
+    served on the admin listener (`POST /kythira-ec2/v1/helm`) to the URI
+    SANs `EC2_HELM_CLIENTS` lists, kept apart from `EC2_ADMIN_CLIENTS` so
+    metal cannot register servers or rotate keys and an operator cannot
+    order host power. Any member answers: orders forward to the server
+    group's leader and are signed by the member's own signer. In-process
+    test: the two lists refused across, `Status` on a member helm did
+    not link to, an order retried on another member recorded once and
+    sent to helm as `host_power`.
   - 12a-3. The volume groups: volume records and the master's committed
     state on the host, the router's backends (hold through the master,
     khold through its hosted controller) ticked on the leader, the

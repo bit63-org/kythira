@@ -567,6 +567,9 @@ BOOST_AUTO_TEST_CASE(refused_settings) {
                    env["EC2_ADMIN_PORT"] = "7444";
                }).find("EC2_ADMIN_CLIENTS") != std::string::npos);
     BOOST_TEST(refusal([](env_map& env) {
+                   env["EC2_HELM_CLIENTS"] = "urn:kythira:node:metal";
+               }).find("EC2_ADMIN_PORT") != std::string::npos);
+    BOOST_TEST(refusal([](env_map& env) {
                    env["EC2_STORAGE_CA_CERT"] = "/x";
                }).find("EC2_STORAGE_CA_KEY") != std::string::npos);
     BOOST_TEST(refusal([](env_map& env) {
@@ -587,6 +590,7 @@ struct fleet_pki {
         std::ofstream(dir / "ca.pem") << ca.root_certificate_pem();
         write("node", leaf("node", {"urn:kythira:node:ops"}, true));
         write("other", leaf("other", {"urn:kythira:node:other"}, false));
+        write("metal", leaf("metal", {"urn:kythira:node:metal"}, false));
     }
 
     auto leaf(const std::string& cn, std::vector<std::string> uris, bool server)
@@ -612,18 +616,19 @@ struct fleet_pki {
     }
 };
 
-/// One admin call to `port` as the client `name` names.
+/// One call to `port`'s `path` (the admin calls by default) as the client
+/// `name` names.
 auto admin_call(const fleet_pki& pki, const std::string& name, std::uint16_t port,
-                const std::string& body) -> std::pair<unsigned, std::string> {
+                const std::string& body, std::string_view path = e::k_admin_path)
+    -> std::pair<unsigned, std::string> {
     kythira::mtls::client_config cc;
     cc.cert_path = pki.path(name + ".pem");
     cc.key_path = pki.path(name + ".key");
     cc.ca_path = pki.path("ca.pem");
     cc.pooled_per_endpoint = 0;
     const kythira::mtls::client client(cc);
-    const auto r =
-        client.request("POST", "https://127.0.0.1:" + std::to_string(port),
-                       std::string(e::k_admin_path), body, "application/json", "ec2_module_test");
+    const auto r = client.request("POST", "https://127.0.0.1:" + std::to_string(port),
+                                  std::string(path), body, "application/json", "ec2_module_test");
     if (!r) {
         return {0, {}};
     }
@@ -741,7 +746,8 @@ BOOST_AUTO_TEST_CASE(the_fleet_layer_registers_links_and_signs) {
         env["EC2_LINK_PORT"] = "0";
         env["EC2_LINK_CA"] = pki.path("ca.pem");
         env["EC2_ADMIN_PORT"] = "0";
-        env["EC2_ADMIN_CLIENTS"] = "urn:kythira:node:ops,urn:kythira:node:metal";
+        env["EC2_ADMIN_CLIENTS"] = "urn:kythira:node:ops";
+        env["EC2_HELM_CLIENTS"] = "urn:kythira:node:metal";
         env["EC2_FLEET_INTERVAL_MS"] = "50";
         if (!signer_uri.empty()) {
             env["EC2_SIGNER_PKCS11_URI"] = signer_uri;
@@ -755,6 +761,13 @@ BOOST_AUTO_TEST_CASE(the_fleet_layer_registers_links_and_signs) {
     // Only a listed client identity may call.
     BOOST_TEST(admin_call(pki, "other", m0.admin_port(), R"({"Op":"DescribeServers"})").first ==
                403U);
+    // And each list opens its own path only: metal may not register
+    // servers, nor an admin client order host power.
+    BOOST_TEST(admin_call(pki, "metal", m0.admin_port(), R"({"Op":"DescribeServers"})").first ==
+               403U);
+    BOOST_TEST(admin_call(pki, "node", m0.admin_port(), R"({"Op":"Status","Server":7})",
+                          e::k_helm_relay_path)
+                   .first == 403U);
 
     // Registered on one member, seen on another.
     const auto reg =
@@ -784,6 +797,23 @@ BOOST_AUTO_TEST_CASE(the_fleet_layer_registers_links_and_signs) {
         return list.size() == 1U && list[0].at("Connected").as_bool() &&
                list[0].at("BootId").to_number<std::uint64_t>() == boot;
     }));
+
+    // metal's helm relay, on another member's admin listener: the link as
+    // helm reported it, and an unknown server refused.
+    const auto relay = [&](std::uint16_t port, const std::string& body) {
+        return admin_call(pki, "metal", port, body, e::k_helm_relay_path);
+    };
+    BOOST_TEST(eventually([&] {
+        const auto st = relay(m2.admin_port(), R"({"Op":"Status","Server":7})");
+        if (st.first != 200U) {
+            return false;
+        }
+        const auto o = boost::json::parse(st.second).as_object();
+        return o.at("Connected").as_bool() && o.at("BootId").to_number<std::uint64_t>() == boot;
+    }));
+    BOOST_TEST(relay(m2.admin_port(),
+                     R"({"Op":"Power","Server":99,"Action":"on","Origin":"metal:host:99"})")
+                   .first == 404U);
 
     // The controller key: added on one member, made the signing key on
     // another, which signs a probe through its own signer first.
@@ -827,5 +857,39 @@ BOOST_AUTO_TEST_CASE(the_fleet_layer_registers_links_and_signs) {
     BOOST_TEST(eventually([&] {
         const auto list = described(pki, m2.admin_port());
         return list.size() == 1U && list[0].at("UnsignedCommands").to_number<std::uint64_t>() == 0U;
+    }));
+
+    // metal orders host power through the relay on a member that may not
+    // lead: the order is recorded once whatever the retries, signed, and
+    // sent to helm after the command before it.
+    const std::string power =
+        R"({"Op":"Power","Server":7,"Action":"cycle","Force":false,"Origin":"metal:host:7:step:1:cycle"})";
+    const auto first = relay(m1.admin_port(), power);
+    BOOST_TEST_INFO(first.second);
+    BOOST_REQUIRE(first.first == 200U);
+    const auto ordered = boost::json::parse(first.second).as_object();
+    BOOST_TEST(ordered.at("Signed").as_bool());
+    const auto again = relay(m2.admin_port(), power);
+    BOOST_TEST_INFO(again.second);
+    BOOST_REQUIRE(again.first == 200U);
+    BOOST_TEST(boost::json::parse(again.second).as_object().at("Seq").to_number<std::uint64_t>() ==
+               ordered.at("Seq").to_number<std::uint64_t>());
+    // host_power is helm's own record, not a mailbox envelope.
+    std::optional<ak::proto::Record> order;
+    while (auto r = helm.next()) {
+        if (r->type == ak::proto::RecordType::host_power) {
+            order = std::move(r);
+            break;
+        }
+    }
+    BOOST_TEST(order.has_value());
+    BOOST_TEST(eventually([&] {
+        const auto st =
+            relay(m0.admin_port(), R"({"Op":"Status","Server":7,"OriginPrefix":"metal:host:7:"})");
+        if (st.first != 200U) {
+            return false;
+        }
+        const auto o = boost::json::parse(st.second).as_object();
+        return o.at("Pending").as_array().size() == 1U;
     }));
 }
