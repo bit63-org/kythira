@@ -95,6 +95,18 @@ still need Clark's go to create.
   PCRs compared; on PRs with per-run test keys. Environment settings are
   applied by Clark (the cloud proxy refuses the environments API).
   _Requirements: 3.2-3.5, 4, 6, 10.1-10.2_
+  - [x] 7a. `releases/sign_release.py`: the sign order of Requirement 4
+    over a build (Secure Boot sign and `sbverify` for UKIs, then
+    `ak-image-pack --host`, then the descriptor and release signed
+    through `kms_sign.py` and written in by `ak-image-sign`, which
+    checks them, the service marker included), writing the release
+    directory `publish.py` takes. Discovery and wipe are packed once.
+    Tested end to end with real antikythera tools and file keys
+    (`KYTHIRA_AK_BIN`), and locally build -> sign -> publish on the
+    task 2 build.
+  - [ ] 7b. The workflow's sign job in `image-release-<fleet>`, the boot
+    checks of Requirement 6 with predicted PCRs, and per-run test keys
+    on PRs.
 
 - [ ] 8. Publish: `releases/publish.py` (ordered, idempotent writes to
   `v1/images/<digest>/`, conditional ledger put) and metal `PutImage`
