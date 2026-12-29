@@ -906,7 +906,10 @@ public:
 
     // A whole volume-relative request to a gateway, version 1: one
     // endpoint, no redirects; io_suspended and throttled mean "again
-    // shortly", a failed connection moves to the next gateway.
+    // shortly", a failed connection moves to the next gateway. So does
+    // stale_epoch while the newest layout names this attachment at our
+    // generation: the gateway has not applied that layout yet. Against an
+    // older generation it is final, as fencing should be.
     auto request_v1(proto::HoldOpcode op, std::uint64_t lba, std::uint32_t blocks,
                     std::span<const std::byte> data) -> std::vector<std::byte> {
         using S = proto::HoldStatus;
@@ -957,7 +960,12 @@ public:
             }
             last = "gateway " + std::to_string(server) + " status " +
                    std::to_string(static_cast<unsigned>(r.header.status));
-            if (r.header.status != S::io_suspended && r.header.status != S::throttled) {
+            if (r.header.status == S::stale_epoch) {
+                refresh();
+                if (!current_generation()) {
+                    fail("lba " + std::to_string(lba) + ": " + last);
+                }
+            } else if (r.header.status != S::io_suspended && r.header.status != S::throttled) {
                 fail("lba " + std::to_string(lba) + ": " + last);
             }
             ++_st->retries;
@@ -967,6 +975,13 @@ public:
     }
 
 private:
+    // Whether the layout attaches us at the generation we send.
+    [[nodiscard]] auto current_generation() const -> bool {
+        return std::ranges::any_of(_l.attachments, [&](const proto::VolumeAttachment& a) {
+            return a.attachment_id == _o.attachment && a.generation == _o.generation;
+        });
+    }
+
     // Where requests go: a split layout's gateways only, which answer "no
     // leader known" rather than redirect (Requirement 14.3), else the
     // data members.
