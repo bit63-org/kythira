@@ -669,6 +669,19 @@ auto step(World& w, std::initializer_list<std::uint64_t> volumes) -> void {
     w.commit_all();
 }
 
+// The initiator of `attachment` on `server` reports that it writes to
+// both ends, naming the target `volume`.
+auto report_mirroring(World& w, std::uint64_t server, std::uint64_t attachment,
+                      std::uint64_t volume, std::uint32_t generation) -> void {
+    proto::Report r;
+    r.server_id = server;
+    r.body = proto::AttachmentStatus{.attachment_id = attachment,
+                                     .volume_id = volume,
+                                     .generation = generation,
+                                     .state = proto::AttachmentState::mirroring};
+    w.c.on_report(r, w.now);
+}
+
 auto state_of(const World& w) -> kc::MigrationState {
     const auto* m = w.c.migration(mig);
     BOOST_REQUIRE(m != nullptr);
@@ -721,6 +734,7 @@ BOOST_AUTO_TEST_CASE(khold_to_khold_attached_runs_every_state, *boost::unit_test
     BOOST_CHECK(state_of(w) == kc::MigrationState::mirror);
     BOOST_CHECK(w.c.volume(1)->layout.mirror.phase == proto::MirrorPhase::mirror);
     BOOST_CHECK(w.c.copy_complete(mig, w.now).error() == Error::bad_state);
+    report_mirroring(w, 99, 10, 2, 1);
     step(w, {1, 2});  // -> copy
     BOOST_CHECK(state_of(w) == kc::MigrationState::copy);
     BOOST_CHECK(w.c.volume(2)->layout.mirror.phase == proto::MirrorPhase::copy);
@@ -802,6 +816,63 @@ BOOST_AUTO_TEST_CASE(stop_before_cut_over_keeps_the_source, *boost::unit_test::t
     BOOST_CHECK_EQUAL(w.c.volume(1)->layout.attachments.size(), 1U);
 }
 
+// The members applying the mirror epoch says nothing about the
+// initiators: one that has not opened the target yet writes only to the
+// source, and a write the copier already read past would be lost at
+// cut-over. Copy starts once every attachment reported mirroring, from
+// its own server, for its own generation, naming the target.
+BOOST_AUTO_TEST_CASE(copy_waits_for_every_initiator_to_mirror, *boost::unit_test::timeout(30)) {
+    World w;
+    BOOST_REQUIRE(w.c.create_volume(spec(1), w.now).has_value());
+    step(w, {1});
+    BOOST_REQUIRE(w.c.attach(1, 10, 99, proto::AttachMode::rw, w.now).has_value());
+    step(w, {1});
+    BOOST_REQUIRE(w.c.attach(1, 11, 98, proto::AttachMode::ro, w.now).has_value());
+    step(w, {1});
+    BOOST_REQUIRE_EQUAL(w.c.volume(1)->layout.attachments.size(), 2U);
+    BOOST_REQUIRE(w.c.start_migration({.id = mig,
+                                       .source = khold_end(1),
+                                       .target = khold_end(2),
+                                       .target_volume = spec(2, w.c.volume(1)->layout.lineage_id)},
+                                      w.now)
+                      .has_value());
+    report_mirroring(w, 99, 10, 2, 1);  // too early: not in mirror yet
+    step(w, {1, 2});
+    BOOST_REQUIRE(state_of(w) == kc::MigrationState::mirror);
+    // Both ends applied mirror; today's controller would copy now.
+    step(w, {1, 2});
+    step(w, {1, 2});
+    BOOST_CHECK(state_of(w) == kc::MigrationState::mirror);
+    // Reports that prove nothing about these initiators.
+    report_mirroring(w, 97, 10, 2, 1);  // another server
+    report_mirroring(w, 99, 10, 2, 7);  // another generation
+    report_mirroring(w, 99, 10, 1, 1);  // the source
+    report_mirroring(w, 99, 12, 2, 1);  // no such attachment
+    step(w, {1, 2});
+    BOOST_CHECK(state_of(w) == kc::MigrationState::mirror);
+    // One of two is not enough.
+    report_mirroring(w, 99, 10, 2, 1);
+    step(w, {1, 2});
+    BOOST_CHECK(state_of(w) == kc::MigrationState::mirror);
+    // A new leader has heard nothing: it waits for the initiators to say
+    // it again (they do on every layout it sends them).
+    {
+        FakeTransport t2;
+        kc::Controller c2{t2, w.inv};
+        c2.restore(w.c.export_state());
+        for (int i = 0; i < 3; ++i) {
+            c2.tick(w.now + std::chrono::milliseconds{10 * (i + 1)});
+        }
+        BOOST_CHECK(c2.migration(mig)->state == kc::MigrationState::mirror);
+        BOOST_CHECK(t2.proposed.empty() || std::ranges::none_of(t2.proposed, [](const auto& d) {
+                        return d.kind == kc::Decision::Kind::migration;
+                    }));
+    }
+    report_mirroring(w, 98, 11, 2, 2);
+    step(w, {1, 2});
+    BOOST_CHECK(state_of(w) == kc::MigrationState::copy);
+}
+
 BOOST_AUTO_TEST_CASE(a_new_leader_resumes_at_the_committed_mark, *boost::unit_test::timeout(30)) {
     World w;
     BOOST_REQUIRE(w.c.create_volume(spec(1), w.now).has_value());
@@ -854,6 +925,9 @@ BOOST_AUTO_TEST_CASE(hold_to_khold_waits_for_the_hold_end, *boost::unit_test::ti
     step(w, {2});
     BOOST_CHECK(state_of(w) == kc::MigrationState::mirror);
     w.c.hold_end_ready(mig, kc::MigrationState::mirror);
+    step(w, {2});
+    BOOST_CHECK(state_of(w) == kc::MigrationState::mirror);  // the initiator has not said
+    report_mirroring(w, 99, 10, 2, 3);
     step(w, {2});
     BOOST_CHECK(state_of(w) == kc::MigrationState::copy);
     w.c.hold_end_ready(mig, kc::MigrationState::copy);
