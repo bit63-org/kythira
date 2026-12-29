@@ -19,12 +19,16 @@ edge groups; 15 closes.
   process, model network role), YAML scenarios, JSON results, a CI scale
   job comparing with a stored baseline; first baseline recorded on the
   current design (per-server frames). _Requirements: 11.1-11.3_
+  Built 2026-12-29: `ec2_scale_harness.hpp`, `scale/` (scenarios,
+  `baseline.json`, `results-baseline.md`), `tools/scale_compare.py`; the
+  CI row is the `ec2_scale_baseline` test.
 
 - [ ] 2. VPC streams in the network group: `vpc_stream` state, record
   generation from committed changes, cutting with window, size and
   barrier, single signature per delta, snapshot building, per-VPC
   frames/stream mode; property tests for order across leader changes.
   _Requirements: 1.1, 1.3, 1.5, 1.6_
+  Built 2026-12-29: `ec2_vpc_stream.hpp`, `ec2_vpc_stream_frames.hpp`.
 
 - [ ] 3. Stream references in outboxes and the frame store: batched
   cross-group reference appends, fleet nodes resolving references
@@ -32,22 +36,34 @@ edge groups; 15 closes.
   per-server buckets), co-located and split with a migration test both
   ways; "live everywhere" waits from `stream_status`.
   _Requirements: 1.2, 1.4, 3.1-3.3, 3.5_
+  Built 2026-12-29: `ec2_stream_refs.hpp`. Left: the network publisher
+  skipping per-server frames for stream-mode VPCs is wired with the fleet
+  layer (EC2 task 13); `/v1/lookup` waits for task 7.
 
 - [ ] 4. Batch signing: Merkle batches on data-node leaders (4,096 frames
   or 20 ms), trailers on `InstanceMetadata`, `VolumeLayout`,
   `VtepCredential` and `MapEntry`; and **(antikythera)** the batch
   verifier in `src/proto/` with vectors, accepted beside single
   signatures. _Requirements: 2.1-2.4_
+  Built 2026-12-29 (kythira side): `ec2_batch_signer.hpp`. Left: trailers
+  on the four frames need antikythera to carry a batch trailer in those
+  formats.
 
 - [ ] 5. Credentials: `credential_request` handling, per-cell serials,
   revocation list record and its triggers (lost, decommission, rotation),
   `TunnelPeers` retirement per VNI and resumption; tests with the
   harness's model role. _Requirements: 4.1, 4.2_
+  Built 2026-12-29: `ec2_credentials.hpp`, TunnelPeers retirement in
+  `ec2_network_publisher.hpp`. Left: calling the revocation triggers from
+  the lost, decommission and rotation paths (fleet layer, EC2 task 13).
 
 - [ ] 6. Reusable VNIs and per-VPC MACs: quarantine records cleared by
   inventories, incarnations, MAC allocation moved to the network group;
   `ec2-compatible-api` Requirement 4.2 and design "Identifiers" amended.
   _Requirements: 4.3, 4.4, 4.6_
+  Built 2026-12-29: catalog VNI quarantine, network-group MACs and
+  incarnations. Left: feeding `vnis_held` from inventories and running
+  `sweep_vnis` (fleet layer, EC2 task 13).
 
 - [ ] 7. Lookups: `MapEntry` building from committed bindings, negative
   answers, cache invalidation by delta, `lookup` VNI selection policy
@@ -70,11 +86,19 @@ edge groups; 15 closes.
   short-circuit; the Kinesis-backed and own-log variants; a migration
   test from Raft-committed usage to the stream and back.
   _Requirements: 7.1-7.5_
+  Built 2026-12-29: `ec2_usage_stream.hpp`, `ec2_usage_metering.hpp`,
+  `_kept_elsewhere` in the server group's submit. Left: hosting the
+  metering worker and `usage_totals` in the account group, the exports,
+  and a `kinesis_client` over the Kinesis module (fleet layer, EC2 task
+  13).
 
 - [ ] 11. Silence tracker: per-cell windows, tokens for every
   silence-driven action, mass silence with alarm and resume, describe
   and metrics; docker-chaos case killing the fleet tier.
   _Requirements: 8.1-8.4_
+  Built 2026-12-29: `ec2_silence_tracker.hpp` and the harness's braked
+  world. Left: the docker-chaos case, which needs `ec2_node` to run the
+  fleet tier (EC2 task 13).
 
 - [ ] 12. Placement driver: `kythira_pd` per cell with batched
   heartbeats, count and heat balancing, split policies; 100,000 shards in
