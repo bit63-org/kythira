@@ -149,11 +149,15 @@ alias_target() {
         grep -v '^None$' || true
 }
 
+TMP_ERR=$(mktemp)
+trap 'rm -f "${TMP_ERR}"' EXIT
+
 ensure_key() {
     local alias="$1" spec="$2" description="$3" signer="$4"
     echo "[step] Key ${alias} (${spec})"
     local key_id
     key_id="$(alias_target "${alias}")"
+    ENSURED_KEY_ID="${key_id:-KEY_ID}"
     if [[ -n "${key_id}" ]]; then
         echo "  exists: ${key_id}; refreshing its policy"
         run aws kms put-key-policy --region "${REGION}" --key-id "${key_id}" \
@@ -161,11 +165,28 @@ ensure_key() {
         return
     fi
     if [[ "${APPLY}" -eq 1 ]]; then
-        key_id=$(aws kms create-key --region "${REGION}" --key-spec "${spec}" \
-            --key-usage SIGN_VERIFY --description "${description}" \
-            --policy "$(key_policy "${signer}")" \
-            --tags TagKey=kythira:purpose,TagValue=image-release \
-            --query KeyMetadata.KeyId --output text)
+        # A role made seconds ago is not yet visible to KMS, which then
+        # refuses the policy naming it ("invalid principals"): IAM is
+        # eventually consistent. Retry that one error for up to two
+        # minutes; any other error stops at once.
+        local attempt err
+        for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            if key_id=$(aws kms create-key --region "${REGION}" --key-spec "${spec}" \
+                --key-usage SIGN_VERIFY --description "${description}" \
+                --policy "$(key_policy "${signer}")" \
+                --tags TagKey=kythira:purpose,TagValue=image-release \
+                --query KeyMetadata.KeyId --output text 2>"${TMP_ERR}"); then
+                break
+            fi
+            err=$(cat "${TMP_ERR}")
+            if [[ "${err}" != *MalformedPolicyDocumentException* || "${attempt}" -eq 12 ]]; then
+                echo "${err}" >&2
+                exit 1
+            fi
+            echo "  KMS does not see the role yet; retrying in 10 s (${attempt}/12)"
+            sleep 10
+        done
+        ENSURED_KEY_ID="${key_id}"
         aws kms create-alias --region "${REGION}" --alias-name "${alias}" --target-key-id "${key_id}"
         echo "  created ${key_id}"
     else
@@ -179,6 +200,8 @@ if [[ "${PROOF}" -eq 1 ]]; then
     PROOF_ALIAS="alias/kythira-images-proof-$(date -u +%Y%m%d)"
     ensure_key "${PROOF_ALIAS}" ECC_NIST_EDWARDS25519 \
         "Throwaway: proves KMS Ed25519 signatures verify with antikythera (image-release-pipeline task 3)" ""
+    # schedule-key-deletion takes a key ID or ARN, never an alias.
+    PROOF_KEY_ID="${ENSURED_KEY_ID}"
     cat <<EOF
 
 [next] With an antikythera build (ak-image-pack, ak-image-sign) on PATH:
@@ -192,7 +215,7 @@ if [[ "${PROOF}" -eq 1 ]]; then
   ak-image-sign --image-keys "1:\$(openssl pkey -pubin -in /tmp/proof/pub.pem -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \\n')" \\
       --sig-descriptor /tmp/proof/d.sig --sig-release /tmp/proof/r.sig "\$D"
 Then delete the key (7 days is KMS's shortest window):
-  aws kms schedule-key-deletion --region ${REGION} --key-id ${PROOF_ALIAS} --pending-window-in-days 7
+  aws kms schedule-key-deletion --region ${REGION} --key-id ${PROOF_KEY_ID} --pending-window-in-days 7
   aws kms delete-alias --region ${REGION} --alias-name ${PROOF_ALIAS}
 EOF
     exit 0
@@ -316,7 +339,7 @@ refuses the environments API), variables:
   AWS_REGION      ${REGION}
   IMAGE_KEY       kms:${IMAGE_ALIAS}
   DB_KEY          kms:${DB_ALIAS}
-and the fleet profile's db-cert from:
-  releases/make_db_cert.py --key kms:${DB_ALIAS} --cn "kythira ${FLEET} db" \\
-      --not-before "\$(date +%s)" --out db-${FLEET}.pem
+Then make the fleet profile's db-cert with the "Image db certificate"
+workflow (image-db-cert.yml, fleet ${FLEET}): only the role above may sign
+with the db key, so it runs in ${ENVIRONMENT} and waits for approval.
 EOF
