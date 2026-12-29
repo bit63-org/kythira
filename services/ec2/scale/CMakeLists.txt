@@ -30,3 +30,10 @@ endif()
 # signatures keeping their batch, the single form beside the batch form.
 kythira_ec2_test(ec2_batch_signer_test "${_ec2_dir}tests/ec2_batch_signer_test.cpp")
 target_link_libraries(ec2_batch_signer_test PRIVATE kythira_ec2_fleet)
+
+# Task 2, Requirements 1.1, 1.3, 1.5, 1.6: VPC stream records in
+# dependency order, cuts with the coalescing window, too-big deltas
+# skipped to a snapshot, snapshots in parts, one signature per delta,
+# and followers that stay reference-consistent across leader changes.
+kythira_ec2_test(ec2_vpc_stream_test "${_ec2_dir}tests/ec2_vpc_stream_test.cpp")
+target_link_libraries(ec2_vpc_stream_test PRIVATE kythira_ec2_fleet)
