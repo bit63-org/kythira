@@ -1,0 +1,108 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+name: Image db certificate
+
+# Makes a fleet's Secure Boot db certificate (.kiro/specs/image-release-
+# pipeline/ task 4, releases/make_db_cert.py). The certificate is signed
+# by the db key itself, and only the fleet's release role may call
+# kms:Sign on it, so this has to run as that role: in the environment
+# image-release-<fleet>, which waits for Clark's approval. It is run once
+# per fleet, and again only when the db key is rotated (releases/
+# ROTATION.md).
+#
+# The run publishes the certificate as an artifact and in its summary,
+# with the audit record releases/audit-extra/<fleet>.json needs for its
+# one Sign call; the certificate then becomes the fleet profile's
+# db-cert. A certificate is the same bytes for the same key and
+# not-before, so a rerun with the printed not-before gives the same file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      fleet:
+        description: Fleet whose db key signs
+        type: choice
+        options: [lab]
+        required: true
+      not_before:
+        description: Validity start, seconds since the epoch (empty = now)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-db-cert-${{ inputs.fleet }}
+  cancel-in-progress: false
+
+jobs:
+  db-cert:
+    name: Make ${{ inputs.fleet }}'s db certificate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: image-release-${{ inputs.fleet }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      FLEET: ${{ inputs.fleet }}
+      NOT_BEFORE: ${{ inputs.not_before }}
+      DB_KEY: ${{ vars.DB_KEY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the environment
+        run: |
+          for v in AWS_ROLE_ARN AWS_REGION DB_KEY; do
+            [[ -n "${!v}" ]] || { echo "::error::image-release-${FLEET} lacks $v"; exit 1; }
+          done
+          if [[ -n "${NOT_BEFORE}" && ! "${NOT_BEFORE}" =~ ^[0-9]{1,10}$ ]]; then
+            echo "::error::not_before must be seconds since the epoch"
+            exit 1
+          fi
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+      - name: Assume the release role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: image-db-cert-${{ inputs.fleet }}-${{ github.run_id }}
+      - name: Make the certificate
+        run: |
+          not_before="${NOT_BEFORE:-$(date +%s)}"
+          out="$RUNNER_TEMP/db-${FLEET}.pem"
+          started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          python3 -I releases/make_db_cert.py --key "${DB_KEY}" --cn "kythira ${FLEET} db" \
+            --not-before "${not_before}" --out "${out}"
+          finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          openssl x509 -in "${out}" -noout -subject -serial -startdate -enddate -fingerprint -sha256
+          # Self-signed: the signature must verify under its own key.
+          openssl verify -check_ss_sig -partial_chain -CAfile "${out}" "${out}"
+          {
+            echo "## db certificate for ${FLEET}"
+            echo
+            echo "not-before: \`${not_before}\`, SHA-256 of the PEM: \`$(sha256sum "${out}" | cut -d' ' -f1)\`"
+            echo
+            echo '```'
+            cat "${out}"
+            echo '```'
+            echo
+            echo "Record for releases/audit-extra/${FLEET}.json (its one kms:Sign):"
+            echo
+            echo '```json'
+            printf '{"what": "db certificate, run %s", "key": "db", "from": "%s", "to": "%s", "count": 1}\n' \
+              "${GITHUB_RUN_ID}" "${started}" "${finished}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the certificate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: db-cert-${{ inputs.fleet }}
+          path: ${{ runner.temp }}/db-${{ inputs.fleet }}.pem
+          if-no-files-found: error
