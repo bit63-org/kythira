@@ -87,6 +87,19 @@ still need Clark's go to create.
   `diffoscope` on mismatch. Runs on PRs touching `releases/` or the
   image builds. Fix whatever does not reproduce across the two pools.
   _Requirements: 1.4, 2_
+  - [x] 6a. `releases/compare_builds.py`: two builds' manifests and files
+    (re-hashed, so a manifest cannot hide a difference), fleet, epoch,
+    profile and image list; diffoscope reports for the images that
+    differ. Two local builds of task 2 match.
+  - [ ] 6b. The jobs: a builder container pinned by digest (Ubuntu
+    24.04 by digest, apt from snapshot.ubuntu.com at a pinned date, the
+    kernel source package and compilers from it), the node binaries
+    (`khold_node`, `s3_gateway_node`, `kythira-metal-tpm.so`,
+    `kythira-metal-image`) built in it from `release_defconfig` without
+    the build cache (a cache hit must not decide a release's bytes) and
+    with `-ffile-prefix-map`, then `build-images.sh`, on a hosted runner
+    and on bit63, and the compare job. Needs the runners back (push
+    freeze) to run.
 
 - [ ] 7. `image-release.yml`, sign half: environment
   `image-release-<fleet>` (main only, Clark required reviewer), sign
