@@ -64,9 +64,11 @@
 #include <kythira/metal/image_khold_vm.hpp>
 #include <kythira/metal/image_wipe.hpp>
 
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -75,6 +77,7 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -96,6 +99,39 @@ namespace {
 void say(const std::string& s) {
     std::fprintf(stdout, "kythira-metal-image: %s\n", s.c_str());
     std::fflush(stdout);
+    // As PID 1, the line goes to the kernel log as well, which reaches the
+    // console synchronously. Under Cloud Hypervisor the service VM's tty
+    // output never showed while the kernel's own lines did, and the image
+    // has no other place to leave its reason before it powers off. /dev
+    // is the image's devtmpfs, so lines before it is mounted go to the
+    // console only.
+    static int kmsg = -1;
+    if (::getpid() != 1) {
+        return;
+    }
+    if (kmsg < 0) {
+        kmsg = ::open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    }
+    if (kmsg >= 0) {
+        const std::string line = "kythira-metal-image: " + s + "\n";
+        (void)::write(kmsg, line.data(), line.size());
+    }
+}
+
+// What this init said can still sit in the console's tty buffer, and
+// power-off drops it: a service VM under Cloud Hypervisor powered off
+// without one line of why. Wait, at most two seconds so that a console
+// that never drains cannot keep PID 1 from powering off, until the serial
+// port has sent it.
+void drain_console() {
+    constexpr int steps = 200;  // of 10 ms
+    for (int i = 0; i < steps; ++i) {
+        int pending = 0;
+        if (::ioctl(STDOUT_FILENO, TIOCOUTQ, &pending) != 0 || pending == 0) {
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 }
 
 auto hex(const m::tpm2::bytes& b) -> std::string {
@@ -883,6 +919,7 @@ auto main(int argc, char** argv) -> int {
     const int rc = run(o);
     say(rc == 0 ? "powering off" : "powering off; the next netboot tries again");
     ::sync();
+    drain_console();
     ::reboot(RB_POWER_OFF);
     // reboot() returns only on failure; PID 1 must not exit.
     for (;;) {
