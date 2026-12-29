@@ -633,7 +633,8 @@ namespace {
 
 /// A frame as antikythera's encode_provisioning writes it.
 auto frame(std::uint16_t version, std::uint64_t server, std::uint64_t epoch,
-           std::optional<std::uint32_t> cell, const std::string& layout) -> std::string {
+           std::optional<std::uint32_t> cell, const std::string& layout,
+           const std::string& profile = std::string(32, '\x5A')) -> std::string {
     std::string out;
     auto le = [&](std::uint64_t v, int n) {
         for (int i = 0; i < n; ++i) {
@@ -650,11 +651,14 @@ auto frame(std::uint16_t version, std::uint64_t server, std::uint64_t epoch,
     if (version == 2) {
         le(cell.value_or(0), 4);
         le(0, 4);
-    } else if (version == 3) {
+    } else if (version == 3 || version == 4) {
         le(cell.value_or(0), 4);
         le(layout.size(), 2);
         le(cell ? 1 : 0, 1);
         le(0, 1);
+        if (version == 4) {
+            out += profile;  // profile_sha256 at 0x28
+        }
         out += layout;
     }
     return out;
@@ -707,8 +711,8 @@ BOOST_AUTO_TEST_CASE(a_frame_is_refused_unless_exact) {
     b[0] = 'X';
     refused(b, "magic");
     b = good;
-    b[4] = 4;
-    refused(b, "version 4");
+    b[4] = 5;
+    refused(b, "version 5");
     b = good;
     b[7] = 1;
     refused(b, "reserved");
@@ -726,6 +730,43 @@ BOOST_AUTO_TEST_CASE(a_frame_is_refused_unless_exact) {
     refused(frame(3, 7, 9, std::nullopt, "service-vm s3\x01\n"), "lines of text");
     refused(frame(3, 7, 9, std::nullopt, "service-vm s3"), "lines of text");
     refused(frame(3, 7, 9, std::nullopt, std::string(2049, 'a')), "2049 bytes");
+    // Version 3 needs a layout; version 4 does not.
+    refused(frame(3, 7, 9, std::nullopt, ""), "0 bytes (1 to 2048)");
+}
+
+// antikythera host-model-profiles: version 4 names the host's model
+// profile at 0x28 and moves the layout to 0x48.
+BOOST_AUTO_TEST_CASE(a_version_4_frame_names_its_model_profile) {
+    const std::string digest(32, '\xAB');
+    auto f = init::decode_akpv_frame(frame(4, 7, 9, 4, layout, digest));
+    BOOST_TEST_REQUIRE(f.ok(), (f.ok() ? "" : f.error()));
+    BOOST_TEST(f->version == 4);
+    BOOST_TEST(f->profile_sha256 == digest);
+    BOOST_TEST(f->layout == layout);
+    BOOST_TEST((f->cell_id == std::optional<std::uint32_t>{4}));
+    // No layout: a host with a profile and no service VMs.
+    f = init::decode_akpv_frame(frame(4, 7, 9, std::nullopt, "", digest));
+    BOOST_TEST_REQUIRE(f.ok(), (f.ok() ? "" : f.error()));
+    BOOST_TEST(f->layout.empty());
+    BOOST_TEST(f->profile_sha256 == digest);
+    // Older versions carry none.
+    f = init::decode_akpv_frame(frame(3, 7, 9, std::nullopt, layout));
+    BOOST_TEST_REQUIRE(f.ok());
+    BOOST_TEST(f->profile_sha256.empty());
+
+    auto refused = [](const std::string& b, std::string_view why) {
+        const auto r = init::decode_akpv_frame(b);
+        BOOST_TEST(!r.ok());
+        if (!r.ok()) {
+            BOOST_TEST(r.error().find(why) != std::string::npos, r.error());
+        }
+    };
+    const auto good = frame(4, 7, 9, std::nullopt, layout, digest);
+    refused(good.substr(0, 0x47), "truncated");
+    refused(good.substr(0, good.size() - 1), "truncated");
+    refused(good + "x", "after its end");
+    refused(frame(4, 7, 9, std::nullopt, layout, std::string(32, '\0')), "all-zero");
+    refused(frame(4, 7, 9, std::nullopt, std::string(2049, 'a'), digest), "0 to 2048");
 }
 
 BOOST_AUTO_TEST_CASE(a_service_vm_takes_its_host_from_the_frame) {
@@ -812,6 +853,21 @@ BOOST_AUTO_TEST_CASE(the_heartbeat_goes_where_it_is_told_and_reconnects) {
     ::close(c);
     ::close(ls);
     BOOST_TEST(b.sent() >= 3U);
+}
+
+// A version 4 frame (a host booted with a model profile) gives its
+// service VMs their host and lines as version 3 does.
+BOOST_AUTO_TEST_CASE(a_service_vm_takes_its_host_from_a_version_4_frame) {
+    auto f = init::decode_akpv_frame(frame(4, 7, 9, std::nullopt, layout));
+    BOOST_TEST_REQUIRE(f.ok(), (f.ok() ? "" : f.error()));
+    auto p = init::service_vm_host_from_frame(*f, "https://boot.lan:8471");
+    BOOST_TEST_REQUIRE(p.ok(), (p.ok() ? "" : p.error()));
+    BOOST_TEST(p->host_id == 7U);
+    BOOST_TEST(init::service_vm_line(*p, "khold").ok());
+    // With a profile but no layout, the host runs no service VMs.
+    auto bare = init::decode_akpv_frame(frame(4, 7, 9, std::nullopt, ""));
+    BOOST_TEST_REQUIRE(bare.ok());
+    BOOST_TEST(!init::service_vm_host_from_frame(*bare, "https://boot.lan:8471").ok());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
