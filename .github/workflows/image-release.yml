@@ -363,3 +363,89 @@ jobs:
           path: ${{ runner.temp }}/signed
           retention-days: 3
           if-no-files-found: error
+
+  publish:
+    # Task 8b, pull request half (Requirement 10.1 runs no real publish):
+    # the signed release published twice into a Kythira S3 started here
+    # from the same build's s3_gateway_node, in the builder, so the
+    # second run proves publish.py idempotent against the real store's
+    # If-None-Match, and every signature is checked on the way. Metal's
+    # PutImage is left out: no metal node runs here. The fleets' publish
+    # job, in image-publish-<fleet> on the fleet's runner, comes with
+    # Clark's environment.
+    name: Publish into a local Kythira S3
+    needs: [resolve, sign]
+    if: needs.resolve.outputs.builder != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BUILDER: ${{ needs.resolve.outputs.builder }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the signed release
+        id: signed
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signed
+          path: ${{ runner.temp }}/signed
+      - name: Fetch the hosted build
+        if: steps.signed.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-build-hosted
+          path: ${{ runner.temp }}/build
+      - name: Fetch the profile
+        if: steps.signed.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-profile
+          path: ${{ runner.temp }}/profile
+      - name: Start Kythira S3
+        if: steps.signed.outcome == 'success'
+        run: |
+          s3="$RUNNER_TEMP/s3"
+          mkdir -p "$s3/data"
+          # Test material made for this run, not a credential.
+          access="AKIDIMAGERELEASE"
+          secret="$(head -c 18 /dev/urandom | base64 | tr -d '+/=')"
+          echo "${access} ${secret} 111122223333 publisher admin" > "$s3/keys"
+          {
+            echo "AWS_ACCESS_KEY_ID=${access}"
+            echo "AWS_SECRET_ACCESS_KEY=${secret}"
+            echo "AWS_DEFAULT_REGION=us-east-1"
+          } >> "$GITHUB_ENV"
+          chmod +x "$RUNNER_TEMP/build/bin/s3_gateway_node"
+          docker pull -q "${BUILDER}"
+          docker run -d --name kythira-s3 --network host \
+            -v "$RUNNER_TEMP/build/bin:/bin-in:ro" -v "$s3:/s3" \
+            -e KYTHIRA_S3_LISTEN=127.0.0.1:9000 -e KYTHIRA_S3_INSECURE_PLAINTEXT=1 \
+            -e KYTHIRA_S3_DOMAINS=s3.kythira.test \
+            -e KYTHIRA_S3_STATIC_KEYS_FILE=/s3/keys -e KYTHIRA_S3_DATA_DIR=/s3/data \
+            "${BUILDER}" /bin-in/s3_gateway_node
+          for _ in $(seq 60); do
+            if curl -s -o /dev/null http://127.0.0.1:9000/; then exit 0; fi
+            sleep 1
+          done
+          docker logs kythira-s3
+          exit 1
+      - name: Publish twice
+        if: steps.signed.outcome == 'success'
+        run: |
+          aws s3api create-bucket --bucket images-test --endpoint-url http://127.0.0.1:9000
+          keys="$(jq -r '.["image-keys"]' "$RUNNER_TEMP/profile/profile.json")"
+          chmod +x "$RUNNER_TEMP"/build/ak-bin/*
+          for run in 1 2; do
+            python3 -I releases/publish.py "$RUNNER_TEMP/signed" \
+              --store s3://images-test --endpoint-url http://127.0.0.1:9000 \
+              --ak-image-sign "$RUNNER_TEMP/build/ak-bin/ak-image-sign" --image-keys "${keys}" \
+              --out "$RUNNER_TEMP/publish-${run}.json"
+          done
+          aws s3api head-object --bucket images-test --key v1/releases/1 --endpoint-url http://127.0.0.1:9000
+          aws s3 ls --recursive s3://images-test/ --endpoint-url http://127.0.0.1:9000
+      - name: Kythira S3's log
+        if: always() && steps.signed.outcome == 'success'
+        run: docker logs kythira-s3 2>&1 | tail -n 200 || true
