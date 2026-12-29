@@ -305,6 +305,7 @@ namespace uplink_detail {
                                 {"Credentials", base64_encode(h.power.credentials)},
                                 {"CertificatePin", base64_encode(h.power.certificate_pin)},
                                 {"BootNode", h.boot_node},
+                                {"Tier", h.power_on.tier},
                                 {"Restore", to_string(t.want.restore)},
                                 {"DelaySeconds", t.want.delay_s},
                                 {"Apply", t.apply}});
@@ -314,7 +315,7 @@ namespace uplink_detail {
 
 /// The tasks of `encode_power_policies`, strictly: at most
 /// `power_policies_per_pass`, every field present and in range, and no
-/// task for a driver with no BMC to call.
+/// task for the manual driver, which has nothing to call.
 [[nodiscard]] inline auto decode_power_policies(std::string_view body)
     -> tpm2::decoded<std::vector<power_policy_task>> {
     using result = tpm2::decoded<std::vector<power_policy_task>>;
@@ -349,6 +350,7 @@ namespace uplink_detail {
         t.host.power.credentials = f.b64("Credentials", false);
         t.host.power.certificate_pin = f.b64("CertificatePin", false);
         t.host.boot_node = f.string("BootNode");
+        const auto tier = f.u64("Tier");
         const auto restore = uplink_detail::restore_named(f.string("Restore"));
         const auto delay = f.u64("DelaySeconds");
         t.apply = f.boolean("Apply");
@@ -358,7 +360,7 @@ namespace uplink_detail {
         if (state < first_host_state || state > last_host_state ||
             driver < static_cast<std::uint8_t>(power_driver::helm) ||
             driver > static_cast<std::uint8_t>(power_driver::simulated) || !restore ||
-            delay > 0xFFFF'FFFFULL) {
+            delay > 0xFFFF'FFFFULL || tier > max_power_on_tier) {
             return result::fail(at + " has a value out of range");
         }
         if (t.host.power.address.size() > registry_limits::text ||
@@ -369,9 +371,9 @@ namespace uplink_detail {
         }
         t.host.state = static_cast<host_state>(state);
         t.host.power.driver = static_cast<power_driver>(driver);
-        if (t.host.power.driver == power_driver::manual ||
-            t.host.power.driver == power_driver::helm) {
-            return result::fail(at + " names a driver with no BMC policy");
+        t.host.power_on.tier = static_cast<std::uint8_t>(tier);
+        if (t.host.power.driver == power_driver::manual) {
+            return result::fail(at + " names the manual driver, which keeps no policy");
         }
         t.want = {.restore = *restore, .delay_s = static_cast<std::uint32_t>(delay)};
         out.push_back(std::move(t));

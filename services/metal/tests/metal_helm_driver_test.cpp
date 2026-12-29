@@ -62,6 +62,8 @@ struct fake_relay {
     std::uint64_t next_seq = 1;
     int records = 0;
     std::optional<std::pair<unsigned, std::string>> force_answer;
+    std::optional<boost::json::object> power_policy;  ///< what PowerPolicy stored
+    int policy_calls = 0;
 
     auto transport() -> m::link_transport {
         return [this](std::string body) -> std::optional<std::pair<unsigned, std::string>> {
@@ -137,7 +139,37 @@ struct fake_relay {
                 states.push_back({{"Service", service}, {"State", state}, {"Restarts", restarts}});
             }
             out["ServiceVms"] = states;
+            if (power_policy) {
+                out["PowerPolicy"] = *power_policy;
+            } else {
+                out["PowerPolicy"] = nullptr;
+            }
             return {200, boost::json::serialize(out)};
+        }
+        if (op == "PowerPolicy") {
+            ++policy_calls;
+            if (!can_sign) {
+                return {503, R"({"Error":"Unavailable","Message":"no signing key"})"};
+            }
+            boost::json::object want{{"Tier", o.at("Tier")},
+                                     {"Slot", o.at("Slot")},
+                                     {"TierDelaySeconds", o.at("TierDelaySeconds")},
+                                     {"SlotIntervalMs", o.at("SlotIntervalMs")},
+                                     {"MaxJitterMs", o.at("MaxJitterMs")}};
+            std::int64_t version = power_policy ? power_policy->at("Version").as_int64() : 0;
+            bool changed = false;
+            auto stored = power_policy;
+            if (stored) {
+                stored->erase("Version");
+            }
+            if (!stored || *stored != want) {
+                ++version;
+                changed = true;
+                want["Version"] = version;
+                power_policy = want;
+            }
+            return {200, boost::json::serialize(
+                             boost::json::object{{"Version", version}, {"Changed", changed}})};
         }
         const std::string origin(o.at("Origin").as_string());
         auto [it, fresh] = orders.try_emplace(origin);
@@ -501,4 +533,107 @@ BOOST_AUTO_TEST_CASE(the_report_agent_brings_helms_reports_in_when_they_change) 
     // A relay that is away leaves the record as it is.
     relay.force_answer = std::pair<unsigned, std::string>{0, ""};
     BOOST_TEST(agent.tick(now + 244'000) == 0U);
+}
+
+// ---- power-on policy (az-cold-start task 2c) ----------------------------------
+
+BOOST_AUTO_TEST_CASE(helm_timing_is_metals_whole_wait_in_helms_terms) {
+    using m::power_restore;
+    const auto short_wait = m::helm_timing({.restore = power_restore::always_on, .delay_s = 75}, 1);
+    BOOST_TEST_REQUIRE(short_wait.ok(), short_wait.error());
+    BOOST_TEST(short_wait->tier == 1U);
+    BOOST_TEST(short_wait->tier_delay_s == 75U);
+    BOOST_TEST(short_wait->slot == 0U);
+    BOOST_TEST(short_wait->slot_interval_ms == m::helm_wait_slot_ms);
+    BOOST_TEST(short_wait->max_jitter_ms == 0U);
+    BOOST_TEST((m::helm_held(*short_wait) ==
+                m::power_policy_state{.restore = power_restore::always_on, .delay_s = 75}));
+    // Past helm's tier delay limit the rest goes into one-second slots.
+    const auto long_wait =
+        m::helm_timing({.restore = power_restore::always_on, .delay_s = 2500}, 3);
+    BOOST_TEST_REQUIRE(long_wait.ok(), long_wait.error());
+    BOOST_TEST(long_wait->tier_delay_s == 1800U);
+    BOOST_TEST(long_wait->slot == 700U);
+    BOOST_TEST((m::helm_held(*long_wait).delay_s == std::optional<std::uint32_t>{2500}));
+    BOOST_TEST(m::helm_timing({.restore = power_restore::always_on, .delay_s = 3600}, 3).ok());
+    BOOST_TEST(m::helm_timing({.restore = power_restore::always_on, .delay_s = 0}, 9)->tier ==
+               m::max_power_on_tier);
+    // What helm cannot do.
+    BOOST_TEST(!m::helm_timing({.restore = power_restore::always_on, .delay_s = 3601}, 3).ok());
+    BOOST_TEST(!m::helm_timing({.restore = power_restore::always_off}, 3).ok());
+    BOOST_TEST(!m::helm_timing({.restore = power_restore::last_state}, 3).ok());
+}
+
+BOOST_AUTO_TEST_CASE(the_helm_driver_gives_helm_its_policy_through_the_relay) {
+    fake_relay relay;
+    m::helm_drivers drivers(relay.transport());
+    auto h = helm_host();
+    h.power_on.tier = 1;
+    auto* d = drivers.lookup(h);
+    BOOST_REQUIRE(d != nullptr);
+    // Nothing held yet: the read fails, so the boot agent sets it.
+    BOOST_TEST(!d->read_power_policy().ok());
+    const m::power_on_policy want{.restore = m::power_restore::always_on, .delay_s = 67};
+    const auto got = d->apply_power_policy(want);
+    BOOST_TEST_REQUIRE(got.ok(), got.error());
+    BOOST_TEST((got.value() ==
+                m::power_policy_state{.restore = m::power_restore::always_on, .delay_s = 67}));
+    BOOST_TEST(!m::power_policy_fault(want, got.value()).has_value());
+    BOOST_REQUIRE(relay.power_policy.has_value());
+    BOOST_TEST(relay.power_policy->at("Tier").as_int64() == 1);
+    BOOST_TEST(relay.power_policy->at("TierDelaySeconds").as_int64() == 67);
+    BOOST_TEST(relay.power_policy->at("Version").as_int64() == 1);
+    // The read shows what the relay holds; the same policy stores nothing new.
+    const auto read = d->read_power_policy();
+    BOOST_TEST_REQUIRE(read.ok(), read.error());
+    BOOST_TEST((read.value() == got.value()));
+    BOOST_TEST(d->apply_power_policy(want).ok());
+    BOOST_TEST(relay.power_policy->at("Version").as_int64() == 1);
+    // A new tier (the driver follows the record) is a new version.
+    h.power_on.tier = 2;
+    d = drivers.lookup(h);
+    BOOST_TEST(d->apply_power_policy(want).ok());
+    BOOST_TEST(relay.power_policy->at("Tier").as_int64() == 2);
+    BOOST_TEST(relay.power_policy->at("Version").as_int64() == 2);
+    // What helm cannot hold never reaches the relay; a relay without a
+    // signing key fails the call with its reason.
+    const auto calls = relay.policy_calls;
+    const auto off = d->apply_power_policy({.restore = m::power_restore::always_off});
+    BOOST_TEST(!off.ok());
+    BOOST_TEST(off.error().find("keeps the host off") != std::string::npos);
+    BOOST_TEST(relay.policy_calls == calls);
+    relay.can_sign = false;
+    const auto unsigned_ =
+        d->apply_power_policy({.restore = m::power_restore::always_on, .delay_s = 90});
+    BOOST_TEST(!unsigned_.ok());
+    BOOST_TEST(unsigned_.error().find("no signing key") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(the_relays_policy_answers_decode_strictly) {
+    BOOST_TEST(m::decode_helm_policy_answer(R"({"Version":3,"Changed":false})").value() == 3U);
+    BOOST_TEST(!m::decode_helm_policy_answer(R"({"Version":0,"Changed":true})").ok());
+    BOOST_TEST(!m::decode_helm_policy_answer(R"({"Version":3})").ok());
+    BOOST_TEST(!m::decode_helm_policy_answer("[]").ok());
+    const auto policy = [](std::string_view extra) {
+        return std::string(R"({"State":"up","Connected":true,"Pending":[],"Outcomes":[],)") +
+               R"("Sanitized":[],"Identity":null,"PowerPolicy":)" + std::string(extra) + "}";
+    };
+    const auto ok = m::decode_helm_status(policy(
+        R"({"Version":2,"Tier":1,"Slot":4,"TierDelaySeconds":60,"SlotIntervalMs":5000,"MaxJitterMs":2000})"));
+    BOOST_TEST_REQUIRE(ok.ok(), ok.error());
+    BOOST_TEST((ok->power_policy == m::helm_power_policy{.version = 2,
+                                                         .tier = 1,
+                                                         .slot = 4,
+                                                         .tier_delay_s = 60,
+                                                         .slot_interval_ms = 5000,
+                                                         .max_jitter_ms = 2000}));
+    BOOST_TEST((m::helm_held(*ok->power_policy).delay_s == std::optional<std::uint32_t>{80}));
+    BOOST_TEST(!m::decode_helm_status(policy("null"))->power_policy.has_value());
+    BOOST_TEST(!m::decode_helm_status(policy("3")).ok());
+    BOOST_TEST(
+        !m::decode_helm_status(
+             policy(
+                 R"({"Version":2,"Tier":4,"Slot":4,"TierDelaySeconds":60,"SlotIntervalMs":5000,"MaxJitterMs":2000})"))
+             .ok());
+    BOOST_TEST(!m::decode_helm_status(policy(R"({"Version":2})")).ok());
 }

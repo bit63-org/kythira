@@ -301,10 +301,11 @@ BOOST_AUTO_TEST_CASE(power_policies_and_reports) {
         const auto d = m::decode_power_policies(mutate(tasks, rng));
         if (d) {
             ++accepted;
-            // Whatever decodes is a call to a BMC, never a manual or helm host.
+            // Whatever decodes is a call to a BMC or to a helm (task 2c),
+            // never for a manual host, and its tier is one there is.
             for (const auto& g : *d) {
-                BOOST_TEST((g.host.power.driver != m::power_driver::manual &&
-                            g.host.power.driver != m::power_driver::helm));
+                BOOST_TEST((g.host.power.driver != m::power_driver::manual));
+                BOOST_TEST(g.host.power_on.tier <= m::max_power_on_tier);
             }
             const auto again = m::decode_power_policies(m::encode_power_policies(*d));
             BOOST_TEST_REQUIRE(again.ok(), again.error());

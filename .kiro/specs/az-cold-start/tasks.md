@@ -14,7 +14,7 @@ noted.
     CI job on every PR; rendering for the runbook
   - _Requirements: 1.1-1.5, 14.5_
 
-- [ ] 2. Registry fields for tiers, power domains and slots
+- [x] 2. Registry fields for tiers, power domains and slots
   - Tier, power domain, slot, per-domain watt budget and per-host
     inrush in the metal registry; slot assignment that respects the
     budget; policy push to helm and BMCs; settings check for BMC
@@ -50,8 +50,21 @@ noted.
     (`GET /kythira-metal/v1/boot/power-policies`,
     `POST /kythira-metal/v1/boot/power-policy`, decoded strictly, with
     fuzz cases). Manual hosts have no BMC to call.
-  - [ ] 2c. Helm hosts get their policy over the fleet link (antikythera
-    link 24 `power_policy`) once metal 16's helm relay is on main
+  - [x] 2c. Helm hosts get their policy over the fleet link (antikythera
+    link 24 `power_policy`) once metal 16's helm relay is on main.
+    Done (December 29, 2026). The EC2 relay's `PowerPolicy` op stores a
+    signed `power_policy` frame (a new version only when the timing
+    changes) that the fleet sends on every connection; helm answers
+    nothing and keeps the newest. The boot agent now owes `helm` hosts
+    the same calls as BMC hosts: the `helm` driver gives the relay the
+    host's tier and metal's whole wait (the tier delay up to helm's
+    1800 s, the rest in one-second slots, no jitter of its own, since
+    metal already spread its hosts), and reads back what the EC2 module
+    holds. helm cannot keep a host off after power returns or wait over
+    an hour, so those policies are reported as faults. The uplink's
+    power policy tasks carry the tier. No time floor and no `keep_image`
+    yet (helm's LKG promotion needs metal to know the host booted that
+    image and passed its checks).
 
 - [x] 3. Delayed power-on in the Redfish and IPMI drivers
   - Power-restore setting plus delayed power-on where the BMC offers it;

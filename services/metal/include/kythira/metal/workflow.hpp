@@ -99,9 +99,9 @@ enum class boot_source : std::uint8_t {
 /// nothing on success, else the driver's error (a timeout included).
 ///
 /// The power-on policy calls (az-cold-start task 3) have defaults that
-/// refuse, for drivers with no BMC to hold one: `manual`, and `helm`,
-/// whose helm keeps the policy itself (antikythera `cold-start`
-/// Requirement 3) and is sent it over the fleet link instead.
+/// refuse, for a driver with no BMC to hold one (`manual`). The `helm`
+/// driver gives the policy to the host's helm through the EC2 module
+/// instead (task 2c, helm_driver.hpp).
 class host_power {
 public:
     host_power() = default;
@@ -474,13 +474,14 @@ struct power_policy_task {
 /// another value) and `power_policy_retry_ms` has passed; read it again
 /// once `power_policy_recheck_ms` has passed. A BMC without the setting
 /// or without a delay is reported and not set again: it cannot do more.
-/// Manual hosts have no BMC to call, and helm keeps its host's policy
-/// itself (sent over the fleet link); a retired host reports nothing.
+/// Manual hosts have no BMC to call; a retired host reports nothing. A
+/// `helm` host's call goes to the EC2 module's helm relay, which keeps
+/// the policy for the host's helm (task 2c), so it needs the host's tier
+/// too.
 [[nodiscard]] inline auto power_policy_task_for(const registry_state_machine<>& sm,
                                                 const host_record& h, std::int64_t now_ms)
     -> std::optional<power_policy_task> {
-    if (h.power.driver == power_driver::manual || h.power.driver == power_driver::helm ||
-        h.state == host_state::retired) {
+    if (h.power.driver == power_driver::manual || h.state == host_state::retired) {
         return std::nullopt;
     }
     const auto want = sm.power_on_policy_for(h);
@@ -489,6 +490,7 @@ struct power_policy_task {
         t.host.host_id = h.host_id;
         t.host.state = h.state;
         t.host.power = h.power;
+        t.host.power_on.tier = h.power_on.tier;
         t.host.boot_node = h.boot_node;
         return t;
     };

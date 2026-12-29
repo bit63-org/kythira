@@ -598,8 +598,8 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_pushes_power_on_policies) {
     BOOST_TEST((m::decode_power_policy_report(m::encode_power_policy_report(error_only)).value() ==
                 error_only));
 
-    // The task list decodes strictly: a manual host, an unknown field or
-    // restore setting, or too many tasks are refused.
+    // The task list decodes strictly: a manual host, a tier above 3, an
+    // unknown field or restore setting, or too many tasks are refused.
     m::power_policy_task t{.host = {}, .want = h.power_policy->policy, .apply = false};
     t.host.host_id = 4;
     t.host.state = host_state::in_service;
@@ -612,6 +612,16 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_pushes_power_on_policies) {
     auto manual = t;
     manual.host.power.driver = m::power_driver::manual;
     BOOST_TEST(!m::decode_power_policies(m::encode_power_policies({manual})).ok());
+    // A helm host's task carries its tier (task 2c), at most 3.
+    auto helm = t;
+    helm.host.power = {.driver = m::power_driver::helm};
+    helm.host.power_on.tier = 1;
+    const auto helm_got = m::decode_power_policies(m::encode_power_policies({helm}));
+    BOOST_TEST_REQUIRE(helm_got.ok(), helm_got.error());
+    BOOST_TEST((helm_got.value().front() == helm));
+    auto high = helm;
+    high.host.power_on.tier = 4;
+    BOOST_TEST(!m::decode_power_policies(m::encode_power_policies({high})).ok());
     auto extra = body;
     extra.insert(extra.find("\"HostId\""), "\"Extra\":1,");
     BOOST_TEST(!m::decode_power_policies(extra).ok());
