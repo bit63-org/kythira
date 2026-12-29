@@ -163,6 +163,13 @@ still need Clark's go to create.
   - [ ] 8b. The workflow's publish job on the fleet runner against a
     local Kythira S3 and metal node, the `image-publish-<fleet>`
     environment (Clark applies it) and the test fleet's GitHub release.
+    Written, pull request half: the `publish` job starts the same
+    build's `s3_gateway_node` (co-located, in the builder) and publishes
+    the signed release into it twice, checking every signature, so the
+    second run proves the conditional ledger write idempotent against
+    the real store. Left: a metal node for `PutImage`, the fleets'
+    publish job in `image-publish-<fleet>`, and the test fleet's GitHub
+    release from main.
 
 - [ ] 9. Audit job: weekly CloudTrail `Sign` events per fleet key against
   the ledger; read-only role; fails on an unmatched signature.

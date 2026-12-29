@@ -83,9 +83,14 @@ job on every pull request that touches the pipeline, and has the build
 stage's `resolve`, `build` and `compare` jobs, which run once
 `releases/builder.ref` names a builder: `release-builder.yml` builds
 `releases/builder/Dockerfile` and pushes it from main, and a pull
-request copies the digest it prints into that file. Still to come: the
-sign job and its environment (7b), the publish job (8b), the audit job
-(9b), and the real keys and role (3b).
+request copies the digest it prints into that file. After them, on
+pull requests, `sign` signs the hosted build with this run's test keys
+and boots every UKI under Secure Boot (`releases/boot_check.py`), and
+`publish` publishes the result twice into a Kythira S3 started in the
+job. `image-audit.yml` runs the audit weekly once a fleet's
+`image-audit-<fleet>` environment exists. Still to come, with Clark's
+environments and the real keys and roles (3b): the fleets' own sign and
+publish jobs.
 
 To try a release locally:
 
