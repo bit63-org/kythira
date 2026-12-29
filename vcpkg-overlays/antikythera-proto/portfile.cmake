@@ -11,14 +11,16 @@
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL https://github.com/bit63-org/antikythera.git
-    # main on 2026-12-28 with bit63-org/antikythera#364, #365 and #370
-    # (khold task 27a: ObjectStore list/remove, S3 ListObjectsV2 and
-    # DELETE, group_status unhydrated_chunks; task 28a: the VolumeLayout
-    # source section; snapshot manifests of up to 2^24 chunks and the
-    # streamed manifest reader). Earlier pins: 68b7afc (2026-12-28, #362, the service VM
-    # reports and SERVICE_VM mailbox command), c3ff274 (2026-12-16, #224,
-    # the hold volume master's export/restore interface).
-    REF ddf098c37b4ae3f9275098cc824bcb6053defd9c
+    # main on 2026-12-29 with bit63-org/antikythera#371 and #372 (khold
+    # task 19: SourceKind::mirror, the hold volume master's mirror-target
+    # calls, and AttachmentState::mirroring, the report a migration's
+    # initiators send once they write to both ends). Earlier pins: ddf098c
+    # (2026-12-28, #364, #365 and #370: ObjectStore list/remove, S3
+    # ListObjectsV2 and DELETE, the VolumeLayout source section, 2^24-chunk
+    # manifests), 68b7afc (2026-12-28, #362, the service VM reports and
+    # SERVICE_VM mailbox command), c3ff274 (2026-12-16, #224, the hold
+    # volume master's export/restore interface).
+    REF fd0a56ac3815a2265cb266d9ecfedb44c28f3be1
     FETCH_REF main
 )
 
