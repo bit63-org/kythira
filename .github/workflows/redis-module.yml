@@ -41,6 +41,7 @@ on:
       - scripts/check_module_boundaries.py
       - scripts/tests/test_check_module_boundaries.py
       - cmake/kythira_test_helpers.cmake
+      - tests/docker_chaos/os_faults.hpp
       # The core headers the module leans on most: the multi-Raft host it
       # instantiates, the transaction wrapper under its MULTI/EXEC, the
       # listeners its RESP and HTTP front ends accept on, the transport
@@ -72,6 +73,7 @@ on:
       - scripts/check_module_boundaries.py
       - scripts/tests/test_check_module_boundaries.py
       - cmake/kythira_test_helpers.cmake
+      - tests/docker_chaos/os_faults.hpp
       # The core headers the module leans on most: the multi-Raft host it
       # instantiates, the transaction wrapper under its MULTI/EXEC, the
       # listeners its RESP and HTTP front ends accept on, the transport

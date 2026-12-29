@@ -27,6 +27,10 @@
 # and no lookup failed for longer than one 0.1 s reload of aardvark-dns.
 # Docker sets its bridges' MACs itself, so it never has this.
 #
+# The C++ container harnesses do the same through os::real_exec
+# (tests/docker_chaos/os_faults.hpp) after every command that starts
+# containers.
+#
 # Setting the address, even to the one it already has, marks it as set by
 # the user (addr_assign_type 3), and the kernel then stops recalculating
 # it from the ports. The bridge goes away when its last container stops;

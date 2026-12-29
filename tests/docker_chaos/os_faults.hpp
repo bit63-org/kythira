@@ -5,9 +5,11 @@
 
 #include <sys/wait.h>
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <sstream>
 #include <stdexcept>
@@ -27,7 +29,8 @@ struct CmdResult {
 using CmdExecutor = std::function<CmdResult(const std::vector<std::string>&)>;
 
 // Runs argv via popen, returning stdout+stderr merged, and the exit code.
-inline CmdResult real_exec(const std::vector<std::string>& argv) {
+// No side effects beyond the command itself; real_exec below adds one.
+inline CmdResult popen_exec(const std::vector<std::string>& argv) {
     std::string cmd;
     for (const auto& arg : argv) {
         cmd += '\'';
@@ -57,26 +60,6 @@ inline CmdResult real_exec(const std::vector<std::string>& argv) {
     return {code, std::move(output)};
 }
 
-// Runs a command and throws std::runtime_error on non-zero exit.
-inline std::string checked_exec(const CmdExecutor& exec, const std::vector<std::string>& argv) {
-    auto [code, out] = exec(argv);
-    if (code != 0) {
-        std::string joined;
-        for (const auto& a : argv) {
-            joined += a;
-            joined += ' ';
-        }
-        throw std::runtime_error("command failed (exit " + std::to_string(code) + "): " + joined +
-                                 "\n" + out);
-    }
-    return out;
-}
-
-// Runs a command, ignoring errors (for cleanup calls that may legitimately fail).
-inline void try_exec(const CmdExecutor& exec, const std::vector<std::string>& argv) {
-    exec(argv);
-}
-
 // ── Container runtime (env-var controlled) ────────────────────────────────────
 
 // Returns the container runtime CLI name from $KYTHIRA_CONTAINER_RUNTIME,
@@ -98,6 +81,134 @@ inline std::vector<std::string> compose_prefix() {
         return {std::string{e}};
     }
     return {container_runtime(), "compose"};
+}
+
+// ── Podman bridge MAC pinning ─────────────────────────────────────────────────
+//
+// netavark 1.4 (Ubuntu 24.04's, the CI version) creates a network's bridge
+// without setting its MAC, so Linux gives the bridge the lowest MAC of its
+// ports and moves it whenever a container's veth joins or leaves. Every
+// container keeps the old MAC in its ARP entry for the gateway, which is
+// where aardvark-dns listens, so its DNS queries go nowhere until that
+// entry is probed again: seconds, up to ~45 s, of EAI_AGAIN for every name,
+// while container-to-container traffic carries on. A container killed or
+// started by a scenario, or a `compose run` client, is enough. Setting the
+// MAC once, even to the one it has, marks it user-set and the kernel stops
+// recalculating it. scripts/pin-bridge-mac.sh does the same for the shell
+// harnesses. Docker sets its bridges' MACs itself.
+
+// Whether argv starts containers through the container runtime or compose:
+// compose up/run/start/restart/create, or runtime run/start/restart/create
+// and network connect. Reads only the subcommand, so an `exec` whose own
+// arguments say "start" does not count.
+inline bool starts_containers(const std::vector<std::string>& argv, const std::string& runtime,
+                              const std::vector<std::string>& compose) {
+    auto is_start = [](const std::string& sub) {
+        return sub == "up" || sub == "run" || sub == "start" || sub == "restart" || sub == "create";
+    };
+    if (argv.size() >= compose.size() && !compose.empty() &&
+        std::equal(compose.begin(), compose.end(), argv.begin())) {
+        // Skip compose's global options; these take a value.
+        static const std::array<std::string_view, 7> with_value{"-f",
+                                                                "--file",
+                                                                "-p",
+                                                                "--project-name",
+                                                                "--profile",
+                                                                "--env-file",
+                                                                "--project-directory"};
+        for (std::size_t i = compose.size(); i < argv.size(); ++i) {
+            const std::string& a = argv[i];
+            if (!a.empty() && a[0] == '-') {
+                if (a.find('=') == std::string::npos &&
+                    std::find(with_value.begin(), with_value.end(), a) != with_value.end()) {
+                    ++i;
+                }
+                continue;
+            }
+            return is_start(a);
+        }
+        return false;
+    }
+    if (argv.size() >= 2 && argv[0] == runtime) {
+        if (argv[1] == "network") {
+            return argv.size() >= 3 && argv[2] == "connect";
+        }
+        return argv[1] == "run" || argv[1] == "start" || argv[1] == "restart" ||
+               argv[1] == "create";
+    }
+    return false;
+}
+
+// Pins the MAC of every Podman network bridge that exists now. Bridges of
+// networks with no running container do not exist yet and are skipped;
+// they are pinned the next time something starts on them. Best effort:
+// failures change nothing about the command that triggered it.
+inline void pin_podman_bridge_macs(const CmdExecutor& exec) {
+    const std::string& rt = container_runtime();
+    auto list = exec({rt, "network", "ls", "--format", "{{.NetworkInterface}}"});
+    if (list.code != 0) {
+        return;
+    }
+    std::vector<std::string> cmd;
+    static const bool rootless = [&] {
+        auto info = exec({rt, "info", "--format", "{{.Host.Security.Rootless}}"});
+        return info.code == 0 && info.out.find("true") != std::string::npos;
+    }();
+    if (rootless) {
+        cmd = {rt, "unshare", "--rootless-netns"};
+    }
+    cmd.insert(cmd.end(), {"sh", "-c",
+                           "for b do "
+                           "mac=$(ip -o link show dev \"$b\" 2>/dev/null | "
+                           "sed -n 's/.* link\\/ether \\([0-9a-f:]*\\) .*/\\1/p'); "
+                           "[ -n \"$mac\" ] && ip link set dev \"$b\" address \"$mac\"; "
+                           "done; true",
+                           "sh"});
+    std::size_t n = cmd.size();
+    std::istringstream lines(list.out);
+    for (std::string line; std::getline(lines, line);) {
+        if (!line.empty() && line.find_first_of(" \t") == std::string::npos) {
+            cmd.push_back(line);
+        }
+    }
+    if (cmd.size() > n) {
+        exec(cmd);
+    }
+}
+
+// Runs argv via popen, returning stdout+stderr merged, and the exit code.
+// Under Podman, after a command that starts containers succeeds, it also
+// pins every network bridge's MAC (see above), so each harness's first
+// `compose up` freezes its network for the rest of the scenario, including
+// containers the scenario or the product under test start later.
+inline CmdResult real_exec(const std::vector<std::string>& argv) {
+    CmdResult result = popen_exec(argv);
+    const std::string& rt = container_runtime();
+    if (result.code == 0 && rt.size() >= 6 && rt.compare(rt.size() - 6, 6, "podman") == 0 &&
+        starts_containers(argv, rt, compose_prefix())) {
+        pin_podman_bridge_macs(popen_exec);
+    }
+    return result;
+}
+
+// Runs a command and throws std::runtime_error on non-zero exit.
+inline std::string checked_exec(const CmdExecutor& exec, const std::vector<std::string>& argv) {
+    auto [code, out] = exec(argv);
+    if (code != 0) {
+        std::string joined;
+        for (const auto& a : argv) {
+            joined += a;
+            joined += ' ';
+        }
+        throw std::runtime_error("command failed (exit " + std::to_string(code) + "): " + joined +
+                                 "\n" + out);
+    }
+    return out;
+}
+
+// Runs a command, ignoring errors (for cleanup calls that may legitimately fail).
+inline void try_exec(const CmdExecutor& exec, const std::vector<std::string>& argv) {
+    exec(argv);
 }
 
 // ── Command-vector builders (pure — testable without Docker) ──────────────────
