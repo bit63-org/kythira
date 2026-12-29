@@ -12,7 +12,10 @@
 //   apart from the report list, survive inventories, snapshots and leader
 //   changes, and restore empty from a version 3 snapshot;
 // - the relay's JSON wire: Power, ServiceVm and Status, idempotent by
-//   origin, with every error it answers.
+//   origin, with every error it answers;
+// - power policies (az-cold-start task 2c): a signed power_policy frame,
+//   a new version only when the timing changes, sent on every connection
+//   and kept by helm, refused outside helm's rules or with no key.
 
 #define BOOST_TEST_MODULE ec2_helm_relay_test
 #include <boost/test/unit_test.hpp>
@@ -27,6 +30,7 @@
 #include "ec2_signing_test_support.hpp"
 #include "helm/mailbox.hpp"
 #include "proto/host_lifecycle.hpp"
+#include "proto/power_policy.hpp"
 #include "proto/report.hpp"
 
 #include <boost/json.hpp>
@@ -486,4 +490,123 @@ BOOST_AUTO_TEST_CASE(the_relay_refuses_what_it_cannot_record) {
     BOOST_TEST(s.at("Identity").is_null());
     // Nothing above recorded anything.
     BOOST_TEST(w.g.leader.server(s7)->_commands.empty());
+}
+
+// ---- power policies (az-cold-start task 2c) ------------------------------------
+
+namespace {
+
+auto policy_call(std::uint64_t server, int tier, int slot, int delay_s, int interval_ms,
+                 int jitter_ms) -> boost::json::object {
+    return {{"Op", "PowerPolicy"},
+            {"Server", server},
+            {"Tier", tier},
+            {"Slot", slot},
+            {"TierDelaySeconds", delay_s},
+            {"SlotIntervalMs", interval_ms},
+            {"MaxJitterMs", jitter_ms}};
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(the_relay_stores_a_signed_power_policy_that_helm_keeps) {
+    relay_world w;
+    auto backend = w.g.backend();
+    ec2::sim_helm helm{s7, controller_keys()};
+    const auto [st, body] = w.call(policy_call(s7, 1, 3, 60, 5000, 2000));
+    BOOST_TEST(st == 200);
+    BOOST_TEST(body.at("Version").as_int64() == 1);
+    BOOST_TEST(body.at("Changed").as_bool());
+    // A signed frame helm verifies, under the frame key, outside the
+    // sequenced outbox: helm claims no sequence number for it.
+    const auto* rec = w.g.leader.server(s7);
+    BOOST_TEST(rec->_commands.empty());
+    const auto& f = rec->_frames.at(std::string(ec2::k_power_policy_frame));
+    BOOST_TEST(f._type == static_cast<std::uint16_t>(p::RecordType::power_policy));
+    BOOST_TEST(f._version == 1U);
+    const auto policy = p::decode_power_policy(f._payload);
+    BOOST_REQUIRE(policy.has_value());
+    BOOST_TEST(policy->server_id == s7);
+    BOOST_TEST(policy->key_id == key1);
+    BOOST_TEST(policy->tier == 1U);
+    BOOST_TEST(policy->slot == 3U);
+    BOOST_TEST(policy->tier_delay_s == 60U);
+    BOOST_TEST(policy->slot_interval_ms == 5000U);
+    BOOST_TEST(policy->max_jitter_ms == 2000U);
+    BOOST_TEST(policy->time_floor == 0U);
+    BOOST_TEST(ec2::ed25519_verify(ec2::test::fixed<32>(ec2::test::rfc_test1_public),
+                                   p::power_policy_signed_bytes(f._payload), policy->signature));
+    // The same timing again stores nothing new.
+    const auto [st2, same] = w.call(policy_call(s7, 1, 3, 60, 5000, 2000));
+    BOOST_TEST(st2 == 200);
+    BOOST_TEST(same.at("Version").as_int64() == 1);
+    BOOST_TEST(!same.at("Changed").as_bool());
+    // helm keeps what the fleet sends on connecting.
+    helm.connect(*backend, 0);
+    helm.pump(1);
+    BOOST_REQUIRE(helm.power_policy().has_value());
+    BOOST_TEST(helm.power_policy()->policy_version == 1U);
+    BOOST_TEST(helm.power_policy()->slot == 3U);
+    // A change is a new version, which helm takes over the old.
+    const auto [st3, moved] = w.call(policy_call(s7, 1, 4, 60, 5000, 2000));
+    BOOST_TEST(st3 == 200);
+    BOOST_TEST(moved.at("Version").as_int64() == 2);
+    BOOST_TEST(moved.at("Changed").as_bool());
+    helm.pump(2);
+    BOOST_REQUIRE(helm.power_policy().has_value());
+    BOOST_TEST(helm.power_policy()->policy_version == 2U);
+    BOOST_TEST(helm.power_policy()->slot == 4U);
+    // Status shows what is stored for the fleet to send.
+    const auto [sst, s] = w.call({{"Op", "Status"}, {"Server", s7}});
+    BOOST_TEST(sst == 200);
+    const auto& pp = s.at("PowerPolicy").as_object();
+    BOOST_TEST(pp.at("Version").as_int64() == 2);
+    BOOST_TEST(pp.at("Tier").as_int64() == 1);
+    BOOST_TEST(pp.at("Slot").as_int64() == 4);
+    BOOST_TEST(pp.at("TierDelaySeconds").as_int64() == 60);
+    BOOST_TEST(pp.at("SlotIntervalMs").as_int64() == 5000);
+    BOOST_TEST(pp.at("MaxJitterMs").as_int64() == 2000);
+    // Kept across a leader change and a snapshot.
+    w.g.change_leader();
+    BOOST_TEST(ec2::stored_power_policy(*w.g.leader.server(s7))->policy_version == 2U);
+}
+
+BOOST_AUTO_TEST_CASE(a_power_policy_outside_helms_rules_or_unsigned_is_refused) {
+    relay_world w;
+    const auto code = [&w](const boost::json::object& o) {
+        const auto [st, body] = w.call(o);
+        if (st != 200) {
+            BOOST_TEST(body.contains("Error"));
+            BOOST_TEST(body.contains("Message"));
+        }
+        return st;
+    };
+    BOOST_TEST(code(policy_call(s7, 4, 0, 0, 5000, 2000)) == 400);        // tier 4
+    BOOST_TEST(code(policy_call(s7, 3, 0, 1801, 5000, 2000)) == 400);     // delay > 30 min
+    BOOST_TEST(code(policy_call(s7, 3, 0, 300, 30001, 2000)) == 400);     // interval > 30 s
+    BOOST_TEST(code(policy_call(s7, 3, 0, 300, 5000, 30001)) == 400);     // jitter > 30 s
+    BOOST_TEST(code(policy_call(s7, 3, 700, 300, 5000, 2000)) == 400);    // wait > an hour
+    BOOST_TEST(code(policy_call(s7, 3, 65536, 300, 5000, 2000)) == 400);  // slot > u16
+    BOOST_TEST(code(policy_call(s7, -1, 0, 300, 5000, 2000)) == 400);
+    BOOST_TEST(code({{"Op", "PowerPolicy"}, {"Server", s7}, {"Tier", 1}}) == 400);
+    BOOST_TEST(code(policy_call(s8, 1, 0, 60, 5000, 2000)) == 404);
+    // The wait may be exactly an hour.
+    BOOST_TEST(code(policy_call(s7, 3, 660, 300, 5000, 2000)) == 200);
+    // With no signing key nothing is stored, and a retry with one stores it.
+    w.key.reset();
+    BOOST_TEST(code(policy_call(s7, 2, 0, 180, 5000, 2000)) == 503);
+    BOOST_TEST(ec2::stored_power_policy(*w.g.leader.server(s7))->tier == 3U);
+    w.key = local_key1();
+    w.fail_propose = true;
+    BOOST_TEST(code(policy_call(s7, 2, 0, 180, 5000, 2000)) == 503);
+    w.fail_propose = false;
+    BOOST_TEST(code(policy_call(s7, 2, 0, 180, 5000, 2000)) == 200);
+    BOOST_TEST(ec2::stored_power_policy(*w.g.leader.server(s7))->policy_version == 2U);
+    w.g.run(ec2::declare_lost_command{s7, 1});
+    BOOST_TEST(code(policy_call(s7, 1, 0, 60, 5000, 2000)) == 409);
+    // Status without a policy shows null.
+    relay_world fresh;
+    const auto [st, s] = fresh.call({{"Op", "Status"}, {"Server", s7}});
+    BOOST_TEST(st == 200);
+    BOOST_TEST(s.at("PowerPolicy").is_null());
 }

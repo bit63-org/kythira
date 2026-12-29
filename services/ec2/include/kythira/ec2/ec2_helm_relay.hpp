@@ -38,6 +38,22 @@
 ///   `Signed` is false when the leader has no signing key or the signer
 ///   failed: the order stays recorded and is signed by the next
 ///   `sign_pending`, and nothing after it is sent before it.
+/// - `{"Op":"PowerPolicy","Server":N,"Tier":T,"Slot":S,
+///   "TierDelaySeconds":D,"SlotIntervalMs":I,"MaxJitterMs":J}` sets when
+///   the server's helm releases its host after helm's own power returns
+///   (link record 24 `power_policy`, antikythera cold-start Requirement 3;
+///   az-cold-start task 2c). It is not an order: helm keeps only the
+///   newest version, answers nothing, and applies it with no controller.
+///   So it is a signed frame in the outbox under the key `power_policy`
+///   (see `k_power_policy_frame`), versioned one above the stored one, and
+///   the fleet sends it on every connection like the other frames. The
+///   values must keep to helm's rules (`check_power_policy`: tier 0-3,
+///   delay at most 1800 s, interval and jitter at most 30 s, the wait
+///   before jitter at most an hour). The answer is
+///   `{"Version":N,"Changed":true|false}`: the same values as the stored
+///   policy store nothing and answer its version. The frame is signed
+///   before it is stored, so with no signing key the answer is 503 and
+///   nothing is stored. It carries no time floor and no image to keep.
 /// - `{"Op":"Status","Server":N,"OriginPrefix":"..."}` answers the link
 ///   (`State`, `Connected`, `BootId`, `LastSeenMs`), the orders still
 ///   pending and the outcomes kept whose origin starts with
@@ -45,7 +61,10 @@
 ///   when hull ran the command but its outcome never came), helm's newest
 ///   hardware identity (`Identity`: profile, key custody, EK hash, board
 ///   serial, drives, service VM count and socket split byte), the newest
-///   state of each service VM and the kept drive sanitize results.
+///   state of each service VM, the kept drive sanitize results, and the
+///   stored power policy (`PowerPolicy`: `Version`, `Tier`, `Slot`,
+///   `TierDelaySeconds`, `SlotIntervalMs`, `MaxJitterMs`, or null). That is
+///   what the fleet sends, not what helm took: helm answers nothing.
 ///
 /// Errors are `{"Error":"...","Message":"..."}`: 400 `InvalidRequest`,
 /// 404 `UnknownServer`, 409 `ServerLost`, 503 `Unavailable` (nothing was
@@ -61,6 +80,8 @@
 
 #include "helm/mailbox.hpp"
 #include "proto/host_lifecycle.hpp"
+#include "proto/link.hpp"
+#include "proto/power_policy.hpp"
 #include "proto/report.hpp"
 #include "proto/service_vm.hpp"
 
@@ -80,6 +101,22 @@ namespace kythira::ec2 {
 inline constexpr std::string_view k_helm_relay_path = "/kythira-ec2/v1/helm";
 /// Longest `Origin` accepted: a workflow step name, not data.
 inline constexpr std::size_t k_max_relay_origin = 256;
+/// The outbox frame key of a server's power policy (az-cold-start task 2c).
+inline constexpr std::string_view k_power_policy_frame = "power_policy";
+
+/// The power policy stored for `rec`'s helm, if any.
+[[nodiscard]] inline auto stored_power_policy(const server_record& rec)
+    -> std::optional<ak::proto::PowerPolicy> {
+    const auto it = rec._frames.find(std::string(k_power_policy_frame));
+    if (it == rec._frames.end()) {
+        return std::nullopt;
+    }
+    auto p = ak::proto::decode_power_policy(it->second._payload);
+    if (!p) {
+        return std::nullopt;
+    }
+    return *p;
+}
 
 /// What the relay runs on: the server group's leader.
 struct helm_relay_context {
@@ -381,6 +418,136 @@ template<std::size_t N> [[nodiscard]] auto text(const std::array<char, N>& a) ->
                         std::move(body), *origin);
 }
 
+/// A member that must be an unsigned integer of at most `max`.
+[[nodiscard]] inline auto uint_at(const boost::json::object& o, std::string_view key,
+                                  std::uint64_t max) -> std::optional<std::uint64_t> {
+    const auto* v = o.if_contains(key);
+    if (v == nullptr) {
+        return std::nullopt;
+    }
+    std::uint64_t n = 0;
+    if (v->is_uint64()) {
+        n = v->get_uint64();
+    } else if (v->is_int64() && v->get_int64() >= 0) {
+        n = static_cast<std::uint64_t>(v->get_int64());
+    } else {
+        return std::nullopt;
+    }
+    if (n > max) {
+        return std::nullopt;
+    }
+    return n;
+}
+
+/// The same release timing: what makes a new version.
+[[nodiscard]] inline auto same_timing(const ak::proto::PowerPolicy& a,
+                                      const ak::proto::PowerPolicy& b) -> bool {
+    return a.tier == b.tier && a.slot == b.slot && a.tier_delay_s == b.tier_delay_s &&
+           a.slot_interval_ms == b.slot_interval_ms && a.max_jitter_ms == b.max_jitter_ms;
+}
+
+[[nodiscard]] inline auto power_policy_json(const ak::proto::PowerPolicy& p)
+    -> boost::json::object {
+    boost::json::object o;
+    o["Version"] = p.policy_version;
+    o["Tier"] = p.tier;
+    o["Slot"] = p.slot;
+    o["TierDelaySeconds"] = p.tier_delay_s;
+    o["SlotIntervalMs"] = p.slot_interval_ms;
+    o["MaxJitterMs"] = p.max_jitter_ms;
+    return o;
+}
+
+[[nodiscard]] inline auto power_policy_answer(std::uint64_t version, bool changed)
+    -> helm_relay_response {
+    boost::json::object o;
+    o["Version"] = version;
+    o["Changed"] = changed;
+    return {._body = boost::json::serialize(o)};
+}
+
+[[nodiscard]] inline auto power_policy(const helm_relay_context& ctx, const boost::json::object& o)
+    -> helm_relay_response {
+    namespace p = ak::proto;
+    const auto server = server_at(o);
+    const auto tier = uint_at(o, "Tier", 0xFF);
+    const auto slot = uint_at(o, "Slot", 0xFFFF);
+    const auto delay = uint_at(o, "TierDelaySeconds", 0xFFFF);
+    const auto interval = uint_at(o, "SlotIntervalMs", 0xFFFF);
+    const auto jitter = uint_at(o, "MaxJitterMs", 0xFFFF);
+    if (!server || !tier || !slot || !delay || !interval || !jitter) {
+        return error(400, "InvalidRequest",
+                     "PowerPolicy needs Server, Tier, Slot, TierDelaySeconds, SlotIntervalMs and "
+                     "MaxJitterMs");
+    }
+    p::PowerPolicy want{.server_id = *server,
+                        .tier = static_cast<std::uint8_t>(*tier),
+                        .slot = static_cast<std::uint16_t>(*slot),
+                        .tier_delay_s = static_cast<std::uint16_t>(*delay),
+                        .slot_interval_ms = static_cast<std::uint16_t>(*interval),
+                        .max_jitter_ms = static_cast<std::uint16_t>(*jitter)};
+    // helm's rules, checked with a stand-in key and version so the caller
+    // learns of a bad value before the signing key matters.
+    {
+        auto probe = want;
+        probe.key_id = 1;
+        probe.policy_version = 1;
+        if (auto f = p::encode_power_policy(probe); !f) {
+            return error(400, "InvalidRequest",
+                         std::string("the policy breaks helm's rules: ") + p::to_string(f.error()));
+        }
+    }
+    const auto rec = ctx._read(*server);
+    if (!rec) {
+        return error(404, "UnknownServer", "no server with that id is registered");
+    }
+    if (rec->_status == server_status::lost) {
+        return error(409, "ServerLost", "the server was declared lost; reinstate it first");
+    }
+    const auto stored = stored_power_policy(*rec);
+    if (stored && same_timing(*stored, want)) {
+        return power_policy_answer(stored->policy_version, false);
+    }
+    const auto key = ctx._signer != nullptr && ctx._signing_key ? ctx._signing_key()
+                                                                : std::optional<signing_key>{};
+    if (!key) {
+        return error(503, "Unavailable", "no signing key: the policy was not stored");
+    }
+    want.key_id = key->_key_id;
+    want.policy_version = stored ? stored->policy_version + 1 : 1;
+    auto frame = p::encode_power_policy(want);
+    if (!frame) {
+        return error(400, "InvalidRequest",
+                     std::string("the policy breaks helm's rules: ") + p::to_string(frame.error()));
+    }
+    auto signed_frame = sign_frame(*ctx._signer, *key, std::move(*frame));
+    if (!signed_frame) {
+        return error(503, "Unavailable", "the signer failed: the policy was not stored");
+    }
+    const auto r =
+        ctx._propose(*server, encode_command(store_frame_command{
+                                  ._server_id = *server,
+                                  ._key = std::string(k_power_policy_frame),
+                                  ._type = static_cast<std::uint16_t>(p::RecordType::power_policy),
+                                  ._version = want.policy_version,
+                                  ._key_id = key->_key_id,
+                                  ._payload = std::move(*signed_frame)}));
+    if (!r) {
+        return error(503, "Unavailable", "the policy was not committed; retry");
+    }
+    switch (decode_server_result(*r)._status) {
+        case server_group_status::ok:
+            return power_policy_answer(want.policy_version, true);
+        case server_group_status::unknown_server:
+            return error(404, "UnknownServer", "no server with that id is registered");
+        case server_group_status::stale:
+            // Another call stored a version first.
+            return error(503, "Unavailable", "the policy changed meanwhile; retry");
+        default:
+            return error(400, "InvalidRequest", "the server group refused the policy");
+    }
+}
+
 [[nodiscard]] inline auto status(const helm_relay_context& ctx, const boost::json::object& o)
     -> helm_relay_response {
     const auto server = server_at(o);
@@ -455,6 +622,11 @@ template<std::size_t N> [[nodiscard]] auto text(const std::array<char, N>& a) ->
         sanitized.push_back(std::move(j));
     }
     out["Sanitized"] = std::move(sanitized);
+    if (const auto policy = stored_power_policy(*rec)) {
+        out["PowerPolicy"] = power_policy_json(*policy);
+    } else {
+        out["PowerPolicy"] = nullptr;
+    }
     return {._body = boost::json::serialize(out)};
 }
 
@@ -480,10 +652,13 @@ template<std::size_t N> [[nodiscard]] auto text(const std::array<char, N>& a) ->
     if (*op == "ServiceVm") {
         return d::service_vm(ctx, o);
     }
+    if (*op == "PowerPolicy") {
+        return d::power_policy(ctx, o);
+    }
     if (*op == "Status") {
         return d::status(ctx, o);
     }
-    return d::error(400, "InvalidRequest", "Op is one of Power, ServiceVm, Status");
+    return d::error(400, "InvalidRequest", "Op is one of Power, ServiceVm, PowerPolicy, Status");
 }
 
 }  // namespace kythira::ec2
