@@ -13,6 +13,11 @@
 # drains, a new leader's warming window, describe and metrics.
 kythira_ec2_test(ec2_silence_tracker_test "${_ec2_dir}tests/ec2_silence_tracker_test.cpp")
 
+# Task 6, Requirements 4.3, 4.4, 4.6: VNI quarantine until every server
+# confirmed the deletion, per-VPC MACs, and DeleteVpc/CreateVpc reusing
+# handles with a new incarnation.
+kythira_ec2_test(ec2_handle_reuse_test "${_ec2_dir}tests/ec2_handle_reuse_test.cpp")
+
 # Everything below uses antikythera's link codecs.
 if(NOT KYTHIRA_EC2_FLEET)
     message(STATUS "ec2-controller-scale fleet targets: skipped (needs KYTHIRA_EC2_FLEET)")
