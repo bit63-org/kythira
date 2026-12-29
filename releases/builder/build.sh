@@ -92,6 +92,9 @@ prefix_map="-ffile-prefix-map=${kythira}=/kythira -ffile-prefix-map=${antikyther
 
 # 2. kythira's node binaries.
 log "kythira $(git -C "${kythira}" rev-parse HEAD) (release_defconfig, g++-13)"
+# From the checkout: genconfig.py runs in CMake's working directory, and
+# kconfiglib resolves the Kconfig tree's `source` lines from there.
+cd "${kythira}"
 cmake -S "${kythira}" -B "${work}/kythira" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 \
@@ -100,7 +103,8 @@ cmake -S "${kythira}" -B "${work}/kythira" -G Ninja \
     -DKYTHIRA_KCONFIG_STRICT=ON \
     -DKYTHIRA_COMPILER_LAUNCHER=none \
     -DPython3_EXECUTABLE=/opt/kconfig/bin/python3 \
-    -DCMAKE_PREFIX_PATH="${deps}/vcpkg_installed/x64-linux"
+    -DCMAKE_PREFIX_PATH="${deps}/vcpkg_installed/x64-linux" \
+    -D_VCPKG_INSTALLED_DIR="${deps}/vcpkg_installed"
 cmake --build "${work}/kythira" -j"${jobs}" \
     --target khold_node s3_gateway_node kythira-metal-image kythira-metal-tpm
 bin="${out}/bin"
