@@ -10,14 +10,21 @@ name: Image release
 # (releases/tests/fake_aws.py), releases/sb_sign.py byte for byte against
 # sbsign and through sbverify, releases/make_db_cert.py, and shellcheck on
 # the KMS provisioning script and releases/build-images.sh. No job here
-# holds a credential or reaches AWS; the build, sign and publish stages
-# (tasks 6-8) add their jobs to this workflow.
+# holds a credential or reaches AWS.
+#
+# The build stage (task 6b): resolve makes the test fleet's profile with
+# keys generated for this run, then build-a (hosted) and build-b (bit63)
+# each build every image in the release builder, pinned by digest in
+# releases/builder.ref, and compare checks that the two hold the same
+# bytes, with diffoscope's report when they do not. The sign and publish
+# stages (tasks 7-8) add their jobs after it.
 
 on:
   pull_request:
     paths:
       - 'releases/**'
       - 'configs/release_defconfig'
+      - 'services/metal/images/**'
       - 'scripts/ci-cloud-credentials/aws/provision-image-release-keys.sh'
       - '.github/workflows/image-release.yml'
   push:
@@ -25,6 +32,7 @@ on:
     paths:
       - 'releases/**'
       - 'configs/release_defconfig'
+      - 'services/metal/images/**'
       - 'scripts/ci-cloud-credentials/aws/provision-image-release-keys.sh'
       - '.github/workflows/image-release.yml'
 
@@ -76,4 +84,174 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -x scripts/ci-cloud-credentials/aws/provision-image-release-keys.sh \
-            releases/build-images.sh
+            releases/build-images.sh releases/builder/build.sh releases/builder/deps-inputs.sh
+
+  resolve:
+    name: Resolve the release inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      builder: ${{ steps.inputs.outputs.builder }}
+      epoch: ${{ steps.inputs.outputs.epoch }}
+      ak-ref: ${{ steps.inputs.outputs.ak-ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the pins
+        id: inputs
+        run: |
+          builder="$(grep -E '^ghcr\.io/bit63-org/kythira-release-builder@sha256:[0-9a-f]{64}$' releases/builder.ref || true)"
+          [[ "$(grep -cvE '^(#.*)?$' releases/builder.ref)" -le 1 ]] ||
+            { echo "::error::releases/builder.ref holds more than one line" >&2; exit 1; }
+          if [[ -z "${builder}" ]]; then
+            echo "::notice::releases/builder.ref names no builder yet (release-builder.yml pushes one from main), so the build jobs skip"
+          fi
+          ak_ref="$(grep -E '^[0-9a-f]{40}$' releases/antikythera.ref)"
+          [[ "$(wc -l <<<"${ak_ref}")" -eq 1 ]] ||
+            { echo "::error::releases/antikythera.ref holds no single commit" >&2; exit 1; }
+          # The commit's own time: both builds, and a rebuild of the same
+          # commit later, stamp the same epoch.
+          {
+            echo "builder=${builder}"
+            echo "epoch=$(git log -1 --format=%ct)"
+            echo "ak-ref=${ak_ref}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Resolve the test fleet's profile
+        # The run's keys exist only here and in the sign job that uses
+        # them (task 7b); the build jobs get the public profile alone.
+        run: |
+          mkdir -p "$RUNNER_TEMP/profile"
+          python3 -I releases/fleet_profile.py make-run-keys "$RUNNER_TEMP/run-keys"
+          python3 -I releases/fleet_profile.py resolve releases/fleets/test.conf \
+            --run-keys "$RUNNER_TEMP/run-keys" --out "$RUNNER_TEMP/profile/profile.json"
+          ! grep -q "PRIVATE KEY" "$RUNNER_TEMP/profile/profile.json"
+      - name: Hand the profile to the build jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-profile
+          path: ${{ runner.temp }}/profile/profile.json
+          retention-days: 3
+          if-no-files-found: error
+
+  build:
+    name: Build the release (${{ matrix.pool }})
+    needs: resolve
+    if: needs.resolve.outputs.builder != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        pool: [hosted, bit63]
+    # Two pools, so a difference between machines shows up as a
+    # difference between the builds. A fork's pull request cannot use
+    # bit63 and builds twice on hosted runners, which still catches what
+    # varies between runs.
+    runs-on: ${{ (matrix.pool == 'hosted' || github.event.pull_request.head.repo.fork) && 'ubuntu-24.04' || (vars.KYTHIRA_X64_RUNNER || 'bit63') }}
+    timeout-minutes: 300
+    env:
+      BUILDER: ${{ needs.resolve.outputs.builder }}
+      RUNTIME: docker
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: kythira
+      # bit63's runner image lacks what hosted images ship; does nothing
+      # on a hosted runner. Its TMPDIR lives on the work volume, which
+      # the dind daemon shares, so the bind mounts below resolve there.
+      - name: Self-hosted baseline
+        uses: ./kythira/.github/actions/self-hosted-baseline
+      - name: Checkout antikythera
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: bit63-org/antikythera
+          ref: ${{ needs.resolve.outputs.ak-ref }}
+          path: antikythera
+      - name: Fetch the profile
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-profile
+          path: ${{ runner.temp }}/profile
+      - name: Free disk space
+        if: matrix.pool == 'hosted'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Pull the builder
+        run: |
+          for attempt in 1 2 3; do
+            "${RUNTIME}" pull -q "${BUILDER}" && exit 0
+            echo "::warning::pull failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
+          exit 1
+      - name: Build every image
+        # The same paths inside the builder on both pools, and the
+        # checkouts read-only. No build cache reaches the builder.
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          "${RUNTIME}" run --rm \
+            -v "$GITHUB_WORKSPACE/kythira:/src/kythira:ro" \
+            -v "$GITHUB_WORKSPACE/antikythera:/src/antikythera:ro" \
+            -v "$RUNNER_TEMP/profile:/in:ro" \
+            -v "$RUNNER_TEMP/release:/out" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+            "${BUILDER}" \
+            /src/kythira/releases/builder/build.sh --kythira /src/kythira \
+              --antikythera /src/antikythera --profile /in/profile.json \
+              --epoch "${{ needs.resolve.outputs.epoch }}" --out /out
+          # The builder runs as root; hand the files back to the runner.
+          "${RUNTIME}" run --rm -v "$RUNNER_TEMP/release:/out" "${BUILDER}" \
+            chown -R "$(id -u):$(id -g)" /out
+          cat "$RUNNER_TEMP/release/build-manifest.json"
+      - name: Hand the build to the compare job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-build-${{ matrix.pool }}
+          path: ${{ runner.temp }}/release
+          retention-days: 3
+          if-no-files-found: error
+
+  compare:
+    name: Both builds are the same bytes
+    needs: [resolve, build]
+    if: needs.resolve.outputs.builder != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch both builds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-build-*
+          path: ${{ runner.temp }}/builds
+      - name: Compare
+        id: compare
+        run: |
+          set +e
+          python3 -I releases/compare_builds.py "$RUNNER_TEMP/builds/release-build-hosted" \
+            "$RUNNER_TEMP/builds/release-build-bit63"
+          rc=$?
+          echo "rc=${rc}" >> "$GITHUB_OUTPUT"
+          exit "${rc}"
+      - name: Explain the difference
+        if: failure() && steps.compare.outputs.rc == '1'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends diffoscope-minimal
+          python3 -I releases/compare_builds.py "$RUNNER_TEMP/builds/release-build-hosted" \
+            "$RUNNER_TEMP/builds/release-build-bit63" --diffoscope "$RUNNER_TEMP/diffoscope" || true
+      - name: Keep diffoscope's reports
+        if: failure() && steps.compare.outputs.rc == '1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-diffoscope
+          path: ${{ runner.temp }}/diffoscope
+          retention-days: 14
+          if-no-files-found: warn

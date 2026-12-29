@@ -78,12 +78,14 @@ or certificate goes into `dbx` as an EFI signature list made by
 
 The scripts and their tests are built and run end to end with local
 stand-ins (`releases/tests/fake_aws.py` for KMS, S3 and CloudTrail; file
-keys instead of KMS). The workflow so far has only the `sign-tools` job,
-which runs those tests on every pull request that touches the pipeline.
-Still to come, each needing the runners or Clark's go: the builder
-container and the two build jobs (task 6b), the sign job and its
-environment (7b), the publish job (8b), the audit job (9b), and the real
-keys and role (3b).
+keys instead of KMS). The workflow runs those tests in its `sign-tools`
+job on every pull request that touches the pipeline, and has the build
+stage's `resolve`, `build` and `compare` jobs, which run once
+`releases/builder.ref` names a builder: `release-builder.yml` builds
+`releases/builder/Dockerfile` and pushes it from main, and a pull
+request copies the digest it prints into that file. Still to come: the
+sign job and its environment (7b), the publish job (8b), the audit job
+(9b), and the real keys and role (3b).
 
 To try a release locally:
 
