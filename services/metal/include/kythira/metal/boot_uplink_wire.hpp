@@ -98,8 +98,6 @@ inline constexpr std::string_view boot_enroll_window_path = "/kythira-metal/v1/b
 /// The most power steps, and the largest body, one answer carries.
 inline constexpr std::size_t max_power_steps = 4096;
 inline constexpr std::size_t max_power_steps_body = std::size_t{48} << 20U;
-/// How stale a boot node's `last_seen_ms` may be before a fetch refreshes it.
-inline constexpr std::int64_t boot_seen_interval_ms = 60'000;
 
 // ---- discovery answers -------------------------------------------------------------
 

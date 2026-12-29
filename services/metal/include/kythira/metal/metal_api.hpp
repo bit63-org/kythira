@@ -1077,6 +1077,12 @@ private:
                 return put_power_domain(c);
             case api_operation::describe_power_domains:
                 return describe_power_domains(c);
+            case api_operation::begin_recovery:
+                return begin_recovery(c);
+            case api_operation::end_recovery:
+                return end_recovery(c);
+            case api_operation::describe_recovery:
+                return describe_recovery(c);
         }
         return error(400, "UnknownOperationException", "unknown operation");
     }
@@ -1875,6 +1881,93 @@ private:
             return error(503, "ServiceUnavailableException", "the registry is unreachable");
         }
         return ok({{"PowerDomains", std::move(out)}});
+    }
+
+    /// BeginRecovery (az-cold-start task 12, Requirement 7.1): a drill.
+    /// `DurationSeconds` (default 1800, at most 86400) is how long it
+    /// lasts at most. Nothing while recovery mode holds.
+    [[nodiscard]] auto begin_recovery(call& c) -> api_response {
+        const auto seconds = c.in.has("DurationSeconds") ? c.in.u64("DurationSeconds") : 1800;
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        if (seconds == 0 || seconds > static_cast<std::uint64_t>(max_recovery_ms / 1000)) {
+            return invalid("DurationSeconds is 1 to 86400");
+        }
+        return commit(
+            c,
+            begin_recovery_command{.entry = raft::recovery_entry::operator_drill,
+                                   .max_duration_ms = static_cast<std::int64_t>(seconds) * 1000},
+            "", [&](const registry_result& r) {
+                return boost::json::object{{"Version", r.version}, {"Existing", r.existing}};
+            });
+    }
+
+    /// EndRecovery (Requirement 7.4): ends it now; the in-service hosts
+    /// that have not reported since it began are recorded as still silent.
+    [[nodiscard]] auto end_recovery(call& c) -> api_response {
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        end_recovery_command op{.exit = raft::recovery_exit::operator_ended};
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [id, h] : sm.hosts()) {
+                    if (h.state == host_state::in_service &&
+                        !host_reported_since(h, sm.recovery().began_ms)) {
+                        op.still_silent.push_back(id);
+                    }
+                }
+            })) {
+            return error(503, "ServiceUnavailableException", "the registry is unreachable");
+        }
+        return commit(c, std::move(op), "", [&](const registry_result& r) {
+            return boost::json::object{{"Version", r.version}, {"Existing", r.existing}};
+        });
+    }
+
+    /// DescribeRecovery (Requirement 7.5): whether recovery mode holds,
+    /// why, how many in-service hosts have reported, and how the last one
+    /// ended with the hosts still silent then, those that wait for an
+    /// enrollment window (Requirement 9.3) apart.
+    [[nodiscard]] auto describe_recovery(call& c) -> api_response {
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        boost::json::object out;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                const auto& rv = sm.recovery();
+                std::size_t in_service = 0;
+                std::size_t reported = 0;
+                for (const auto& [id, h] : sm.hosts()) {
+                    if (h.state == host_state::in_service) {
+                        ++in_service;
+                        reported += rv.active && host_reported_since(h, rv.began_ms) ? 1 : 0;
+                    }
+                }
+                auto ids = [](const std::vector<std::uint64_t>& v) {
+                    boost::json::array a;
+                    for (const auto id : v) {
+                        a.emplace_back(id);
+                    }
+                    return a;
+                };
+                out = {{"Active", rv.active}, {"InService", in_service}, {"Version", rv.version}};
+                if (rv.active) {
+                    out["Entry"] = raft::to_string(rv.entry);
+                    out["BeganAt"] = api_detail::seconds(rv.began_ms);
+                    out["EndsBy"] = api_detail::seconds(rv.ends_by_ms);
+                    out["Reported"] = reported;
+                }
+                if (rv.exit) {
+                    out["LastExit"] = raft::to_string(*rv.exit);
+                    out["EndedAt"] = api_detail::seconds(rv.ended_ms);
+                    out["StillSilent"] = ids(rv.still_silent);
+                    out["AwaitingEnrollmentWindow"] = ids(rv.window_hosts);
+                }
+            })) {
+            return error(503, "ServiceUnavailableException", "the registry is unreachable");
+        }
+        return ok(out);
     }
 
     [[nodiscard]] auto register_rack(call& c) -> api_response {

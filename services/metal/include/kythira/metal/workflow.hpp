@@ -153,7 +153,35 @@ struct workflow_config {
     /// default 32 bytes from OpenSSL's CSPRNG. The registry applies what
     /// the leader drew, so every member holds the same token.
     std::function<bytes()> wipe_token;
+    /// Recovery mode (az-cold-start task 12, Requirement 7): its
+    /// thresholds and length. `max_duration` is counted on the registry
+    /// clock from when it began.
+    raft::recovery_config recovery;
+    /// A host's link to metal is its boot node: one not seen this long
+    /// counts as silent when the engine's leader starts (Requirement 7.1).
+    std::int64_t boot_node_silence_ms = 3 * 60'000;
 };
+
+/// What `plan` needs to know about recovery mode: whether it holds, and
+/// when it last ended.
+struct plan_context {
+    bool recovering = false;
+    std::int64_t recovery_ended_ms = 0;
+};
+
+[[nodiscard]] inline auto plan_context_of(const recovery_record& r) -> plan_context {
+    return {.recovering = r.active, .recovery_ended_ms = r.active ? 0 : r.ended_ms};
+}
+
+/// Whether `h`, in service, has no link (Requirement 7.1): its boot node
+/// is registered and was not seen within `silence_ms` of `now_ms`. A host
+/// whose boot node has no record (one beside the data layer) gives no
+/// evidence either way and counts as linked.
+[[nodiscard]] inline auto host_unlinked(const registry_state_machine<>& sm, const host_record& h,
+                                        std::int64_t now_ms, std::int64_t silence_ms) -> bool {
+    const auto* b = sm.boot_node(h.boot_node);
+    return b != nullptr && now_ms - b->last_seen_ms > silence_ms;
+}
 
 /// 32 bytes from OpenSSL's CSPRNG, or nothing when it has none to give
 /// (the move into `wiping` is then refused and tried on the next pass).
@@ -180,8 +208,16 @@ struct workflow_config {
 
 /// The one command that moves `h` towards its goal now, or nothing (it is
 /// waiting, or has nowhere to go).
+///
+/// In recovery mode (`ctx.recovering`, Requirement 7.2) it fails no host
+/// for a missed deadline and starts no drain; a step's own failure still
+/// fails it. A step that was under way when recovery mode ended gets its
+/// whole deadline again from the end, since nothing could answer it
+/// while the fleet was off, so the hosts still silent do not all fail at
+/// the next pass.
 [[nodiscard]] inline auto plan(const host_record& h, std::int64_t now_ms,
-                               const workflow_config& cfg) -> std::optional<registry_operation> {
+                               const workflow_config& cfg, const plan_context& ctx = {})
+    -> std::optional<registry_operation> {
     using enum host_state;
     auto move = [&](host_state to, std::string reason = {}) -> registry_operation {
         transition_command t{.host_id = h.host_id,
@@ -208,14 +244,19 @@ struct workflow_config {
         if (h.step.status == step_status::failed) {
             return move(failed, std::string(to_string(h.step.kind)) + " failed: " + h.step.detail);
         }
-        if (h.step.status != step_status::done && h.step.deadline_ms != 0 &&
-            now_ms > h.step.deadline_ms) {
+        auto deadline = h.step.deadline_ms;
+        if (deadline != 0 && ctx.recovery_ended_ms != 0 &&
+            h.step.begun_ms < ctx.recovery_ended_ms) {
+            deadline =
+                std::max(deadline, step_deadline(h, h.step.kind, ctx.recovery_ended_ms, cfg));
+        }
+        const bool missed = !ctx.recovering && deadline != 0 && now_ms > deadline;
+        if (h.step.status != step_status::done && missed) {
             return move(failed, std::string(to_string(h.step.kind)) + " step missed its deadline");
         }
         // A done netboot still waits for the host to leave the state (the
         // discovery report, enrollment): the deadline holds until then.
-        if (h.step.status == step_status::done && h.step.kind == step_kind::netboot &&
-            h.step.deadline_ms != 0 && now_ms > h.step.deadline_ms) {
+        if (h.step.status == step_status::done && h.step.kind == step_kind::netboot && missed) {
             return move(failed,
                         "no " +
                             std::string(h.state == registered ? "discovery report" : "enrollment") +
@@ -251,9 +292,10 @@ struct workflow_config {
         case ready:
             return done ? std::optional(move(in_service)) : step(step_kind::join);
         case in_service:
-            return leaving ? std::optional(move(cordoned)) : std::nullopt;
+            // No drain starts in recovery mode (Requirement 7.2).
+            return leaving && !ctx.recovering ? std::optional(move(cordoned)) : std::nullopt;
         case cordoned:
-            return leaving ? std::optional(move(draining)) : std::nullopt;
+            return leaving && !ctx.recovering ? std::optional(move(draining)) : std::nullopt;
         case draining:
             return done ? std::optional(move(drained)) : step(step_kind::drain);
         case drained:
@@ -288,8 +330,58 @@ struct workflow_config {
     }
 }
 
+/// What recovery mode should do at `now_ms`: begin (only on a leader's
+/// first pass, `starting`), end, or nothing (Requirements 7.1 and 7.4).
+[[nodiscard]] inline auto plan_recovery(const registry_state_machine<>& sm, std::int64_t now_ms,
+                                        const workflow_config& cfg, bool starting)
+    -> std::optional<registry_operation> {
+    const auto& rv = sm.recovery();
+    std::size_t in_service = 0;
+    std::size_t unlinked = 0;
+    std::size_t reported = 0;
+    std::vector<std::uint64_t> silent;
+    for (const auto& [id, h] : sm.hosts()) {
+        if (h.state != host_state::in_service) {
+            continue;
+        }
+        ++in_service;
+        if (rv.active) {
+            if (host_reported_since(h, rv.began_ms)) {
+                ++reported;
+            } else {
+                silent.push_back(id);
+            }
+        } else if (host_unlinked(sm, h, now_ms, cfg.boot_node_silence_ms)) {
+            ++unlinked;
+        }
+    }
+    const auto n = static_cast<double>(in_service);
+    if (!rv.active) {
+        if (starting && in_service != 0 &&
+            static_cast<double>(unlinked) > cfg.recovery.mass_silence_fraction * n) {
+            return begin_recovery_command{
+                .entry = raft::recovery_entry::mass_silence_at_start,
+                .max_duration_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(cfg.recovery.max_duration)
+                        .count()};
+        }
+        return std::nullopt;
+    }
+    if (static_cast<double>(reported) >= cfg.recovery.exit_reported_fraction * n) {
+        return end_recovery_command{.exit = raft::recovery_exit::hosts_reported,
+                                    .still_silent = std::move(silent)};
+    }
+    if (now_ms >= rv.ends_by_ms) {
+        return end_recovery_command{.exit = raft::recovery_exit::timed_out,
+                                    .still_silent = std::move(silent)};
+    }
+    return std::nullopt;
+}
+
 /// Plans every host and proposes what `plan` names. Stateless between
-/// passes, so a new leader's engine simply starts.
+/// passes but for whether this is its first, so a new leader's engine
+/// simply starts, and on its first pass judges whether the fleet is silent
+/// (recovery mode, az-cold-start task 12).
 class workflow_engine {
 public:
     workflow_engine(registry_access& registry, workflow_config cfg = {})
@@ -298,29 +390,51 @@ public:
     /// One pass at `now_ms`; the number of commands that applied.
     auto tick(std::int64_t now_ms) -> std::size_t {
         std::vector<registry_operation> ops;
+        bool recovering = false;
         if (!_registry.read([&](const registry_state_machine<>& sm) {
+                if (auto op = plan_recovery(sm, now_ms, _cfg, !_started)) {
+                    // Recovery mode changes first; the hosts are planned on
+                    // the next pass, under it.
+                    ops.push_back(std::move(*op));
+                    recovering = std::holds_alternative<begin_recovery_command>(ops.back());
+                    return;
+                }
+                const auto ctx = plan_context_of(sm.recovery());
+                recovering = ctx.recovering;
                 for (const auto& [id, h] : sm.hosts()) {
-                    if (auto op = plan(h, now_ms, _cfg)) {
+                    if (auto op = plan(h, now_ms, _cfg, ctx)) {
                         ops.push_back(std::move(*op));
                     }
                 }
             })) {
             return 0;
         }
+        _recovering = recovering;
+        bool judged = true;
         std::size_t applied = 0;
         for (auto& op : ops) {
+            const bool begins = std::holds_alternative<begin_recovery_command>(op);
             const auto r =
                 _registry.propose({.now_ms = now_ms, .actor = _cfg.actor, .op = std::move(op)});
             applied += r && r->ok() && !r->existing ? 1 : 0;
+            if (begins && !(r && r->ok())) {
+                judged = false;  // judge again on the next pass
+                _recovering = false;
+            }
         }
+        _started = _started || judged;
         return applied;
     }
 
     [[nodiscard]] auto config() const -> const workflow_config& { return _cfg; }
+    /// Whether recovery mode held at the last pass.
+    [[nodiscard]] auto recovering() const noexcept -> bool { return _recovering; }
 
 private:
     registry_access& _registry;
     workflow_config _cfg;
+    bool _started = false;
+    bool _recovering = false;
 };
 
 // ---- the boot node's agent -----------------------------------------------------
@@ -353,6 +467,9 @@ public:
     [[nodiscard]] virtual auto report_power(std::int64_t now_ms, const std::string& boot_node,
                                             const step_power_command& report)
         -> std::optional<registry_result> = 0;
+    /// After a pass that reached the data layer: `boot_node` is alive.
+    /// Nothing by default; a boot node apart is seen on its fetch.
+    virtual auto seen(std::int64_t /*now_ms*/, const std::string& /*boot_node*/) -> void {}
 };
 
 /// The power steps in the registry itself.
@@ -363,16 +480,32 @@ public:
     [[nodiscard]] auto power_steps(const std::string& boot_node)
         -> std::optional<std::vector<host_record>> override {
         std::vector<host_record> mine;
+        std::optional<std::int64_t> last_seen;
         if (!_registry.read([&](const registry_state_machine<>& sm) {
                 for (const auto& [id, h] : sm.hosts()) {
                     if (h.boot_node == boot_node && wants_power(h)) {
                         mine.push_back(h);
                     }
                 }
+                if (const auto* b = sm.boot_node(boot_node)) {
+                    last_seen = b->last_seen_ms;
+                }
             })) {
             return std::nullopt;
         }
+        _last_seen = last_seen;
         return mine;
+    }
+
+    /// A boot node beside the data layer is seen on its pass, as one apart
+    /// is on its fetch: its hosts' link to metal (az-cold-start task 12).
+    auto seen(std::int64_t now_ms, const std::string& boot_node) -> void override {
+        if (_last_seen && now_ms - *_last_seen >= boot_seen_interval_ms) {
+            (void)_registry.propose({.now_ms = now_ms,
+                                     .actor = "boot-node/" + boot_node,
+                                     .op = boot_node_seen_command{.id = boot_node}});
+            _last_seen.reset();
+        }
     }
 
     [[nodiscard]] auto report_power(std::int64_t now_ms, const std::string& boot_node,
@@ -383,6 +516,7 @@ public:
 
 private:
     registry_access& _registry;
+    std::optional<std::int64_t> _last_seen;  // from the last pass's read
 };
 
 /// What the operator is asked to do for a manual host's power step
@@ -421,6 +555,7 @@ public:
         for (const auto& h : *mine) {
             act(h, now_ms);
         }
+        _link.seen(now_ms, _id);
         return mine->size();
     }
 
