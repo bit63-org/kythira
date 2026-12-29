@@ -211,4 +211,8 @@ if(KYTHIRA_EC2_DATA_LAYER_AVAILABLE)
         LABELS "integration;ec2;ec2-module" TIMEOUT 300)
 endif()
 
+# The controller-scale spec (.kiro/specs/ec2-controller-scale/): the scale
+# harness, its CI baseline and the spec's tests, listed in ../scale/.
+add_subdirectory("${_ec2_dir}scale" "${CMAKE_CURRENT_BINARY_DIR}/scale")
+
 kythira_scale_test_timeouts()

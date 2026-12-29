@@ -1,0 +1,14 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The controller-scale spec's targets
+# (.kiro/specs/ec2-controller-scale/): the spec's tests and, under
+# KYTHIRA_EC2_FLEET, the scale harness driver and its CI baseline check.
+# Entered from ../tests/CMakeLists.txt, so kythira_ec2_test and _ec2_dir
+# are defined. Keeping the spec's tests here leaves tests/CMakeLists.txt
+# to the open EC2 PRs.
+
+# Task 11, Requirement 8: the per-cell rate limit, mass silence
+# (entered, refused, alarmed, left by recovery or an operator), planned
+# drains, a new leader's warming window, describe and metrics.
+kythira_ec2_test(ec2_silence_tracker_test "${_ec2_dir}tests/ec2_silence_tracker_test.cpp")
