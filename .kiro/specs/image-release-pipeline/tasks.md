@@ -152,10 +152,16 @@ still need Clark's go to create.
     lookup, store read), in the provisioning script as a dry run;
     creating the role needs Clark's go with task 3b.
 
-- [ ] 10. Key rotation and retirement: `retired-key-ids` refusal, the
+- [x] 10. Key rotation and retirement: `retired-key-ids` refusal, the
   two-release rotation as a documented runbook with a test-fleet run
   that rotates the image key across two releases; `dbx` entry
   generation for a revoked db certificate. _Requirements: 9_
+  Built as `releases/ROTATION.md` (rotate and revoke image keys and the
+  db key), `releases/dbx_entry.py` (the `EFI_SIGNATURE_LIST` for a
+  revoked db certificate or particular images, byte-identical to
+  `sbsiglist`), `sign_release.py` refusing a retired or unknown signing
+  key, and a rotation test across two releases with file keys (real
+  KMS keys wait for task 3b).
 
 - [ ] 11. Boot name: service VM images built with the cell boot name
   (`boot.<cell>.<zone>`) and the boot servers' certificate naming it;

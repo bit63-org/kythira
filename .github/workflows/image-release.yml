@@ -61,6 +61,8 @@ jobs:
         # ak-image-sign (KYTHIRA_AK_BIN); they join this job when
         # releases/antikythera.ref names a commit with ak-image-sign.
         run: python3 -I releases/tests/test_sign_release.py -v
+      - name: dbx_entry.py against sbsiglist
+        run: python3 -I releases/tests/test_dbx_entry.py -v
       - name: audit_signs.py against the CloudTrail stand-in
         run: python3 -I releases/tests/test_audit_signs.py -v
       - name: compare_builds.py

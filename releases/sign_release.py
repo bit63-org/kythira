@@ -146,6 +146,14 @@ def sign_release(a, profile, log=print):
         raise SignReleaseError(f"channel {a.channel} is not one of the fleet's "
                                f"({', '.join(sorted(channels))})")
     channel, key_id = channels[a.channel], profile["signing-key-id"]
+    # Requirement 9.4: never sign with a retired key, and only with one
+    # the fleet's hosts know (fleet_profile.py checks both too; a hand-made
+    # profile must not get past this stage either).
+    if key_id in profile.get("retired-key-ids", []):
+        raise SignReleaseError(f"image key {key_id} is retired")
+    known = [k.split(":", 1)[0] for k in profile["image-keys"].split(";") if k]
+    if str(key_id) not in known:
+        raise SignReleaseError(f"image key {key_id} is not one of the profile's image keys")
     db_cert = profile["db-cert"].encode()
     out = pathlib.Path(a.out)
     if out.exists() and any(out.iterdir()):

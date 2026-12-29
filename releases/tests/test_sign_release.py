@@ -61,7 +61,7 @@ class Fixture(unittest.TestCase):
         self.build.mkdir()
         self.profile = {"fleet": "test", "digest": "e" * 64, "signing-key-id": 65281,
                         "channels": {"dev": 1}, "min-firmware": 0, "db-cert": "",
-                        "image-keys": ""}
+                        "image-keys": "65281:" + "0" * 64}
 
     def write_build(self, images):
         m = {"format": 1, "fleet": "test", "epoch": 1767225600, "profile": "e" * 64,
@@ -102,6 +102,12 @@ class RefusalTest(Fixture):
         self.write_build([self.image("discovery", "discovery", "d.efi")])
         self.refused("channel stable is not one of the fleet's", channel="stable")
 
+    def test_a_retired_or_unknown_signing_key_is_refused(self):
+        self.write_build([self.image("discovery", "discovery", "d.efi")])
+        p = {**self.profile, "image-keys": "65281:" + "a" * 64}
+        self.refused("65281 is retired", {**p, "retired-key-ids": [65281]})
+        self.refused("not one of the profile's image keys", {**p, "signing-key-id": 65282})
+
     def test_the_output_must_be_empty(self):
         self.write_build([self.image("discovery", "discovery", "d.efi")])
         (self.tmp / "out").mkdir()
@@ -127,6 +133,7 @@ class EndToEndTest(Fixture):
                 "-out", keys / "db.pem", "-subj", "/CN=test db", "-days", "1")
         der = subprocess.run(["openssl", "pkey", "-in", self.image_key, "-pubout", "-outform",
                               "DER"], capture_output=True, check=True).stdout
+        self.public = {65281: der[-32:].hex()}
         self.profile.update({"image-keys": f"65281:{der[-32:].hex()}",
                              "db-cert": (keys / "db.pem").read_text()})
         disc = STUB.read_bytes()
@@ -192,6 +199,32 @@ class EndToEndTest(Fixture):
         with self.assertRaisesRegex(sign_release.SignReleaseError, "does not verify"):
             sign_release.sign_release(self.args(**{**self.keys, "image_key": f"file:{other}"}),
                                       self.profile, log=lambda m: 0)
+
+    def test_an_image_key_rotates_across_two_releases(self):
+        # Requirement 9.1: release 1 adds the new key 65282 to the fleet's
+        # keys and is signed with the old one; release 2 is signed with the
+        # new key; once 65281 is dropped (9.2), release 1 no longer checks.
+        new_key = self.tmp / "keys" / "image2.key"
+        openssl("genpkey", "-algorithm", "ed25519", "-out", new_key)
+        der = subprocess.run(["openssl", "pkey", "-in", new_key, "-pubout", "-outform", "DER"],
+                             capture_output=True, check=True).stdout
+        both = f"65281:{self.public[65281]};65282:{der[-32:].hex()}"
+        only_new = f"65282:{der[-32:].hex()}"
+        tool = str(pathlib.Path(AK_BIN) / "ak-image-sign")
+        r1 = sign_release.sign_release(
+            self.args(**self.keys, out=str(self.tmp / "r1")),
+            {**self.profile, "image-keys": both}, log=lambda m: 0)
+        r2 = sign_release.sign_release(
+            self.args(**{**self.keys, "image_key": f"file:{new_key}"}, number=2,
+                      out=str(self.tmp / "r2")),
+            {**self.profile, "image-keys": both, "signing-key-id": 65282}, log=lambda m: 0)
+        self.assertEqual({e["key_id"] for e in r1["images"]}, {65281})
+        self.assertEqual({e["key_id"] for e in r2["images"]}, {65282})
+        publish.verify_signatures(self.tmp / "r2", publish.load_release(self.tmp / "r2"), tool,
+                                  only_new)
+        with self.assertRaisesRegex(publish.PublishError, "no image key"):
+            publish.verify_signatures(self.tmp / "r1", publish.load_release(self.tmp / "r1"),
+                                      tool, only_new)
 
 
 if __name__ == "__main__":
