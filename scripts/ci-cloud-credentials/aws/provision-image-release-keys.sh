@@ -19,6 +19,11 @@
 #                                       required reviewer), allowed kms:Sign
 #                                       and kms:GetPublicKey on those two
 #                                       keys and nothing else
+#   kythira-image-audit-<fleet>         IAM role trusted only by the
+#                                       image-audit-<fleet> environment's
+#                                       subject, allowed
+#                                       cloudtrail:LookupEvents alone (the
+#                                       weekly audit, task 9b)
 #
 # Neither key can be exported, and each key's own policy gives kms:Sign to
 # that role alone: the account's administrators can manage, disable and
@@ -253,6 +258,55 @@ EOF
 )
 run aws iam put-role-policy --role-name "${ROLE_NAME}" \
     --policy-name "${ROLE_NAME}-sign" --policy-document "${ROLE_POLICY}"
+
+# The audit job's role (task 9b): it reads CloudTrail's Sign events and
+# nothing else. It may not sign, read a key or touch the store: the job
+# reads the ledger from the fleet's store with the fleet runner's own
+# access, as the publish job does.
+AUDIT_ROLE_NAME="kythira-image-audit-${FLEET}"
+AUDIT_ENVIRONMENT="image-audit-${FLEET}"
+AUDIT_SUBJECT="${SUBJECT_PREFIX}:environment:${AUDIT_ENVIRONMENT}"
+echo "[step] Role ${AUDIT_ROLE_NAME} (trusted subject ${AUDIT_SUBJECT})"
+AUDIT_TRUST=$(python3 - "${ACCOUNT_ID}" "${OIDC_PROVIDER_URL}" "${OIDC_AUDIENCE}" "${AUDIT_SUBJECT}" <<'EOF'
+import json, sys
+account, provider, audience, subject = sys.argv[1:]
+print(json.dumps({"Version": "2012-10-17", "Statement": [{
+    "Effect": "Allow",
+    "Principal": {"Federated": f"arn:aws:iam::{account}:oidc-provider/{provider}"},
+    "Action": "sts:AssumeRoleWithWebIdentity",
+    "Condition": {"StringEquals": {f"{provider}:aud": audience, f"{provider}:sub": subject}},
+}]}))
+EOF
+)
+if aws iam get-role --role-name "${AUDIT_ROLE_NAME}" >/dev/null 2>&1; then
+    echo "  exists; refreshing its trust policy"
+    run aws iam update-assume-role-policy --role-name "${AUDIT_ROLE_NAME}" \
+        --policy-document "${AUDIT_TRUST}"
+else
+    run aws iam create-role --role-name "${AUDIT_ROLE_NAME}" \
+        --assume-role-policy-document "${AUDIT_TRUST}" \
+        --max-session-duration "${SESSION_DURATION}" \
+        --description "kythira image release audit for fleet ${FLEET} (read-only) - .kiro/specs/image-release-pipeline/"
+fi
+# LookupEvents has no resource-level permissions, so "*" is the only
+# resource it takes; it reads events and changes nothing.
+AUDIT_POLICY='{"Version": "2012-10-17", "Statement": [{"Sid": "ReadSignEvents", "Effect": "Allow", "Action": ["cloudtrail:LookupEvents"], "Resource": "*"}]}'
+run aws iam put-role-policy --role-name "${AUDIT_ROLE_NAME}" \
+    --policy-name "${AUDIT_ROLE_NAME}-read" --policy-document "${AUDIT_POLICY}"
+
+cat <<EOF
+
+[next] In the environment ${AUDIT_ENVIRONMENT} (no reviewers; its job is
+scheduled), variables:
+  AWS_ROLE_ARN          arn:aws:iam::${ACCOUNT_ID}:role/${AUDIT_ROLE_NAME}
+  AWS_REGION            ${REGION}
+  IMAGE_KEY_ARN         the image key's ARN (aws kms describe-key --key-id ${IMAGE_ALIAS})
+  DB_KEY_ARN            the db key's ARN (aws kms describe-key --key-id ${DB_ALIAS})
+  IMAGE_STORE           the fleet's store, s3://BUCKET[/PREFIX]
+  IMAGE_STORE_ENDPOINT  its S3 endpoint, if not AWS's
+and secrets IMAGE_STORE_READ_ACCESS_KEY_ID / _SECRET_ACCESS_KEY: a key
+that can only read the store's v1/releases/ (the ledger).
+EOF
 
 cat <<EOF
 

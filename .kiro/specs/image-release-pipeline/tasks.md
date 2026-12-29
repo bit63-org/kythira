@@ -176,6 +176,14 @@ still need Clark's go to create.
   - [ ] 9b. The scheduled job and its read-only role (CloudTrail
     lookup, store read), in the provisioning script as a dry run;
     creating the role needs Clark's go with task 3b.
+    Written: `image-audit.yml` (weekly, one job per fleet in its
+    `image-audit-<fleet>` environment on the fleet's runner; reads the
+    ledger with a read-only store key, assumes the audit role, audits
+    the last eight days with `releases/audit-extra/<fleet>.json` as the
+    approved extras; stops with a notice until the environment's
+    variables exist) and the `kythira-image-audit-<fleet>` role in the
+    provisioning script (`cloudtrail:LookupEvents` alone). Left:
+    creating the role and environment with task 3b.
 
 - [x] 10. Key rotation and retirement: `retired-key-ids` refusal, the
   two-release rotation as a documented runbook with a test-fleet run

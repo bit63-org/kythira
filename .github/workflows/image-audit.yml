@@ -1,0 +1,100 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+name: Image release audit
+
+# Weekly: every CloudTrail Sign event with a fleet's release keys must
+# belong to a release in that fleet's ledger, or to an approved record in
+# releases/audit-extra/<fleet>.json (.kiro/specs/image-release-pipeline/
+# Requirements 3.6 and 8.4, task 9b; releases/audit_signs.py). A
+# signature nothing accounts for fails the job.
+#
+# Each fleet runs in its environment image-audit-<fleet>, whose role
+# (scripts/ci-cloud-credentials/aws/provision-image-release-keys.sh) may
+# only call cloudtrail:LookupEvents. Until Clark has made the environment
+# and its variables, the job says so and stops without failing.
+#
+# On the fleet's runner: the lab fleet's store is Kythira S3 on bit63's
+# network, read with the environment's read-only store key.
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Audit ${{ matrix.fleet }}'s signatures
+    strategy:
+      fail-fast: false
+      matrix:
+        fleet: [lab]
+    runs-on: ${{ vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    timeout-minutes: 30
+    environment: image-audit-${{ matrix.fleet }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      FLEET: ${{ matrix.fleet }}
+      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      IMAGE_KEY_ARN: ${{ vars.IMAGE_KEY_ARN }}
+      DB_KEY_ARN: ${{ vars.DB_KEY_ARN }}
+      IMAGE_STORE: ${{ vars.IMAGE_STORE }}
+      IMAGE_STORE_ENDPOINT: ${{ vars.IMAGE_STORE_ENDPOINT }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Self-hosted baseline
+        uses: ./.github/actions/self-hosted-baseline
+      - name: Check the environment
+        id: ready
+        run: |
+          missing=()
+          for v in AWS_ROLE_ARN AWS_REGION IMAGE_KEY_ARN DB_KEY_ARN IMAGE_STORE; do
+            [[ -n "${!v}" ]] || missing+=("$v")
+          done
+          if (( ${#missing[@]} )); then
+            echo "::notice::image-audit-${FLEET} lacks ${missing[*]}; nothing to audit until Clark sets them"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Fetch the ledger
+        # Before the role: the store key is the runner's, not AWS's.
+        if: steps.ready.outputs.ready == 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.IMAGE_STORE_READ_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.IMAGE_STORE_READ_SECRET_ACCESS_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ledger"
+          aws s3 cp --recursive ${IMAGE_STORE_ENDPOINT:+--endpoint-url "$IMAGE_STORE_ENDPOINT"} \
+            "${IMAGE_STORE%/}/v1/releases/" "$RUNNER_TEMP/ledger/"
+          ls "$RUNNER_TEMP/ledger"
+      - name: Assume the audit role
+        if: steps.ready.outputs.ready == 'true'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: image-audit-${{ matrix.fleet }}-${{ github.run_id }}
+      - name: Audit the last eight days
+        # Eight days for a weekly run, so a late run leaves no gap.
+        if: steps.ready.outputs.ready == 'true'
+        run: |
+          extra=()
+          [[ -f "releases/audit-extra/${FLEET}.json" ]] && extra=(--extra "releases/audit-extra/${FLEET}.json")
+          python3 -I releases/audit_signs.py --ledger "$RUNNER_TEMP/ledger" \
+            --key "image=${IMAGE_KEY_ARN}" --key "db=${DB_KEY_ARN}" \
+            --since "$(date -u -d '8 days ago' +%Y-%m-%dT%H:%M:%SZ)" \
+            --region "${AWS_REGION}" "${extra[@]}"
