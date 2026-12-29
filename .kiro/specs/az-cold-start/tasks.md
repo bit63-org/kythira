@@ -37,11 +37,21 @@ noted.
     keeps what the BMC holds, and `DescribeHosts` shows the slot, the
     policy, the BMC's report and the settings check's fault. The
     Requirement 5.2 timings are the defaults, not yet settable
-  - [ ] 2b. Push and re-check: the boot node sets each changed policy
-    through the host's driver (over the boot uplink for a boot node
-    apart) and re-reads every BMC on a schedule for the settings check;
-    helm hosts get theirs over the fleet link (antikythera link 24
-    `power_policy`) once metal 16's helm relay is on main
+  - [x] 2b. Push and re-check (December 29, 2026). Each pass, after its
+    power steps, the boot agent makes the BMC calls it owes, at most 8 a
+    pass (`power_policy_task_for`): it sets the policy when the BMC has
+    none from metal or the policy changed (a slot, tier or domain moved),
+    sets it again 5 minutes after a try that a new set can mend (a
+    driver error, or a restore setting or delay the BMC holds at another
+    value), and reads every BMC again after 24 hours for the settings
+    check. A BMC with no restore setting or no delay is reported and not
+    set again. What it finds goes to `report_power_policy_command`; a
+    boot node apart gets its calls and reports over the uplink
+    (`GET /kythira-metal/v1/boot/power-policies`,
+    `POST /kythira-metal/v1/boot/power-policy`, decoded strictly, with
+    fuzz cases). Manual hosts have no BMC to call.
+  - [ ] 2c. Helm hosts get their policy over the fleet link (antikythera
+    link 24 `power_policy`) once metal 16's helm relay is on main
 
 - [x] 3. Delayed power-on in the Redfish and IPMI drivers
   - Power-restore setting plus delayed power-on where the BMC offers it;

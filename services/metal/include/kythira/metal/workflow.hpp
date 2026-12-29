@@ -446,6 +446,71 @@ private:
            (h.step.status == step_status::pending || h.step.status == step_status::running);
 }
 
+// ---- power-on policies (az-cold-start task 2b) ---------------------------------
+
+/// How often a boot node reads every BMC again for the settings check
+/// (Requirement 5.7), and how long it waits before setting again a policy
+/// that did not take.
+inline constexpr std::int64_t power_policy_recheck_ms = 24LL * 60 * 60 * 1000;
+inline constexpr std::int64_t power_policy_retry_ms = 5LL * 60 * 1000;
+/// At most this many BMC calls per pass, after the power steps, so a
+/// change that moves many slots does not hold the boot node's steps up.
+inline constexpr std::size_t power_policies_per_pass = 8;
+
+/// One BMC call a boot node owes a host: set `want` (`apply`), or read
+/// what the BMC holds to check it.
+struct power_policy_task {
+    host_record host;  ///< the id, power settings and boot node
+    power_on_policy want;
+    bool apply = true;
+
+    friend auto operator==(const power_policy_task&, const power_policy_task&) -> bool = default;
+};
+
+/// What `h`'s boot node owes it at `now_ms` (Requirement 5.6), or nothing:
+/// set the policy when the BMC has none from metal or another, or when
+/// the last one did not take in a way that setting it again can mend (a
+/// driver error, or a restore setting or delay the BMC holds but at
+/// another value) and `power_policy_retry_ms` has passed; read it again
+/// once `power_policy_recheck_ms` has passed. A BMC without the setting
+/// or without a delay is reported and not set again: it cannot do more.
+/// Manual hosts have no BMC to call, and helm keeps its host's policy
+/// itself (sent over the fleet link); a retired host reports nothing.
+[[nodiscard]] inline auto power_policy_task_for(const registry_state_machine<>& sm,
+                                                const host_record& h, std::int64_t now_ms)
+    -> std::optional<power_policy_task> {
+    if (h.power.driver == power_driver::manual || h.power.driver == power_driver::helm ||
+        h.state == host_state::retired) {
+        return std::nullopt;
+    }
+    const auto want = sm.power_on_policy_for(h);
+    auto task = [&](bool apply) {
+        power_policy_task t{.host = {}, .want = want, .apply = apply};
+        t.host.host_id = h.host_id;
+        t.host.state = h.state;
+        t.host.power = h.power;
+        t.host.boot_node = h.boot_node;
+        return t;
+    };
+    if (!h.power_policy || h.power_policy->policy != want) {
+        return task(true);
+    }
+    const auto& last = *h.power_policy;
+    const auto since = now_ms - last.at_ms;
+    const bool mendable =
+        !last.error.empty() ||
+        (last.state && ((last.state->restore && *last.state->restore != want.restore) ||
+                        (want.restore != power_restore::always_off && last.state->delay_s &&
+                         *last.state->delay_s != want.delay_s)));
+    if (mendable && since >= power_policy_retry_ms) {
+        return task(true);
+    }
+    if (since >= power_policy_recheck_ms) {
+        return task(false);
+    }
+    return std::nullopt;
+}
+
 /// Where a boot agent finds its power steps and reports on them: the
 /// registry itself beside the data layer, or the boot uplink on a boot
 /// node apart from it (boot_uplink_wire.hpp, task 5b).
@@ -470,6 +535,18 @@ public:
     /// After a pass that reached the data layer: `boot_node` is alive.
     /// Nothing by default; a boot node apart is seen on its fetch.
     virtual auto seen(std::int64_t /*now_ms*/, const std::string& /*boot_node*/) -> void {}
+    /// The BMC calls `boot_node` owes its hosts (`power_policy_task_for`,
+    /// az-cold-start task 2b), at most `max`; nothing when the data layer
+    /// is unreachable.
+    [[nodiscard]] virtual auto power_policies(const std::string& boot_node, std::int64_t now_ms,
+                                              std::size_t max)
+        -> std::optional<std::vector<power_policy_task>> = 0;
+    /// Commits what a BMC call found; nothing when it is not known to have
+    /// committed.
+    [[nodiscard]] virtual auto report_power_policy(std::int64_t now_ms,
+                                                   const std::string& boot_node,
+                                                   const report_power_policy_command& report)
+        -> std::optional<registry_result> = 0;
 };
 
 /// The power steps in the registry itself.
@@ -510,6 +587,34 @@ public:
 
     [[nodiscard]] auto report_power(std::int64_t now_ms, const std::string& boot_node,
                                     const step_power_command& report)
+        -> std::optional<registry_result> override {
+        return _registry.propose({.now_ms = now_ms, .actor = boot_node, .op = report});
+    }
+
+    [[nodiscard]] auto power_policies(const std::string& boot_node, std::int64_t now_ms,
+                                      std::size_t max)
+        -> std::optional<std::vector<power_policy_task>> override {
+        std::vector<power_policy_task> out;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [id, h] : sm.hosts()) {
+                    if (out.size() >= max) {
+                        break;
+                    }
+                    if (h.boot_node != boot_node) {
+                        continue;
+                    }
+                    if (auto t = power_policy_task_for(sm, h, now_ms)) {
+                        out.push_back(std::move(*t));
+                    }
+                }
+            })) {
+            return std::nullopt;
+        }
+        return out;
+    }
+
+    [[nodiscard]] auto report_power_policy(std::int64_t now_ms, const std::string& boot_node,
+                                           const report_power_policy_command& report)
         -> std::optional<registry_result> override {
         return _registry.propose({.now_ms = now_ms, .actor = boot_node, .op = report});
     }
@@ -556,6 +661,7 @@ public:
             act(h, now_ms);
         }
         _link.seen(now_ms, _id);
+        policies(now_ms);
         return mine->size();
     }
 
@@ -634,6 +740,31 @@ private:
             }
         }
         report(h, now_ms, power_phase::done);
+    }
+
+    /// Sets or re-reads the power-on policies it owes (az-cold-start task
+    /// 2b, Requirements 5.6 and 5.7), after the power steps. A host whose
+    /// BMC cannot be reached keeps the policy it last took: it powers on
+    /// by it without metal (5.6).
+    auto policies(std::int64_t now_ms) -> void {
+        auto tasks = _link.power_policies(_id, now_ms, power_policies_per_pass);
+        if (!tasks) {
+            return;
+        }
+        for (const auto& t : *tasks) {
+            auto* d = _drivers(t.host);
+            if (d == nullptr) {
+                continue;  // no driver here; the settings check shows none taken
+            }
+            const auto got = t.apply ? d->apply_power_policy(t.want) : d->read_power_policy();
+            report_power_policy_command r{.host_id = t.host.host_id, .policy = t.want};
+            if (got) {
+                r.state = got.value();
+            } else {
+                r.error = got.error().substr(0, registry_limits::reason);
+            }
+            (void)_link.report_power_policy(now_ms, _id, r);
+        }
     }
 
     std::string _id;

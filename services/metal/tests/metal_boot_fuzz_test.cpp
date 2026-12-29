@@ -275,6 +275,54 @@ BOOST_AUTO_TEST_CASE(power_steps_and_reports) {
     BOOST_TEST_MESSAGE(accepted << " mutated power step lists decoded");
 }
 
+// az-cold-start task 2b: the power-on policy calls a boot node apart is
+// handed, and its reports of what each BMC holds.
+BOOST_AUTO_TEST_CASE(power_policies_and_reports) {
+    std::mt19937_64 rng(21);
+    m::power_policy_task t{
+        .host = {}, .want = {.restore = m::power_restore::always_on, .delay_s = 67}, .apply = true};
+    t.host.host_id = 7;
+    t.host.state = m::host_state::in_service;
+    t.host.power = {.driver = m::power_driver::redfish,
+                    .address = "https://bmc-7",
+                    .credentials = m::bytes(48, 3),
+                    .certificate_pin = m::bytes(32, 4)};
+    t.host.boot_node = "bn-1";
+    const auto tasks = m::encode_power_policies({t, t});
+    const auto held = m::encode_power_policy_report(
+        {.host_id = 7,
+         .policy = t.want,
+         .state = m::power_policy_state{.restore = m::power_restore::always_on, .delay_s = 67U},
+         .error = {}});
+    const auto failed = m::encode_power_policy_report(
+        {.host_id = 7, .policy = t.want, .state = std::nullopt, .error = "BMC busy"});
+    int accepted = 0;
+    for (int i = 0; i < iterations(); ++i) {
+        const auto d = m::decode_power_policies(mutate(tasks, rng));
+        if (d) {
+            ++accepted;
+            // Whatever decodes is a call to a BMC, never a manual or helm host.
+            for (const auto& g : *d) {
+                BOOST_TEST((g.host.power.driver != m::power_driver::manual &&
+                            g.host.power.driver != m::power_driver::helm));
+            }
+            const auto again = m::decode_power_policies(m::encode_power_policies(*d));
+            BOOST_TEST_REQUIRE(again.ok(), again.error());
+            BOOST_TEST((*again == *d));
+        }
+        for (const auto* body : {&held, &failed}) {
+            const auto r = m::decode_power_policy_report(mutate(*body, rng));
+            if (r) {
+                BOOST_TEST(r->error.empty() == r->state.has_value());
+                const auto again = m::decode_power_policy_report(m::encode_power_policy_report(*r));
+                BOOST_TEST_REQUIRE(again.ok(), again.error());
+                BOOST_TEST((*again == *r));
+            }
+        }
+    }
+    BOOST_TEST_MESSAGE(accepted << " mutated power policy lists decoded");
+}
+
 // Task 12b: the wipe image's report, posted to the boot surface by a host
 // whose certificate is revoked.
 BOOST_AUTO_TEST_CASE(wipe_reports) {
