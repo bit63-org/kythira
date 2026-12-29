@@ -72,6 +72,15 @@ set(_KINESIS_GATEWAY_IAM OFF)
 if(KCONFIG_KINESIS_GATEWAY_IAM AND KYTHIRA_BUILD_IAM AND TARGET certificate_authority)
     set(_KINESIS_GATEWAY_IAM ON)
     target_sources(kythira_kinesis_node_common PRIVATE kinesis_gateway_node/iam_auth.cpp)
+    # iam_auth.cpp instantiates the IAM replica's whole Raft stack: 9,209
+    # (Kinesis) and 8,305 MiB (DynamoDB) under g++-13 Release stdexec, as a
+    # sampler on the CI pod caught them, compiling beside redis's pooled
+    # run_cbor_file.cpp (14,560 MiB) when the stdexec leg's pod hit its
+    # 32 GiB limit (PR #1392, December 29 2026). redis_gateway_node pools
+    # its own iam_auth.cpp; these two were left out. Pool the library: its
+    # other file (config.cpp) is small, so the pool's chain grows by
+    # seconds. Same in the DynamoDB module.
+    set_target_properties(kythira_kinesis_node_common PROPERTIES JOB_POOL_COMPILE heavy_tu)
     target_compile_definitions(kythira_kinesis_node_common PUBLIC KYTHIRA_KINESIS_GATEWAY_IAM)
     # kythira_iam is defined by services/iam/, which the top level may enter
     # after this module; CMake resolves the name when it generates.
