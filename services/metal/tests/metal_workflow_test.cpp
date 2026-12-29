@@ -844,3 +844,113 @@ BOOST_AUTO_TEST_CASE(plan_withholds_deadlines_in_recovery_and_restarts_them_afte
     h.step.deadline_ms = late + 2;
     BOOST_TEST(fails(after, late + 3));
 }
+
+// az-cold-start task 2b (Requirements 5.6, 5.7): the boot node sets each
+// host's power-on policy through its driver once, sets it again when it
+// changes or did not take in a way setting can mend, reads every BMC again
+// a day later for the settings check, and leaves manual and helm hosts
+// alone.
+BOOST_AUTO_TEST_CASE(boot_nodes_push_power_on_policies_and_check_them_again) {
+    world w;
+    w.environment_on = false;
+    const auto a = w.add_host(1);
+    const auto b = w.add_host(2);
+    const auto manual = w.add_host(3, m::power_driver::manual);
+    w.round();
+    for (const auto id : {a, b}) {
+        const auto h = w.host(id);
+        BOOST_TEST_REQUIRE(h.power_policy.has_value(), "host " << id);
+        BOOST_TEST(!h.power_policy->fault().has_value(), *h.power_policy->fault());
+        BOOST_TEST((w.fleet.machine(id)->policy == h.power_policy->policy));
+    }
+    BOOST_TEST(!w.host(manual).power_policy.has_value());
+    // Nothing owed now: no BMC call on the next pass.
+    std::vector<std::string> calls;
+    w.fleet.set_fault([&](std::uint64_t id, std::string_view op) -> std::optional<std::string> {
+        if (op.find("policy") != std::string_view::npos) {
+            calls.push_back(std::to_string(id) + " " + std::string(op));
+        }
+        return std::nullopt;
+    });
+    w.round();
+    BOOST_TEST(calls.empty());
+
+    // A tier change moves b's delay: set again, once.
+    BOOST_TEST_REQUIRE(w.registry
+                           .propose({.now_ms = w.now,
+                                     .actor = "operator",
+                                     .op = m::set_power_on_command{.host_id = b, .tier = 3}})
+                           ->ok());
+    w.round();
+    w.round();
+    // (The simulated BMC reads back what it set, as the driver call does.)
+    BOOST_TEST(std::ranges::count(calls, std::to_string(b) + " apply_power_policy") == 1);
+    BOOST_TEST(std::ranges::count_if(calls, [&](const std::string& c) {
+                   return !c.starts_with(std::to_string(b) + " ");
+               }) == 0);
+    BOOST_TEST(w.fleet.machine(b)->policy.delay_s >= 300U);
+
+    // Someone changed a's BMC by hand: the daily re-read finds it, and the
+    // next set mends it after the retry wait.
+    calls.clear();
+    w.fleet.machine(a)->policy.restore = m::power_restore::always_off;
+    w.round(m::power_policy_recheck_ms);
+    BOOST_TEST(std::ranges::count(calls, std::to_string(a) + " read_power_policy") == 1);
+    BOOST_TEST(w.host(a).power_policy->fault().has_value());
+    w.round(m::power_policy_retry_ms);
+    BOOST_TEST(std::ranges::count(calls, std::to_string(a) + " apply_power_policy") == 1);
+    BOOST_TEST(!w.host(a).power_policy->fault().has_value());
+
+    // A BMC error is reported and tried again after the wait, not at once.
+    calls.clear();
+    bool failing = true;
+    w.fleet.set_fault([&](std::uint64_t id, std::string_view op) -> std::optional<std::string> {
+        if (op.find("policy") != std::string_view::npos) {
+            calls.push_back(std::to_string(id) + " " + std::string(op));
+            if (failing && id == a) {
+                return "BMC busy";
+            }
+        }
+        return std::nullopt;
+    });
+    BOOST_TEST_REQUIRE(w.registry
+                           .propose({.now_ms = w.now,
+                                     .actor = "operator",
+                                     .op = m::set_power_on_command{.host_id = a, .tier = 2}})
+                           ->ok());
+    w.round();
+    BOOST_TEST(w.host(a).power_policy->error == "BMC busy");
+    w.round();
+    BOOST_TEST(std::ranges::count(calls, std::to_string(a) + " apply_power_policy") == 1);
+    failing = false;
+    w.round(m::power_policy_retry_ms);
+    BOOST_TEST(w.host(a).power_policy->error.empty());
+    BOOST_TEST(!w.host(a).power_policy->fault().has_value());
+
+    // A BMC without a delay is reported and not set again: it cannot do
+    // more, so only the daily re-read calls it.
+    calls.clear();
+    w.fleet.machine(b)->delay_supported = false;
+    w.round(m::power_policy_recheck_ms);
+    BOOST_TEST(w.host(b).power_policy->fault().has_value());
+    w.round(m::power_policy_retry_ms);
+    BOOST_TEST(std::ranges::count(calls, std::to_string(b) + " apply_power_policy") == 0);
+}
+
+// At most power_policies_per_pass BMC calls a pass.
+BOOST_AUTO_TEST_CASE(policy_pushes_are_bounded_per_pass) {
+    world w;
+    w.environment_on = false;
+    for (std::uint64_t k = 1; k <= m::power_policies_per_pass + 3; ++k) {
+        (void)w.add_host(k);
+    }
+    std::size_t calls = 0;
+    w.fleet.set_fault([&](std::uint64_t, std::string_view op) -> std::optional<std::string> {
+        calls += op == "apply_power_policy" ? 1 : 0;
+        return std::nullopt;
+    });
+    w.round();
+    BOOST_TEST(calls == m::power_policies_per_pass);
+    w.round();
+    BOOST_TEST(calls == m::power_policies_per_pass + 3);
+}

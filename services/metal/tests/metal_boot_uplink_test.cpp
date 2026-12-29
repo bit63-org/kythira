@@ -494,6 +494,10 @@ BOOST_AUTO_TEST_CASE(seeded_mutations_never_break_the_decoders) {
             p[rng() % p.size()] = static_cast<char>(rng() & 0xFFU);
         }
         BOOST_CHECK_NO_THROW((void)m::decode_power_steps(st));
+        BOOST_CHECK_NO_THROW((void)m::decode_power_policies(st));
+        BOOST_CHECK_NO_THROW((void)m::decode_power_policy_report(p));
+        BOOST_CHECK_NO_THROW((void)m::serve_boot_uplink(
+            w.registry, "POST", m::boot_power_policy_path, p, bn1_key, w.now));
         BOOST_CHECK_NO_THROW(
             (void)m::serve_boot_uplink(w.registry, "POST", m::boot_power_path, p, bn1_key, w.now));
         if (rng() % 8 == 0) {
@@ -546,4 +550,75 @@ BOOST_AUTO_TEST_CASE(image_fetches_are_signed_the_way_s3_checks_them) {
         sigv4::request{"GET", "/images/khold/other.efi", "", headers, std::nullopt}, rules, at);
     BOOST_TEST_REQUIRE(moved.has_value());
     BOOST_TEST(!sigv4::verify(*moved, sigv4::derive_signing_key("boot-secret", moved->scope)));
+}
+
+// az-cold-start task 2b: a boot node apart gets the policy calls it owes
+// over the uplink, makes them and reports; only for its own hosts.
+BOOST_AUTO_TEST_CASE(a_boot_node_apart_pushes_power_on_policies) {
+    world w;
+    bool up = true;
+    m::remote_uplink uplink1(w.transport(bn1_key, up));
+    const auto tasks = uplink1.power_policies("bn-1", w.now, m::power_policies_per_pass);
+    BOOST_TEST_REQUIRE(tasks.has_value());
+    BOOST_TEST_REQUIRE(tasks->size() == 1U);
+    BOOST_TEST(tasks->front().host.host_id == w.h1);
+    BOOST_TEST(tasks->front().apply);
+
+    m::simulated_fleet fleet;
+    m::simulated_drivers drivers(fleet);
+    m::boot_agent agent("bn-1", static_cast<m::power_step_link&>(uplink1), drivers.lookup());
+    (void)agent.tick(++w.now);
+    const auto h = w.host(w.h1);
+    BOOST_TEST_REQUIRE(h.power_policy.has_value());
+    BOOST_TEST(!h.power_policy->fault().has_value());
+    BOOST_TEST((fleet.machine(w.h1)->policy == h.power_policy->policy));
+    BOOST_TEST(!w.host(w.h2).power_policy.has_value());
+    BOOST_TEST(uplink1.power_policies("bn-1", w.now, 8)->empty());
+
+    // bn-2 cannot report on bn-1's host; a report must say what the BMC
+    // holds or why not, not both or neither.
+    const m::report_power_policy_command forged{
+        .host_id = w.h1,
+        .policy = h.power_policy->policy,
+        .state = m::power_policy_state{.restore = m::power_restore::always_off, .delay_s = 0U}};
+    auto r = m::serve_boot_uplink(w.registry, "POST", m::boot_power_policy_path,
+                                  m::encode_power_policy_report(forged), bn2_key, ++w.now);
+    BOOST_TEST(r.status == 403U);
+    auto both = forged;
+    both.error = "and an error";
+    BOOST_TEST(!m::decode_power_policy_report(m::encode_power_policy_report(both)).ok());
+    auto neither = forged;
+    neither.state.reset();
+    BOOST_TEST(!m::decode_power_policy_report(m::encode_power_policy_report(neither)).ok());
+    const auto back = m::decode_power_policy_report(m::encode_power_policy_report(forged));
+    BOOST_TEST_REQUIRE(back.ok(), back.error());
+    BOOST_TEST((back.value() == forged));
+    auto error_only = neither;
+    error_only.error = "BMC busy";
+    BOOST_TEST((m::decode_power_policy_report(m::encode_power_policy_report(error_only)).value() ==
+                error_only));
+
+    // The task list decodes strictly: a manual host, an unknown field or
+    // restore setting, or too many tasks are refused.
+    m::power_policy_task t{.host = {}, .want = h.power_policy->policy, .apply = false};
+    t.host.host_id = 4;
+    t.host.state = host_state::in_service;
+    t.host.power = {.driver = m::power_driver::redfish, .address = "https://bmc-4"};
+    t.host.boot_node = "bn-1";
+    const auto body = m::encode_power_policies({t});
+    const auto got = m::decode_power_policies(body);
+    BOOST_TEST_REQUIRE(got.ok(), got.error());
+    BOOST_TEST((got.value().front() == t));
+    auto manual = t;
+    manual.host.power.driver = m::power_driver::manual;
+    BOOST_TEST(!m::decode_power_policies(m::encode_power_policies({manual})).ok());
+    auto extra = body;
+    extra.insert(extra.find("\"HostId\""), "\"Extra\":1,");
+    BOOST_TEST(!m::decode_power_policies(extra).ok());
+    auto bad = body;
+    bad.replace(bad.find("always_on"), 9, "sometimes");
+    BOOST_TEST(!m::decode_power_policies(bad).ok());
+    BOOST_TEST(!m::decode_power_policies(
+                    m::encode_power_policies(std::vector(m::power_policies_per_pass + 1, t)))
+                    .ok());
 }

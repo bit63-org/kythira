@@ -24,6 +24,12 @@
 /// | `POST /kythira-metal/v1/boot/power` | `{"HostId", "Seq", "Phase",
 /// "Detail"}` | the registry result's bytes (`encode_result`); 503 when it
 /// did not commit |
+/// | `GET /kythira-metal/v1/boot/power-policies` | none | `{"Policies":
+/// [...]}`, the BMC calls the caller owes its hosts' power-on policies
+/// (`encode_power_policies`, az-cold-start task 2b) |
+/// | `POST /kythira-metal/v1/boot/power-policy` | `{"HostId", "Restore",
+/// "DelaySeconds", "Held", "Error"}` | the registry result's bytes; 503
+/// when it did not commit |
 /// | `POST /kythira-metal/v1/boot/checks` | a host's signed self-check
 /// report (host_checks_wire.hpp) | `{"Outcome", "Detail"}`; 403 for a
 /// report that does not verify or a host not the caller's |
@@ -87,6 +93,9 @@ inline constexpr std::string_view boot_snapshot_path = "/kythira-metal/v1/boot/s
 inline constexpr std::string_view boot_discovery_path = "/kythira-metal/v1/boot/discovery";
 inline constexpr std::string_view boot_power_steps_path = "/kythira-metal/v1/boot/power-steps";
 inline constexpr std::string_view boot_power_path = "/kythira-metal/v1/boot/power";
+inline constexpr std::string_view boot_power_policies_path =
+    "/kythira-metal/v1/boot/power-policies";
+inline constexpr std::string_view boot_power_policy_path = "/kythira-metal/v1/boot/power-policy";
 inline constexpr std::string_view boot_checks_path = "/kythira-metal/v1/boot/checks";
 /// A wipe image's report, relayed (task 12b).
 inline constexpr std::string_view boot_wipe_path = "/kythira-metal/v1/boot/wipe";
@@ -264,6 +273,182 @@ inline constexpr std::size_t max_power_steps_body = std::size_t{48} << 20U;
     return c;
 }
 
+// ---- power-on policies (az-cold-start task 2b) -------------------------------------
+
+namespace uplink_detail {
+
+[[nodiscard]] inline auto restore_named(std::string_view n) -> std::optional<power_restore> {
+    for (const auto r :
+         {power_restore::always_on, power_restore::always_off, power_restore::last_state}) {
+        if (to_string(r) == n) {
+            return r;
+        }
+    }
+    return std::nullopt;
+}
+
+}  // namespace uplink_detail
+
+/// The BMC calls a boot node owes, as its agent needs them: the host's
+/// id, state and power settings, the policy, and whether to set it or
+/// only read it.
+[[nodiscard]] inline auto encode_power_policies(const std::vector<power_policy_task>& tasks)
+    -> std::string {
+    boost::json::array out;
+    for (const auto& t : tasks) {
+        const auto& h = t.host;
+        out.push_back(
+            boost::json::object{{"HostId", h.host_id},
+                                {"State", static_cast<std::uint64_t>(h.state)},
+                                {"Driver", static_cast<std::uint64_t>(h.power.driver)},
+                                {"Address", h.power.address},
+                                {"Credentials", base64_encode(h.power.credentials)},
+                                {"CertificatePin", base64_encode(h.power.certificate_pin)},
+                                {"BootNode", h.boot_node},
+                                {"Restore", to_string(t.want.restore)},
+                                {"DelaySeconds", t.want.delay_s},
+                                {"Apply", t.apply}});
+    }
+    return boost::json::serialize(boost::json::object{{"Policies", std::move(out)}});
+}
+
+/// The tasks of `encode_power_policies`, strictly: at most
+/// `power_policies_per_pass`, every field present and in range, and no
+/// task for a driver with no BMC to call.
+[[nodiscard]] inline auto decode_power_policies(std::string_view body)
+    -> tpm2::decoded<std::vector<power_policy_task>> {
+    using result = tpm2::decoded<std::vector<power_policy_task>>;
+    if (body.size() > max_power_steps_body) {
+        return result::fail("the power policies are too large");
+    }
+    auto o = detail::parse_object(body);
+    if (!o) {
+        return result::fail(o.error());
+    }
+    detail::fields top(*o, "");
+    const auto* list = top.array("Policies");
+    if (auto e = top.finish(); !e.empty()) {
+        return result::fail(e);
+    }
+    if (list->size() > power_policies_per_pass) {
+        return result::fail("too many power policies");
+    }
+    std::vector<power_policy_task> out;
+    for (std::size_t i = 0; i < list->size(); ++i) {
+        const auto& item = (*list)[i];
+        const auto at = "Policies[" + std::to_string(i) + "]";
+        if (!item.is_object()) {
+            return result::fail(at + " is not an object");
+        }
+        detail::fields f(item.as_object(), at + ".");
+        power_policy_task t;
+        t.host.host_id = f.u64("HostId");
+        const auto state = f.u64("State");
+        const auto driver = f.u64("Driver");
+        t.host.power.address = f.string("Address", false);
+        t.host.power.credentials = f.b64("Credentials", false);
+        t.host.power.certificate_pin = f.b64("CertificatePin", false);
+        t.host.boot_node = f.string("BootNode");
+        const auto restore = uplink_detail::restore_named(f.string("Restore"));
+        const auto delay = f.u64("DelaySeconds");
+        t.apply = f.boolean("Apply");
+        if (auto e = f.finish(); !e.empty()) {
+            return result::fail(e);
+        }
+        if (state < first_host_state || state > last_host_state ||
+            driver < static_cast<std::uint8_t>(power_driver::helm) ||
+            driver > static_cast<std::uint8_t>(power_driver::simulated) || !restore ||
+            delay > 0xFFFF'FFFFULL) {
+            return result::fail(at + " has a value out of range");
+        }
+        if (t.host.power.address.size() > registry_limits::text ||
+            t.host.power.credentials.size() > registry_limits::credentials ||
+            t.host.power.certificate_pin.size() > registry_limits::hash ||
+            t.host.boot_node.size() > registry_limits::name) {
+            return result::fail(at + " has a field too long");
+        }
+        t.host.state = static_cast<host_state>(state);
+        t.host.power.driver = static_cast<power_driver>(driver);
+        if (t.host.power.driver == power_driver::manual ||
+            t.host.power.driver == power_driver::helm) {
+            return result::fail(at + " names a driver with no BMC policy");
+        }
+        t.want = {.restore = *restore, .delay_s = static_cast<std::uint32_t>(delay)};
+        out.push_back(std::move(t));
+    }
+    return out;
+}
+
+[[nodiscard]] inline auto encode_power_policy_report(const report_power_policy_command& c)
+    -> std::string {
+    boost::json::object o{{"HostId", c.host_id},
+                          {"Restore", to_string(c.policy.restore)},
+                          {"DelaySeconds", c.policy.delay_s},
+                          {"Error", c.error}};
+    if (c.state) {
+        boost::json::object held;
+        if (c.state->restore) {
+            held["Restore"] = to_string(*c.state->restore);
+        }
+        if (c.state->delay_s) {
+            held["DelaySeconds"] = *c.state->delay_s;
+        }
+        o["Held"] = std::move(held);
+    }
+    return boost::json::serialize(o);
+}
+
+[[nodiscard]] inline auto decode_power_policy_report(std::string_view body)
+    -> tpm2::decoded<report_power_policy_command> {
+    using result = tpm2::decoded<report_power_policy_command>;
+    auto o = detail::parse_object(body);
+    if (!o) {
+        return result::fail(o.error());
+    }
+    detail::fields f(*o, "");
+    report_power_policy_command c;
+    c.host_id = f.u64("HostId");
+    const auto restore = uplink_detail::restore_named(f.string("Restore"));
+    const auto delay = f.u64("DelaySeconds");
+    c.error = f.string("Error", false);
+    const auto* held = f.has("Held") ? f.object("Held") : nullptr;
+    if (auto e = f.finish(); !e.empty()) {
+        return result::fail(e);
+    }
+    if (!restore || delay > 0xFFFF'FFFFULL) {
+        return result::fail("the policy is out of range");
+    }
+    c.policy = {.restore = *restore, .delay_s = static_cast<std::uint32_t>(delay)};
+    if (held != nullptr) {
+        detail::fields h(*held, "Held.");
+        power_policy_state st;
+        if (h.has("Restore")) {
+            st.restore = uplink_detail::restore_named(h.string("Restore"));
+            if (!st.restore) {
+                return result::fail("Held.Restore is not a power-restore setting");
+            }
+        }
+        if (h.has("DelaySeconds")) {
+            const auto d = h.u64("DelaySeconds");
+            if (d > 0xFFFF'FFFFULL) {
+                return result::fail("Held.DelaySeconds is out of range");
+            }
+            st.delay_s = static_cast<std::uint32_t>(d);
+        }
+        if (auto e = h.finish(); !e.empty()) {
+            return result::fail(e);
+        }
+        c.state = st;
+    }
+    if (c.error.size() > registry_limits::reason) {
+        return result::fail("Error is too long");
+    }
+    if (c.error.empty() == !c.state) {
+        return result::fail("a report carries what the BMC holds or the error, not both");
+    }
+    return c;
+}
+
 // ---- the data layer's side ---------------------------------------------------------
 
 /// The boot node whose registered certificate fingerprint is `fingerprint`.
@@ -361,6 +546,44 @@ struct boot_uplink_response {
             return json_error(403, "the host is not this boot node's");
         }
         auto r = registry_power_link(registry).report_power(now_ms, *node, report.value());
+        if (!r) {
+            return json_error(503, "the report did not commit; send it again");
+        }
+        const auto bytes = encode_result(*r);
+        return {.status = 200,
+                .content_type = "application/octet-stream",
+                .body = std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size())};
+    }
+    if (method == "GET" && path == boot_power_policies_path) {
+        auto tasks =
+            registry_power_link(registry).power_policies(*node, now_ms, power_policies_per_pass);
+        if (!tasks) {
+            return json_error(503, "the registry is unreachable");
+        }
+        return {.status = 200,
+                .content_type = "application/json",
+                .body = encode_power_policies(*tasks)};
+    }
+    if (method == "POST" && path == boot_power_policy_path) {
+        auto report = decode_power_policy_report(body);
+        if (!report) {
+            return json_error(400, report.error());
+        }
+        std::optional<std::string> owner;
+        if (!registry.read([&](const registry_state_machine<>& sm) {
+                if (const auto* h = sm.host(report.value().host_id)) {
+                    owner = h->boot_node;
+                }
+            })) {
+            return json_error(503, "the registry is unreachable");
+        }
+        if (!owner) {
+            return json_error(404, "no such host");
+        }
+        if (*owner != *node) {
+            return json_error(403, "the host is not this boot node's");
+        }
+        auto r = registry_power_link(registry).report_power_policy(now_ms, *node, report.value());
         if (!r) {
             return json_error(503, "the report did not commit; send it again");
         }
@@ -512,6 +735,43 @@ public:
                                     const step_power_command& report)
         -> std::optional<registry_result> override {
         const auto r = _transport("POST", boot_power_path, encode_power_report(report));
+        if (!r || r->first != 200) {
+            return std::nullopt;
+        }
+        try {
+            return decode_result(
+                std::span(reinterpret_cast<const std::byte*>(r->second.data()), r->second.size()));
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    }
+
+    [[nodiscard]] auto power_policies(const std::string& boot_node, std::int64_t /*now_ms*/,
+                                      std::size_t max)
+        -> std::optional<std::vector<power_policy_task>> override {
+        const auto r = _transport("GET", boot_power_policies_path, {});
+        if (!r || r->first != 200) {
+            return std::nullopt;
+        }
+        auto tasks = decode_power_policies(r->second);
+        if (!tasks) {
+            return std::nullopt;
+        }
+        auto out = std::move(tasks).value();
+        std::erase_if(out,
+                      [&](const power_policy_task& t) { return t.host.boot_node != boot_node; });
+        if (out.size() > max) {
+            out.resize(max);
+        }
+        return out;
+    }
+
+    [[nodiscard]] auto report_power_policy(std::int64_t /*now_ms*/,
+                                           const std::string& /*boot_node*/,
+                                           const report_power_policy_command& report)
+        -> std::optional<registry_result> override {
+        const auto r =
+            _transport("POST", boot_power_policy_path, encode_power_policy_report(report));
         if (!r || r->first != 200) {
             return std::nullopt;
         }
