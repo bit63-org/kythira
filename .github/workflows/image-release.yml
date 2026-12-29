@@ -161,6 +161,9 @@ jobs:
     # varies between runs.
     runs-on: ${{ (matrix.pool == 'hosted' || github.event.pull_request.head.repo.fork) && 'ubuntu-24.04' || (vars.KYTHIRA_X64_RUNNER || 'bit63') }}
     timeout-minutes: 300
+    permissions:
+      contents: read
+      packages: read
     env:
       BUILDER: ${{ needs.resolve.outputs.builder }}
       RUNTIME: docker
@@ -193,7 +196,10 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
       - name: Pull the builder
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          printf '%s' "${GH_TOKEN}" | "${RUNTIME}" login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           for attempt in 1 2 3; do
             "${RUNTIME}" pull -q "${BUILDER}" && exit 0
             echo "::warning::pull failed (attempt ${attempt}/3), retrying in 30s..."
@@ -378,6 +384,9 @@ jobs:
     if: needs.resolve.outputs.builder != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
     env:
       BUILDER: ${{ needs.resolve.outputs.builder }}
     steps:
@@ -406,6 +415,8 @@ jobs:
           path: ${{ runner.temp }}/profile
       - name: Start Kythira S3
         if: steps.signed.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           s3="$RUNNER_TEMP/s3"
           mkdir -p "$s3/data"
@@ -419,6 +430,7 @@ jobs:
             echo "AWS_DEFAULT_REGION=us-east-1"
           } >> "$GITHUB_ENV"
           chmod +x "$RUNNER_TEMP/build/bin/s3_gateway_node"
+          printf '%s' "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           docker pull -q "${BUILDER}"
           docker run -d --name kythira-s3 --network host \
             -v "$RUNNER_TEMP/build/bin:/bin-in:ro" -v "$s3:/s3" \
