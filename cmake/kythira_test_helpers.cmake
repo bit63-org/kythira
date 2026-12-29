@@ -21,9 +21,9 @@ include(kythira_test_optimization)
 
 # boost_json, resolved the same way the rest of the project does. Read by
 # add_docker_chaos_scenario_test from the including directory's scope.
-if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
     set(_boost_json_lib
-        "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+        "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
 elseif(TARGET Boost::json)
     set(_boost_json_lib Boost::json)
 else()

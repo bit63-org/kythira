@@ -1322,8 +1322,8 @@ if(folly_FOUND)
     target_link_libraries(network_simulator INTERFACE Folly::folly)
     # When linking Folly, we must also link Boost::context (required by Folly fibers)
     # Use vcpkg static library if available for compatibility
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
-        target_link_libraries(network_simulator INTERFACE "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+        target_link_libraries(network_simulator INTERFACE "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
     elseif(TARGET Boost::context)
         target_link_libraries(network_simulator INTERFACE Boost::context)
     endif()
@@ -1337,10 +1337,10 @@ if(Boost_FOUND)
     # Create boost_json imported library using vcpkg static library if available
     # This ensures compatibility with vcpkg-built Folly
     if(NOT TARGET boost_json)
-        if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+        if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
             add_library(boost_json STATIC IMPORTED)
             set_target_properties(boost_json PROPERTIES
-                IMPORTED_LOCATION "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a"
+                IMPORTED_LOCATION "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a"
             )
         elseif(TARGET Boost::json)
             add_library(boost_json ALIAS Boost::json)

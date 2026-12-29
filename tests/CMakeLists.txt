@@ -21,15 +21,15 @@ target_link_libraries(kythira_test_pch PUBLIC
 if(TARGET Folly::folly)
     target_link_libraries(kythira_test_pch PUBLIC Folly::folly)
 endif()
-if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
     target_link_libraries(kythira_test_pch PUBLIC
-        "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+        "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
 elseif(TARGET Boost::json)
     target_link_libraries(kythira_test_pch PUBLIC Boost::json)
 endif()
-if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
     target_link_libraries(kythira_test_pch PUBLIC
-        "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+        "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
 elseif(TARGET Boost::context)
     target_link_libraries(kythira_test_pch PUBLIC Boost::context)
 endif()
@@ -4010,9 +4010,9 @@ target_link_libraries(quorum_management_test PRIVATE
 )
 if(TARGET Folly::folly)
     target_link_libraries(quorum_management_test PRIVATE Folly::folly)
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
         target_link_libraries(quorum_management_test PRIVATE
-            "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+            "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
     elseif(TARGET Boost::context)
         target_link_libraries(quorum_management_test PRIVATE Boost::context)
     endif()
@@ -4059,9 +4059,9 @@ target_link_libraries(docker_quorum_manager_test PRIVATE
 )
 if(TARGET Folly::folly)
     target_link_libraries(docker_quorum_manager_test PRIVATE Folly::folly)
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
         target_link_libraries(docker_quorum_manager_test PRIVATE
-            "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+            "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
     elseif(TARGET Boost::context)
         target_link_libraries(docker_quorum_manager_test PRIVATE Boost::context)
     endif()
@@ -4086,9 +4086,9 @@ target_link_libraries(docker_quorum_manager_integration_test PRIVATE
 )
 if(TARGET Folly::folly)
     target_link_libraries(docker_quorum_manager_integration_test PRIVATE Folly::folly)
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
         target_link_libraries(docker_quorum_manager_integration_test PRIVATE
-            "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+            "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
     elseif(TARGET Boost::context)
         target_link_libraries(docker_quorum_manager_integration_test PRIVATE Boost::context)
     endif()
@@ -4113,8 +4113,8 @@ target_link_libraries(bootstrap_property_test PRIVATE
 if(TARGET Folly::folly)
     target_link_libraries(bootstrap_property_test PRIVATE Folly::folly)
 endif()
-if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
-    target_link_libraries(bootstrap_property_test PRIVATE "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+    target_link_libraries(bootstrap_property_test PRIVATE "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
 elseif(TARGET Boost::context)
     target_link_libraries(bootstrap_property_test PRIVATE Boost::context)
 endif()
@@ -4136,8 +4136,8 @@ target_link_libraries(bootstrap_unit_test PRIVATE
 if(TARGET Folly::folly)
     target_link_libraries(bootstrap_unit_test PRIVATE Folly::folly)
 endif()
-if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
-    target_link_libraries(bootstrap_unit_test PRIVATE "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+    target_link_libraries(bootstrap_unit_test PRIVATE "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
 elseif(TARGET Boost::context)
     target_link_libraries(bootstrap_unit_test PRIVATE Boost::context)
 endif()
@@ -4563,9 +4563,9 @@ if(KYTHIRA_ALIBABA_SHARED AND TARGET OpenSSL::SSL AND TARGET httplib::httplib)
             OpenSSL::SSL
             OpenSSL::Crypto
         )
-        if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+        if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
             target_link_libraries(${target_name} PRIVATE
-                "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+                "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
         elseif(TARGET Boost::json)
             target_link_libraries(${target_name} PRIVATE Boost::json)
         endif()
@@ -4609,9 +4609,9 @@ if(KYTHIRA_ALIBABA_SHARED AND TARGET OpenSSL::SSL AND TARGET httplib::httplib
             OpenSSL::SSL
             OpenSSL::Crypto
         )
-        if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+        if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
             target_link_libraries(${target_name} PRIVATE
-                "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+                "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
         elseif(TARGET Boost::json)
             target_link_libraries(${target_name} PRIVATE Boost::json)
         endif()
@@ -4698,9 +4698,9 @@ if(TARGET OpenSSL::SSL AND TARGET httplib::httplib AND KYTHIRA_OCI_SHARED)
     # Boost.JSON is a compiled library here, not header-only: the vcpkg static
     # archive is preferred when present, matching what every other JSON-using
     # test in this file does rather than inventing a second convention.
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
         target_link_libraries(oci_http_client_unit_test PRIVATE
-            "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+            "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
     elseif(TARGET Boost::json)
         target_link_libraries(oci_http_client_unit_test PRIVATE Boost::json)
     endif()
@@ -4731,9 +4731,9 @@ if(TARGET OpenSSL::SSL AND TARGET httplib::httplib AND KYTHIRA_OCI_SHARED)
         OpenSSL::SSL
         OpenSSL::Crypto
     )
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
         target_link_libraries(oci_launch_ladder_unit_test PRIVATE
-            "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+            "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
     elseif(TARGET Boost::json)
         target_link_libraries(oci_launch_ladder_unit_test PRIVATE Boost::json)
     endif()
@@ -4766,9 +4766,9 @@ if(TARGET OpenSSL::SSL AND TARGET httplib::httplib AND KYTHIRA_OCI_SHARED
         OpenSSL::SSL
         OpenSSL::Crypto
     )
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
         target_link_libraries(oci_object_storage_client_unit_test PRIVATE
-            "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+            "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
     elseif(TARGET Boost::json)
         target_link_libraries(oci_object_storage_client_unit_test PRIVATE Boost::json)
     endif()
@@ -4805,9 +4805,9 @@ if(TARGET OpenSSL::SSL AND TARGET httplib::httplib AND KYTHIRA_OCI_SHARED)
         OpenSSL::SSL
         OpenSSL::Crypto
     )
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
         target_link_libraries(oci_federation_unit_test PRIVATE
-            "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+            "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
     elseif(TARGET Boost::json)
         target_link_libraries(oci_federation_unit_test PRIVATE Boost::json)
     endif()
@@ -4843,9 +4843,9 @@ function(kythira_add_oci_test target_name)
         OpenSSL::SSL
         OpenSSL::Crypto
     )
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
         target_link_libraries(${target_name} PRIVATE
-            "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+            "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
     elseif(TARGET Boost::json)
         target_link_libraries(${target_name} PRIVATE Boost::json)
     endif()
@@ -4943,9 +4943,9 @@ if(_KYTHIRA_GATE_OCI_QUORUM_MANAGER AND TARGET OpenSSL::SSL AND TARGET httplib::
         OpenSSL::SSL
         OpenSSL::Crypto
     )
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
         target_link_libraries(oci_tenancy_check PRIVATE
-            "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+            "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
     elseif(TARGET Boost::json)
         target_link_libraries(oci_tenancy_check PRIVATE Boost::json)
     endif()
@@ -5357,15 +5357,15 @@ if(LIBLDNS_FOUND)
     if(TARGET Folly::folly)
         target_link_libraries(dns_peer_discovery_unit_test PRIVATE Folly::folly)
     endif()
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
         target_link_libraries(dns_peer_discovery_unit_test PRIVATE
-            "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+            "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
     elseif(TARGET Boost::json)
         target_link_libraries(dns_peer_discovery_unit_test PRIVATE Boost::json)
     endif()
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
         target_link_libraries(dns_peer_discovery_unit_test PRIVATE
-            "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+            "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
     elseif(TARGET Boost::context)
         target_link_libraries(dns_peer_discovery_unit_test PRIVATE Boost::context)
     endif()
@@ -5392,15 +5392,15 @@ if(POCO_DNSSD_FOUND)
     if(TARGET Folly::folly)
         target_link_libraries(poco_peer_discovery_unit_test PRIVATE Folly::folly)
     endif()
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
         target_link_libraries(poco_peer_discovery_unit_test PRIVATE
-            "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
+            "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")
     elseif(TARGET Boost::json)
         target_link_libraries(poco_peer_discovery_unit_test PRIVATE Boost::json)
     endif()
-    if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+    if(EXISTS "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
         target_link_libraries(poco_peer_discovery_unit_test PRIVATE
-            "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
+            "${_VCPKG_INSTALLED_DIR}/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_context.a")
     elseif(TARGET Boost::context)
         target_link_libraries(poco_peer_discovery_unit_test PRIVATE Boost::context)
     endif()
