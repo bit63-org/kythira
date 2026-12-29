@@ -357,11 +357,13 @@ and is the signal to revoke the key (Requirement 9).
    fleets is an environment setting, not a design change.
 2. Should the service VM's boot name come from hull's frame, so one
    service VM image serves every cell? That is a frame change in
-   antikythera hull-host-agent; not needed for one cell.
+   antikythera hull-host-agent; not needed for one cell. Recorded as
+   metal-host-lifecycle open question 5 (task 11).
 3. The hosts' `db` enrollment and `dbx` updates are provisioning's;
    server-provisioning has the Redfish Secure Boot steps for BF2 hosts,
    but metal's Kythira host image hosts have no `db` enrollment step
-   yet. Task 11 records it rather than builds it.
+   yet. Task 11 records it rather than builds it: metal-host-lifecycle
+   open question 6.
 4. Discovery and wipe are one file (task 2), but `v1/images/<digest>/`
    is keyed by the data's digest, so a `discovery` and a `wipe`
    descriptor for the same file would collide there. Metal boots both

@@ -125,6 +125,12 @@ class ProfileTest(unittest.TestCase):
         self.refused(lab(fleet="Lab"), "fleet:")
         self.refused(lab(**{"boot-url": "http://boot/"}), "boot-url")
         self.refused(lab(**{"boot-url": "https://boot/$(x)"}), "boot-url")
+        # The cell's boot name, not one boot node's address or name.
+        for url in ("https://10.0.0.2/", "https://bn-1.cell-1.lab.example/",
+                    "https://boot.lab/", "https://boot.1.2/", "https://boot.Cell.lab/"):
+            self.refused(lab(**{"boot-url": url}), "the cell's boot name")
+        self.assertEqual(fp.parse(lab(**{"boot-url": "https://boot.c-2.az1.lab:8471/x"}))
+                         ["boot-url"], "https://boot.c-2.az1.lab:8471/x")
         self.refused(lab(channels="dev=0"), "channels")
         self.refused(lab(channels="dev=1 dev=2"), "channels")
         self.refused(lab(**{"min-firmware": "-1"}), "min-firmware")

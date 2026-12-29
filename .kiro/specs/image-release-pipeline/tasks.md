@@ -163,7 +163,7 @@ still need Clark's go to create.
   key, and a rotation test across two releases with file keys (real
   KMS keys wait for task 3b).
 
-- [ ] 11. Boot name: service VM images built with the cell boot name
+- [x] 11. Boot name: service VM images built with the cell boot name
   (`boot.<cell>.<zone>`) and the boot servers' certificate naming it;
   record the per-cell limit and the `db` enrollment gap for Kythira host
   image hosts in metal-host-lifecycle (design open questions 2-3).
