@@ -45,3 +45,10 @@ target_link_libraries(ec2_vpc_stream_test PRIVATE kythira_ec2_fleet)
 # and split tiers.
 kythira_ec2_test(ec2_stream_refs_test "${_ec2_dir}tests/ec2_stream_refs_test.cpp")
 target_link_libraries(ec2_stream_refs_test PRIVATE kythira_ec2_fleet)
+
+# Task 5, Requirements 4.1-4.2: VTEP credentials (per-cell serials,
+# reuse until renewal, rotation revoking older key epochs), revocation
+# lists and their limit, and TunnelPeers retired while every peer is
+# certified.
+kythira_ec2_test(ec2_credentials_test "${_ec2_dir}tests/ec2_credentials_test.cpp")
+target_link_libraries(ec2_credentials_test PRIVATE kythira_ec2_fleet)
