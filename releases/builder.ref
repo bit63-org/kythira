@@ -4,6 +4,7 @@
 # The release builder the image release workflow's build jobs run
 # (.kiro/specs/image-release-pipeline/ task 6b): one line,
 # ghcr.io/bit63-org/kythira-release-builder@sha256:<64 hex>, always by
-# digest. release-builder.yml builds releases/builder/Dockerfile on main
-# and prints the digest; a pull request moves this line. Until the first
-# builder is pushed there is no line, and the build jobs say so and skip.
+# digest. release-builder.yml builds releases/builder/Dockerfile and
+# prints the digest; a pull request moves this line. The package is
+# private, so the jobs log in with their token (packages: read).
+ghcr.io/bit63-org/kythira-release-builder@sha256:a78b18e68f18eb347210bb48cdf298d763a8de06c2f8f293c29746ea7b7f8255
