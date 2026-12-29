@@ -134,6 +134,17 @@ still need Clark's go to create.
   - [ ] 7b. The workflow's sign job in `image-release-<fleet>`, the boot
     checks of Requirement 6 with predicted PCRs, and per-run test keys
     on PRs.
+    Written, pull request half: the `sign` job signs the hosted build
+    with the run's test keys (`resolve` hands them on in a one-day
+    artifact; nothing trusts them) once the antikythera pin has
+    `ak-image-sign`, then `releases/boot_check.py` boots every UKI from
+    a local disk in QEMU with OVMF's Secure Boot build and swtpm: with
+    the db certificate enrolled it must come up locked down and print
+    the predicted PCR 11, with another db certificate the firmware must
+    refuse it. Checked locally on the task 2 build (discovery and the
+    khold host image pass both ways). Left: the fleets' sign job in
+    `image-release-<fleet>` with KMS (after 3b and Clark's
+    environment), and booting the service VM kinds from the release.
 
 - [ ] 8. Publish: `releases/publish.py` (ordered, idempotent writes to
   `v1/images/<digest>/`, conditional ledger put) and metal `PutImage`
