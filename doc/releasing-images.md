@@ -23,7 +23,11 @@ These need Clark's own go, and each is a one-off:
    release is signed until Clark approves that run.
 3. The fleet profile, `releases/fleets/<fleet>.conf`: the image keys'
    public halves, the db certificate, the CAs, the cell boot name
-   (`boot-url https://boot.<cell>.<zone>/`) and the channels. Check it
+   (`boot-url https://boot.<cell>.<zone>/`) and the channels. The db
+   certificate comes from the `image-db-cert.yml` workflow, which runs
+   as the release role in `image-release-<fleet>` (only that role may
+   sign with the db key); its summary gives the audit record for
+   `releases/audit-extra/<fleet>.json`. Check it
    with `python3 releases/fleet_profile.py check releases/fleets/<fleet>.conf`.
 4. The db certificate in every host's UEFI `db`. BF2 hosts get it from
    server-provisioning's Redfish steps; metal's `khold` and `s3_storage`
