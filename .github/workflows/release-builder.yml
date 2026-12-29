@@ -5,12 +5,14 @@ name: Release builder
 
 # Builds the container the image release workflow's build jobs run
 # (releases/builder/Dockerfile; .kiro/specs/image-release-pipeline/ task
-# 6b). A pull request that changes it builds it, so a broken builder is
-# found before it merges; main pushes it to
-# ghcr.io/bit63-org/kythira-release-builder and writes the digest to the
-# job summary. Nothing runs that digest until a pull request puts it in
-# releases/builder.ref, so a pushed image is reviewed before any release
-# is built in it.
+# 6b), and pushes it to ghcr.io/bit63-org/kythira-release-builder, tagged
+# with the commit, writing the digest to the job summary: from main, and
+# from a pull request of this repository that changes the builder, so
+# that pull request can pin the digest it built and test the release in
+# it before it merges. Nothing runs a digest until a reviewed pull
+# request puts it in releases/builder.ref, so a pushed image is
+# reviewed before any release is built in it. A fork's pull request
+# builds without pushing.
 #
 # Hosted runner: the build installs kythira's whole vcpkg manifest from
 # source (no binary cache: the builder's libraries are part of what a
@@ -49,6 +51,9 @@ jobs:
       packages: write
     env:
       IMAGE: ghcr.io/bit63-org/kythira-release-builder
+      # The commit the image was built from: a pull request's head, not
+      # the merge commit GitHub tests it as.
+      REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,22 +70,24 @@ jobs:
       - name: Build
         run: |
           docker build -f releases/builder/Dockerfile \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            -t "${IMAGE}:${GITHUB_SHA}" .
-          docker run --rm "${IMAGE}:${GITHUB_SHA}" sh -c \
+            --label "org.opencontainers.image.revision=${REVISION}" \
+            -t "${IMAGE}:${REVISION}" .
+          docker run --rm "${IMAGE}:${REVISION}" sh -c \
             'test -s /opt/kythira-deps/inputs.sha256 && rustc --version && g++-13 --version | head -n1 && g++-14 --version | head -n1'
-          got="$(docker run --rm "${IMAGE}:${GITHUB_SHA}" cat /opt/kythira-deps/inputs.sha256)"
+          got="$(docker run --rm "${IMAGE}:${REVISION}" cat /opt/kythira-deps/inputs.sha256)"
           want="$(releases/builder/deps-inputs.sh .)"
           [[ "${got}" == "${want}" ]] || { echo "::error::the builder recorded ${got}, the checkout is ${want}" >&2; exit 1; }
 
       - name: Push
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: >-
+          (github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
+          || (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf '%s' "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
-          docker push "${IMAGE}:${GITHUB_SHA}"
-          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE}:${GITHUB_SHA}")"
+          docker push "${IMAGE}:${REVISION}"
+          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE}:${REVISION}")"
           docker logout ghcr.io
           {
             echo "### Release builder pushed"

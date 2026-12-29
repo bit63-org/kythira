@@ -5,8 +5,8 @@
 # task 6b): every compiler, library and tool a release's images are built
 # with, so that the hosted build and the bit63 build run the same bytes.
 # The release workflow runs it by digest (releases/builder.ref), never by
-# tag; .github/workflows/release-builder.yml builds and pushes it from
-# main, and a pull request moves the digest.
+# tag; .github/workflows/release-builder.yml builds and pushes it, and a
+# pull request moves the digest.
 #
 # Pinned three ways, so that rebuilding this file gives the same tools:
 #   - the base image by digest;
@@ -15,7 +15,7 @@
 #   - Rust by version through a checksummed rustup-init, and vcpkg at
 #     the commit CI uses, installing kythira's manifest
 #     (vcpkg.json, vcpkg-configuration.json, vcpkg-overlays/) into
-#     /opt/kythira-deps. Those three inputs' digest is in
+#     /opt/kythira-deps. Those inputs' digest, with this file's, is in
 #     /opt/kythira-deps/inputs.sha256; releases/builder/build.sh refuses
 #     a checkout whose manifest no longer matches, so a stale builder
 #     cannot quietly build a release against other libraries.
@@ -45,7 +45,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # archive's signing keys (the snapshot signs with them too) and every
 # package against the index, whatever the transport. Everything after
 # it is fetched with TLS checked as well.
-RUN sed -i -E \
+# The snapshot service answers 500/503 in bursts: apt retries each
+# download (with its own growing back-off) before a build fails. A retry
+# fetches the same package, checked against the same signed index.
+RUN echo 'Acquire::Retries "10";' > /etc/apt/apt.conf.d/80-retries \
+    && sed -i -E \
         -e "s|^URIs: http://(archive\|security).ubuntu.com/ubuntu/?$|URIs: https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT}/|" \
         /etc/apt/sources.list.d/ubuntu.sources \
     && grep -q "snapshot.ubuntu.com/ubuntu/${SNAPSHOT}/" /etc/apt/sources.list.d/ubuntu.sources \
@@ -75,10 +79,13 @@ RUN python3 -m venv /opt/kconfig \
     && /opt/kconfig/bin/pip install --no-cache-dir -r /opt/kythira-deps/kconfig-requirements.txt
 
 # kythira's libraries, built with the compiler the release builds with
-# (g++-13, as the khold and metal workflows build khold_node).
+# (g++-13, as the khold and metal workflows build khold_node), with the
+# features configs/release_defconfig needs: nightly.yml's (edhoc, ion,
+# rocksdb), since release_defconfig mirrors nightly_defconfig.
 COPY vcpkg.json vcpkg-configuration.json /opt/kythira-deps/manifest/
 COPY vcpkg-overlays /opt/kythira-deps/manifest/vcpkg-overlays
 COPY releases/builder/deps-inputs.sh /opt/kythira-deps/deps-inputs.sh
+COPY releases/builder/Dockerfile /opt/kythira-deps/manifest/releases/builder/Dockerfile
 RUN git clone --filter=blob:none https://github.com/microsoft/vcpkg.git /opt/vcpkg \
     && git -C /opt/vcpkg checkout -q "${VCPKG_COMMIT}" \
     && /opt/vcpkg/bootstrap-vcpkg.sh -disableMetrics \
@@ -86,7 +93,8 @@ RUN git clone --filter=blob:none https://github.com/microsoft/vcpkg.git /opt/vcp
     && CC=gcc-13 CXX=g++-13 \
        LDFLAGS="-Wl,--push-state,--no-as-needed -latomic -Wl,--pop-state" \
        VCPKG_DEFAULT_TRIPLET=x64-linux \
-       /opt/vcpkg/vcpkg install --triplet x64-linux --no-print-usage --x-feature=edhoc \
+       /opt/vcpkg/vcpkg install --triplet x64-linux --no-print-usage \
+         --x-feature=edhoc --x-feature=ion --x-feature=rocksdb \
          --x-install-root=/opt/kythira-deps/vcpkg_installed \
     && rm -rf /opt/vcpkg/buildtrees /opt/vcpkg/downloads /opt/vcpkg/packages /root/.cache/vcpkg \
     && /opt/kythira-deps/deps-inputs.sh /opt/kythira-deps/manifest > /opt/kythira-deps/inputs.sha256
