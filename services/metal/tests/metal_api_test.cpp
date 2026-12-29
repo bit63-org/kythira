@@ -1224,3 +1224,37 @@ BOOST_AUTO_TEST_CASE(power_on_order_through_the_api) {
     BOOST_TEST(!bmc.at("Bmc").as_object().at("InSync").as_bool());
     BOOST_TEST(bmc.at("Fault").as_string().find("no delayed power-on") != std::string::npos);
 }
+
+// az-cold-start task 12: the operator's drill and early end of recovery
+// mode (admin only), and its status.
+BOOST_AUTO_TEST_CASE(recovery_mode_through_the_api) {
+    fixture f;
+    auto r = f.send("DescribeRecovery", {}, "AKIAREAD", "read-secret");
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(!r.body.at("Active").as_bool());
+    BOOST_TEST(!r.body.contains("LastExit"));
+
+    BOOST_TEST(f.send("BeginRecovery", {}, "AKIAOPS", "ops-secret").status == 403);
+    BOOST_TEST(f.send("BeginRecovery", {{"DurationSeconds", 0}}).status == 400);
+    BOOST_TEST(f.send("BeginRecovery", {{"DurationSeconds", 86'401}}).status == 400);
+    r = f.send("BeginRecovery", {{"DurationSeconds", 600}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(!r.body.at("Existing").as_bool());
+    BOOST_TEST(f.send("BeginRecovery", {}).body.at("Existing").as_bool());
+
+    r = f.send("DescribeRecovery", {});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(r.body.at("Active").as_bool());
+    BOOST_TEST(r.body.at("Entry").as_string() == "operator_drill");
+    BOOST_TEST(r.body.at("EndsBy").to_number<double>() - r.body.at("BeganAt").to_number<double>() ==
+               600.0);
+    BOOST_TEST(r.body.at("Reported").to_number<int>() == 0);
+
+    r = f.send("EndRecovery", {});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    r = f.send("DescribeRecovery", {});
+    BOOST_TEST(!r.body.at("Active").as_bool());
+    BOOST_TEST(r.body.at("LastExit").as_string() == "operator_ended");
+    BOOST_TEST(r.body.at("StillSilent").as_array().empty());
+    BOOST_TEST(f.send("EndRecovery", {}).body.at("Existing").as_bool());
+}

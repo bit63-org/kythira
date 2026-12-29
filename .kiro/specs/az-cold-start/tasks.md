@@ -162,7 +162,7 @@ noted.
     from instance secrets alone. Putting the shares into a pinned
     instance's standing record is the EC2 controller's part of task 5
 
-- [ ] 10. Re-enrollment of expired hosts in service
+- [x] 10. Re-enrollment of expired hosts in service
   - Attested re-enrollment without a lifecycle change; `trust = window`
     hosts listed for the operator
   - _Requirements: 9.1-9.3_
@@ -187,8 +187,13 @@ noted.
     - A self-check report from a host that holds a certificate outside
       `checking` is answered `done` and not recorded: it took its checks
       when it entered service, and nothing is open to take them.
-  - [ ] 10b. List `trust = window` hosts with expired certificates for the
-    operator, in task 12's recovery report.
+  - [x] 10b. List `trust = window` hosts with expired certificates for the
+    operator, in task 12's recovery report. Done with 12a (December 29,
+    2026): when recovery mode ends, the in-service hosts still silent
+    whose trust is `window` or `hosted_software` are kept as
+    `DescribeRecovery`'s `AwaitingEnrollmentWindow`, and each gets an
+    event saying it waits for the operator to open a window. Such a host
+    has no TPM to enroll again with by itself (10a).
 
 - [x] 11. Time floor and time-source checks
   - Commit every 10 minutes; refuse issuing below the floor or more than
@@ -204,6 +209,50 @@ noted.
   - Core `raft::recovery_mode` is done (#1018). Still open: holding one
     in the EC2 controller, the khold controller library and the metal
     registry, which waits for those services to reach main
+  - [x] 12a. The metal registry (December 29, 2026)
+    - Held in the registry (`recovery_record`, snapshot 18, commands 30
+      and 31), not in the leader's memory as `raft::recovery_mode` is: a
+      cold start is when leaders change most, and a new leader must not
+      forget that the fleet is still coming back. It uses that class's
+      config and entry and exit reasons, on the registry clock.
+    - Entry (7.1): the workflow engine's first pass on a new leader
+      begins it when more than 5 % of in-service hosts have no link. A
+      host's link to metal is its boot node, which is seen every minute
+      (on its fetch when apart, and now on its power pass when beside
+      the data layer); one not seen for 3 minutes makes its hosts
+      unlinked. A boot node with no record gives no evidence and its
+      hosts count as linked. `BeginRecovery` starts a drill.
+    - Withheld (7.2), in `plan`: no host fails for a missed step
+      deadline, and no drain starts (`in_service → cordoned`,
+      `cordoned → draining`). A step's own failure still fails the host.
+      Metal declares nothing lost and opens no window by itself, so the
+      other withheld actions have nothing to hold here.
+    - Exit (7.4): 95 % of in-service hosts reported since it began (an
+      event from the host's own request: enrollment, in place after a
+      reboot by task 10a, renewal, checks or discovery), its time ran out
+      (default 30 minutes from its start), or `EndRecovery`. The
+      in-service hosts still silent are recorded, each with an event
+      (7.5). Metal has no silence rules to hand them to; instead a step
+      under way when recovery ended gets its whole deadline again from
+      the end, so the hosts it held do not all fail at the next pass.
+    - `DescribeRecovery` shows whether it holds, why, how many hosts have
+      reported, and the last exit with the hosts still silent.
+    - Task 10's window-host list: of the hosts still silent, those that
+      enrolled through a window are listed apart
+      (`AwaitingEnrollmentWindow`), since they cannot enroll again until
+      the operator opens one. The registry keeps no certificate expiry,
+      so these are the silent window hosts, not only the expired ones.
+    - Not yet: exporting it as metrics (metal exports none yet), and a
+      host that booted from its cached copy while its boot node was down
+      contacts metal again only at its next renewal or reboot, so it can
+      be listed as still silent though it serves.
+  - [ ] 12b. The khold controller library. The library is on main
+    (`controller/controller.hpp`) and can hold one now, withholding its
+    replacements and drains. Only its start-up inputs (the servers in
+    service and those linked) come from the controller's host, the EC2
+    data layer of khold task 21, so wiring it into a running daemon waits
+    on that.
+  - [ ] 12c. The EC2 controller.
 
 - [ ] 13. Customer instance restart after a cold start
   - Restart waves per cell, priority order, instance-store rules,

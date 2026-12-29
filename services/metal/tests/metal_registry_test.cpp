@@ -897,7 +897,10 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     // software flag (3), no window confirmation or fingerprint (5), no
     // attested PCR 15 (4), no helm report (1), the power-on tier (1, the
     // khold role's tier 1), domain (4) and inrush (4), no BMC report (1),
-    // and six empty counts (24), all zero bytes but the tier. Version 16
+    // six empty counts (24), and recovery mode never entered (43: flags,
+    // times, two empty host lists and its version), all zero bytes but the
+    // tier. Version 17 has no recovery record (az-cold-start task 12),
+    // version 16
     // has no power-on fields or power domain count (and takes its role's
     // tier), version 15 has no helm report, version 14 no attested PCR 15, version 13 no window
     // confirmation, version 12 has no custody, trust or flag, version 11 no service VM
@@ -912,10 +915,10 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
     const auto current = h.sm.get_state();
-    constexpr std::size_t tail_now = 103;
+    constexpr std::size_t tail_now = 146;
     BOOST_TEST_REQUIRE(current.size() > tail_now);
     for (std::size_t i = 1; i <= tail_now; ++i) {
-        const auto want = i == 34 ? std::byte{1} : std::byte{0};
+        const auto want = i == 77 ? std::byte{1} : std::byte{0};
         BOOST_TEST_REQUIRE((current[current.size() - i] == want), "byte " << i << " from the end");
     }
     auto older = [&](std::uint8_t version, std::size_t tail) {
@@ -928,13 +931,17 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     for (const auto& old_bytes :
          {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48), older(6, 49), older(7, 53),
           older(8, 62), older(9, 63), older(10, 68), older(11, 72), older(12, 76), older(13, 79),
-          older(14, 84), older(15, 88), older(16, 89)}) {
+          older(14, 84), older(15, 88), older(16, 89), [&] {
+              auto v17 = older(17, 103);
+              v17[v17.size() - 34] = std::byte{1};  // its tier, recorded
+              return v17;
+          }()}) {
         sm_type old;
         old.restore_from_snapshot(old_bytes, h.index);
         BOOST_TEST((old.get_state() == current));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{18};
+    v1[0] = std::byte{19};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -1191,6 +1198,10 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
         .policy = {.restore = m::power_restore::last_state, .delay_s = 0},
         .state = std::nullopt,
         .error = "ipmitool exited 1"});
+    ops.emplace_back(m::begin_recovery_command{.entry = raft::recovery_entry::mass_silence_at_start,
+                                               .max_duration_ms = 600'000});
+    ops.emplace_back(
+        m::end_recovery_command{.exit = raft::recovery_exit::timed_out, .still_silent = {3, 9}});
     BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 14);
 
     std::mt19937_64 rng(42);
@@ -1946,4 +1957,56 @@ BOOST_AUTO_TEST_CASE(power_policy_reports_and_the_settings_check) {
                 m::registry_status::invalid_parameter));
     BOOST_TEST((h.run(m::report_power_policy_command{.host_id = 99, .policy = want}).status ==
                 m::registry_status::not_found));
+}
+
+// az-cold-start task 12: recovery mode in the registry. Begin and end are
+// idempotent; the end names the hosts still silent, gives each an event,
+// lists the window hosts apart (task 10b), and it all survives a snapshot.
+BOOST_AUTO_TEST_CASE(recovery_mode_is_held_in_the_registry) {
+    harness h;
+    const auto a = h.reach(in_service, 1);
+    const auto b = h.reach(in_service, 2);
+    BOOST_TEST(!h.sm.recovery().active);
+    BOOST_TEST((h.run(m::begin_recovery_command{.max_duration_ms = 0}).status ==
+                m::registry_status::invalid_parameter));
+    BOOST_TEST(
+        (h.run(m::begin_recovery_command{.max_duration_ms = m::max_recovery_ms + 1}).status ==
+         m::registry_status::invalid_parameter));
+    // Ending what is not active changes nothing.
+    BOOST_TEST(h.run(m::end_recovery_command{}).existing);
+
+    BOOST_TEST_REQUIRE(h.run(m::begin_recovery_command{}).ok());
+    const auto began = h.now;
+    auto rv = h.sm.recovery();
+    BOOST_TEST(rv.active);
+    BOOST_TEST((rv.entry == raft::recovery_entry::operator_drill));
+    BOOST_TEST(rv.began_ms == began);
+    BOOST_TEST(rv.ends_by_ms == began + m::default_recovery_ms);
+    BOOST_TEST(h.run(m::begin_recovery_command{}).existing);
+    BOOST_TEST(h.sm.recovery().began_ms == began);
+
+    // A replica restored mid-recovery holds it too.
+    sm_type copy;
+    copy.restore_from_snapshot(h.sm.get_state(), h.index);
+    BOOST_TEST((copy.recovery() == h.sm.recovery()));
+
+    // The harness enrolls without a quote, so both are window hosts and
+    // wait for the operator.
+    BOOST_TEST((h.sm.host(b)->trust_level == m::trust::window));
+    const auto events = h.sm.host(a)->events.size();
+    BOOST_TEST_REQUIRE(h.run(m::end_recovery_command{.exit = raft::recovery_exit::timed_out,
+                                                     .still_silent = {b, a, a, 999}})
+                           .ok());
+    rv = h.sm.recovery();
+    BOOST_TEST(!rv.active);
+    BOOST_TEST((rv.exit == raft::recovery_exit::timed_out));
+    BOOST_TEST(rv.ended_ms == h.now);
+    BOOST_TEST((rv.still_silent == std::vector<std::uint64_t>{a, b}));
+    BOOST_TEST((rv.window_hosts == std::vector<std::uint64_t>{a, b}));
+    BOOST_TEST(h.sm.host(a)->events.size() == events + 1);
+    BOOST_TEST(h.sm.host(a)->events.back().detail.find("silent when recovery mode ended") !=
+               std::string::npos);
+    copy.restore_from_snapshot(h.sm.get_state(), h.index);
+    BOOST_TEST((copy.recovery() == h.sm.recovery()));
+    BOOST_TEST((copy.get_state() == h.sm.get_state()));
 }

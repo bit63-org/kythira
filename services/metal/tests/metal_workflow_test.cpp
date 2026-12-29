@@ -710,3 +710,137 @@ BOOST_AUTO_TEST_CASE(the_simulated_fleet_powers_on_by_policy_after_an_outage) {
     });
     BOOST_TEST(!lookup(host(1))->apply_power_policy({}).ok());
 }
+
+// az-cold-start task 12 (Requirement 7): a new leader that finds the
+// hosts' boot nodes silent begins recovery mode; under it no host fails for
+// a missed deadline and no drain starts; it ends when enough hosts have
+// reported, when its time runs out, or by the operator, recording the
+// hosts still silent; and steps under way get their deadline again.
+BOOST_AUTO_TEST_CASE(recovery_mode_holds_off_silence_until_the_fleet_reports) {
+    world w;
+    std::vector<std::uint64_t> ids;
+    for (std::uint64_t k = 1; k <= 4; ++k) {
+        ids.push_back(w.add_host(k));
+        w.goal(ids.back(), m::host_goal::in_service);
+    }
+    // Every boot is played by the environment, so the boot node is seen.
+    BOOST_TEST_REQUIRE(w.until([&] {
+        return std::ranges::all_of(ids, [&](auto id) { return w.host(id).state == in_service; });
+    }));
+    auto recovery = [&] {
+        m::recovery_record out;
+        BOOST_TEST_REQUIRE(
+            w.registry.read([&](const m::registry_state_machine<>& sm) { out = sm.recovery(); }));
+        return out;
+    };
+    auto seen = [&] {
+        BOOST_TEST_REQUIRE(w.registry
+                               .propose({.now_ms = w.now,
+                                         .actor = "boot-node/bn-1",
+                                         .op = m::boot_node_seen_command{.id = "bn-1"}})
+                               ->ok());
+    };
+    // A leader change with the boot node seen just now: no recovery.
+    seen();
+    w.engine = std::make_unique<m::workflow_engine>(w.faulty, w.cfg);
+    w.round();
+    BOOST_TEST(!recovery().active);
+    BOOST_TEST(!w.engine->recovering());
+
+    // The AZ loses power for an hour; the first leader after it finds the
+    // boot node unseen, so every in-service host counts as unlinked.
+    w.now += 3'600'000;
+    w.engine = std::make_unique<m::workflow_engine>(w.faulty, w.cfg);
+    w.round();
+    auto rv = recovery();
+    BOOST_TEST_REQUIRE(rv.active);
+    BOOST_TEST((rv.entry == raft::recovery_entry::mass_silence_at_start));
+    BOOST_TEST(rv.ends_by_ms == rv.began_ms + 30 * 60'000);
+    // Only the first pass judges: the boot node stays silent, nothing more.
+    w.round();
+    BOOST_TEST(recovery().version == rv.version);
+
+    // Under it: an operator's drain waits, and a host stuck in a step past
+    // its deadline does not fail.
+    const auto draining_host = ids[0];
+    BOOST_TEST(w.goal(draining_host, m::host_goal::drained).ok());
+    w.round();
+    BOOST_TEST((w.host(draining_host).state == in_service));
+
+    // Three of four report (an enrollment in place, say); 75 % < 95 %.
+    auto report = [&](std::uint64_t id) {
+        BOOST_TEST_REQUIRE(
+            w.registry
+                .propose({.now_ms = w.now,
+                          .actor = "host/" + std::to_string(id) + " via boot-node/bn-1",
+                          .op =
+                              m::set_certificate_command{
+                                  .host_id = id, .certificate_serial = "c" + std::to_string(id)}})
+                ->ok());
+    };
+    for (const auto id : {ids[1], ids[2], ids[3]}) {
+        report(id);
+    }
+    w.round();
+    BOOST_TEST(recovery().active);
+    report(ids[0]);
+    w.round();
+    rv = recovery();
+    BOOST_TEST(!rv.active);
+    BOOST_TEST((rv.exit == raft::recovery_exit::hosts_reported));
+    BOOST_TEST(rv.still_silent.empty());
+    // Out of it, the drain asked for starts.
+    BOOST_TEST_REQUIRE(w.until(w.in(draining_host, drained)));
+
+    // A drill: nobody reports, it times out with the silent hosts listed,
+    // each given an event.
+    BOOST_TEST(w.registry
+                   .propose({.now_ms = w.now,
+                             .actor = "operator",
+                             .op = m::begin_recovery_command{.max_duration_ms = 60'000}})
+                   ->ok());
+    w.round(30'000);
+    BOOST_TEST(recovery().active);
+    w.round(31'000);
+    rv = recovery();
+    BOOST_TEST(!rv.active);
+    BOOST_TEST((rv.exit == raft::recovery_exit::timed_out));
+    BOOST_TEST((rv.still_silent == std::vector<std::uint64_t>{ids[1], ids[2], ids[3]}));
+    const auto events = w.host(ids[1]).events;
+    BOOST_TEST(events.back().detail.find("silent when recovery mode ended (timed_out)") !=
+               std::string::npos);
+}
+
+// Requirement 7.2 and the hand-off of 7.4, step by step through `plan`: a
+// missed deadline fails nothing in recovery mode, and a step begun before
+// it ended gets its whole deadline from the end.
+BOOST_AUTO_TEST_CASE(plan_withholds_deadlines_in_recovery_and_restarts_them_after) {
+    m::workflow_config cfg;
+    m::host_record h;
+    h.host_id = 7;
+    h.state = enrolling;
+    h.state_entered = 3;
+    h.step = {.seq = 1,
+              .kind = m::step_kind::enroll,
+              .state = enrolling,
+              .state_entered = 3,
+              .begun_ms = 1'000,
+              .deadline_ms = 1'000 + cfg.step_deadline_ms,
+              .status = m::step_status::running};
+    const auto late = h.step.deadline_ms + 1;
+    auto fails = [&](const m::plan_context& ctx, std::int64_t now) {
+        const auto op = m::plan(h, now, cfg, ctx);
+        const auto* t = op ? std::get_if<m::transition_command>(&*op) : nullptr;
+        return t != nullptr && t->to == failed;
+    };
+    BOOST_TEST(fails({}, late));
+    BOOST_TEST(!fails({.recovering = true}, late));
+    // Recovery ended at `late`: the step has until late + its deadline.
+    const m::plan_context after{.recovery_ended_ms = late};
+    BOOST_TEST(!fails(after, late + cfg.step_deadline_ms));
+    BOOST_TEST(fails(after, late + cfg.step_deadline_ms + 1));
+    // A step begun after recovery ended keeps its own deadline.
+    h.step.begun_ms = late + 1;
+    h.step.deadline_ms = late + 2;
+    BOOST_TEST(fails(after, late + 3));
+}

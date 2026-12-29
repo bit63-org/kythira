@@ -57,6 +57,7 @@
 #include <kythira/metal/service_layout.hpp>
 #include <kythira/metal/tpm2_crypto.hpp>
 
+#include <raft/recovery_mode.hpp>
 #include <raft/types.hpp>
 
 #include <algorithm>
@@ -664,6 +665,41 @@ enum class event_kind : std::uint8_t {
     step,
 };
 
+/// Recovery mode (az-cold-start task 12, Requirement 7), held in the
+/// registry rather than in the leader's memory: a cold start is when
+/// leaders change most, and a new leader must not forget that the fleet is
+/// still coming back. While `active` the workflow engine withholds what
+/// silence would otherwise trigger (workflow.hpp `plan`); `exit`,
+/// `ended_ms` and `still_silent` describe the last exit. Times are the
+/// registry clock.
+struct recovery_record {
+    bool active = false;
+    raft::recovery_entry entry = raft::recovery_entry::mass_silence_at_start;
+    std::int64_t began_ms = 0;
+    /// When it ends by itself (Requirement 7.4, default 30 minutes on).
+    std::int64_t ends_by_ms = 0;
+    std::optional<raft::recovery_exit> exit;
+    std::int64_t ended_ms = 0;
+    /// In-service hosts that had not reported when it last ended, which
+    /// are left to the ordinary rules (Requirement 7.4), id order.
+    std::vector<std::uint64_t> still_silent;
+    /// Of those, the hosts that enrolled through a window: with no TPM to
+    /// enroll again by, they wait for the operator to open one
+    /// (Requirement 9.3, task 10b).
+    std::vector<std::uint64_t> window_hosts;
+    std::uint64_t version = 0;
+
+    friend auto operator==(const recovery_record&, const recovery_record&) -> bool = default;
+};
+
+/// How stale a boot node's `last_seen_ms` may be before its next fetch or
+/// pass refreshes it. Recovery mode reads it as the link to metal of the
+/// boot node's hosts (az-cold-start task 12).
+inline constexpr std::int64_t boot_seen_interval_ms = 60'000;
+
+inline constexpr std::int64_t default_recovery_ms = 30LL * 60 * 1000;
+inline constexpr std::int64_t max_recovery_ms = 24LL * 60 * 60 * 1000;
+
 /// Where the operator asked a host to go (task 3); the workflow engine
 /// (task 4) drives it there. A goal ends when the host arrives: `ready ->
 /// in_service` for `in_service`, `reprovision` and `relayout`, `-> drained` for
@@ -1085,6 +1121,22 @@ struct host_record {
     friend auto operator==(const host_record&, const host_record&) -> bool = default;
 };
 
+/// Whether host `h` itself reached metal at or after `since_ms`: an event
+/// its own requests recorded (an enrollment, a renewal, a self-check
+/// report, a discovery report), relayed by a boot node or not. This is
+/// recovery mode's "reported" (Requirement 7.4): a host that came back
+/// enrolls, in place when it was in service (task 10a).
+[[nodiscard]] inline auto host_reported_since(const host_record& h, std::int64_t since_ms) -> bool {
+    const auto self = "host/" + std::to_string(h.host_id);
+    for (auto it = h.events.rbegin(); it != h.events.rend() && it->time_ms >= since_ms; ++it) {
+        if (it->actor.starts_with(self) &&
+            (it->actor.size() == self.size() || it->actor[self.size()] == ' ')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// What `h`'s checks are judged against: its role's minimums, with the
 /// operator's storage link override in place of the role's and its
 /// service VMs' link minimums (Requirement 7.2).
@@ -1211,6 +1263,8 @@ inline constexpr std::size_t max_unclaimed_reports = 4096;
 
 /// Field bounds, checked when a command decodes.
 namespace registry_limits {
+/// Hosts named in one end of recovery mode.
+inline constexpr std::size_t recovery_hosts = std::size_t{1} << 20U;
 /// A `TPM2B_PUBLIC`, a nonce or a digest in an enrollment session.
 inline constexpr std::size_t tpm_object = 1024;
 inline constexpr std::size_t actor = 256;
@@ -1430,6 +1484,29 @@ struct put_power_domain_command {
 /// What a host's BMC holds after the boot node set or re-read its
 /// power-on policy (task 2, Requirements 5.6-5.7); `error` is the
 /// driver's when it could not.
+/// Recovery mode begins (Requirement 7.1): the workflow engine found the
+/// fleet silent when its leader started, or the operator began a drill
+/// (BeginRecovery). Nothing while one is active.
+struct begin_recovery_command {
+    raft::recovery_entry entry = raft::recovery_entry::operator_drill;
+    std::int64_t max_duration_ms = default_recovery_ms;
+
+    friend auto operator==(const begin_recovery_command&, const begin_recovery_command&)
+        -> bool = default;
+};
+
+/// Recovery mode ends (Requirement 7.4): enough hosts reported, its time
+/// ran out, or the operator ended it (EndRecovery). `still_silent` are the
+/// in-service hosts that had not reported, each given an event (7.5).
+/// Nothing while none is active.
+struct end_recovery_command {
+    raft::recovery_exit exit = raft::recovery_exit::operator_ended;
+    std::vector<std::uint64_t> still_silent;
+
+    friend auto operator==(const end_recovery_command&, const end_recovery_command&)
+        -> bool = default;
+};
+
 struct report_power_policy_command {
     std::uint64_t host_id = 0;
     power_on_policy policy;
@@ -1647,7 +1724,8 @@ using registry_operation = std::variant<
     register_rack_command, update_rack_command, report_topology_command, report_checks_command,
     report_wipe_command, begin_enrollment_command, begin_service_enrollment_command,
     set_service_certificate_command, confirm_window_command, report_helm_command,
-    set_power_on_command, put_power_domain_command, report_power_policy_command>;
+    set_power_on_command, put_power_domain_command, report_power_policy_command,
+    begin_recovery_command, end_recovery_command>;
 
 struct registry_command {
     /// The leader's clock when it proposed.
@@ -1779,6 +1857,29 @@ inline auto put(rc::writer& w, const helm_report& h) -> void {
 }
 inline auto put(rc::writer& w, const power_on_policy& p) -> void {
     w.u8(static_cast<std::uint8_t>(p.restore)).u32(p.delay_s);
+}
+inline auto get_recovery_entry(rc::reader& r) -> raft::recovery_entry {
+    return r.enumeration<raft::recovery_entry>(
+        0, static_cast<std::uint8_t>(raft::recovery_entry::operator_drill));
+}
+inline auto get_recovery_exit(rc::reader& r) -> raft::recovery_exit {
+    return r.enumeration<raft::recovery_exit>(
+        0, static_cast<std::uint8_t>(raft::recovery_exit::operator_ended));
+}
+inline auto put(rc::writer& w, const std::vector<std::uint64_t>& ids) -> void {
+    w.u32(static_cast<std::uint32_t>(ids.size()));
+    for (const auto id : ids) {
+        w.u64(id);
+    }
+}
+inline auto get_ids(rc::reader& r) -> std::vector<std::uint64_t> {
+    const auto n = r.count(8, registry_limits::recovery_hosts);
+    std::vector<std::uint64_t> out;
+    out.reserve(n);
+    for (std::uint32_t k = 0; k < n; ++k) {
+        out.push_back(r.u64());
+    }
+    return out;
 }
 inline auto get_power_on_policy(rc::reader& r) -> power_on_policy {
     power_on_policy p;
@@ -2008,6 +2109,11 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 put(w, c.policy);
                 put(w, c.state);
                 w.str(c.error);
+            } else if constexpr (std::is_same_v<T, begin_recovery_command>) {
+                w.u8(static_cast<std::uint8_t>(c.entry)).i64(c.max_duration_ms);
+            } else if constexpr (std::is_same_v<T, end_recovery_command>) {
+                w.u8(static_cast<std::uint8_t>(c.exit));
+                put(w, c.still_silent);
             } else if constexpr (std::is_same_v<T, begin_step_command>) {
                 w.u64(c.host_id);
                 put_state(w, c.state);
@@ -2358,6 +2464,18 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.error = r.str(registry_limits::reason);
             return c;
         }
+        case 30: {
+            begin_recovery_command c;
+            c.entry = get_recovery_entry(r);
+            c.max_duration_ms = r.i64();
+            return c;
+        }
+        case 31: {
+            end_recovery_command c;
+            c.exit = get_recovery_exit(r);
+            c.still_silent = get_ids(r);
+            return c;
+        }
         default:
             throw registry_codec_error("metal registry codec: unknown command");
     }
@@ -2572,6 +2690,19 @@ public:
         for (const auto& [id, d] : _power_domains) {
             w.str(d.id).u32(d.budget_w).u32(d.hosts_per_slot).u64(d.version).i64(d.created_ms);
         }
+        const auto& rv = _recovery;
+        w.boolean(rv.active)
+            .u8(static_cast<std::uint8_t>(rv.entry))
+            .i64(rv.began_ms)
+            .i64(rv.ends_by_ms)
+            .boolean(rv.exit.has_value());
+        if (rv.exit) {
+            w.u8(static_cast<std::uint8_t>(*rv.exit));
+        }
+        w.i64(rv.ended_ms);
+        detail::put(w, rv.still_silent);
+        detail::put(w, rv.window_hosts);
+        w.u64(rv.version);
         return w.take();
     }
 
@@ -2642,6 +2773,10 @@ public:
     [[nodiscard]] auto power_domains() const -> const std::map<std::string, power_domain_record>& {
         return _power_domains;
     }
+
+    // ---- recovery mode (az-cold-start task 12) ---------------------------
+
+    [[nodiscard]] auto recovery() const noexcept -> const recovery_record& { return _recovery; }
     /// The power domain `h` is in: its own, else its rack's, else none
     /// (empty), which is one domain of its own for slots.
     [[nodiscard]] auto effective_power_domain(const host_record& h) const -> std::string {
@@ -2701,7 +2836,7 @@ private:
     /// 17 added each host's power-on tier, domain, inrush and BMC report
     /// (az-cold-start task 2) after its helm report, and the power domain
     /// section after the racks; older hosts take their role's tier.
-    static constexpr std::uint8_t snapshot_version = 17;
+    static constexpr std::uint8_t snapshot_version = 18;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -4322,6 +4457,57 @@ private:
 
     /// After every command that applied: keep each host in its power-on
     /// group (domain, tier) and the slots of the groups that changed.
+    auto apply_one(const registry_command& c, const begin_recovery_command& op) -> registry_result {
+        (void)c;
+        if (op.max_duration_ms <= 0 || op.max_duration_ms > max_recovery_ms) {
+            return fail(registry_status::invalid_parameter,
+                        "recovery mode lasts more than 0 and at most 24 hours");
+        }
+        if (_recovery.active) {
+            return {.version = _recovery.version, .existing = true};
+        }
+        _recovery.active = true;
+        _recovery.entry = op.entry;
+        _recovery.began_ms = _clock_ms;
+        _recovery.ends_by_ms = _clock_ms + op.max_duration_ms;
+        ++_recovery.version;
+        return {.version = _recovery.version};
+    }
+
+    auto apply_one(const registry_command& c, const end_recovery_command& op) -> registry_result {
+        if (!_recovery.active) {
+            return {.version = _recovery.version, .existing = true};
+        }
+        std::set<std::uint64_t> silent;
+        for (const auto id : op.still_silent) {
+            if (_hosts.contains(id)) {
+                silent.insert(id);
+            }
+        }
+        _recovery.active = false;
+        _recovery.exit = op.exit;
+        _recovery.ended_ms = _clock_ms;
+        _recovery.still_silent.assign(silent.begin(), silent.end());
+        _recovery.window_hosts.clear();
+        const std::string why =
+            "silent when recovery mode ended (" + std::string(raft::to_string(op.exit)) + ")";
+        for (const auto id : _recovery.still_silent) {
+            auto& h = _hosts.at(id);
+            const bool window =
+                h.trust_level == trust::window || h.trust_level == trust::hosted_software;
+            if (window) {
+                _recovery.window_hosts.push_back(id);
+            }
+            append_event(h, c, event_kind::updated, h.state, h.state,
+                         window ? why +
+                                      "; it enrolled through a window, so it waits for the "
+                                      "operator to open one"
+                                : why);
+        }
+        ++_recovery.version;
+        return {.version = _recovery.version};
+    }
+
     auto after_apply(const registry_command& c, registry_result& res) -> void {
         std::visit(
             [&](const auto& op) {
@@ -4912,6 +5098,20 @@ private:
                 }
             }
         }
+        if (version >= 18) {
+            auto& rv = _recovery;
+            rv.active = r.boolean();
+            rv.entry = detail::get_recovery_entry(r);
+            rv.began_ms = r.i64();
+            rv.ends_by_ms = r.i64();
+            if (r.boolean()) {
+                rv.exit = detail::get_recovery_exit(r);
+            }
+            rv.ended_ms = r.i64();
+            rv.still_silent = detail::get_ids(r);
+            rv.window_hosts = detail::get_ids(r);
+            rv.version = r.u64();
+        }
         r.expect_end("snapshot");
         rebuild_power_groups();
     }
@@ -4928,6 +5128,7 @@ private:
     std::map<std::string, token_entry> _tokens;
     std::map<std::string, rack_record> _racks;
     std::map<std::string, power_domain_record> _power_domains;
+    recovery_record _recovery;
     // Derived from _hosts, _racks and _power_domains (az-cold-start task
     // 2), rebuilt on restore: each host's power-on group and slot.
     std::map<power_group_key, std::set<std::uint64_t>> _power_groups;

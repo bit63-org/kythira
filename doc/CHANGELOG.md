@@ -5,6 +5,16 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 29, 2026)
 
+- **Metal waits for the fleet after a cold start.** When the metal
+  registry's leader starts and the hosts' boot nodes have not been seen
+  for minutes, it enters recovery mode. Until 95 % of the hosts in
+  service have checked in, or 30 minutes pass, no host fails for a
+  missed deadline and no drain starts, so hosts that are still booting
+  are not mistaken for dead ones. The hosts still silent at the end are
+  recorded, and the steps they were in get their full time again.
+  `BeginRecovery` runs a drill, `EndRecovery` ends it early, and
+  `DescribeRecovery` shows where it stands.
+
 - **A khold stripe group elects again when its leader dies mid-write.**
   A witness writes no blocks, so it is usually a few entries ahead of the
   other data replica. When the leader died at such a moment, the witness
