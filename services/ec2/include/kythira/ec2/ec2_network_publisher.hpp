@@ -49,6 +49,13 @@
 /// the stored frame's signed bytes, so no extra state is kept. A VTEP that
 /// lost its last peer gets an empty frame, never a stale one.
 ///
+/// Retirement (ec2-controller-scale Requirement 4.2, task 5): a VTEP whose
+/// inventory sets `certified`, and every one of whose peers does too, gets
+/// no new TunnelPeers: its role admits peers by their `VtepCredential`.
+/// The stored frame stays as it is (the link sent it already); when any of
+/// them stops setting the flag the next pass builds the frame again: a new
+/// version if the peers changed meanwhile, else the stored one stands.
+///
 /// Built only under `KYTHIRA_EC2_FLEET`.
 
 #include <kythira/ec2/ec2_fleet.hpp>
@@ -90,6 +97,10 @@ struct publish_report {
     std::size_t _frames = 0;    ///< frames stored (new versions)
     std::size_t _commands = 0;  ///< commands recorded
     std::size_t _dropped = 0;   ///< servers whose frames for the VNI were dropped
+    /// VTEPs left without a new TunnelPeers because it and every VTEP it
+    /// shares a VNI with hold certified credentials (ec2-controller-scale
+    /// Requirement 4.2): they find peers by credential instead.
+    std::size_t _retired = 0;
     /// Servers the pass could not finish (unreadable, a refused or
     /// unanswered proposal, no signing key): run it again.
     std::set<std::uint64_t> _retry{};
@@ -362,6 +373,26 @@ private:
         return out;
     }
 
+    /// The VTEP's inventory entry sets `certified` (with a WireGuard key,
+    /// which the flag needs).
+    [[nodiscard]] static auto certified(const std::optional<ak::proto::Inventory>& inv,
+                                        const ipv6_address& vtep) -> bool {
+        namespace p = ak::proto;
+        if (!inv) {
+            return false;
+        }
+        for (std::size_t n = 0; n < inv->vteps.size() && n < inv->tunnels.size(); ++n) {
+            if (std::ranges::equal(inv->vteps[n], vtep, [](std::byte a, std::uint8_t b) {
+                    return std::to_integer<std::uint8_t>(a) == b;
+                })) {
+                const auto& t = inv->tunnels[n];
+                return (t.flags & p::tunnel_flag_certified) != 0 &&
+                       (t.modes & p::tunnel_mode_bit(p::TunnelMode::wireguard)) != 0;
+            }
+        }
+        return false;
+    }
+
     template<class Inventory>
     auto store_tunnel_peers(const server_record& rec, const ipv6_address& vtep,
                             const std::set<ipv6_address>& others, const signing_key& key,
@@ -375,6 +406,16 @@ private:
             for (const auto& [s, a] : list) {
                 owner.emplace(a, s);
             }
+        }
+        // Retired while it and every peer are certified; any one that stops
+        // being certified brings the frame back.
+        if (certified(inventory(rec._server_id), vtep) &&
+            std::ranges::all_of(others, [&](const ipv6_address& o) {
+                const auto it = owner.find(o);
+                return it != owner.end() && certified(inventory(it->second), o);
+            })) {
+            ++out._retired;
+            return true;
         }
         p::TunnelPeers frame;
         frame.server_id = rec._server_id;

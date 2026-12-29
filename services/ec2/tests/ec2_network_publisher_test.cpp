@@ -329,3 +329,49 @@ BOOST_AUTO_TEST_CASE(tunnel_peers_follow_shared_vnis_and_reported_keys) {
     BOOST_TEST(t11b.peers_version == 2U);
     BOOST_TEST(peers_of(12).peers.empty());
 }
+
+// ec2-controller-scale task 5 (Requirement 4.2): a VTEP gets no new
+// TunnelPeers while it and every peer report `certified`, and gets them
+// again when one stops.
+BOOST_AUTO_TEST_CASE(tunnel_peers_retire_while_every_peer_is_certified) {
+    world w;
+    w.attach_on(11);
+    w.attach_on(12);
+    w.attach_on(13);
+    (void)w.publish();
+    const std::set<std::uint64_t> all{11, 12, 13};
+    BOOST_TEST(w.publisher->publish_tunnel_peers(w.net, all)._frames == 3U);
+    std::uint64_t seq = 1;
+    const auto report = [&](const std::set<std::uint64_t>& certified) {
+        ++seq;
+        for (const std::uint64_t s : all) {
+            auto inv = std::get<p::Inventory>(inventory(1, {}));
+            inv.vteps.push_back(wire_vtep(s));
+            inv.tunnels.push_back(
+                {.modes = p::tunnel_mode_bit(p::TunnelMode::wireguard),
+                 .public_key = tunnel_key_of(s),
+                 .flags = certified.contains(s) ? p::tunnel_flag_certified : std::uint8_t{0}});
+            const auto r =
+                w.servers.run(ec2::submit_reports_command{._server_id = s,
+                                                          ._boot_id = 1,
+                                                          ._now_ms = 1,
+                                                          ._reports = {report_bytes(s, seq, inv)}});
+            BOOST_REQUIRE(r._status == ec2::server_group_status::ok);
+        }
+    };
+    // Every VTEP certified: 13's new key would change 11's and 12's peers,
+    // but none of them gets a new frame.
+    report(all);
+    auto r = w.publisher->publish_tunnel_peers(w.net, all);
+    BOOST_TEST(r._retired == 3U);
+    BOOST_TEST(r._frames == 0U);
+    // 13 stops: every VTEP shares the VNI with it, so all resume; 11 and
+    // 12 get 13's key at a new version, 13's own peers are unchanged.
+    report({11, 12});
+    r = w.publisher->publish_tunnel_peers(w.net, all);
+    BOOST_TEST(r._retired == 0U);
+    BOOST_TEST(r._frames == 2U);
+    const auto& f = w.record(11)._frames.at(ec2::tunnel_frame_key(vtep_of(11)));
+    BOOST_TEST(f._version == 2U);
+    BOOST_TEST(p::decode_tunnel_peers(f._payload)->peers.size() == 2U);
+}
