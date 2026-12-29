@@ -866,10 +866,12 @@ class Handler(BaseHTTPRequestHandler):
         else:
             host, _, port = upstream.rpartition(":")
             connection = http.client.HTTPConnection
-        # A container runtime's DNS can lag the first requests after the
-        # services start (seen once under rootless Podman). A failed lookup
-        # sent nothing upstream, so it is safe to try again; any other
-        # error is relayed at once.
+        # A container runtime's DNS can fail for seconds at a time. Under
+        # rootless Podman it did whenever a client container joined or left
+        # the network and the bridge's MAC moved with it, until the scripts
+        # froze that MAC (scripts/pin-bridge-mac.sh). A failed lookup sent
+        # nothing upstream, so it is safe to try again; any other error is
+        # relayed at once.
         #
         # But only until SEND_BUDGET after the request arrived. Each lookup
         # can itself block for the resolver's timeout, and the client gives

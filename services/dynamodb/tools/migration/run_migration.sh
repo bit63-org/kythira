@@ -163,6 +163,10 @@ kill_and_start() {
 }
 
 "${compose[@]}" up -d --no-deps ddb-1 ddb-2 ddb-3 ddb-seg-1 ddb-seg-2 ddb-seg-3 driver
+# Freeze the Podman bridge's MAC before clients come and go, or each
+# container joining or leaving can cost the others their DNS for
+# seconds (scripts/pin-bridge-mac.sh). No-op under Docker.
+KYTHIRA_CONTAINER_RUNTIME="${runtime}" "${root}/scripts/pin-bridge-mac.sh" $("${compose[@]}" ps -q)
 # The driver installs boto3 when it starts; wait for it.
 for _ in $(seq 1 180); do
     if "${compose[@]}" exec -T driver python3 -c "import boto3" > /dev/null 2>&1; then

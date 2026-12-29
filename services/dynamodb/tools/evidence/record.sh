@@ -36,6 +36,10 @@ if [ "${mode}" = compose ]; then
     # runner without a user session does not have, so `up --wait` reports
     # the stub unhealthy even when it is serving.
     "${compose[@]}" up -d stub
+    # Freeze the Podman bridge's MAC before clients come and go, or each
+    # container joining or leaving can cost the others their DNS for
+    # seconds (scripts/pin-bridge-mac.sh). No-op under Docker.
+    KYTHIRA_CONTAINER_RUNTIME="${runtime}" "${here}/../../../../scripts/pin-bridge-mac.sh" $("${compose[@]}" ps -q)
     ready=0
     for _ in $(seq 1 60); do
         if "${compose[@]}" exec -T stub python3 -c \

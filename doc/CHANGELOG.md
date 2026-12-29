@@ -42,6 +42,16 @@ current list of outstanding work, see [TODO.md](TODO.md).
   a power loss. A boot node on its own LAN gets this work over its
   uplink like its other power steps.
 
+- **DynamoDB's Podman client runs no longer lose DNS when a client
+  starts.** Under rootless Podman the network bridge took the lowest MAC
+  of its ports, so a client container joining or leaving could move it,
+  and every other container kept sending DNS queries for the gateway,
+  where aardvark-dns listens, to the old MAC until its ARP entry expired.
+  The forwarder then failed a client's first request after 20 s of
+  "Temporary failure in name resolution" (four DynamoDB module runs since
+  December 28). The DynamoDB container scripts now freeze each bridge's
+  MAC right after the containers start (`scripts/pin-bridge-mac.sh`).
+
 - **A khold stripe group elects again when its leader dies mid-write.**
   A witness writes no blocks, so it is usually a few entries ahead of the
   other data replica. When the leader died at such a moment, the witness

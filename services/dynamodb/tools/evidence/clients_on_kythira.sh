@@ -111,6 +111,10 @@ if [ "${mode}" = compose ]; then
           "${compose[@]}" down -v --remove-orphans' EXIT
     # --no-deps: the forwarder needs no node when it passes calls to AWS.
     "${compose[@]}" up -d --no-deps "${nodes[@]}" forwarder
+    # Freeze the Podman bridge's MAC before clients come and go, or each
+    # container joining or leaving can cost the others their DNS for
+    # seconds (scripts/pin-bridge-mac.sh). No-op under Docker.
+    KYTHIRA_CONTAINER_RUNTIME="${runtime}" "${root}/scripts/pin-bridge-mac.sh" $("${compose[@]}" ps -q)
     # Ready when a request through the forwarder gets an API answer from
     # ddb-2 (its unknown probe key is refused): the stub serves and the node
     # listens. A cluster still electing is fine, since the KCL retries
