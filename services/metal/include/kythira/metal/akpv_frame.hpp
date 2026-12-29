@@ -27,7 +27,7 @@ namespace kythira::metal {
 /// host's PCR 15, which the VM's quote through hull's TPM proxy covers, is
 /// the measurement of the file the VM read. Little-endian:
 ///
-///     0x00 magic u32 "AKPV"   0x04 version u16 (1, 2 or 3)
+///     0x00 magic u32 "AKPV"   0x04 version u16 (1 to 4)
 ///     0x06 mailbox u8 (0, 1)  0x07 reserved u8 (0)
 ///     0x08 server_id u64      0x10 boot_epoch u64     0x18 sequence_floor u64
 ///     version 2: 0x20 cell_id u32, 0x24 reserved u32 (0)
@@ -35,7 +35,15 @@ namespace kythira::metal {
 ///                0x26 flags u8 (bit 0: cell_id set), 0x27 reserved u8,
 ///                0x28 layout: the host's `service-vm` lines, printable
 ///                ASCII, each ending in '\n', as metal renders them
+///     version 4: version 3's head, but layout_length may be 0; then
+///                0x28 profile_sha256 [32] (the host's model profile,
+///                antikythera host-model-profiles; never all zero) and
+///                0x48 layout
 ///
+/// Version 4 is the frame of a host booted with a model profile. Only the
+/// frame reaches the VM (the profile follows it in hull's partition, not
+/// in the VM's initrd); the VM keeps the digest so what it reports names
+/// the profile its host's PCR 15 covers.
 /// Decoded as strictly as antikythera does: exact length for the version,
 /// reserved bytes and unknown flags zero, a non-zero server and epoch.
 struct akpv_frame {
@@ -45,6 +53,8 @@ struct akpv_frame {
     std::uint64_t boot_epoch = 0;
     std::uint64_t sequence_floor = 0;
     std::optional<std::uint32_t> cell_id;
+    /// Version 4: the model profile's SHA-256, 32 raw bytes; else empty.
+    std::string profile_sha256;
     std::string layout;
 
     friend auto operator==(const akpv_frame&, const akpv_frame&) -> bool = default;
@@ -53,6 +63,7 @@ struct akpv_frame {
 inline constexpr std::uint32_t akpv_magic = 0x5650'4B41;  // "AKPV" as little-endian bytes
 inline constexpr std::size_t akpv_v1_size = 0x20;
 inline constexpr std::size_t akpv_head_size = 0x28;
+inline constexpr std::size_t akpv_v4_head_size = 0x48;
 inline constexpr std::size_t akpv_max_layout = 2048;
 
 /// Whether `bytes` starts with the frame's magic (else it is metal's text
@@ -88,20 +99,20 @@ inline auto akpv_le(std::string_view b, std::size_t at, std::size_t n) -> std::u
     f.boot_epoch = detail::akpv_le(b, 0x10, 8);
     f.sequence_floor = detail::akpv_le(b, 0x18, 8);
     std::size_t size = akpv_v1_size;
-    if (f.version == 2 || f.version == 3) {
-        size = akpv_head_size;
+    if (f.version >= 2 && f.version <= 4) {
+        size = f.version == 4 ? akpv_v4_head_size : akpv_head_size;
         if (b.size() < size) {
             return result::fail("the host's frame is truncated");
         }
     } else if (f.version != 1) {
         return result::fail("the host's frame is version " + std::to_string(f.version) +
-                            " (1, 2 or 3 are known)");
+                            " (1 to 4 are known)");
     }
     bool zero = detail::akpv_le(b, 7, 1) == 0;
     if (f.version == 2) {
         f.cell_id = static_cast<std::uint32_t>(detail::akpv_le(b, 0x20, 4));
         zero = zero && detail::akpv_le(b, 0x24, 4) == 0;
-    } else if (f.version == 3) {
+    } else if (f.version == 3 || f.version == 4) {
         const auto cell = static_cast<std::uint32_t>(detail::akpv_le(b, 0x20, 4));
         const auto length = detail::akpv_le(b, 0x24, 2);
         const auto flags = detail::akpv_le(b, 0x26, 1);
@@ -111,15 +122,24 @@ inline auto akpv_le(std::string_view b, std::size_t at, std::size_t n) -> std::u
         } else {
             zero = zero && cell == 0;
         }
-        if (length == 0 || length > akpv_max_layout) {
+        // Version 4 may carry no layout: a host with a profile and no
+        // service VMs. A VM's own host always has one (service_vm_host).
+        if ((length == 0 && f.version == 3) || length > akpv_max_layout) {
             return result::fail("the host's frame has a layout of " + std::to_string(length) +
-                                " bytes (1 to 2048)");
+                                (f.version == 3 ? " bytes (1 to 2048)" : " bytes (0 to 2048)"));
+        }
+        if (f.version == 4) {
+            f.profile_sha256 = std::string(b.substr(akpv_head_size, 32));
+            if (std::ranges::all_of(f.profile_sha256, [](char c) { return c == 0; })) {
+                return result::fail("the host's frame names an all-zero model profile");
+            }
         }
         size += length;
         if (b.size() < size) {
             return result::fail("the host's frame is truncated");
         }
-        f.layout = std::string(b.substr(akpv_head_size, length));
+        f.layout =
+            std::string(b.substr(f.version == 4 ? akpv_v4_head_size : akpv_head_size, length));
     }
     if (b.size() > size) {
         return result::fail("the host's frame has bytes after its end");
