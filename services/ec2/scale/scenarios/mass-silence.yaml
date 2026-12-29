@@ -1,0 +1,24 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Requirement 11.3: mass silence. A tenth of the helms go quiet at 5 s
+# for a minute, as a broken fleet tier would make them look; on main
+# nothing brakes, so each is declared lost after lost_after_s. Task 11
+# turns this into a pause. Not run in CI (minutes).
+name: mass-silence
+servers: 20000
+processes: 2
+duration_s: 30
+lost_after_s: 15
+vpcs:
+  - count: 200
+    nics: 10
+churn:
+  launch_per_s: 20
+  terminate_per_s: 20
+usage_interval_s: 10
+events:
+  - at_s: 5
+    kind: mass_silence
+    fraction: 0.1
+    duration_s: 60

@@ -1,0 +1,19 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Requirement 11.1: 100,000 helms across four processes (one cell
+# each), a mixed population of small VPCs, steady launches and
+# terminations, usage every 10 s. Not run in CI (minutes, gigabytes):
+# record its result in the spec's close-out (task 15).
+name: fleet-100k
+servers: 100000
+processes: 4
+duration_s: 20
+vpcs:
+  - count: 1600
+    nics: 10
+churn:
+  launch_per_s: 200
+  terminate_per_s: 200
+  target: random
+usage_interval_s: 10

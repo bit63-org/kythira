@@ -1,0 +1,21 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Requirement 11.3: the fleet tier restarts. Every helm loses its link
+# at 5 s and reconnects within 10 s; each reconnection is a hello, a
+# replay and a fresh inventory. Not run in CI (minutes).
+name: fleet-restart
+servers: 20000
+processes: 2
+duration_s: 30
+vpcs:
+  - count: 200
+    nics: 10
+churn:
+  launch_per_s: 20
+  terminate_per_s: 20
+usage_interval_s: 10
+events:
+  - at_s: 5
+    kind: fleet_restart
+    duration_s: 10

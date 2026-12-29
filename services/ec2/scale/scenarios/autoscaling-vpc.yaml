@@ -1,0 +1,17 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Requirement 11.3: one 4,000-NIC VPC that autoscales. Every launch and
+# termination is a change to that VPC; on main each change signs and
+# stores a frame per member server. Not run in CI (minutes).
+name: autoscaling-vpc
+servers: 2000
+duration_s: 10
+vpcs:
+  - count: 1
+    nics: 4000
+churn:
+  launch_per_s: 5
+  terminate_per_s: 5
+  target: largest
+usage_interval_s: 10

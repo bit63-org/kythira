@@ -1,0 +1,20 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Task 3's answer to autoscaling-vpc: the same 4,000-interface VPC with
+# the same churn, in stream mode. Each change is one signed delta that
+# every member shares through a reference in its outbox, where frames
+# mode signs and commits a full VpcConfig and MapUpdate per member.
+name: autoscaling-vpc-stream
+servers: 2000
+processes: 1
+duration_s: 10
+vpc_mode: stream
+vpcs:
+  - count: 1
+    nics: 4000
+churn:
+  target: largest
+  launch_per_s: 5
+  terminate_per_s: 5
+usage_interval_s: 10

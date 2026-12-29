@@ -1,0 +1,31 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The scenario CI runs on every build (tests/CMakeLists.txt in this
+# directory's parent, ec2_scale_baseline): small enough for seconds, with
+# every kind of work the larger scenarios have, so a regression in any of
+# them moves a number here.
+name: ci-smoke
+servers: 400
+processes: 2
+servers_per_group: 100
+duration_s: 40
+vpcs:
+  - count: 4
+    nics: 20
+  - count: 1
+    nics: 200
+churn:
+  launch_per_s: 5
+  terminate_per_s: 5
+  target: random
+usage_interval_s: 10
+lost_after_s: 15
+events:
+  - at_s: 5
+    kind: fleet_restart
+    duration_s: 2
+  - at_s: 10
+    kind: mass_silence
+    fraction: 0.1
+    duration_s: 20
