@@ -210,6 +210,19 @@ winning. The group stops instead of serving stale data, and the volume
 goes `impaired` (Requirement 9.8), which is exactly hold's "no in-sync
 replica" case.
 
+The converse needs one exception to that restriction. A witness is
+usually a few descriptors ahead of the other data replica, because it
+writes no blocks, so when the leader dies the surviving data replica
+often lacks the last entries the witness holds. Those entries cannot have
+committed: no configuration recorded that replica lagging. So a witness
+votes for a data voter whose log is shorter than its own when, under
+`all_in_sync`, neither its current configuration, nor the one in force at
+its commit index, nor any configuration entry after that index records the
+candidate lagging, the configuration is not joint, and the candidate holds
+the witness's commit index. Without it the witness refuses for good and,
+as it never campaigns, the group never elects again (found by the
+"controller, one server lost" container scenario).
+
 `majority` (Requirement 7.6) drops the second clause for classes that
 prefer tail latency over the extra copy; it is never the default.
 
