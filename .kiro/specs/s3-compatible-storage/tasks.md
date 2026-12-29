@@ -875,7 +875,7 @@ for a feature with little client use so far. `doc/unsupported.md` says so.
     `gen_s3_actions.py` maps it to its same-named action
   - _Requirements: 2.1, 11.1-11.3_
 
-- [ ] 26. Bucket ABAC
+- [x] 26. Bucket ABAC
   - `PutBucketAbac` / `GetBucketAbac`; with ABAC on, bucket tags feed the
     authorizer's `aws:ResourceTag/*` conditions, and tagging moves to
     `TagResource` / `UntagResource` / `ListTagsForResource` as S3 does
@@ -885,4 +885,11 @@ for a feature with little client use so far. `doc/unsupported.md` says so.
   - Tests: policy conditions on bucket tags allowing and denying each
     action; tag changes taking effect on the next request; the refused
     legacy tagging calls
+  - Built: `s3_abac.hpp` (the `abac` sub-resource, S3 Control routing by
+    `/v20180820/` plus `x-amz-account-id`, the three tagging calls for
+    bucket ARNs), `aws:ResourceTag/*` through the checks' `resource_tags`
+    and `s3:BucketTag/*` only with ABAC on, `aws:RequestTag/*` and
+    `aws:TagKeys` for CreateBucket's tags (now stored) and S3 Control's
+    tagging, and conditional `put_bucket_config` so a tag merge never
+    undoes a concurrent one. The gateway routes S3 Control calls too
   - _Requirements: 2.1, 5_

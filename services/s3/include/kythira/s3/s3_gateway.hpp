@@ -42,6 +42,7 @@
 /// commits nothing of it. A declared length over the limit is refused
 /// before any front end is contacted.
 
+#include <kythira/s3/s3_abac.hpp>
 #include <kythira/s3/s3_auth.hpp>
 #include <kythira/s3/s3_authenticated_call.hpp>
 #include <kythira/s3/s3_context.hpp>
@@ -194,13 +195,26 @@ private:
             return _link->call(call, limited(std::move(in.body)), {}, *passthrough);
         }
 
-        // 2. Route.
+        // 2. Route: S3 Control's tagging calls (`s3_abac.hpp`) by their
+        // path, the rest by the pinned model.
         const auto has_header = [&](std::string_view name) {
             return find_header(in.headers, name).has_value();
         };
-        auto routed = route_request(in.method, in.host, in.target, _options.addressing, has_header);
-        if (!routed) {
-            return fail(routed.error());
+        std::string affinity;
+        if (auto control = route_control(in.method, in.target, in.headers)) {
+            if (!*control) {
+                return fail(control->error());
+            }
+            affinity = affinity_key((*control)->bucket, {});
+        } else {
+            auto routed =
+                route_request(in.method, in.host, in.target, _options.addressing, has_header);
+            if (!routed) {
+                return fail(routed.error());
+            }
+            const auto& r = routed->resource;
+            affinity = affinity_key(
+                r.bucket, !r.key.empty() ? r.key : routed->query.get("prefix").value_or(""));
         }
 
         // 3. Authenticate.
@@ -226,9 +240,6 @@ private:
         call.auth = auth->kind;
         call.who = auth->who;
         call.signature_age_ms = auth->signature_age_ms;
-        const auto& r = routed->resource;
-        const auto affinity = affinity_key(
-            r.bucket, !r.key.empty() ? r.key : routed->query.get("prefix").value_or(""));
         return _link->call(
             call, std::move(body), [reader] { return reader->trailers(); }, affinity);
     }

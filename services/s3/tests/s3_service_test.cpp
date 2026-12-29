@@ -23,6 +23,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -92,6 +93,13 @@ struct memory_copy {
 /// IAM would decide it for a policy that grants `*`.
 struct authorizer {
     az::static_key_authorizer keys;
+    /// A policy for the ABAC tests: decides first when it answers
+    /// (true allows, false denies explicitly), else the key's role does.
+    std::function<std::optional<bool>(const az::principal_context&, const az::authz_request&)>
+        policy;
+    /// The last request `authorize` saw.
+    std::optional<az::authz_request> last;
+    std::mutex last_mu;
 
     authorizer()
         : keys(
@@ -111,6 +119,18 @@ struct authorizer {
     }
     auto authorize(const az::principal_context& w, const az::authz_request& r)
         -> az::authz_decision {
+        {
+            const std::lock_guard lock(last_mu);
+            last = r;
+        }
+        if (policy) {
+            if (auto d = policy(w, r)) {
+                az::authz_decision out;
+                out.allowed = *d;
+                out.explicit_deny = !*d;
+                return out;
+            }
+        }
         return keys.authorize(w, r);
     }
     auto authorize_anonymous(const az::authz_request& r) -> az::authz_decision {
@@ -2951,4 +2971,340 @@ BOOST_AUTO_TEST_CASE(the_website_endpoint_follows_access_and_configuration) {
     const auto get = site(f, "open", "GET", "/", {{"Origin", "https://app.example.com"}});
     BOOST_TEST(get.body == "hi");
     BOOST_TEST(get.header("Access-Control-Allow-Origin") == "https://app.example.com");
+}
+
+// ---- bucket ABAC and S3 Control tagging (task 26) ------------------------
+
+namespace {
+
+const std::string k_abac_arn = "arn%3Aaws%3As3%3A%3A%3Aabac";
+
+auto has_tag(const std::vector<std::pair<std::string, std::string>>& tags, std::string_view k,
+             std::string_view v) -> bool {
+    return std::ranges::any_of(tags, [&](const auto& t) { return t.first == k && t.second == v; });
+}
+
+auto has_key(const az::authz_request& r, std::string_view key) -> bool {
+    return std::ranges::any_of(r.keys, [&](const auto& k) { return k.first == key; });
+}
+
+/// The reader may do anything to a bucket tagged team=blue and nothing to
+/// one tagged team=red, by `aws:ResourceTag/team`; else its role decides.
+auto team_policy(const az::principal_context& w, const az::authz_request& r)
+    -> std::optional<bool> {
+    if (!w.arn.ends_with("/reader")) {
+        return std::nullopt;
+    }
+    if (has_tag(r.resource_tags, "team", "red")) {
+        return false;
+    }
+    if (has_tag(r.resource_tags, "team", "blue")) {
+        return true;
+    }
+    return std::nullopt;
+}
+
+auto abac_body(std::string_view status) -> std::string {
+    return "<AbacStatus xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>" +
+           std::string(status) + "</Status></AbacStatus>";
+}
+
+auto tag_body(const std::vector<std::pair<std::string, std::string>>& tags) -> std::string {
+    std::string out =
+        "<TagResourceRequest xmlns=\"http://awss3control.amazonaws.com/doc/2018-08-20/\"><Tags>";
+    for (const auto& [k, v] : tags) {
+        out += "<Tag><Key>" + k + "</Key><Value>" + v + "</Value></Tag>";
+    }
+    return out + "</Tags></TagResourceRequest>";
+}
+
+auto bucket_tagging(const std::vector<std::pair<std::string, std::string>>& tags) -> std::string {
+    std::string out = "<Tagging><TagSet>";
+    for (const auto& [k, v] : tags) {
+        out += "<Tag><Key>" + k + "</Key><Value>" + v + "</Value></Tag>";
+    }
+    return out + "</TagSet></Tagging>";
+}
+
+/// S3 Control calls, signed as S3 Control's SDKs sign them (service `s3`).
+auto tag_resource(fixture& f, const std::vector<std::pair<std::string, std::string>>& tags,
+                  std::string_view key = "AKIDOWNER", const std::string& arn = k_abac_arn,
+                  std::string_view account = k_owner) -> reply {
+    return f.send("POST", "/v20180820/tags/" + arn, {{"x-amz-account-id", std::string(account)}},
+                  tag_body(tags), key);
+}
+auto untag_resource(fixture& f, const std::vector<std::string>& keys,
+                    std::string_view key = "AKIDOWNER") -> reply {
+    std::string q;
+    for (const auto& k : keys) {
+        q += (q.empty() ? "?" : "&") + std::string("tagKeys=") + k;
+    }
+    return f.send("DELETE", "/v20180820/tags/" + k_abac_arn + q,
+                  {{"x-amz-account-id", std::string(k_owner)}}, {}, key);
+}
+auto list_tags(fixture& f, std::string_view key = "AKIDOWNER") -> reply {
+    return f.send("GET", "/v20180820/tags/" + k_abac_arn,
+                  {{"x-amz-account-id", std::string(k_owner)}}, {}, key);
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(bucket_abac_is_off_until_put_bucket_abac_turns_it_on) {
+    fixture f;
+    f.make_bucket("abac");
+    const auto off = f.send("GET", "/abac?abac");
+    BOOST_TEST_REQUIRE(off.status == 200U, off.body);
+    BOOST_TEST(contains(off.body, "<AbacStatus"));
+    BOOST_TEST(contains(off.body, "<Status>Disabled</Status>"));
+    BOOST_TEST(f.send("PUT", "/abac?abac", {}, abac_body("Enabled")).status == 200U);
+    BOOST_TEST(contains(f.send("GET", "/abac?abac").body, "<Status>Enabled</Status>"));
+    // The reader may read the setting but not change it.
+    BOOST_TEST(contains(f.send("GET", "/abac?abac", {}, {}, "AKIDREADER").body, "Enabled"));
+    BOOST_TEST(f.send("PUT", "/abac?abac", {}, abac_body("Disabled"), "AKIDREADER").code() ==
+               "AccessDenied");
+    BOOST_TEST(f.send("PUT", "/abac?abac", {}, abac_body("On")).code() == "MalformedXML");
+    BOOST_TEST(f.send("PUT", "/abac?abac", {}, "<Abac/>").code() == "MalformedXML");
+    BOOST_TEST(f.send("PUT", "/abac?abac", {}, abac_body("Disabled")).status == 200U);
+    BOOST_TEST(contains(f.send("GET", "/abac?abac").body, "<Status>Disabled</Status>"));
+    BOOST_TEST(f.send("GET", "/none?abac").code() == "NoSuchBucket");
+}
+
+BOOST_AUTO_TEST_CASE(policy_conditions_on_bucket_tags_count_only_with_abac_on) {
+    fixture f;
+    f.auth.policy = team_policy;
+    f.make_bucket("abac");
+    const auto blue = bucket_tagging({{"team", "blue"}});
+    BOOST_TEST_REQUIRE(f.send("PUT", "/abac?tagging", {}, blue).status == 204U);
+    BOOST_TEST(f.send("PUT", "/abac/seed", {}, "seed").status == 200U);
+
+    // ABAC off: the tags are not condition keys, so the reader's role
+    // decides (it may read, not write).
+    BOOST_TEST(f.send("PUT", "/abac/r", {}, "x", "AKIDREADER").code() == "AccessDenied");
+    BOOST_TEST(f.auth.last.has_value());
+    BOOST_TEST(f.auth.last->resource_tags.empty());
+    BOOST_TEST(!has_key(*f.auth.last, "s3:BucketTag/team"));
+
+    // ABAC on: team=blue allows each action, bucket and object alike.
+    BOOST_TEST_REQUIRE(f.send("PUT", "/abac?abac", {}, abac_body("Enabled")).status == 200U);
+    BOOST_TEST(f.send("PUT", "/abac/r", {}, "x", "AKIDREADER").status == 200U);
+    BOOST_TEST(has_tag(f.auth.last->resource_tags, "team", "blue"));
+    BOOST_TEST(has_key(*f.auth.last, "s3:BucketTag/team"));
+    BOOST_TEST(f.send("GET", "/abac/r", {}, {}, "AKIDREADER").body == "x");
+    BOOST_TEST(f.send("GET", "/abac?list-type=2", {}, {}, "AKIDREADER").status == 200U);
+    BOOST_TEST(
+        f.send("PUT", "/abac/r?tagging", {}, bucket_tagging({{"a", "b"}}), "AKIDREADER").status ==
+        200U);
+    BOOST_TEST(f.send("DELETE", "/abac/r", {}, {}, "AKIDREADER").status == 204U);
+    BOOST_TEST(f.send("GET", "/abac?abac", {}, {}, "AKIDREADER").status == 200U);
+
+    // A tag change counts from the next request: team=red denies each.
+    BOOST_TEST_REQUIRE(tag_resource(f, {{"team", "red"}}).status == 204U);
+    BOOST_TEST(f.send("GET", "/abac/seed", {}, {}, "AKIDREADER").code() == "AccessDenied");
+    BOOST_TEST(f.send("PUT", "/abac/r", {}, "x", "AKIDREADER").code() == "AccessDenied");
+    BOOST_TEST(f.send("GET", "/abac?list-type=2", {}, {}, "AKIDREADER").code() == "AccessDenied");
+    BOOST_TEST(f.send("DELETE", "/abac/seed", {}, {}, "AKIDREADER").code() == "AccessDenied");
+    BOOST_TEST(f.send("GET", "/abac?tagging", {}, {}, "AKIDREADER").code() == "AccessDenied");
+    BOOST_TEST(list_tags(f, "AKIDREADER").code() == "AccessDenied");
+    // Untagged, the role decides again.
+    BOOST_TEST_REQUIRE(untag_resource(f, {"team"}).status == 204U);
+    BOOST_TEST(f.send("GET", "/abac/seed", {}, {}, "AKIDREADER").body == "seed");
+    BOOST_TEST(f.send("PUT", "/abac/r", {}, "x", "AKIDREADER").code() == "AccessDenied");
+
+    // And off again, a red tag no longer denies.
+    BOOST_TEST_REQUIRE(tag_resource(f, {{"team", "red"}}).status == 204U);
+    BOOST_TEST_REQUIRE(f.send("PUT", "/abac?abac", {}, abac_body("Disabled")).status == 200U);
+    BOOST_TEST(f.send("GET", "/abac/seed", {}, {}, "AKIDREADER").body == "seed");
+}
+
+BOOST_AUTO_TEST_CASE(abac_moves_bucket_tagging_to_tag_resource) {
+    fixture f;
+    f.make_bucket("abac");
+    const auto tags = bucket_tagging({{"a", "1"}});
+    BOOST_TEST(f.send("PUT", "/abac?tagging", {}, tags).status == 204U);
+    BOOST_TEST_REQUIRE(f.send("PUT", "/abac?abac", {}, abac_body("Enabled")).status == 200U);
+    BOOST_TEST(f.send("PUT", "/abac?tagging", {}, bucket_tagging({{"b", "2"}})).code() ==
+               "InvalidRequest");
+    BOOST_TEST(f.send("DELETE", "/abac?tagging").code() == "InvalidRequest");
+    // Reading keeps working, and sees what TagResource writes.
+    BOOST_TEST(contains(f.send("GET", "/abac?tagging").body, "<Key>a</Key>"));
+    BOOST_TEST(tag_resource(f, {{"b", "2"}}).status == 204U);
+    const auto both = f.send("GET", "/abac?tagging").body;
+    BOOST_TEST(contains(both, "<Key>a</Key>"));
+    BOOST_TEST(contains(both, "<Key>b</Key>"));
+    BOOST_TEST_REQUIRE(f.send("PUT", "/abac?abac", {}, abac_body("Disabled")).status == 200U);
+    BOOST_TEST(f.send("DELETE", "/abac?tagging").status == 204U);
+    BOOST_TEST(f.send("GET", "/abac?tagging").code() == "NoSuchTagSet");
+}
+
+BOOST_AUTO_TEST_CASE(s3_control_tags_buckets) {
+    fixture f;
+    f.make_bucket("abac");
+    const auto none = list_tags(f);
+    BOOST_TEST_REQUIRE(none.status == 200U, none.body);
+    BOOST_TEST(contains(none.body, "<ListTagsForResourceResult"));
+    BOOST_TEST(contains(none.body, "awss3control.amazonaws.com/doc/2018-08-20/"));
+    BOOST_TEST(!contains(none.body, "<Tag>"));
+
+    // TagResource adds and replaces; the rest stay.
+    BOOST_TEST(tag_resource(f, {{"a", "1"}, {"b", "2"}}).status == 204U);
+    BOOST_TEST(tag_resource(f, {{"b", "3"}, {"c", "4"}}).status == 204U);
+    auto listed = list_tags(f).body;
+    BOOST_TEST(contains(listed, "<Key>a</Key><Value>1</Value>"));
+    BOOST_TEST(contains(listed, "<Key>b</Key><Value>3</Value>"));
+    BOOST_TEST(contains(listed, "<Key>c</Key><Value>4</Value>"));
+    BOOST_TEST(contains(f.send("GET", "/abac?tagging").body, "<Key>c</Key>"));
+    // UntagResource removes the keys named; missing ones are ignored.
+    BOOST_TEST(untag_resource(f, {"a", "zz"}).status == 204U);
+    listed = list_tags(f).body;
+    BOOST_TEST(!contains(listed, "<Key>a</Key>"));
+    BOOST_TEST(contains(listed, "<Key>b</Key>"));
+    BOOST_TEST(untag_resource(f, {"b", "c"}).status == 204U);
+    BOOST_TEST(f.send("GET", "/abac?tagging").code() == "NoSuchTagSet");
+
+    // Limits and tag rules.
+    std::vector<std::pair<std::string, std::string>> many;
+    for (int i = 0; i < 50; ++i) {
+        many.emplace_back("k" + std::to_string(i), "v");
+    }
+    BOOST_TEST(tag_resource(f, many).status == 204U);
+    BOOST_TEST(tag_resource(f, {{"one-more", "v"}}).code() == "InvalidTag");
+    BOOST_TEST(tag_resource(f, {{"k1", "replaced"}}).status == 204U);
+    BOOST_TEST(tag_resource(f, {{"aws:x", "v"}}).code() == "InvalidTag");
+    BOOST_TEST(f.send("POST", "/v20180820/tags/" + k_abac_arn,
+                      {{"x-amz-account-id", std::string(k_owner)}}, "<Tags/>")
+                   .code() == "MalformedXML");
+    BOOST_TEST(f.send("DELETE", "/v20180820/tags/" + k_abac_arn,
+                      {{"x-amz-account-id", std::string(k_owner)}})
+                   .code() == "InvalidRequest");
+
+    // The resource and the account.
+    BOOST_TEST(tag_resource(f, {{"a", "1"}}, "AKIDOWNER", "arn%3Aaws%3As3%3A%3A%3Anone").code() ==
+               "NoSuchBucket");
+    BOOST_TEST(tag_resource(f, {{"a", "1"}}, "AKIDOWNER", k_abac_arn, k_other).code() ==
+               "AccessDenied");
+    BOOST_TEST(tag_resource(f, {{"a", "1"}}, "AKIDOWNER", k_abac_arn, "12").code() ==
+               "InvalidRequest");
+    BOOST_TEST(tag_resource(f, {{"a", "1"}}, "AKIDOWNER",
+                            "arn%3Aaws%3As3%3Aus-east-1%3A111122223333%3Aaccesspoint%2Fap")
+                   .code() == "NotImplemented");
+    BOOST_TEST(
+        f.send("GET", "/v20180820/accesspoint/ap", {{"x-amz-account-id", std::string(k_owner)}})
+            .code() == "NotImplemented");
+    BOOST_TEST(
+        f.send("PUT", "/v20180820/tags/" + k_abac_arn, {{"x-amz-account-id", std::string(k_owner)}})
+            .code() == "MethodNotAllowed");
+    // Without the account header it is an S3 request, to a bucket of that name.
+    BOOST_TEST(f.send("GET", "/v20180820/tags/x").code() == "NoSuchBucket");
+    // The caller: tagging is a write the reader's role does not allow.
+    BOOST_TEST(tag_resource(f, {{"a", "1"}}, "AKIDREADER").code() == "AccessDenied");
+    BOOST_TEST(untag_resource(f, {"k1"}, "AKIDREADER").code() == "AccessDenied");
+    BOOST_TEST(list_tags(f, "AKIDREADER").status == 200U);
+    BOOST_TEST(tag_resource(f, {{"a", "1"}}, "").code() == "AccessDenied");
+}
+
+BOOST_AUTO_TEST_CASE(tagging_calls_carry_their_request_tags_and_keys) {
+    fixture f;
+    f.make_bucket("abac");
+    // The reader may tag only with project=Trinity, and untag only scratch.
+    f.auth.policy = [](const az::principal_context& w,
+                       const az::authz_request& r) -> std::optional<bool> {
+        if (!w.arn.ends_with("/reader")) {
+            return std::nullopt;
+        }
+        if (r.action == "s3:TagResource") {
+            return r.request_tags && !r.request_tags->empty() &&
+                   std::ranges::all_of(*r.request_tags, [](const auto& t) {
+                       return t.first == "project" && t.second == "Trinity";
+                   });
+        }
+        if (r.action == "s3:UntagResource") {
+            for (const auto& [k, v] : r.keys) {
+                if (k == "aws:TagKeys") {
+                    return v == std::vector<std::string>{"scratch"};
+                }
+            }
+            return false;
+        }
+        return std::nullopt;
+    };
+    BOOST_TEST(tag_resource(f, {{"project", "Trinity"}}, "AKIDREADER").status == 204U);
+    BOOST_TEST(tag_resource(f, {{"project", "Other"}}, "AKIDREADER").code() == "AccessDenied");
+    BOOST_TEST(tag_resource(f, {{"project", "Trinity"}, {"x", "y"}}, "AKIDREADER").code() ==
+               "AccessDenied");
+    BOOST_TEST(tag_resource(f, {{"scratch", "1"}}).status == 204U);
+    BOOST_TEST(untag_resource(f, {"project"}, "AKIDREADER").code() == "AccessDenied");
+    BOOST_TEST(untag_resource(f, {"scratch"}, "AKIDREADER").status == 204U);
+    BOOST_TEST(contains(list_tags(f).body, "<Key>project</Key>"));
+    BOOST_TEST(!contains(list_tags(f).body, "<Key>scratch</Key>"));
+
+    // CreateBucket's tags are its request tags, and the new bucket's tags.
+    f.auth.policy = [](const az::principal_context& w,
+                       const az::authz_request& r) -> std::optional<bool> {
+        if (w.arn.ends_with("/other") && r.action == "s3:CreateBucket") {
+            return r.request_tags && has_tag(*r.request_tags, "project", "Trinity");
+        }
+        return std::nullopt;
+    };
+    const auto config = [](std::string_view value) {
+        return "<CreateBucketConfiguration><Tags><Tag><Key>project</Key><Value>" +
+               std::string(value) + "</Value></Tag></Tags></CreateBucketConfiguration>";
+    };
+    BOOST_TEST(f.send("PUT", "/tagged", {}, config("Other"), "AKIDOTHER").code() == "AccessDenied");
+    BOOST_TEST(f.send("PUT", "/tagged", {}, {}, "AKIDOTHER").code() == "AccessDenied");
+    BOOST_TEST_REQUIRE(f.send("PUT", "/tagged", {}, config("Trinity"), "AKIDOTHER").status == 200U);
+    BOOST_TEST(contains(f.send("GET", "/tagged?tagging", {}, {}, "AKIDOTHER").body,
+                        "<Value>Trinity</Value>"));
+    BOOST_TEST(f.send("PUT", "/bad", {},
+                      "<CreateBucketConfiguration><Tags><Tag><Key>aws:x</Key><Value>v</Value>"
+                      "</Tag></Tags></CreateBucketConfiguration>")
+                   .code() == "InvalidTag");
+}
+
+BOOST_AUTO_TEST_CASE(concurrent_tag_changes_are_never_lost) {
+    fixture f;
+    f.make_bucket("abac");
+    constexpr int writers = 8;
+    std::vector<s3::header_list> signed_headers;
+    std::vector<std::string> bodies;
+    for (int i = 0; i < writers; ++i) {
+        bodies.push_back(tag_body({{"w" + std::to_string(i), "v"}}));
+        signed_headers.push_back(f.sign("POST", "/v20180820/tags/" + k_abac_arn,
+                                        {{"x-amz-account-id", std::string(k_owner)}},
+                                        bodies.back()));
+    }
+    std::vector<unsigned> status(writers, 0);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < writers; ++i) {
+        threads.emplace_back([&, i] {
+            s3::http_request in;
+            in.method = "POST";
+            in.host = std::string(k_host);
+            in.target = "/v20180820/tags/" + k_abac_arn;
+            in.headers = signed_headers[i];
+            in.body = s3::memory_body(bodies[i]);
+            in.source_ip = "10.0.0.1";
+            status[i] = f.svc->serve(std::move(in)).status;
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    const auto listed = list_tags(f).body;
+    for (int i = 0; i < writers; ++i) {
+        BOOST_TEST(status[i] == 204U);
+        BOOST_TEST(contains(listed, "<Key>w" + std::to_string(i) + "</Key>"));
+    }
+
+    // The index refuses a conditional write on tags that changed.
+    s3::index_command c;
+    c.op = s3::index_command::kind::put_bucket_config;
+    c.bucket = "abac";
+    c.config_name = "tagging";
+    c.document = s3::tagging_xml({{"stale", "v"}});
+    c.conditions.if_none_match_star = true;
+    BOOST_TEST(f.meta.propose(c).status == 412U);
+    c.conditions.if_none_match_star = false;
+    c.conditions.if_match = s3::tagging_xml({{"not", "these"}});
+    BOOST_TEST(f.meta.propose(c).status == 412U);
+    BOOST_TEST(!contains(list_tags(f).body, "stale"));
 }

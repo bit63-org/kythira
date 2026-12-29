@@ -49,6 +49,7 @@
 /// the handler run here. `serve` stays the co-located path, with no hop
 /// (Requirement 14.7).
 
+#include <kythira/s3/s3_abac.hpp>
 #include <kythira/s3/s3_access.hpp>
 #include <kythira/s3/s3_auth.hpp>
 #include <kythira/s3/s3_authenticated_call.hpp>
@@ -95,7 +96,8 @@ namespace kythira::s3 {
         "DeleteBucketPolicy", "GetBucketPolicyStatus", "GetBucketAcl", "PutBucketAcl",
         "GetBucketOwnershipControls", "PutBucketOwnershipControls", "DeleteBucketOwnershipControls",
         "GetPublicAccessBlock", "PutPublicAccessBlock", "DeletePublicAccessBlock",
-        "GetBucketEncryption", "PutBucketEncryption", "DeleteBucketEncryption",
+        "GetBucketEncryption", "PutBucketEncryption", "DeleteBucketEncryption", "GetBucketAbac",
+        "PutBucketAbac",
         // Objects.
         "PutObject", "GetObject", "HeadObject", "DeleteObject", "DeleteObjects", "CopyObject",
         "GetObjectAttributes", "GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging",
@@ -203,6 +205,8 @@ private:
             {"GetBucketTagging", &get_bucket_tagging<M>},
             {"PutBucketTagging", &put_bucket_tagging<M>},
             {"DeleteBucketTagging", &delete_bucket_tagging<M>},
+            {"GetBucketAbac", &get_bucket_abac<M>},
+            {"PutBucketAbac", &put_bucket_abac<M>},
             {"GetBucketEncryption", &get_bucket_encryption<M>},
             {"PutBucketEncryption", &put_bucket_encryption<M>},
             {"DeleteBucketEncryption", &delete_bucket_encryption<M>},
@@ -325,6 +329,12 @@ private:
         const auto has_header = [&](std::string_view name) {
             return find_header(in.headers, name).has_value();
         };
+        if (auto control = route_control(in.method, in.target, in.headers)) {
+            if (!*control) {
+                return fail(control->error());
+            }
+            return serve_control(in, request_id, verified, std::move(trailers), **control);
+        }
         auto routed = route_request(in.method, in.host, in.target, _options.addressing, has_header);
         if (!routed) {
             return fail(routed.error());
@@ -373,6 +383,93 @@ private:
         return std::move(*result);
     }
 
+    /// An S3 Control tagging request (`s3_abac.hpp`): authenticated as
+    /// any other, on the bucket its ARN names in the account
+    /// `x-amz-account-id` names.
+    auto serve_control(http_request& in, const std::string& request_id,
+                       const authenticated* verified, std::function<header_list()> trailers,
+                       const control_request& control) -> s3_response {
+        const auto fail = [&](const aws_rest_xml::error& e) {
+            return error_response(e, request_id);
+        };
+        const auto qmark = in.target.find('?');
+        const std::string_view path = std::string_view(in.target).substr(0, qmark);
+        const std::string_view raw_query = qmark == std::string::npos
+                                               ? std::string_view{}
+                                               : std::string_view(in.target).substr(qmark + 1);
+        const sigv4::request signed_view{in.method, path, raw_query, in.headers, std::nullopt};
+        auto auth = verified != nullptr
+                        ? aws_rest_xml::result<authenticated>(*verified)
+                        : authenticate(*_authorizer, signed_view, _rules, now_seconds());
+        if (!auth) {
+            return fail(auth.error());
+        }
+        if (!auth->who) {
+            return fail(access_denied());
+        }
+        s3_request req;
+        req.method = in.method;
+        req.resource.bucket = control.bucket;
+        req.headers = in.headers;
+        req.source_ip = in.source_ip;
+        req.secure_transport = in.secure_transport;
+        req.request_id = request_id;
+        if (verified != nullptr) {
+            req.trailers = trailers ? std::move(trailers) : [] { return header_list{}; };
+            req.body = std::move(in.body);
+        } else {
+            auto reader = std::make_shared<payload_reader>(*auth, signed_view);
+            req.trailers = [reader] { return reader->trailers(); };
+            req.body = signed_body(reader, std::move(in.body));
+        }
+        auto result = dispatch_control(control, req, *auth);
+        if (!result) {
+            return fail(result.error());
+        }
+        return std::move(*result);
+    }
+
+    auto dispatch_control(const control_request& control, s3_request& req,
+                          const authenticated& auth) -> handler_result {
+        auto desc = _ctx.meta.bucket(_ctx.catalog_name(control.bucket, control.account_id));
+        if (!desc) {
+            return no_such_bucket(control.bucket);
+        }
+        if (desc->owner != control.account_id) {
+            return access_denied();
+        }
+        bucket_state b;
+        load_bucket_state(_ctx, std::move(*desc), b, req);
+        if (auto e = admit(req, b)) {
+            return *e;
+        }
+        auto facts = facts_for(req, auth, &b);
+        facts.operation = control.operation;
+        if (control.operation == "TagResource") {
+            auto body = bucket_detail::document(_ctx, req);
+            if (!body) {
+                return body.error();
+            }
+            if (auto tags = parse_tag_resource(*body)) {
+                facts.request_tags = std::move(*tags);
+            }
+            req.body = memory_body(std::move(*body));
+        } else if (control.operation == "UntagResource") {
+            facts.tag_keys = control.tag_keys;
+        }
+        if (auto e = authorize_all(*_authorizer, auth, control_checks(control, facts),
+                                   [&](const authz_check&) { return &b.access; })) {
+            return *e;
+        }
+        if (control.operation == "TagResource") {
+            return tag_resource(_ctx, req, b);
+        }
+        if (control.operation == "UntagResource") {
+            return untag_resource(_ctx, control, b);
+        }
+        return list_tags_for_resource(b);
+    }
+
     // ---- authorization ------------------------------------------------------
 
     [[nodiscard]] auto facts_for(const s3_request& req, const authenticated& auth,
@@ -390,6 +487,7 @@ private:
         if (b != nullptr) {
             f.resource_account = b->desc.owner;
             f.bucket_tags = b->tags;
+            f.abac = b->abac;
         }
         return f;
     }
@@ -484,6 +582,12 @@ private:
                 }
                 if (auto doc = aws_rest_xml::parse_xml(*body); doc && !body->empty()) {
                     facts.location_constraint = doc->child_text("LocationConstraint");
+                    // Its tags are `aws:RequestTag/*` and `aws:TagKeys`.
+                    if (const auto* tags = doc->child("Tags")) {
+                        if (auto t = parse_tag_list(*tags)) {
+                            facts.request_tags = std::move(*t);
+                        }
+                    }
                 }
                 req.body = memory_body(std::move(*body));
                 facts.resource_account = auth.who->account;
@@ -584,6 +688,9 @@ private:
         facts.existing_tags = obj.tags;
         if (auto e = authorize(facts, auth, b, nullptr, obj, {})) {
             return *e;
+        }
+        if (b.abac && (op == "PutBucketTagging" || op == "DeleteBucketTagging")) {
+            return tagging_needs_tag_resource();
         }
         const auto fn = bucket_handler(op);
         if (fn == nullptr) {

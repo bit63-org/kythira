@@ -220,6 +220,57 @@ BOOST_AUTO_TEST_CASE(authentication_facts_become_keys) {
     BOOST_TEST(key_of(anon, "s3:authType") == std::vector<std::string>{"<absent>"});
 }
 
+BOOST_AUTO_TEST_CASE(bucket_tags_are_keys_only_with_abac_on) {
+    auto f = facts("GetObject", "bk1", "k");
+    f.bucket_tags = {{"team", "blue"}};
+    auto c = s3::checks_for(f).at(0);
+    BOOST_TEST(key_of(c, "s3:BucketTag/team") == std::vector<std::string>{"<absent>"});
+    BOOST_TEST(c.resource_tags.empty());
+    f.abac = true;
+    c = s3::checks_for(f).at(0);
+    BOOST_TEST(key_of(c, "s3:BucketTag/team") == std::vector<std::string>{"blue"});
+    BOOST_TEST_REQUIRE(c.resource_tags.size() == 1U);
+    BOOST_TEST(c.resource_tags.front().second == "blue");
+    // Bucket actions too.
+    auto b = facts("ListObjectsV2");
+    b.bucket_tags = f.bucket_tags;
+    b.abac = true;
+    BOOST_TEST(s3::checks_for(b).at(0).resource_tags.size() == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(tagging_calls_carry_request_tags) {
+    auto f = facts("CreateBucket");
+    f.request_tags = std::vector<std::pair<std::string, std::string>>{{"project", "Trinity"}};
+    const auto c = s3::checks_for(f).at(0);
+    BOOST_TEST(c.action == "s3:CreateBucket");
+    BOOST_TEST_REQUIRE(c.request_tags.has_value());
+    BOOST_TEST(c.request_tags->front().first == "project");
+    // PutObject declares no aws:RequestTag: its x-amz-tagging is an object's.
+    auto put = facts("PutObject", "bk1", "k");
+    put.headers = {{"x-amz-tagging", "a=1"}};
+    BOOST_TEST(!s3::checks_for(put).at(0).request_tags.has_value());
+    // S3 Control's: TagResource's tags, UntagResource's keys.
+    auto tag = facts("TagResource");
+    tag.request_tags = f.request_tags;
+    const auto t = s3::make_check("TagResource", s3::bucket_arn("aws", "bk1"), tag);
+    BOOST_TEST(t.action == "s3:TagResource");
+    BOOST_TEST(t.resource == "arn:aws:s3:::bk1");
+    BOOST_TEST(t.request_tags.has_value());
+    auto untag = facts("UntagResource");
+    untag.tag_keys = std::vector<std::string>{"a", "b"};
+    const auto u = s3::make_check("UntagResource", s3::bucket_arn("aws", "bk1"), untag);
+    BOOST_TEST(key_of(u, "aws:TagKeys") == (std::vector<std::string>{"a", "b"}));
+    // UpdateObjectEncryption's body supplies the encryption keys.
+    auto enc = facts("UpdateObjectEncryption", "bk1", "k");
+    enc.body_sse = "aws:kms";
+    enc.body_sse_kms_key_id = "arn:aws:kms:us-east-1:111122223333:key/k";
+    const auto e = s3::checks_for(enc).at(0);
+    BOOST_TEST(e.action == "s3:UpdateObjectEncryption");
+    BOOST_TEST(key_of(e, "s3:x-amz-server-side-encryption") == std::vector<std::string>{"aws:kms"});
+    BOOST_TEST(key_of(e, "s3:x-amz-server-side-encryption-aws-kms-key-id") ==
+               std::vector<std::string>{"arn:aws:kms:us-east-1:111122223333:key/k"});
+}
+
 BOOST_AUTO_TEST_CASE(static_roles_split_reads_from_data_writes) {
     const auto roles = s3::s3_static_roles();
     const auto has = [](const auto& list, std::string_view a) {

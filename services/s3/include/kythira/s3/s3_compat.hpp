@@ -58,6 +58,22 @@ struct compat_profile {
 inline constexpr std::string_view compat_tag_prefix = "kythira:compat:";
 
 /// The tags a `<Tagging>` document sets, in order.
+/// The `<Tag><Key/><Value/></Tag>` children of a tag list element
+/// (`TagSet`, CreateBucket's and S3 Control's `Tags`).
+[[nodiscard]] inline auto parse_tag_list(const aws_rest_xml::xml_element& list)
+    -> aws_rest_xml::result<std::vector<std::pair<std::string, std::string>>> {
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto* t : list.children_named("Tag")) {
+        auto k = t->child_text("Key");
+        auto v = t->child_text("Value");
+        if (!k || !v) {
+            return aws_rest_xml::errors::malformed_xml("a Tag needs a Key and a Value");
+        }
+        out.emplace_back(std::move(*k), std::move(*v));
+    }
+    return out;
+}
+
 [[nodiscard]] inline auto parse_tagging(std::string_view xml)
     -> aws_rest_xml::result<std::vector<std::pair<std::string, std::string>>> {
     auto doc = aws_rest_xml::parse_xml(xml);
@@ -71,16 +87,7 @@ inline constexpr std::string_view compat_tag_prefix = "kythira:compat:";
     if (set == nullptr) {
         return aws_rest_xml::errors::malformed_xml("no TagSet");
     }
-    std::vector<std::pair<std::string, std::string>> out;
-    for (const auto* t : set->children_named("Tag")) {
-        auto k = t->child_text("Key");
-        auto v = t->child_text("Value");
-        if (!k || !v) {
-            return aws_rest_xml::errors::malformed_xml("a Tag needs a Key and a Value");
-        }
-        out.emplace_back(std::move(*k), std::move(*v));
-    }
-    return out;
+    return parse_tag_list(*set);
 }
 
 namespace compat_detail {
