@@ -13,7 +13,7 @@ implement: the XML error `NotImplemented` ("A header you provided implies
 functionality that is not implemented") with HTTP status 501, which every
 SDK surfaces as a non-retryable service error (`s3_service.hpp`).
 
-The model has 116 operations. 75 are implemented; of the other 41, 3 are
+The model has 116 operations. 76 are implemented; of the other 40, 2 are
 planned in a spec task and 38 (`none`) are out of the spec's scope.
 
 | Operation | Planned | Reason | Error |
@@ -57,5 +57,4 @@ planned in a spec task and 38 (`none`) are out of the spec's scope.
 | `UpdateBucketMetadataAnnotationTableConfiguration` | none | Out of scope: S3 Metadata, which keeps its tables in S3 Tables. | `NotImplemented`, HTTP 501 |
 | `UpdateBucketMetadataInventoryTableConfiguration` | none | Out of scope: S3 Metadata, which keeps its tables in S3 Tables. | `NotImplemented`, HTTP 501 |
 | `UpdateBucketMetadataJournalTableConfiguration` | none | Out of scope: S3 Metadata, which keeps its tables in S3 Tables. | `NotImplemented`, HTTP 501 |
-| `UpdateObjectEncryption` | task 25 | Not built yet (changing an existing object's encryption in place, added to S3 after the spec was written). | `NotImplemented`, HTTP 501 |
 | `WriteGetObjectResponse` | none | Out of scope: S3 Object Lambda. | `NotImplemented`, HTTP 501 |

@@ -7,10 +7,11 @@
 /// @brief SSE-KMS through a KMS's JSON API (.kiro/specs/s3-compatible-storage/
 ///        task 11, Requirement 11.1): the `kythira` and `aws` providers.
 ///
-/// `kms_api_provider` makes `GenerateDataKey` and `Decrypt` calls in the
-/// AWS KMS JSON protocol through a `kms_call`, which sends one operation's
-/// body for a caller and returns the HTTP status and JSON answer. Kythira's
-/// KMS and AWS KMS speak the same protocol, so one provider serves both;
+/// `kms_api_provider` makes `GenerateDataKey`, `Decrypt` and `Encrypt`
+/// (`UpdateObjectEncryption`) calls in the AWS KMS JSON protocol through a
+/// `kms_call`, which sends one operation's body for a caller and returns
+/// the HTTP status and JSON answer. Kythira's KMS and AWS KMS speak the
+/// same protocol, so one provider serves both;
 /// what differs is the transport the daemon hands it (task 16): core's
 /// `kms_endpoint` (the co-located KMS module's in-process client, or
 /// `kms_https_endpoint` to a KMS on another cluster, both of which forward
@@ -79,6 +80,22 @@ public:
             throw kms_error(kms_failure::invalid_ciphertext, "KMS returned no 256-bit key");
         }
         return key;
+    }
+
+    /// `Encrypt` of a data key the caller holds (`UpdateObjectEncryption`).
+    [[nodiscard]] auto encrypt_data_key(const std::string& key_id, const std::string& plaintext,
+                                        const encryption_context& context,
+                                        const kms_caller& who) const -> generated_data_key {
+        boost::json::object req{{"KeyId", key_id}, {"Plaintext", sse_detail::b64(plaintext)}};
+        req["EncryptionContext"] = context_object(context);
+        const auto res = send("Encrypt", req, who);
+        generated_data_key out;
+        out.wrapped = blob(res, "CiphertextBlob");
+        out.key_id = text(res, "KeyId");
+        if (out.wrapped.empty()) {
+            throw kms_error(kms_failure::unavailable, "KMS returned no ciphertext");
+        }
+        return out;
     }
 
 private:

@@ -62,6 +62,7 @@
 #include <kythira/s3/s3_metadata.hpp>
 #include <kythira/s3/s3_multipart.hpp>
 #include <kythira/s3/s3_notifications.hpp>
+#include <kythira/s3/s3_object_encryption.hpp>
 #include <kythira/s3/s3_objects.hpp>
 #include <kythira/s3/s3_post_policy.hpp>
 #include <kythira/s3/s3_replication.hpp>
@@ -98,7 +99,7 @@ namespace kythira::s3 {
         // Objects.
         "PutObject", "GetObject", "HeadObject", "DeleteObject", "DeleteObjects", "CopyObject",
         "GetObjectAttributes", "GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging",
-        "GetObjectAcl", "PutObjectAcl", "ListObjects", "ListObjectsV2",
+        "GetObjectAcl", "PutObjectAcl", "ListObjects", "ListObjectsV2", "UpdateObjectEncryption",
         // Multipart upload.
         "CreateMultipartUpload", "UploadPart", "UploadPartCopy", "ListParts",
         "ListMultipartUploads", "CompleteMultipartUpload", "AbortMultipartUpload",
@@ -261,6 +262,7 @@ private:
             {"DeleteObjectTagging", &delete_object_tagging<M>},
             {"GetObjectAcl", &get_object_acl<M>},
             {"PutObjectAcl", &put_object_acl<M>},
+            {"UpdateObjectEncryption", &update_object_encryption<M>},
             {"ListObjects", &list_objects<M>},
             {"ListObjectsV2", &list_objects_v2<M>},
         };
@@ -517,6 +519,19 @@ private:
             }
             if (auto tags = parse_tagging(*body)) {
                 facts.request_tags = *tags;
+            }
+            req.body = memory_body(std::move(*body));
+        }
+
+        if (op == "UpdateObjectEncryption") {
+            // The body names the encryption and key, condition keys.
+            auto body = bucket_detail::document(_ctx, req);
+            if (!body) {
+                return body.error();
+            }
+            if (auto change = parse_object_encryption(*body)) {
+                facts.body_sse = "aws:kms";
+                facts.body_sse_kms_key_id = change->kms_key_arn;
             }
             req.body = memory_body(std::move(*body));
         }

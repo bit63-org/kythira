@@ -169,6 +169,12 @@ BOOST_AUTO_TEST_CASE(the_local_provider_binds_key_ids_and_contexts) {
     // Another node with the same passphrase reads it.
     const s3::local_key_provider peer(test_secret(1));
     BOOST_TEST(peer.decrypt_data_key("kythira/s3", k.wrapped, ctx, k_owner) == k.plaintext);
+    // A key it did not make wraps the same way, under the id it names.
+    const auto again = p.encrypt_data_key("key-2", k.plaintext, ctx, k_owner);
+    BOOST_TEST(again.plaintext.empty());
+    BOOST_TEST(again.key_id == "key-2");
+    BOOST_TEST(again.wrapped != k.wrapped);
+    BOOST_TEST(p.decrypt_data_key("key-2", again.wrapped, ctx, k_owner) == k.plaintext);
 
     const auto refused = [&](const s3::local_key_provider& q, const std::string& id,
                              const s3::encryption_context& c) {
@@ -374,6 +380,22 @@ BOOST_AUTO_TEST_CASE(the_kms_api_provider_speaks_the_kms_json_protocol) {
     BOOST_TEST(p.decrypt_data_key(k.key_id, k.wrapped, ctx, k_owner) == key);
     BOOST_TEST(sent.back().first == "Decrypt");
     BOOST_TEST(sent.back().second.find(s3::sse_detail::b64("wrapped")) != std::string::npos);
+
+    // Encrypt wraps a key S3 already has (UpdateObjectEncryption).
+    next = {200, R"({"KeyId":"arn:aws:kms:us-east-1:111122223333:key/k2","CiphertextBlob":")" +
+                     s3::sse_detail::b64("rewrapped") + R"("})"};
+    const auto e =
+        p.encrypt_data_key("arn:aws:kms:us-east-1:111122223333:key/k2", key, ctx, k_owner);
+    BOOST_TEST(e.wrapped == "rewrapped");
+    BOOST_TEST(e.plaintext.empty());
+    BOOST_TEST(e.key_id == "arn:aws:kms:us-east-1:111122223333:key/k2");
+    BOOST_TEST(sent.back().first == "Encrypt");
+    BOOST_TEST(sent.back().second ==
+               R"({"KeyId":"arn:aws:kms:us-east-1:111122223333:key/k2","Plaintext":")" +
+                   s3::sse_detail::b64(key) +
+                   R"(","EncryptionContext":{"aws:s3:arn":"arn:aws:s3:::b/k"}})");
+    next = {200, R"({"KeyId":"k2"})"};
+    BOOST_CHECK_THROW((void)p.encrypt_data_key("k2", key, ctx, k_owner), s3::kms_error);
 
     const auto failure = [&](s3::kms_answer a) {
         next = std::move(a);

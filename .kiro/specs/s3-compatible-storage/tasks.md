@@ -858,7 +858,7 @@ unsupported and out of scope: they would add up to 1,000 payloads of up to
 1 MiB beside every object or version, a second per-object storage surface,
 for a feature with little client use so far. `doc/unsupported.md` says so.
 
-- [ ] 25. `UpdateObjectEncryption`
+- [x] 25. `UpdateObjectEncryption`
   - Change an existing object's encryption in place: SSE-S3 to SSE-KMS,
     a different KMS key, or on to a bucket key. Rewrap the object's data
     key under the new provider or key; the sealed chunks are not rewritten,
@@ -867,6 +867,12 @@ for a feature with little client use so far. `doc/unsupported.md` says so.
     S3 refuses them; a version-specific call changes that version only
   - Tests: every allowed and refused transition; a read after the change
     with the old key revoked; concurrent reads during the change
+  - Built: `s3_object_encryption.hpp` (handler), `sse_keys::rewrap` and
+    the providers' `encrypt_data_key` (KMS `Encrypt`) in
+    `s3_encryption.hpp` and `s3_kms_provider.hpp`; the swap is one
+    `set_object_state` entry pinned to the version's stamp. The pinned
+    service reference maps no action to the operation, so
+    `gen_s3_actions.py` maps it to its same-named action
   - _Requirements: 2.1, 11.1-11.3_
 
 - [ ] 26. Bucket ABAC

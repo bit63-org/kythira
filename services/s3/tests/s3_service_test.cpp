@@ -18,6 +18,7 @@
 #include <raft/record_segment_store.hpp>
 #include <raft/static_key_authorizer.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <filesystem>
@@ -31,6 +32,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -170,6 +172,15 @@ struct fixture {
     auto send(std::string method, std::string target, s3::header_list headers = {},
               std::string body = {}, std::string_view key = "AKIDOWNER",
               std::optional<std::string> sent_body = std::nullopt) -> reply {
+        headers = sign(method, target, std::move(headers), body, key);
+        return raw(std::move(method), std::move(target), std::move(headers),
+                   sent_body ? std::move(*sent_body) : std::move(body));
+    }
+
+    /// `headers` with `Host` and, unless `key` is empty, a SigV4
+    /// signature by `key` for the request.
+    auto sign(const std::string& method, const std::string& target, s3::header_list headers,
+              const std::string& body, std::string_view key = "AKIDOWNER") -> s3::header_list {
         headers.emplace_back("Host", std::string(k_host));
         if (!key.empty()) {
             headers.emplace_back("X-Amz-Date", std::string(k_date));
@@ -200,8 +211,7 @@ struct fixture {
             headers.back().second = authz(sv4::compute_signature(
                 *parsed, sv4::derive_signing_key(k_secrets.find(key)->second, k_scope)));
         }
-        return raw(std::move(method), std::move(target), std::move(headers),
-                   sent_body ? std::move(*sent_body) : std::move(body));
+        return headers;
     }
 
     auto raw(std::string method, std::string target, s3::header_list headers, std::string body,
@@ -1246,8 +1256,12 @@ namespace {
 struct fake_kms {
     s3::local_key_provider inner{test_secret(5), test_secret(6)};
     std::shared_ptr<std::vector<std::string>> calls = std::make_shared<std::vector<std::string>>();
+    /// Keys (bare ids) whose Decrypt is refused, as a revoked grant would.
+    std::shared_ptr<std::set<std::string>> revoked = std::make_shared<std::set<std::string>>();
+    std::shared_ptr<std::mutex> mu = std::make_shared<std::mutex>();
 
     void check(const s3::kms_caller& who, const std::string& op) const {
+        const std::lock_guard lock(*mu);
         calls->push_back(op + " " + (who.principal ? who.principal->arn : std::string("anon")));
         if (who.principal && who.principal->arn.ends_with("/reader")) {
             throw s3::kms_error(s3::kms_failure::access_denied,
@@ -1272,6 +1286,12 @@ struct fake_kms {
         // Wrapped under the id the caller gave at generation.
         const auto slash = id.rfind('/');
         const auto bare = id.starts_with("arn:aws:kms:") ? id.substr(slash + 1) : id;
+        {
+            const std::lock_guard lock(*mu);
+            if (revoked->contains(bare)) {
+                throw s3::kms_error(s3::kms_failure::access_denied, "key " + bare + " is revoked");
+            }
+        }
         for (const auto& candidate : {id, bare, std::string("alias/aws/s3")}) {
             try {
                 return inner.decrypt_data_key(candidate, wrapped, c, who);
@@ -1279,6 +1299,12 @@ struct fake_kms {
             }
         }
         throw s3::kms_error(s3::kms_failure::invalid_ciphertext, "does not unwrap");
+    }
+    [[nodiscard]] auto encrypt_data_key(const std::string& id, const std::string& plaintext,
+                                        const s3::encryption_context& c,
+                                        const s3::kms_caller& who) const -> s3::generated_data_key {
+        check(who, "Encrypt");
+        return inner.encrypt_data_key(id, plaintext, c, who);
     }
 };
 
@@ -1416,6 +1442,250 @@ BOOST_AUTO_TEST_CASE(sse_kms_asks_the_kms_as_the_caller) {
     BOOST_TEST_REQUIRE(back.status == 200U, back.body);
     BOOST_TEST(back.header("x-amz-server-side-encryption") == "AES256");
     BOOST_TEST(f.send("GET", "/enc/k", {}, {}, "AKIDREADER").body == body);
+}
+
+namespace {
+
+const std::string k_key_arn_1 = "arn:aws:kms:us-east-1:111122223333:key/key-1";
+const std::string k_key_arn_2 = "arn:aws:kms:us-east-1:111122223333:key/key-2";
+
+/// An `UpdateObjectEncryption` body.
+auto to_kms(const std::string& arn, std::optional<std::string> bucket_key = std::nullopt)
+    -> std::string {
+    std::string out =
+        "<ObjectEncryption xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+        "<SSE-KMS><KMSKeyArn>" +
+        arn + "</KMSKeyArn>";
+    if (bucket_key) {
+        out += "<BucketKeyEnabled>" + *bucket_key + "</BucketKeyEnabled>";
+    }
+    return out + "</SSE-KMS></ObjectEncryption>";
+}
+
+/// `PUT target?encryption` with the integrity header S3 requires.
+auto update_encryption(fixture& f, const std::string& target, const std::string& body,
+                       std::string_view key = "AKIDOWNER") -> reply {
+    const auto* const sep = target.find('?') == std::string::npos ? "?" : "&";
+    return f.send("PUT", target + sep + "encryption", {{"Content-MD5", md5_b64(body)}}, body, key);
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(update_object_encryption_rewraps_the_key_in_place) {
+    sse_fixture t;
+    auto& f = *t.f;
+    const std::string body = "rewrapped secret " + std::string(200, 'r');
+    const auto put = f.send("PUT", "/enc/s", {}, body);
+    BOOST_TEST_REQUIRE(put.status == 200U, put.body);
+    BOOST_TEST(put.header("x-amz-server-side-encryption") == "AES256");
+    const auto chunks = t.chunk_count();
+
+    // SSE-S3 to SSE-KMS: same ETag, same chunks, new key.
+    const auto done = update_encryption(f, "/enc/s", to_kms(k_key_arn_2));
+    BOOST_TEST_REQUIRE(done.status == 200U, done.body);
+    BOOST_TEST(done.body.empty());
+    const auto head = f.send("HEAD", "/enc/s");
+    BOOST_TEST(head.header("x-amz-server-side-encryption") == "aws:kms");
+    BOOST_TEST(head.header("x-amz-server-side-encryption-aws-kms-key-id") == k_key_arn_2);
+    BOOST_TEST(head.header("x-amz-server-side-encryption-bucket-key-enabled").empty());
+    BOOST_TEST(head.header("ETag") == put.header("ETag"));
+    BOOST_TEST(t.chunk_count() == chunks);
+    BOOST_TEST(std::ranges::count(*t.kms.calls, "Encrypt arn:aws:iam::111122223333:user/owner") ==
+               1);
+    BOOST_TEST(f.send("GET", "/enc/s").body == body);
+    // Now the reader, whom the KMS refuses, cannot read it.
+    BOOST_TEST(f.send("GET", "/enc/s", {}, {}, "AKIDREADER").code() == "AccessDenied");
+
+    // SSE-KMS under key-1 to key-2: a read needs only the new key.
+    const auto k1 = f.send("PUT", "/enc/k",
+                           {{"x-amz-server-side-encryption", "aws:kms"},
+                            {"x-amz-server-side-encryption-aws-kms-key-id", "key-1"}},
+                           body);
+    BOOST_TEST_REQUIRE(k1.status == 200U, k1.body);
+    BOOST_TEST_REQUIRE(update_encryption(f, "/enc/k", to_kms(k_key_arn_2, "false")).status == 200U);
+    t.kms.revoked->insert("key-1");
+    const auto read = f.send("GET", "/enc/k");
+    BOOST_TEST(read.status == 200U, read.body);
+    BOOST_TEST(read.body == body);
+    BOOST_TEST(read.header("x-amz-server-side-encryption-aws-kms-key-id") == k_key_arn_2);
+    BOOST_TEST(read.header("ETag") == k1.header("ETag"));
+    // ...and fails once that one goes too: nothing still opens it under key-1.
+    t.kms.revoked->insert("key-2");
+    BOOST_TEST(f.send("GET", "/enc/k").code() == "AccessDenied");
+    // Opening the old key is the caller's Decrypt: refused, nothing changes.
+    BOOST_TEST(update_encryption(f, "/enc/k", to_kms(k_key_arn_1)).code() == "AccessDenied");
+    t.kms.revoked->clear();
+    BOOST_TEST(f.send("HEAD", "/enc/k").header("x-amz-server-side-encryption-aws-kms-key-id") ==
+               k_key_arn_2);
+
+    // On to a bucket key, and back off it.
+    BOOST_TEST_REQUIRE(update_encryption(f, "/enc/k", to_kms(k_key_arn_1, "true")).status == 200U);
+    const auto bk = f.send("GET", "/enc/k");
+    BOOST_TEST(bk.body == body);
+    BOOST_TEST(bk.header("x-amz-server-side-encryption-bucket-key-enabled") == "true");
+    BOOST_TEST(bk.header("x-amz-server-side-encryption-aws-kms-key-id") == k_key_arn_1);
+    BOOST_TEST_REQUIRE(update_encryption(f, "/enc/k", to_kms(k_key_arn_2, "false")).status == 200U);
+    const auto off = f.send("GET", "/enc/k");
+    BOOST_TEST(off.body == body);
+    BOOST_TEST(off.header("x-amz-server-side-encryption-bucket-key-enabled").empty());
+
+    // A multipart object's parts share its data key.
+    const auto init = f.send("POST", "/enc/mp?uploads");
+    const auto a = init.body.find("<UploadId>") + 10;
+    const auto upload = init.body.substr(a, init.body.find('<', a) - a);
+    const std::string p1(5 * 1024 * 1024, 'a');
+    const auto part = f.send("PUT", "/enc/mp?partNumber=1&uploadId=" + upload, {}, p1);
+    BOOST_TEST_REQUIRE(part.status == 200U, part.body);
+    const auto p2 = f.send("PUT", "/enc/mp?partNumber=2&uploadId=" + upload, {}, "tail");
+    const std::string complete = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>" +
+                                 part.header("ETag") +
+                                 "</ETag></Part><Part><PartNumber>2</PartNumber><ETag>" +
+                                 p2.header("ETag") + "</ETag></Part></CompleteMultipartUpload>";
+    BOOST_TEST_REQUIRE(f.send("POST", "/enc/mp?uploadId=" + upload, {}, complete).status == 200U);
+    BOOST_TEST_REQUIRE(update_encryption(f, "/enc/mp", to_kms(k_key_arn_1)).status == 200U);
+    BOOST_TEST(f.send("GET", "/enc/mp").body == p1 + "tail");
+}
+
+BOOST_AUTO_TEST_CASE(update_object_encryption_refuses_what_s3_refuses) {
+    sse_fixture t;
+    auto& f = *t.f;
+    f.send("PUT", "/enc/s", {}, "data");
+    // The request itself.
+    const auto body = to_kms(k_key_arn_1);
+    BOOST_TEST(f.send("PUT", "/enc/s?encryption", {}, body).code() == "InvalidRequest");
+    BOOST_TEST(update_encryption(f, "/enc/s", "<ObjectEncryption>").code() == "MalformedXML");
+    BOOST_TEST(update_encryption(f, "/enc/s", "<ObjectEncryption></ObjectEncryption>").code() ==
+               "MalformedXML");
+    BOOST_TEST(
+        update_encryption(f, "/enc/s", "<ObjectEncryption><SSE-S3/></ObjectEncryption>").code() ==
+        "InvalidRequest");
+    BOOST_TEST(update_encryption(f, "/enc/s",
+                                 "<ObjectEncryption><SSE-KMS><KMSKeyArn>" + k_key_arn_1 +
+                                     "</KMSKeyArn></SSE-KMS><SSE-C/></ObjectEncryption>")
+                   .code() == "InvalidRequest");
+    BOOST_TEST(
+        update_encryption(f, "/enc/s", "<ObjectEncryption><SSE-KMS/></ObjectEncryption>").code() ==
+        "InvalidRequest");
+    BOOST_TEST(update_encryption(f, "/enc/s", to_kms("key-1")).code() == "InvalidRequest");
+    BOOST_TEST(update_encryption(f, "/enc/s", to_kms("alias/aws/s3")).code() == "InvalidRequest");
+    BOOST_TEST(update_encryption(f, "/enc/s", to_kms(k_key_arn_1, "yes")).code() ==
+               "InvalidRequest");
+    // A key of another account.
+    BOOST_TEST(
+        update_encryption(f, "/enc/s", to_kms("arn:aws:kms:us-east-1:444455556666:key/x")).code() ==
+        "AccessDenied");
+    // The object.
+    BOOST_TEST(update_encryption(f, "/enc/none", body).code() == "NoSuchKey");
+    const std::string key(32, 'c');
+    BOOST_TEST_REQUIRE(f.send("PUT", "/enc/c", customer_headers(key), "sse-c").status == 200U);
+    BOOST_TEST(update_encryption(f, "/enc/c", body).code() == "InvalidRequest");
+    // The caller: a write needs s3:UpdateObjectEncryption.
+    BOOST_TEST(update_encryption(f, "/enc/s", body, "AKIDREADER").code() == "AccessDenied");
+    BOOST_TEST(f.send("HEAD", "/enc/s").header("x-amz-server-side-encryption") == "AES256");
+
+    // Unencrypted objects: an endpoint with no SSE-S3 provider stores them so.
+    fixture plain;
+    plain.make_bucket("raw");
+    plain.send("PUT", "/raw/o", {}, "clear");
+    const auto unencrypted = update_encryption(plain, "/raw/o", body);
+    BOOST_TEST(unencrypted.code() == "InvalidRequest");
+    BOOST_TEST(contains(unencrypted.body, "unencrypted"));
+}
+
+BOOST_AUTO_TEST_CASE(update_object_encryption_changes_one_version_and_respects_object_lock) {
+    sse_fixture t;
+    auto& f = *t.f;
+    const std::string enable =
+        "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+    BOOST_TEST_REQUIRE(f.send("PUT", "/enc?versioning", {}, enable).status == 200U);
+    const auto v1 = f.send("PUT", "/enc/v", {}, "one").header("x-amz-version-id");
+    const auto v2 = f.send("PUT", "/enc/v", {}, "two").header("x-amz-version-id");
+    BOOST_TEST_REQUIRE(update_encryption(f, "/enc/v?versionId=" + v1, to_kms(k_key_arn_1)).status ==
+                       200U);
+    const auto old = f.send("GET", "/enc/v?versionId=" + v1);
+    BOOST_TEST(old.body == "one");
+    BOOST_TEST(old.header("x-amz-server-side-encryption") == "aws:kms");
+    const auto cur = f.send("GET", "/enc/v");
+    BOOST_TEST(cur.body == "two");
+    BOOST_TEST(cur.header("x-amz-server-side-encryption") == "AES256");
+    BOOST_TEST(cur.header("x-amz-version-id") == v2);
+    BOOST_TEST(update_encryption(f, "/enc/v?versionId=bogus", to_kms(k_key_arn_1)).code() ==
+               "InvalidArgument");
+    // A delete marker has no encryption to change.
+    f.send("DELETE", "/enc/v");
+    BOOST_TEST(update_encryption(f, "/enc/v", to_kms(k_key_arn_1)).code() == "NoSuchKey");
+
+    // Object lock: a legal hold or any retention refuses the change.
+    BOOST_TEST_REQUIRE(
+        f.send("PUT", "/lck", {{"x-amz-bucket-object-lock-enabled", "true"}}).status == 200U);
+    const auto md5 = [](const std::string& b) {
+        return s3::header_list{{"Content-MD5", md5_b64(b)}};
+    };
+    const auto held = f.send("PUT", "/lck/h", {}, "held").header("x-amz-version-id");
+    const std::string on = "<LegalHold><Status>ON</Status></LegalHold>";
+    BOOST_TEST_REQUIRE(f.send("PUT", "/lck/h?legal-hold", md5(on), on).status == 200U);
+    BOOST_TEST(update_encryption(f, "/lck/h", to_kms(k_key_arn_1)).code() == "AccessDenied");
+    const std::string off = "<LegalHold><Status>OFF</Status></LegalHold>";
+    BOOST_TEST_REQUIRE(f.send("PUT", "/lck/h?legal-hold", md5(off), off).status == 200U);
+    BOOST_TEST(update_encryption(f, "/lck/h", to_kms(k_key_arn_1)).status == 200U);
+    for (const std::string mode : {"GOVERNANCE", "COMPLIANCE"}) {
+        const auto name = "/lck/" + mode;
+        f.send("PUT", name,
+               {{"x-amz-object-lock-mode", mode},
+                {"x-amz-object-lock-retain-until-date", "2027-01-01T00:00:00Z"},
+                {"Content-MD5", md5_b64("kept")}},
+               "kept");
+        BOOST_TEST(update_encryption(f, name, to_kms(k_key_arn_1)).code() == "AccessDenied");
+        BOOST_TEST(f.send("HEAD", name).header("x-amz-server-side-encryption") == "AES256");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(reads_during_an_encryption_change_see_one_key_or_the_other) {
+    sse_fixture t;
+    auto& f = *t.f;
+    const std::string body = "busy object " + std::string(1000, 'b');
+    BOOST_TEST_REQUIRE(f.send("PUT", "/enc/busy", {}, body).status == 200U);
+    const auto get_headers = f.sign("GET", "/enc/busy", {}, {});
+    std::atomic<bool> stop{false};
+    std::atomic<int> good{0};
+    std::atomic<int> bad{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back([&] {
+            while (!stop.load()) {
+                s3::http_request in;
+                in.method = "GET";
+                in.host = std::string(k_host);
+                in.target = "/enc/busy";
+                in.headers = get_headers;
+                in.body = s3::memory_body({});
+                in.source_ip = "10.0.0.1";
+                auto r = f.svc->serve(std::move(in));
+                std::string got;
+                bool ok = r.status == 200U && r.stream;
+                if (ok) {
+                    ok = !r.stream([&](std::span<const std::byte> b) {
+                               got.append(reinterpret_cast<const char*>(b.data()),  // NOLINT
+                                          b.size());
+                               return true;
+                           }).has_value();
+                }
+                (ok && got == body ? good : bad).fetch_add(1);
+            }
+        });
+    }
+    for (int i = 0; i < 20; ++i) {
+        const auto& arn = i % 2 == 0 ? k_key_arn_1 : k_key_arn_2;
+        const auto r = update_encryption(f, "/enc/busy", to_kms(arn, i % 4 < 2 ? "true" : "false"));
+        BOOST_TEST(r.status == 200U, r.body);
+    }
+    stop = true;
+    for (auto& r : readers) {
+        r.join();
+    }
+    BOOST_TEST(bad.load() == 0);
+    BOOST_TEST(good.load() > 0);
+    BOOST_TEST(f.send("GET", "/enc/busy").body == body);
 }
 
 BOOST_AUTO_TEST_CASE(bucket_default_encryption_and_bucket_keys) {

@@ -79,5 +79,6 @@ PutObjectRetention
 PutObjectTagging
 PutPublicAccessBlock
 RestoreObject
+UpdateObjectEncryption
 UploadPart
 UploadPartCopy
