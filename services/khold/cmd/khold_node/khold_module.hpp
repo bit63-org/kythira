@@ -13,6 +13,13 @@
 //   - the file contract with antikythera's ak-khold role: signed layouts
 //     taken from KYTHIRA_KHOLD_LAYOUT_DIR every KYTHIRA_KHOLD_LAYOUT_SCAN_MS,
 //     reports written to KYTHIRA_KHOLD_REPORT_DIR (file_contract.hpp);
+//   - snapshot ops (task 27f): signed VolumeOp files taken from
+//     KYTHIRA_KHOLD_OP_DIR every KYTHIRA_KHOLD_OP_SCAN_MS (OpInbox), and
+//     the object stores snapshot columns go to, KYTHIRA_KHOLD_SNAPSHOT_STORES
+//     (ID=FILE,..., snapshot_stores.hpp; without it uploads answer
+//     unsupported). Ops are scanned on their own, shorter period: a cut
+//     holds the group's acknowledgements from prepare until commit, so
+//     every millisecond an op waits in the directory is write latency;
 //   - the hold v2 listener (hold_listener.hpp) on KYTHIRA_KHOLD_BIND and
 //     KYTHIRA_KHOLD_PORT, on every node: initiators reach the leaders of a
 //     co-located layout there, and gateways the members of a split one;
@@ -45,6 +52,9 @@
 #include <kythira/khold/node/hold_listener.hpp>
 #include <kythira/khold/node/peer_https.hpp>
 #include <kythira/khold/node/server.hpp>
+#if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+#include <kythira/khold/node/snapshot_stores.hpp>
+#endif
 #include <kythira/khold/node/tls_identity.hpp>
 #include <kythira/khold/stripe_group.hpp>
 
@@ -69,11 +79,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stop_token>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -146,12 +158,15 @@ struct khold_options {
     std::vector<std::filesystem::path> drives;  // default: <data dir>/drive0
     std::filesystem::path layout_dir;           // default: <data dir>/layouts
     std::filesystem::path report_dir;           // default: <data dir>/reports
+    std::filesystem::path op_dir;               // default: <data dir>/ops
+    std::vector<std::pair<std::uint32_t, std::filesystem::path>> snapshot_stores;
     std::vector<std::pair<std::uint16_t, std::string>> controller_keys;  // id, hex
     std::string bind{"::"};
     std::uint16_t port{7460};
     std::uint16_t peer_port_offset{1};
     std::optional<bool> raft_members_only;
     std::chrono::milliseconds layout_scan{std::chrono::milliseconds{200}};
+    std::chrono::milliseconds op_scan{std::chrono::milliseconds{10}};
     std::chrono::milliseconds election_min{std::chrono::milliseconds{1000}};
     std::chrono::milliseconds election_max{std::chrono::milliseconds{2000}};
     std::chrono::milliseconds heartbeat{std::chrono::milliseconds{100}};
@@ -167,6 +182,9 @@ struct khold_options {
            "  KYTHIRA_KHOLD_DRIVES             drive directories, by layout index [DATA/drive0]\n"
            "  KYTHIRA_KHOLD_LAYOUT_DIR         signed layouts from ak-khold     [DATA/layouts]\n"
            "  KYTHIRA_KHOLD_REPORT_DIR         reports for ak-khold             [DATA/reports]\n"
+           "  KYTHIRA_KHOLD_OP_DIR             signed snapshot ops from ak-khold [DATA/ops]\n"
+           "  KYTHIRA_KHOLD_OP_SCAN_MS         op directory scan period         [10]\n"
+           "  KYTHIRA_KHOLD_SNAPSHOT_STORES    ID=FILE,... snapshot object stores\n"
            "  KYTHIRA_KHOLD_CONTROLLER_KEYS    ID:HEX,... controller Ed25519 public keys\n"
            "  KYTHIRA_KHOLD_BIND, _PORT        hold wire v2 listener            [::, 7460]\n"
            "  KYTHIRA_KHOLD_PEER_PORT_OFFSET   peer service at PORT + this      [1]\n"
@@ -254,6 +272,22 @@ inline auto flag(std::string_view name, std::string_view text) -> bool {
     if (const auto v = env("KYTHIRA_KHOLD_REPORT_DIR")) {
         o.report_dir = *v;
     }
+    if (const auto v = env("KYTHIRA_KHOLD_OP_DIR")) {
+        o.op_dir = *v;
+    }
+    if (const auto v = env("KYTHIRA_KHOLD_SNAPSHOT_STORES")) {
+        for (const auto& item : detail::split(*v, ',')) {
+            const auto eq = item.find('=');
+            if (eq == std::string::npos || eq + 1 == item.size()) {
+                throw std::invalid_argument("KYTHIRA_KHOLD_SNAPSHOT_STORES: '" + item +
+                                            "' is not ID=FILE");
+            }
+            o.snapshot_stores.emplace_back(
+                detail::number<std::uint32_t>("KYTHIRA_KHOLD_SNAPSHOT_STORES",
+                                              std::string_view(item).substr(0, eq)),
+                item.substr(eq + 1));
+        }
+    }
     if (const auto v = env("KYTHIRA_KHOLD_CONTROLLER_KEYS")) {
         for (const auto& item : detail::split(*v, ',')) {
             const auto colon = item.find(':');
@@ -283,6 +317,7 @@ inline auto flag(std::string_view name, std::string_view text) -> bool {
         o.scrub = detail::flag("KYTHIRA_KHOLD_SCRUB", *v);
     }
     ms("KYTHIRA_KHOLD_LAYOUT_SCAN_MS", o.layout_scan);
+    ms("KYTHIRA_KHOLD_OP_SCAN_MS", o.op_scan);
     ms("KYTHIRA_KHOLD_ELECTION_MIN_MS", o.election_min);
     ms("KYTHIRA_KHOLD_ELECTION_MAX_MS", o.election_max);
     ms("KYTHIRA_KHOLD_HEARTBEAT_MS", o.heartbeat);
@@ -345,6 +380,24 @@ public:
                            " is not 64 hex digits of an Ed25519 public key";
                 }
             }
+#if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+            for (const auto& [id, file] : _opt.snapshot_stores) {
+                auto s = kn::load_snapshot_store(file);
+                if (!s) {
+                    return "KYTHIRA_KHOLD_SNAPSHOT_STORES: " + s.error();
+                }
+                if (!_stores.add(id, std::move(*s))) {
+                    return "KYTHIRA_KHOLD_SNAPSHOT_STORES: store " + std::to_string(id) +
+                           " is named twice";
+                }
+            }
+#else
+            if (!_opt.snapshot_stores.empty()) {
+                return std::string(
+                    "KYTHIRA_KHOLD_SNAPSHOT_STORES: this khold_node was built without the "
+                    "object store client");
+            }
+#endif
             if (_keys.size() == 0) {
                 return std::string(
                     "khold: KYTHIRA_KHOLD_CONTROLLER_KEYS names no key; no layout "
@@ -376,6 +429,9 @@ public:
         if (_opt.report_dir.empty()) {
             _opt.report_dir = _data_dir / "reports";
         }
+        if (_opt.op_dir.empty()) {
+            _opt.op_dir = _data_dir / "ops";
+        }
         for (const auto& d : _opt.drives) {
             std::filesystem::create_directories(d);
         }
@@ -384,6 +440,7 @@ public:
         }
         std::filesystem::create_directories(_opt.layout_dir);
         std::filesystem::create_directories(_opt.report_dir);
+        std::filesystem::create_directories(_opt.op_dir);
         _plaintext = node.insecure_plaintext;
         _raft_port = node.raft_port;
         _client = &host.client();
@@ -393,6 +450,7 @@ public:
 
         _inbox = std::make_unique<kn::LayoutInbox>(_opt.layout_dir, _server_id, _keys);
         _outbox = std::make_unique<kn::ReportOutbox>(_opt.report_dir, _server_id);
+        _op_inbox = std::make_unique<kn::OpInbox>(_opt.op_dir, _server_id, _keys);
 
         kn::HttpsPeerOptions po;
         po.client.cert_path = node.tls_cert;
@@ -435,6 +493,16 @@ public:
         if (!_opt.scrub) {
             so.scrub.reset();
         }
+#if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+        if (_stores.size() != 0) {
+            so.upload = [this](std::uint32_t store, kh::ColumnUploadJob job,
+                               const kh::ReadFrozen& read,
+                               const std::function<void(const kh::UploadProgress&)>& progress,
+                               std::stop_token stop) {
+                return _stores.upload(store, std::move(job), read, progress, stop);
+            };
+        }
+#endif
         so.report = [this](ak::proto::ReportBody body) {
             const std::lock_guard lock{_out_mu};
             (void)_outbox->put(std::move(body));
@@ -490,12 +558,16 @@ public:
         _listener->start();
         _scanning = true;
         _scanner = std::thread([this] { scan_loop(); });
+        _op_scanner = std::thread([this] { op_scan_loop(); });
     }
 
     void stop() override {
         _scanning = false;
         if (_scanner.joinable()) {
             _scanner.join();
+        }
+        if (_op_scanner.joinable()) {
+            _op_scanner.join();
         }
         if (_listener) {
             _listener->stop();
@@ -561,6 +633,15 @@ public:
                            static_cast<double>(i.bad_frame + i.bad_signature + i.wrong_server +
                                                i.wrong_volume + i.unreadable),
                            {}});
+        }
+        if (_op_inbox) {
+            const std::lock_guard lock{_op_mu};
+            const auto& i = _op_inbox->stats();
+            out.push_back({"khold_ops_taken_total", static_cast<double>(i.accepted), {}});
+            out.push_back(
+                {"khold_ops_refused_total",
+                 static_cast<double>(i.bad_frame + i.bad_signature + i.wrong_server + i.unreadable),
+                 {}});
         }
         if (_listener) {
             const auto& l = _listener->stats();
@@ -628,6 +709,20 @@ private:
         }
     }
 
+    auto op_scan_loop() -> void {
+        while (_scanning.load()) {
+            std::vector<ak::proto::VolumeOp> fresh;
+            {
+                const std::lock_guard lock{_op_mu};
+                fresh = _op_inbox->scan();
+            }
+            for (auto& op : fresh) {
+                _server->accept_volume_op(std::move(op));
+            }
+            std::this_thread::sleep_for(_opt.op_scan);
+        }
+    }
+
     // Raft URLs for every member the layout names, unless KYTHIRA_NODE_PEERS
     // gave one.
     auto learn_peers(const ak::proto::VolumeLayout& l) -> void {
@@ -684,6 +779,11 @@ private:
     std::unique_ptr<kn::LayoutInbox> _inbox;
     mutable std::mutex _scan_mu;
     std::unique_ptr<kn::ReportOutbox> _outbox;
+    std::unique_ptr<kn::OpInbox> _op_inbox;
+    mutable std::mutex _op_mu;
+#if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+    kn::SnapshotStores _stores;
+#endif
     std::mutex _out_mu;
     std::unique_ptr<server_type> _server;
     std::unique_ptr<kn::PeerService> _peer_service;
@@ -692,6 +792,7 @@ private:
     std::shared_ptr<kn::ForwardLink> _forward_link;
     std::atomic<bool> _scanning{false};
     std::thread _scanner;
+    std::thread _op_scanner;
 };
 
 }  // namespace kythira::khold_node

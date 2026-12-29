@@ -13,6 +13,8 @@
 
 #include <kythira/khold/khold_proto.hpp>
 
+#include <proto/volume_op.hpp>
+
 #include <openssl/evp.h>
 
 #include <array>
@@ -147,6 +149,17 @@ public:
                       frame.last(proto::ed25519_signature_size));
     }
 
+    // A signed VolumeOp frame (task 27f): the same rule, over
+    // volume_op_signed_bytes.
+    [[nodiscard]] auto verify_volume_op(std::span<const std::byte> frame,
+                                        const proto::VolumeOp& decoded) const -> bool {
+        if (frame.size() < proto::ed25519_signature_size) {
+            return false;
+        }
+        return verify(decoded.key_id, proto::volume_op_signed_bytes(frame),
+                      frame.last(proto::ed25519_signature_size));
+    }
+
 private:
     std::map<proto::KeyId, detail::Pkey> _keys;
 };
@@ -198,6 +211,21 @@ public:
             return std::nullopt;
         }
         proto::set_volume_layout_signature(*frame, *sig);
+        return std::move(*frame);
+    }
+
+    // Encodes `op` and signs it (khold_testctl's stand-in controller).
+    [[nodiscard]] auto sign_volume_op(const proto::VolumeOp& op) const
+        -> std::optional<std::vector<std::byte>> {
+        auto frame = proto::encode_volume_op(op);
+        if (!frame) {
+            return std::nullopt;
+        }
+        auto sig = sign(proto::volume_op_signed_bytes(*frame));
+        if (!sig) {
+            return std::nullopt;
+        }
+        proto::set_volume_op_signature(*frame, *sig);
         return std::move(*frame);
     }
 

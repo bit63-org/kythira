@@ -561,6 +561,25 @@ found a chunk cannot race its deletion. This needs `list` and `remove`
 on antikythera's `ObjectStore` and the S3 client (ListObjectsV2, parsed
 strictly with a fuzz target, and DELETE).
 
+**Ops and stores on the node.** Snapshot ops reach `khold_node` the way
+layouts do, as files: `ak-khold` (or `khold_testctl`) writes each signed
+`VolumeOp` frame, through a temporary name and a rename, to
+`<op dir>/<name>.vop`. The node scans the directory every 10 ms (its own
+period, much shorter than the layout scan, because a cut holds the
+group's acknowledgements from prepare until commit and every millisecond
+an op waits is write latency), reads each file once in name order and
+deletes it, and hands on only frames that decode, verify under a
+controller key and name this server. An op is an instruction, not
+state, so nothing is kept: the server answers a repeated `op_id` from
+its answer cache instead of running it again, which also covers a crash
+between reading a file and deleting it. The stores an upload may name
+are the node's own configuration (`KYTHIRA_KHOLD_SNAPSHOT_STORES`, one
+file per store ID in oar-blk's image store format, so one file serves
+the writers and the readers); a store the node lacks fails the upload
+as `store_failed`. `ak-khold`'s side (taking `volume_op` from helm's
+sideband, checking it and writing it to the op directory) is
+antikythera work.
+
 **Several snapshots.** At most one cut per volume is between prepare and
 `cut_done`; further `CreateSnapshot` calls queue in the controller in
 order. A multi-volume cut waits until none of its volumes has one.

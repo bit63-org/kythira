@@ -56,6 +56,15 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 29, 2026)
 
+- **khold nodes take snapshot ops and upload to object stores.** A node
+  now reads signed snapshot ops (prepare, commit, abort, upload) from an
+  op directory, the way it reads layouts, checking each signature and
+  that it names this server, and taking each op once. It can also be
+  given the object stores snapshots go to (`KYTHIRA_KHOLD_SNAPSHOT_STORES`,
+  one file per store in the format oar-blk reads image stores in), so a
+  running `khold_node` can upload a snapshot's columns for the first
+  time (khold task 27f).
+
 - **`ec2_node` serves metal's helm relay.** The data layer's admin
   listener now also answers `POST /kythira-ec2/v1/helm` to the client
   identities `EC2_HELM_CLIENTS` lists, so kythira metal's `helm` power

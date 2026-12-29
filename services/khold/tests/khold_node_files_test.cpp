@@ -250,3 +250,83 @@ BOOST_AUTO_TEST_CASE(reports_go_out_in_name_order_across_restarts, *boost::unit_
     BOOST_REQUIRE(f != nullptr);
     BOOST_CHECK(f->kind == proto::GroupFaultKind::media_error);
 }
+
+namespace {
+
+auto op(std::uint64_t op_id, std::uint64_t server = 1) -> proto::VolumeOp {
+    proto::VolumeOp o;
+    o.key_id = khold_test::key_id;
+    o.server_id = server;
+    o.volume_id = 1024;
+    o.epoch = 1;
+    o.op_id = op_id;
+    o.args = proto::SnapshotPrepare{.cut_id = 5, .timeout_ms = 100};
+    return o;
+}
+
+}  // namespace
+
+// Task 27f: snapshot ops reach the node as signed files, each taken once.
+BOOST_AUTO_TEST_CASE(the_op_inbox_takes_each_verified_op_once_in_name_order,
+                     *boost::unit_test::timeout(30)) {
+    TempDir d;
+    const kn::KeySigner signer{seed(3)};
+    const kn::KeySigner stranger{seed(4)};
+    kn::KeyRing ring;
+    BOOST_REQUIRE(ring.add(khold_test::key_id, signer.public_key()));
+    kn::OpInbox inbox{d.path, 1, ring};
+    BOOST_CHECK(inbox.scan().empty());
+
+    const auto signed_op = [&](std::uint64_t id, std::uint64_t server = 1) {
+        auto f = signer.sign_volume_op(op(id, server));
+        BOOST_REQUIRE(f.has_value());
+        return *f;
+    };
+    {
+        const auto f = signed_op(1);
+        const auto decoded = proto::decode_volume_op(f);
+        BOOST_REQUIRE(decoded.has_value());
+        BOOST_CHECK(ring.verify_volume_op(f, *decoded));
+        auto tampered = f;
+        tampered[24] ^= std::byte{1};
+        BOOST_CHECK(!ring.verify_volume_op(tampered, *decoded));
+    }
+
+    write(d.path / "0002.vop", signed_op(2));
+    write(d.path / "0001.vop", signed_op(1));
+    write(d.path / "0003.vop", signed_op(3, 2));                           // another server's
+    write(d.path / "0004.vop", *stranger.sign_volume_op(op(4)));           // unknown signer
+    write(d.path / "0005.vop", std::vector<std::byte>(10, std::byte{1}));  // not a frame
+    auto bad = signed_op(6);
+    bad[0] ^= std::byte{1};  // bad magic
+    write(d.path / "0006.vop", bad);
+    write(d.path / "0007.vop", {});            // empty
+    write(d.path / "0008.tmp", signed_op(8));  // not yet renamed: left alone
+
+    const auto taken = inbox.scan();
+    BOOST_REQUIRE_EQUAL(taken.size(), 2U);
+    BOOST_CHECK_EQUAL(taken[0].op_id, 1U);
+    BOOST_CHECK_EQUAL(taken[1].op_id, 2U);
+    BOOST_CHECK(std::holds_alternative<proto::SnapshotPrepare>(taken[0].args));
+    const auto& s = inbox.stats();
+    BOOST_CHECK_EQUAL(s.accepted, 2U);
+    BOOST_CHECK_EQUAL(s.wrong_server, 1U);
+    BOOST_CHECK_EQUAL(s.bad_signature, 1U);
+    BOOST_CHECK_EQUAL(s.bad_frame, 3U);
+    BOOST_CHECK_EQUAL(s.undeletable, 0U);
+
+    // Every .vop file is gone, taken or refused; the temporary one stays.
+    std::vector<std::string> left;
+    for (const auto& e : fs::directory_iterator{d.path}) {
+        left.push_back(e.path().filename().string());
+    }
+    BOOST_CHECK(left == std::vector<std::string>{"0008.tmp"});
+    BOOST_CHECK(inbox.scan().empty());
+
+    // The same op written again is handed out again: repeats are the
+    // server's to absorb by op_id.
+    write(d.path / "0009.vop", signed_op(1));
+    const auto again = inbox.scan();
+    BOOST_REQUIRE_EQUAL(again.size(), 1U);
+    BOOST_CHECK_EQUAL(again[0].op_id, 1U);
+}

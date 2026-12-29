@@ -21,14 +21,19 @@
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/khold/node/column_upload.hpp>
+#include <kythira/khold/node/snapshot_stores.hpp>
 
 #include "khold_memory_object_store.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <random>
 #include <set>
 #include <span>
 #include <stop_token>
@@ -307,3 +312,62 @@ BOOST_AUTO_TEST_CASE(malformed_jobs_are_refused) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+// Task 27f: the node's configured stores. An upload goes to the store the
+// op names, under that store's prefix; a store the node lacks fails it.
+BOOST_AUTO_TEST_CASE(uploads_go_to_the_named_store_under_its_prefix) {
+    kythira::khold::node::SnapshotStores stores;
+    auto owned = std::make_unique<khold_test::MemoryStore>();
+    auto* store = owned.get();
+    BOOST_TEST(stores.add(3, {.store = std::move(owned), .prefix = std::string(prefix)}));
+    BOOST_TEST(
+        !stores.add(3, {.store = std::make_unique<khold_test::MemoryStore>(), .prefix = ""}));
+    BOOST_TEST(!stores.add(4, {.store = nullptr, .prefix = ""}));
+    BOOST_TEST(stores.size() == 1U);
+
+    Column col;
+    col.write_chunk(0, 0x11);
+    auto j = job(7, all_chunks());
+    j.prefix = "ignored";  // the store's prefix wins
+    BOOST_TEST(!stores.upload(9, j, col.reader(), {}, {}).has_value());
+    BOOST_TEST(
+        (stores.upload(9, j, col.reader(), {}, {}).error() == kh::UploadError::store_failed));
+    const auto r = stores.upload(3, j, col.reader(), {}, {});
+    BOOST_REQUIRE(r.has_value());
+    BOOST_TEST(store->objects.contains(kh::part_key(prefix, lineage, volume, 7, 0)));
+}
+
+BOOST_AUTO_TEST_CASE(store_files_are_checked_before_use) {
+    std::random_device rd;
+    const auto dir =
+        std::filesystem::temp_directory_path() / ("khold_stores_" + std::to_string(rd()));
+    std::filesystem::create_directories(dir);
+    const auto file = [&](const char* name, const char* text) {
+        const auto p = dir / name;
+        std::ofstream{p} << text;
+        return p;
+    };
+    namespace kn = kythira::khold::node;
+    BOOST_TEST(!kn::load_snapshot_store(dir / "missing").has_value());
+    BOOST_TEST(!kn::load_snapshot_store(file("typo", "endpont = http://s3:9000\n")).has_value());
+    const auto anon = kn::load_snapshot_store(
+        file("anon", "endpoint = http://s3:9000\nbucket = snaps\nprefix = khold\n"));
+    BOOST_REQUIRE(anon.has_value());
+    BOOST_TEST(anon->prefix == "khold");
+    BOOST_TEST(anon->store != nullptr);
+    // A secret readable by others is refused; the same file 0600 is not.
+    const auto secret = file("secret",
+                             "endpoint = http://s3:9000\nbucket = snaps\n"
+                             "access_key = AKIDEXAMPLE\nsecret_key = wJalrXUtnFEMI\n");
+    std::filesystem::permissions(secret, std::filesystem::perms::owner_read |
+                                             std::filesystem::perms::owner_write |
+                                             std::filesystem::perms::group_read);
+    const auto open = kn::load_snapshot_store(secret);
+    BOOST_REQUIRE(!open.has_value());
+    BOOST_TEST(open.error().find("readable by group or others") != std::string::npos);
+    std::filesystem::permissions(
+        secret, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    BOOST_TEST(kn::load_snapshot_store(secret).has_value());
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

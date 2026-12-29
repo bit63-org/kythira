@@ -18,6 +18,17 @@
 //                 again only once it changes: its stamp (mtime, device,
 //                 inode, size) differs, or, while its mtime is too recent
 //                 to tell a same-tick replacement apart, its bytes do.
+//   OpInbox       takes op_dir/<anything>.vop, each one controller-signed
+//                 VolumeOp frame for this server (task 27f: the snapshot
+//                 cut and upload ops), written the same way through a
+//                 temporary name not ending in .vop and a rename. An op is
+//                 an instruction, not state, so each file is read once, in
+//                 name order, and deleted; a frame that decodes, verifies
+//                 under the KeyRing and names this server is handed out,
+//                 anything else is counted and dropped. Repeats are the
+//                 server's to absorb (an op_id it has answered is answered
+//                 again, not run again), so a crash between reading a file
+//                 and deleting it costs nothing.
 //   ReportOutbox  writes encoded proto::Report frames to report_dir, each
 //                 through a temporary name not ending in .rpt and a rename
 //                 to <20-digit counter>.rpt, so name order is write order;
@@ -202,6 +213,103 @@ private:
     std::map<std::string, Seen> _seen;
     std::map<std::uint64_t, Layout> _newest;
     LayoutInboxStats _stats;
+};
+
+struct OpInboxStats {
+    std::uint64_t accepted{0};
+    std::uint64_t bad_frame{0};      // did not decode (or is not one frame long)
+    std::uint64_t bad_signature{0};  // unknown key or a signature that fails
+    std::uint64_t wrong_server{0};   // signed for another server
+    std::uint64_t unreadable{0};
+    std::uint64_t undeletable{0};  // taken, but the file could not be deleted
+};
+
+class OpInbox {
+public:
+    OpInbox(std::filesystem::path dir, std::uint64_t server_id, const KeyRing& keys)
+        : _dir{std::move(dir)}, _server_id{server_id}, _keys{&keys} {}
+
+    // The ops written since the last scan, in file name order.
+    [[nodiscard]] auto scan() -> std::vector<proto::VolumeOp> {
+        std::vector<proto::VolumeOp> out;
+        std::error_code ec;
+        std::vector<std::filesystem::path> files;
+        for (const auto& e : std::filesystem::directory_iterator{_dir, ec}) {
+            if (e.path().extension() == ".vop") {
+                files.push_back(e.path());
+            }
+        }
+        std::ranges::sort(files);
+        std::map<std::string, kythira::file_stamp> kept;
+        for (const auto& p : files) {
+            const auto name = p.filename().string();
+            const auto stamp = kythira::file_stamp_of(p.string());
+            if (!stamp) {
+                // Gone between the listing and now, or empty (no stamp):
+                // an empty file is no frame.
+                if (std::filesystem::remove(p, ec)) {
+                    ++_stats.bad_frame;
+                }
+                continue;
+            }
+            // A file that could not be deleted is read again only once it
+            // changes, so it is not handed out on every scan.
+            if (const auto it = _stuck.find(name); it != _stuck.end() && it->second == *stamp) {
+                kept.emplace(name, *stamp);
+                continue;
+            }
+            auto op = take(p, stamp->size);
+            std::filesystem::remove(p, ec);
+            if (ec) {
+                ++_stats.undeletable;
+                kept.emplace(name, *stamp);
+            }
+            if (op) {
+                out.push_back(std::move(*op));
+            }
+        }
+        _stuck = std::move(kept);
+        return out;
+    }
+
+    [[nodiscard]] auto stats() const -> const OpInboxStats& { return _stats; }
+
+private:
+    [[nodiscard]] auto take(const std::filesystem::path& p, std::int64_t size)
+        -> std::optional<proto::VolumeOp> {
+        if (size != static_cast<std::int64_t>(proto::volume_op_size)) {
+            ++_stats.bad_frame;  // not read: a frame has exactly this length
+            return std::nullopt;
+        }
+        std::ifstream in{p, std::ios::binary};
+        std::vector<std::byte> frame(proto::volume_op_size);
+        if (!in || !in.read(reinterpret_cast<char*>(frame.data()),
+                            static_cast<std::streamsize>(frame.size()))) {
+            ++_stats.unreadable;
+            return std::nullopt;
+        }
+        auto op = proto::decode_volume_op(frame);
+        if (!op) {
+            ++_stats.bad_frame;
+            return std::nullopt;
+        }
+        if (!_keys->verify_volume_op(frame, *op)) {
+            ++_stats.bad_signature;
+            return std::nullopt;
+        }
+        if (op->server_id != _server_id) {
+            ++_stats.wrong_server;
+            return std::nullopt;
+        }
+        ++_stats.accepted;
+        return std::move(*op);
+    }
+
+    std::filesystem::path _dir;
+    std::uint64_t _server_id;
+    const KeyRing* _keys;
+    std::map<std::string, kythira::file_stamp> _stuck;
+    OpInboxStats _stats;
 };
 
 class ReportOutbox {
