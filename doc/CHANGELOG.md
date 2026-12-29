@@ -24,7 +24,9 @@ current list of outstanding work, see [TODO.md](TODO.md).
   the TPM to the boot's measurements, so a stolen drive gives nothing
   away. When the boot node names a new image, the host netboots it; when
   it names the previous one, the host rolls back without a download.
-  The image build and a QEMU test of the outage follow.
+  The image build now includes what the copy needs, and a QEMU test
+  runs the outage end to end: the host serves from its copy with the
+  boot layer down, then enrolls again once it is back.
 
 - **The cold-start graph knows about storage service VMs.** khold and
   S3 nodes that hull starts in a VM on a storage host are checked like

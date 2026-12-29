@@ -553,7 +553,13 @@ jobs:
     # job's khold_node with the TPM key provider (compiled here against
     # Ubuntu's OpenSSL, as the init is), which formats and mounts the
     # VM's NVMe drive and answers TLS with the host's enrolled
-    # certificate, its handshake signed in the TPM.
+    # certificate, its handshake signed in the TPM. Then a zone outage
+    # (az-cold-start task 4): the image kept itself in drive 0's boot
+    # cache (mkfs.fat from dosfstools), the node and the machine lose
+    # power, and the machine boots its copy and serves with its last
+    # certificate while the node is still down; then the node comes back
+    # and the copy, answered, enrolls again in place (task 10a) and the
+    # host is still in service.
     name: Metal host lifecycle in QEMU
     needs: build
     runs-on: ubuntu-24.04
@@ -579,7 +585,7 @@ jobs:
                  linux-source-6.8.0 flex bison bc libelf-dev libssl-dev build-essential \
                  g++-13 libboost-json-dev liblzma-dev libatomic1 \
                  systemd-ukify systemd-boot-efi sbsigntool zstd \
-                 qemu-system-x86 ovmf swtpm swtpm-tools tpm2-tools python3-virt-firmware; then
+                 qemu-system-x86 ovmf swtpm swtpm-tools tpm2-tools python3-virt-firmware dosfstools; then
               exit 0
             fi
             echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
