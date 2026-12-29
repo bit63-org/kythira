@@ -657,6 +657,24 @@ is one PR unless noted.
     host has no source for hull's frame yet (hull boots before helm),
     and its helm must renew in each host boot before that boot's service
     VMs can enroll
+  - [x] 16b. The EC2 half. `host_power` orders go through the server
+    group's outbox under `k_host_power_command` (0x8015, the command
+    number helm's `command_outcome` uses), body `[action, force]`, and
+    take the server's next sequence number like any command, since helm
+    claims mailbox and link record sequence numbers from one space. The
+    signer turns one into a signed `HostPower` frame (checked against
+    the recorded order by `store_envelope`), and the fleet sends it as
+    link record `host_power` in order with the envelopes. The server
+    record keeps helm's newest `hardware_identity`, the newest
+    `service_vm_state` per service and the last 64 `drive_sanitized`
+    reports apart from the report list (snapshot v4; v3 restores).
+    `ec2_helm_relay.hpp` is what metal calls, `POST
+    /kythira-ec2/v1/helm` with `Power`, `ServiceVm` (a signed
+    `SERVICE_VM` command) and `Status`, idempotent by origin. Library
+    only: `ec2_node`'s data layer (EC2 task 12a-1) hosts no server
+    groups yet, so neither the relay nor the outbox runs in a daemon
+    until it does. The
+    antikythera-proto pin moved to AK 68b7afc for the new reports
 
 - [ ] 17. Real hardware run
   - One Redfish host through the whole lifecycle on Clark's go

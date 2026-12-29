@@ -44,6 +44,7 @@
 
 #include "helm/mailbox.hpp"
 #include "proto/envelope.hpp"
+#include "proto/host_lifecycle.hpp"
 #include "proto/link.hpp"
 #include "proto/report.hpp"
 
@@ -56,6 +57,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -71,6 +73,12 @@ struct sim_hull {
     std::map<std::uint32_t, std::uint64_t> _devices{};  ///< (slot << 16 | function) -> VM
     std::uint64_t _last_command_seq = 0;
     std::vector<std::uint64_t> _executed;  ///< sequence numbers run, in order
+    /// host_power orders helm applied (metal task 16b), in order.
+    std::vector<ak::proto::HostPowerAction> _power{};
+    /// A storage host's service VMs by service (hull-host-agent task 12),
+    /// and each one's drive serials, which a sanitize reports.
+    std::map<std::uint8_t, ak::helm::mailbox::ServiceVmRunState> _service_vms{};
+    std::map<std::uint8_t, std::vector<std::string>> _service_vm_drives{};
 
     [[nodiscard]] auto cores_used() const -> std::uint32_t {
         std::uint32_t n = 0;
@@ -302,7 +310,44 @@ private:
         _received.push_back(rec);
         if (rec.type == p::RecordType::envelope) {
             run_envelope(rec.payload);
+        } else if (rec.type == p::RecordType::host_power) {
+            run_host_power(rec.payload);
         }
+    }
+
+    /// helm's own host_power handling (antikythera `apply_host_power`): it
+    /// verifies the frame, claims its sequence number from the same space
+    /// as the mailbox's, and reports the outcome under the record's command.
+    auto run_host_power(std::span<const std::byte> payload) -> void {
+        namespace p = ak::proto;
+        constexpr auto command = p::link_record_command(p::RecordType::host_power);
+        const auto order = p::decode_host_power(payload);
+        if (!order) {
+            return;  // helm drops what it cannot decode
+        }
+        if (order->server_id != _server) {
+            outcome(order->seq, command, p::CommandStatus::wrong_server);
+            return;
+        }
+        const auto key = _keys.find(order->key_id);
+        if (key == _keys.end() ||
+            !ed25519_verify(key->second, p::host_lifecycle_signed_bytes(payload),
+                            order->signature)) {
+            outcome(order->seq, command, p::CommandStatus::bad_signature);
+            return;
+        }
+        if (order->seq <= _hull._last_command_seq) {
+            outcome(order->seq, command, p::CommandStatus::stale_sequence);
+            return;
+        }
+        _hull._last_command_seq = order->seq;
+        _hull._executed.push_back(order->seq);
+        if (order->action != p::HostPowerAction::on && !_hull._vms.empty() && !order->force) {
+            outcome(order->seq, command, p::CommandStatus::conflict);
+            return;
+        }
+        _hull._power.push_back(order->action);
+        outcome(order->seq, command, p::CommandStatus::ok);
     }
 
     auto run_envelope(std::span<const std::byte> payload) -> void {
@@ -413,7 +458,53 @@ private:
             return _hull._volumes.erase(c->volume_id) > 0 ? p::CommandStatus::ok
                                                           : p::CommandStatus::unknown_volume;
         }
+        if (const auto* c = std::get_if<mb::ServiceVmCommand>(&body)) {
+            return service_vm(*c);
+        }
         return p::CommandStatus::ok;  // the model accepts what it does not track
+    }
+
+    /// hull's SERVICE_VM handler: the state after the command, a
+    /// service_vm_state report on each change, and one drive_sanitized
+    /// report per drive for a sanitize (which then leaves the VM stopped).
+    auto service_vm(const ak::helm::mailbox::ServiceVmCommand& c) -> ak::proto::CommandStatus {
+        namespace p = ak::proto;
+        namespace mb = ak::helm::mailbox;
+        const auto it = _hull._service_vms.find(c.service);
+        if (it == _hull._service_vms.end()) {
+            return p::CommandStatus::unknown_device;
+        }
+        auto& state = it->second;
+        const auto before = state;
+        switch (c.op) {
+            case mb::ServiceVmOp::status:
+                break;
+            case mb::ServiceVmOp::stop:
+                state = mb::ServiceVmRunState::stopped;
+                break;
+            case mb::ServiceVmOp::start:
+                state = mb::ServiceVmRunState::running;
+                break;
+            case mb::ServiceVmOp::sanitize:
+                for (const auto& serial : _hull._service_vm_drives[c.service]) {
+                    queue(p::DriveSanitizedReport{.service = static_cast<p::ServiceKind>(c.service),
+                                                  .result = p::ServiceVmSanitize::ok,
+                                                  .action = 4,
+                                                  .serial = p::identity_text(serial)});
+                }
+                state = mb::ServiceVmRunState::stopped;
+                break;
+        }
+        if (state != before) {
+            p::ServiceVmStateReport r{
+                .service = static_cast<p::ServiceKind>(c.service),
+                .state = static_cast<p::ServiceVmState>(state),
+                .drives = static_cast<std::uint8_t>(_hull._service_vm_drives[c.service].size())};
+            constexpr std::string_view network = "port";  // the VM's network: a port of its own
+            std::ranges::copy(network, r.network.begin());
+            queue(r);
+        }
+        return p::CommandStatus::ok;
     }
 
     auto outcome(std::uint64_t seq, std::uint16_t command, ak::proto::CommandStatus status)

@@ -1,0 +1,489 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+/// @file ec2_helm_relay.hpp
+/// @brief The helm relay: how kythira metal reaches a host's helm through
+///        the EC2 module's fleet link (`.kiro/specs/metal-host-lifecycle/`
+///        task 16b, design "Power drivers": the `helm` driver; antikythera
+///        server-provisioning Requirement 3 and hull-host-agent
+///        Requirement 11).
+///
+/// Metal owns a host's lifecycle; the EC2 module owns the link to its helm
+/// and the only keys hull and helm accept (Requirement 6.1 of the EC2
+/// spec: only the data layer signs). So metal does not sign or send
+/// anything itself: it asks the server group to record an order, the
+/// server group's leader signs it with the controller key, and the fleet
+/// sends it in sequence order with every other command for that server.
+/// What helm and hull answer comes back as `command_outcome` reports,
+/// which metal reads by the origin it gave.
+///
+/// ### Wire format
+///
+/// `POST /kythira-ec2/v1/helm`, a JSON object with `Op`:
+///
+/// - `{"Op":"Power","Server":N,"Action":"on"|"off"|"cycle"|"hold",
+///   "Force":false,"Origin":"..."}` records a `host_power` order.
+/// - `{"Op":"ServiceVm","Server":N,"Service":"khold"|"s3_storage",
+///   "Action":"status"|"stop"|"start"|"sanitize","Origin":"..."}` records
+///   a `SERVICE_VM` mailbox command (hull runs it; a sanitize ends in one
+///   `drive_sanitized` report per drive, and recording it drops that
+///   service's earlier results).
+///
+///   Both answer `{"Seq":N,"Signed":true|false}`. `Origin` is required and
+///   makes the call idempotent: an order with the origin of one already
+///   recorded (pending or closed) returns that one's sequence number and
+///   records nothing, so metal may retry a step after a lost answer.
+///   `Signed` is false when the leader has no signing key or the signer
+///   failed: the order stays recorded and is signed by the next
+///   `sign_pending`, and nothing after it is sent before it.
+/// - `{"Op":"Status","Server":N,"OriginPrefix":"..."}` answers the link
+///   (`State`, `Connected`, `BootId`, `LastSeenMs`), the orders still
+///   pending and the outcomes kept whose origin starts with
+///   `OriginPrefix` (`Status` is antikythera's `CommandStatus`, or 65535
+///   when hull ran the command but its outcome never came), helm's newest
+///   hardware identity (`Identity`: profile, key custody, EK hash, board
+///   serial, drives, service VM count and socket split byte), the newest
+///   state of each service VM and the kept drive sanitize results.
+///
+/// Errors are `{"Error":"...","Message":"..."}`: 400 `InvalidRequest`,
+/// 404 `UnknownServer`, 409 `ServerLost`, 503 `Unavailable` (nothing was
+/// committed; retry). Only metal may call it: the daemon serves it on the
+/// EC2 data layer's internal mTLS listener to metal's client identity
+/// (not wired yet: `ec2_node`'s data layer hosts no server groups yet).
+///
+/// Built only under `KYTHIRA_EC2_FLEET`.
+
+#include <kythira/ec2/ec2_fleet.hpp>
+#include <kythira/ec2/ec2_server_group.hpp>
+#include <kythira/ec2/ec2_signer.hpp>
+
+#include "helm/mailbox.hpp"
+#include "proto/host_lifecycle.hpp"
+#include "proto/report.hpp"
+#include "proto/service_vm.hpp"
+
+#include <boost/json.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace kythira::ec2 {
+
+inline constexpr std::string_view k_helm_relay_path = "/kythira-ec2/v1/helm";
+/// Longest `Origin` accepted: a workflow step name, not data.
+inline constexpr std::size_t k_max_relay_origin = 256;
+
+/// What the relay runs on: the server group's leader.
+struct helm_relay_context {
+    server_group_propose _propose;
+    server_group_read _read;
+    /// The key that signs now (the catalog's key table), if any.
+    std::function<std::optional<signing_key>()> _signing_key;
+    signer* _signer = nullptr;
+};
+
+struct helm_relay_response {
+    int _status = 200;
+    std::string _body{};
+};
+
+namespace helm_relay_detail {
+
+[[nodiscard]] inline auto error(int status, std::string_view code, std::string_view message)
+    -> helm_relay_response {
+    boost::json::object o;
+    o["Error"] = code;
+    o["Message"] = message;
+    return {._status = status, ._body = boost::json::serialize(o)};
+}
+
+[[nodiscard]] inline auto hex(std::span<const std::byte> b) -> std::string {
+    static constexpr std::string_view digits = "0123456789abcdef";
+    std::string out;
+    out.reserve(b.size() * 2);
+    for (const auto x : b) {
+        const auto v = std::to_integer<unsigned>(x);
+        out.push_back(digits[v >> 4U]);
+        out.push_back(digits[v & 0xFU]);
+    }
+    return out;
+}
+
+/// Text helm or hull reported, as printable ASCII: a byte outside it
+/// becomes '?', so the answer is always valid JSON. Trailing spaces go
+/// (an NVMe serial is padded with them).
+[[nodiscard]] inline auto text(std::string_view s) -> std::string {
+    std::string out;
+    for (const char c : s) {
+        if (c == '\0') {
+            break;
+        }
+        const auto u = static_cast<unsigned char>(c);
+        out.push_back(u >= 0x20 && u < 0x7F ? c : '?');
+    }
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
+template<std::size_t N> [[nodiscard]] auto text(const std::array<char, N>& a) -> std::string {
+    return text(std::string_view{a.data(), a.size()});
+}
+
+/// A member that must be a string, or nullopt.
+[[nodiscard]] inline auto string_at(const boost::json::object& o, std::string_view key)
+    -> std::optional<std::string> {
+    const auto* v = o.if_contains(key);
+    if (v == nullptr || !v->is_string()) {
+        return std::nullopt;
+    }
+    return std::string(v->get_string());
+}
+
+/// `Server`: a positive integer that fits in 64 bits.
+[[nodiscard]] inline auto server_at(const boost::json::object& o) -> std::optional<std::uint64_t> {
+    const auto* v = o.if_contains("Server");
+    if (v == nullptr) {
+        return std::nullopt;
+    }
+    if (v->is_uint64() && v->get_uint64() > 0) {
+        return v->get_uint64();
+    }
+    if (v->is_int64() && v->get_int64() > 0) {
+        return static_cast<std::uint64_t>(v->get_int64());
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] inline auto power_action(std::string_view s)
+    -> std::optional<ak::proto::HostPowerAction> {
+    using a = ak::proto::HostPowerAction;
+    if (s == "on") {
+        return a::on;
+    }
+    if (s == "off") {
+        return a::off;
+    }
+    if (s == "cycle") {
+        return a::cycle;
+    }
+    if (s == "hold") {
+        return a::hold;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] inline auto service_vm_op(std::string_view s)
+    -> std::optional<ak::helm::mailbox::ServiceVmOp> {
+    using op = ak::helm::mailbox::ServiceVmOp;
+    if (s == "status") {
+        return op::status;
+    }
+    if (s == "stop") {
+        return op::stop;
+    }
+    if (s == "start") {
+        return op::start;
+    }
+    if (s == "sanitize") {
+        return op::sanitize;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] inline auto state_name(server_status s) -> std::string_view {
+    switch (s) {
+        case server_status::registered:
+            return "registered";
+        case server_status::up:
+            return "up";
+        case server_status::lost:
+            return "lost";
+    }
+    return "registered";
+}
+
+[[nodiscard]] inline auto profile_name(ak::proto::Profile p) -> std::string_view {
+    using P = ak::proto::Profile;
+    switch (p) {
+        case P::harbor:
+            return "harbor";
+        case P::backplane:
+            return "backplane";
+        case P::bluefield2:
+            return "bluefield2";
+        case P::bluefield3:
+            return "bluefield3";
+        case P::kvm:
+            return "kvm";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] inline auto vm_state_name(ak::proto::ServiceVmState s) -> std::string_view {
+    using S = ak::proto::ServiceVmState;
+    switch (s) {
+        case S::running:
+            return "running";
+        case S::restarting:
+            return "restarting";
+        case S::stopped:
+            return "stopped";
+        case S::sanitizing:
+            return "sanitizing";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] inline auto sanitize_name(ak::proto::ServiceVmSanitize s) -> std::string_view {
+    using S = ak::proto::ServiceVmSanitize;
+    switch (s) {
+        case S::ok:
+            return "ok";
+        case S::failed:
+            return "failed";
+        case S::unsupported:
+            return "unsupported";
+        case S::unreachable:
+            return "unreachable";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] inline auto identity_json(const ak::proto::HardwareIdentity& id)
+    -> boost::json::object {
+    boost::json::object o;
+    o["Profile"] = profile_name(id.profile);
+    if (id.key_custody) {
+        o["KeyCustody"] = *id.key_custody == ak::proto::KeyCustody::tpm ? "tpm" : "software";
+    } else {
+        o["KeyCustody"] = nullptr;
+    }
+    o["EkHash"] = hex(id.ek_hash);
+    o["BoardSerial"] = text(id.board_serial);
+    o["CpuCount"] = id.cpu_count;
+    o["MemoryBytes"] = id.memory_bytes;
+    o["ServiceVms"] = id.service_vms;
+    o["Split"] = id.split;
+    boost::json::array drives;
+    for (const auto& d : id.drives) {
+        boost::json::object j;
+        j["Slot"] = d.slot;
+        j["Serial"] = text(d.serial);
+        j["SizeBytes"] = d.size_bytes;
+        drives.push_back(std::move(j));
+    }
+    o["Drives"] = std::move(drives);
+    return o;
+}
+
+/// Records one order, then signs what is pending. The answer is the
+/// order's sequence number and whether it is signed.
+[[nodiscard]] inline auto record_order(const helm_relay_context& ctx, std::uint64_t server,
+                                       std::uint16_t type, std::vector<std::byte> body,
+                                       std::string origin) -> helm_relay_response {
+    const auto r =
+        ctx._propose(server, encode_command(record_command_command{._server_id = server,
+                                                                   ._type = type,
+                                                                   ._body = std::move(body),
+                                                                   ._origin = std::move(origin)}));
+    if (!r) {
+        return error(503, "Unavailable", "the order was not committed; retry");
+    }
+    const auto res = decode_server_result(*r);
+    switch (res._status) {
+        case server_group_status::ok:
+            break;
+        case server_group_status::unknown_server:
+            return error(404, "UnknownServer", "no server with that id is registered");
+        case server_group_status::lost:
+            return error(409, "ServerLost", "the server was declared lost; reinstate it first");
+        default:
+            return error(400, "InvalidRequest", "the server group refused the order");
+    }
+    bool is_signed = false;
+    if (auto rec = ctx._read(server)) {
+        if (ctx._signer != nullptr && ctx._signing_key) {
+            if (const auto key = ctx._signing_key()) {
+                (void)sign_pending(*ctx._signer, *key, *rec, ctx._propose);
+                rec = ctx._read(server);
+            }
+        }
+        if (rec) {
+            if (const auto it = rec->_commands.find(res._seq); it != rec->_commands.end()) {
+                is_signed = !it->second._envelope.empty();
+            } else {
+                // Closed already (a retried order whose outcome came).
+                is_signed = true;
+            }
+        }
+    }
+    boost::json::object o;
+    o["Seq"] = res._seq;
+    o["Signed"] = is_signed;
+    return {._body = boost::json::serialize(o)};
+}
+
+[[nodiscard]] inline auto origin_at(const boost::json::object& o) -> std::optional<std::string> {
+    auto origin = string_at(o, "Origin");
+    if (!origin || origin->empty() || origin->size() > k_max_relay_origin) {
+        return std::nullopt;
+    }
+    return origin;
+}
+
+[[nodiscard]] inline auto power(const helm_relay_context& ctx, const boost::json::object& o)
+    -> helm_relay_response {
+    const auto server = server_at(o);
+    const auto action = string_at(o, "Action");
+    const auto origin = origin_at(o);
+    const auto* force = o.if_contains("Force");
+    if (!server || !action || !origin || (force != nullptr && !force->is_bool())) {
+        return error(400, "InvalidRequest", "Power needs Server, Action, Origin and a bool Force");
+    }
+    const auto a = power_action(*action);
+    if (!a) {
+        return error(400, "InvalidRequest", "Action is one of on, off, cycle, hold");
+    }
+    return record_order(ctx, *server, k_host_power_command,
+                        host_power_body(*a, force != nullptr && force->get_bool()), *origin);
+}
+
+[[nodiscard]] inline auto service_vm(const helm_relay_context& ctx, const boost::json::object& o)
+    -> helm_relay_response {
+    namespace mb = ak::helm::mailbox;
+    const auto server = server_at(o);
+    const auto service = string_at(o, "Service");
+    const auto action = string_at(o, "Action");
+    const auto origin = origin_at(o);
+    if (!server || !service || !action || !origin) {
+        return error(400, "InvalidRequest", "ServiceVm needs Server, Service, Action and Origin");
+    }
+    const auto kind = ak::proto::parse_service_kind(*service);
+    const auto op = service_vm_op(*action);
+    if (!kind || !op) {
+        return error(400, "InvalidRequest",
+                     "Service is khold or s3_storage; Action is status, stop, start or sanitize");
+    }
+    std::vector<std::byte> body(mb::service_vm_body_len);
+    body[0] = static_cast<std::byte>(*op);
+    body[1] = static_cast<std::byte>(*kind);
+    return record_order(ctx, *server, static_cast<std::uint16_t>(mb::Type::service_vm),
+                        std::move(body), *origin);
+}
+
+[[nodiscard]] inline auto status(const helm_relay_context& ctx, const boost::json::object& o)
+    -> helm_relay_response {
+    const auto server = server_at(o);
+    const auto* prefix_v = o.if_contains("OriginPrefix");
+    if (!server || (prefix_v != nullptr && !prefix_v->is_string())) {
+        return error(400, "InvalidRequest", "Status needs Server and a string OriginPrefix");
+    }
+    const std::string prefix = prefix_v == nullptr ? "" : std::string(prefix_v->get_string());
+    const auto rec = ctx._read(*server);
+    if (!rec) {
+        return error(404, "UnknownServer", "no server with that id is registered");
+    }
+    boost::json::object out;
+    out["Server"] = rec->_server_id;
+    out["State"] = state_name(rec->_status);
+    out["Connected"] = rec->_connected;
+    out["BootId"] = rec->_boot_id;
+    out["LastSeenMs"] = rec->_last_seen_ms;
+    boost::json::array pending;
+    for (const auto& [seq, c] : rec->_commands) {
+        if (!c._origin.starts_with(prefix)) {
+            continue;
+        }
+        boost::json::object j;
+        j["Seq"] = seq;
+        j["Origin"] = c._origin;
+        j["Command"] = c._type;
+        j["Signed"] = !c._envelope.empty();
+        pending.push_back(std::move(j));
+    }
+    out["Pending"] = std::move(pending);
+    boost::json::array outcomes;
+    for (const auto& r : rec->_outcomes) {
+        if (!r._origin.starts_with(prefix)) {
+            continue;
+        }
+        boost::json::object j;
+        j["Seq"] = r._seq;
+        j["Origin"] = r._origin;
+        j["Command"] = r._type;
+        j["Status"] = r._status;
+        j["Payload"] = hex(r._payload);
+        outcomes.push_back(std::move(j));
+    }
+    out["Outcomes"] = std::move(outcomes);
+    if (const auto id = hardware_identity_of(*rec)) {
+        out["Identity"] = identity_json(*id);
+    } else {
+        out["Identity"] = nullptr;
+    }
+    boost::json::array vms;
+    for (const auto& vm : service_vm_states_of(*rec)) {
+        boost::json::object j;
+        j["Service"] = ak::proto::to_string(vm.service);
+        j["State"] = vm_state_name(vm.state);
+        j["Restarts"] = vm.restarts;
+        j["Drives"] = vm.drives;
+        j["Split"] = vm.split;
+        j["Cpus"] = vm.cpus;
+        j["MemoryMib"] = vm.memory_mib;
+        j["Network"] = text(vm.network);
+        vms.push_back(std::move(j));
+    }
+    out["ServiceVms"] = std::move(vms);
+    boost::json::array sanitized;
+    for (const auto& d : sanitized_drives_of(*rec)) {
+        boost::json::object j;
+        j["Service"] = ak::proto::to_string(d.service);
+        j["Result"] = sanitize_name(d.result);
+        j["Action"] = d.action;
+        j["Serial"] = text(d.serial);
+        sanitized.push_back(std::move(j));
+    }
+    out["Sanitized"] = std::move(sanitized);
+    return {._body = boost::json::serialize(out)};
+}
+
+}  // namespace helm_relay_detail
+
+/// Serves one relay request (the body of `POST /kythira-ec2/v1/helm`).
+[[nodiscard]] inline auto accept_helm_relay(std::string_view body, const helm_relay_context& ctx)
+    -> helm_relay_response {
+    namespace d = helm_relay_detail;
+    boost::system::error_code ec;
+    const auto v = boost::json::parse(body, ec);
+    if (ec || !v.is_object()) {
+        return d::error(400, "InvalidRequest", "the body is not a JSON object");
+    }
+    const auto& o = v.get_object();
+    const auto op = d::string_at(o, "Op");
+    if (!op) {
+        return d::error(400, "InvalidRequest", "Op is missing");
+    }
+    if (*op == "Power") {
+        return d::power(ctx, o);
+    }
+    if (*op == "ServiceVm") {
+        return d::service_vm(ctx, o);
+    }
+    if (*op == "Status") {
+        return d::status(ctx, o);
+    }
+    return d::error(400, "InvalidRequest", "Op is one of Power, ServiceVm, Status");
+}
+
+}  // namespace kythira::ec2

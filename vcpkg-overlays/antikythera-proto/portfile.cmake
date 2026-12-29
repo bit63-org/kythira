@@ -11,12 +11,13 @@
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL https://github.com/bit63-org/antikythera.git
-    # main on 2026-12-16 with bit63-org/antikythera#224 (the hold volume
-    # master's export/restore interface and state encoding; hold wire v2
-    # and VolumeLayout unchanged since #117; proto/ec2_id.hpp, the link,
-    # envelope, report and frame formats the EC2 controller sends, vectors
-    # 12 to 111).
-    REF c3ff274e9fef599b56b40b338361f7b3526a92f9
+    # main on 2026-12-28 with bit63-org/antikythera#362 (hull-host-agent
+    # task 12: the service VM reports service_vm_state and drive_sanitized,
+    # hardware_identity's service_vms and split bytes and the SERVICE_VM
+    # mailbox command, which kythira metal task 16 relays through the EC2
+    # module; host_power as before). Earlier pins: c3ff274 (2026-12-16,
+    # #224, the hold volume master's export/restore interface).
+    REF 68b7afc7608e43d8a6c90ad76fa0bfd9855aa129
     FETCH_REF main
 )
 

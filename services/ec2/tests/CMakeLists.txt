@@ -151,6 +151,13 @@ if(KYTHIRA_EC2_FLEET)
     kythira_ec2_test(ec2_signer_test ec2_signer_test.cpp)
     target_link_libraries(ec2_signer_test PRIVATE kythira_ec2_fleet)
 
+    # metal-host-lifecycle task 16b: host_power orders through the outbox
+    # (signed HostPower frames sent as link record host_power), helm's
+    # identity, service VM and sanitize reports kept per server, and the
+    # JSON relay metal's helm driver calls.
+    kythira_ec2_test(ec2_helm_relay_test ec2_helm_relay_test.cpp)
+    target_link_libraries(ec2_helm_relay_test PRIVATE kythira_ec2_fleet boost_json)
+
     # Task 7, Requirements 7.1, 7.2, 7a and 16.4: the workflow record, the
     # launch workflow on simulated helms with a refusal at each step, and
     # a property test (lost proposals, leader changes, link cuts, refused
