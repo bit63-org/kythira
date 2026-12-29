@@ -28,6 +28,13 @@ if(KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT AND OpenSSL_FOUND AND Boost_FOUND
     if(TARGET boost_json)
         target_link_libraries(kythira_khold_node_common INTERFACE boost_json)  # node endpoint, peer service
     endif()
+    # Snapshot uploads (task 27f): the S3 client the node writes columns
+    # with. Without it the daemon still runs and refuses
+    # KYTHIRA_KHOLD_SNAPSHOT_STORES.
+    if(TARGET kythira_khold_ak_objstore)
+        target_link_libraries(kythira_khold_node_common INTERFACE kythira_khold_ak_objstore)
+        target_compile_definitions(kythira_khold_node_common INTERFACE KYTHIRA_KHOLD_HAS_OBJSTORE=1)
+    endif()
 
     # khold_module<kythira_node_host>, compiled once and linked by both the
     # kythira_node registrar and khold_node (khold_module_factory.hpp). The
