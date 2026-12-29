@@ -1,0 +1,9 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The release builder the image release workflow's build jobs run
+# (.kiro/specs/image-release-pipeline/ task 6b): one line,
+# ghcr.io/bit63-org/kythira-release-builder@sha256:<64 hex>, always by
+# digest. release-builder.yml builds releases/builder/Dockerfile on main
+# and prints the digest; a pull request moves this line. Until the first
+# builder is pushed there is no line, and the build jobs say so and skip.

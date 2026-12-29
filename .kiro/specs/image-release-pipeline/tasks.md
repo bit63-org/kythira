@@ -100,6 +100,20 @@ still need Clark's go to create.
     with `-ffile-prefix-map`, then `build-images.sh`, on a hosted runner
     and on bit63, and the compare job. Needs the runners back (push
     freeze) to run.
+    Written: `releases/builder/Dockerfile` (Ubuntu 24.04 by digest, apt
+    from snapshot 20261228T000000Z, Rust 1.101.0 through a checksummed
+    rustup-init, vcpkg at CI's commit installing kythira's manifest with
+    g++-13 into `/opt/kythira-deps`, the manifest's digest recorded so a
+    stale builder is refused), `releases/builder/build.sh` (node binaries
+    with g++-13 and no launcher, antikythera's `ak-khold`,
+    `ak-image-pack` and, once on its main, `ak-image-sign` with g++-14,
+    kernel and iPXE sources, then `build-images.sh`),
+    `release-builder.yml` (builds on PRs that change it, pushes to
+    `ghcr.io/bit63-org/kythira-release-builder` from main) and the
+    `resolve`, `build` (hosted and bit63) and `compare` jobs, which skip
+    until `releases/builder.ref` names a pushed digest. Left: the first
+    push, the PR that sets the digest, and fixing what the first two
+    builds show does not reproduce.
 
 - [ ] 7. `image-release.yml`, sign half: environment
   `image-release-<fleet>` (main only, Clark required reviewer), sign
