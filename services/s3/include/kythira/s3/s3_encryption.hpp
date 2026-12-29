@@ -57,6 +57,11 @@
 /// `x-kythira-sse-bucket-key` and `x-kythira-sse-bucket-context` (bucket
 /// keys), and `x-kythira-sse-c-hmac` (SSE-C).
 ///
+/// **Changing it later** (`UpdateObjectEncryption`, task 25,
+/// `s3_object_encryption.hpp`): `sse_keys::rewrap` opens a version's data
+/// key and wraps the same key under another KMS key or a bucket key, so the
+/// sealed chunks stay as they are.
+///
 /// **Not here.** DSSE-KMS (`aws:kms:dsse`) answers `NotImplemented`.
 
 #include <kythira/s3/s3_chunk_cipher.hpp>
@@ -148,7 +153,7 @@ struct kms_caller {
 };
 
 struct generated_data_key {
-    std::string plaintext;  ///< 32 bytes
+    std::string plaintext;  ///< 32 bytes; empty from `encrypt_data_key`
     std::string wrapped;
     /// The provider's resolved id for the key (a KMS key ARN, say).
     std::string key_id;
@@ -173,12 +178,16 @@ private:
     kms_failure _failure;
 };
 
-/// A key provider: thread-safe, throws `kms_error`.
+/// A key provider: thread-safe, throws `kms_error`. `encrypt_data_key`
+/// wraps a data key the caller already has (KMS `Encrypt`), for
+/// `UpdateObjectEncryption`, which keeps an object's data key and changes
+/// only what wraps it; its result has no plaintext.
 template<typename P>
 concept s3_key_provider = requires(P& p, const std::string& key_id, const std::string& wrapped,
                                    const encryption_context& context, const kms_caller& who) {
     { p.generate_data_key(key_id, context, who) } -> std::same_as<generated_data_key>;
     { p.decrypt_data_key(key_id, wrapped, context, who) } -> std::same_as<std::string>;
+    { p.encrypt_data_key(key_id, wrapped, context, who) } -> std::same_as<generated_data_key>;
 };
 
 /// Any `s3_key_provider`, shared; empty means none is configured.
@@ -207,6 +216,14 @@ public:
         }
         return _impl->decrypt(key_id, wrapped, context, who);
     }
+    [[nodiscard]] auto encrypt_data_key(const std::string& key_id, const std::string& plaintext,
+                                        const encryption_context& context,
+                                        const kms_caller& who) const -> generated_data_key {
+        if (!_impl) {
+            throw kms_error(kms_failure::not_found, "No KMS provider is configured");
+        }
+        return _impl->encrypt(key_id, plaintext, context, who);
+    }
 
 private:
     struct base {
@@ -220,6 +237,8 @@ private:
             -> generated_data_key = 0;
         virtual auto decrypt(const std::string&, const std::string&, const encryption_context&,
                              const kms_caller&) -> std::string = 0;
+        virtual auto encrypt(const std::string&, const std::string&, const encryption_context&,
+                             const kms_caller&) -> generated_data_key = 0;
     };
     template<typename P> struct model final : base {
         explicit model(P p) : provider(std::move(p)) {}
@@ -230,6 +249,11 @@ private:
         auto decrypt(const std::string& id, const std::string& wrapped, const encryption_context& c,
                      const kms_caller& w) -> std::string override {
             return provider.decrypt_data_key(id, wrapped, c, w);
+        }
+        auto encrypt(const std::string& id, const std::string& plaintext,
+                     const encryption_context& c, const kms_caller& w)
+            -> generated_data_key override {
+            return provider.encrypt_data_key(id, plaintext, c, w);
         }
         P provider;
     };
@@ -418,6 +442,15 @@ public:
                             "The data key does not unwrap under key " + key_id);
         }
         return std::move(*key);
+    }
+
+    [[nodiscard]] auto encrypt_data_key(const std::string& key_id, const std::string& plaintext,
+                                        const encryption_context& context,
+                                        const kms_caller& /*who*/) const -> generated_data_key {
+        generated_data_key out;
+        out.wrapped = sse_detail::wrap(*_kek, plaintext, sse_detail::binding(key_id, context));
+        out.key_id = key_id;
+        return out;
     }
 
 private:
@@ -791,6 +824,7 @@ public:
     struct counters {
         std::uint64_t kms_generate = 0;
         std::uint64_t kms_decrypt = 0;
+        std::uint64_t kms_encrypt = 0;
     };
     [[nodiscard]] auto stats() const -> counters {
         const std::lock_guard lock(_mutex);
@@ -911,8 +945,114 @@ public:
             return sse_detail::invalid_request(
                 "The encryption parameters are not applicable to this object.");
         }
-        if (kind == sse_kind::none || !metadata.contains(std::string(sse_wrapped_metadata))) {
+        auto key = data_key(metadata, who);
+        if (!key) {
+            return key.error();
+        }
+        if (!*key) {
             return std::optional<chunk_cipher>{};
+        }
+        std::optional<chunk_cipher> out(std::in_place, **key);
+        ::OPENSSL_cleanse((*key)->data(), (*key)->size());
+        return out;
+    }
+
+    /// `UpdateObjectEncryption` (task 25): the stored keys that give an
+    /// SSE-S3 or SSE-KMS version SSE-KMS under `kms_key_arn` (with a bucket
+    /// key when `bucket_key`), keeping its data key. The data key is opened
+    /// as `who` (so `kms:Decrypt` on the old key is checked) and wrapped
+    /// again under the new key with `Encrypt` (`kms:Encrypt`), or under the
+    /// bucket key, which `kms:GenerateDataKey` makes; the sealed chunks
+    /// are untouched, since nothing that seals them changes. The context
+    /// is the one the version was written with, so a read binds the same
+    /// object ARN and caller context as before. The result holds every key
+    /// of `sse_metadata_keys` the version should have; the caller erases
+    /// the others. SSE-C, DSSE and unencrypted versions are the caller's
+    /// to refuse first.
+    [[nodiscard]] auto rewrap(const std::map<std::string, std::string>& metadata,
+                              const std::string& kms_key_arn, bool bucket_key,
+                              std::string_view bucket, std::string_view key, const kms_caller& who)
+        -> aws_rest_xml::result<std::map<std::string, std::string>> {
+        if (!who.principal) {
+            return sse_detail::kms_needs_sigv4();
+        }
+        auto opened = data_key(metadata, who);
+        if (!opened) {
+            return opened.error();
+        }
+        if (!*opened) {
+            return sse_detail::invalid_request("The object is not encrypted.");
+        }
+        auto plain = std::move(**opened);
+        const auto cleanse = [&] { ::OPENSSL_cleanse(plain.data(), plain.size()); };
+        encryption_context context;
+        if (auto it = metadata.find(std::string(sse_context_metadata)); it != metadata.end()) {
+            if (auto c = sse_detail::parse_context(it->second)) {
+                context = std::move(*c);
+            }
+        }
+        if (!context.contains("aws:s3:arn")) {
+            context["aws:s3:arn"] = object_arn(bucket, key);
+        }
+        std::map<std::string, std::string> out;
+        out[std::string(sse_metadata)] = "aws:kms";
+        out[std::string(sse_context_metadata)] = sse_detail::context_json(context);
+        try {
+            if (bucket_key) {
+                const auto bk = bucket_key_for(kms_key_arn, bucket, who);
+                out[std::string(sse_wrapped_metadata)] = sse_detail::b64(
+                    sse_detail::wrap(bk.plaintext, plain, sse_detail::binding(bk.key_id, context)));
+                out[std::string(sse_bucket_key_blob_metadata)] = sse_detail::b64(bk.wrapped);
+                out[std::string(sse_bucket_context_metadata)] =
+                    sse_detail::context_json(bucket_context(bucket));
+                out[std::string(sse_bucket_key_metadata)] = "true";
+                out[std::string(sse_kms_key_metadata)] = bk.key_id;
+            } else {
+                {
+                    const std::lock_guard lock(_mutex);
+                    ++_counters.kms_encrypt;
+                }
+                auto k = kms.encrypt_data_key(kms_key_arn, plain, context, who);
+                out[std::string(sse_wrapped_metadata)] = sse_detail::b64(k.wrapped);
+                out[std::string(sse_kms_key_metadata)] = k.key_id.empty() ? kms_key_arn : k.key_id;
+            }
+        } catch (const kms_error& e) {
+            cleanse();
+            return from_kms(e);
+        }
+        cleanse();
+        return out;
+    }
+
+    [[nodiscard]] auto object_arn(std::string_view bucket, std::string_view key) const
+        -> std::string {
+        return "arn:" + partition + ":s3:::" + std::string(bucket) + "/" + std::string(key);
+    }
+
+private:
+    struct bucket_key {
+        std::string plaintext;
+        std::string wrapped;
+        std::string key_id;
+        std::chrono::steady_clock::time_point created;
+    };
+
+    [[nodiscard]] auto now() const -> std::chrono::steady_clock::time_point {
+        return clock ? clock() : std::chrono::steady_clock::now();
+    }
+
+    /// The plaintext data key of an SSE-S3 or SSE-KMS version, opened as
+    /// `who`; none for a version stored unencrypted.
+    auto data_key(const std::map<std::string, std::string>& metadata, const kms_caller& who)
+        -> aws_rest_xml::result<std::optional<std::string>> {
+        const auto kind = stored_kind(metadata);
+        const auto get = [&](std::string_view k) -> std::string {
+            auto it = metadata.find(std::string(k));
+            return it == metadata.end() ? std::string{} : it->second;
+        };
+        if (kind == sse_kind::none || kind == sse_kind::customer ||
+            !metadata.contains(std::string(sse_wrapped_metadata))) {
+            return std::optional<std::string>{};
         }
         const auto wrapped = sse_detail::unb64(get(sse_wrapped_metadata));
         const auto context = sse_detail::parse_context(get(sse_context_metadata));
@@ -922,11 +1062,8 @@ public:
         }
         try {
             if (kind == sse_kind::s3) {
-                auto key = s3_managed.decrypt_data_key(std::string(sse_s3_key_id), *wrapped,
-                                                       *context, who);
-                std::optional<chunk_cipher> out(std::in_place, key);
-                ::OPENSSL_cleanse(key.data(), key.size());
-                return out;
+                return std::optional<std::string>(s3_managed.decrypt_data_key(
+                    std::string(sse_s3_key_id), *wrapped, *context, who));
             }
             if (!who.principal) {
                 return sse_detail::kms_needs_sigv4();
@@ -945,34 +1082,12 @@ public:
                     return aws_rest_xml::errors::make(
                         500, "InternalError", "object key does not unwrap under its bucket key");
                 }
-                std::optional<chunk_cipher> out(std::in_place, *key);
-                ::OPENSSL_cleanse(key->data(), key->size());
-                return out;
+                return std::optional<std::string>(std::move(key));
             }
-            auto key = decrypt(kms, key_id, *wrapped, *context, who);
-            std::optional<chunk_cipher> out(std::in_place, key);
-            ::OPENSSL_cleanse(key.data(), key.size());
-            return out;
+            return std::optional<std::string>(decrypt(kms, key_id, *wrapped, *context, who));
         } catch (const kms_error& e) {
             return from_kms(e);
         }
-    }
-
-    [[nodiscard]] auto object_arn(std::string_view bucket, std::string_view key) const
-        -> std::string {
-        return "arn:" + partition + ":s3:::" + std::string(bucket) + "/" + std::string(key);
-    }
-
-private:
-    struct bucket_key {
-        std::string plaintext;
-        std::string wrapped;
-        std::string key_id;
-        std::chrono::steady_clock::time_point created;
-    };
-
-    [[nodiscard]] auto now() const -> std::chrono::steady_clock::time_point {
-        return clock ? clock() : std::chrono::steady_clock::now();
     }
 
     [[nodiscard]] auto bucket_context(std::string_view bucket) const -> encryption_context {

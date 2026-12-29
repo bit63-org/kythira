@@ -81,6 +81,15 @@ FOOTER = """\
 """
 
 
+# Operations the pinned reference lists with no authorized action although
+# it has their same-named action, with its resource and condition keys:
+# S3 added them (bucket ABAC, UpdateObjectEncryption) after the reference
+# mapped operations to actions, and documents each as needing that one
+# action (s3:GetBucketAbac, s3:PutBucketAbac, s3:UpdateObjectEncryption).
+# Still unmapped in the reference fetched 2026-12-29.
+SAME_NAMED = {"GetBucketAbac", "PutBucketAbac", "UpdateObjectEncryption"}
+
+
 def q(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -134,6 +143,8 @@ def generate(ref):
             for a in o.get("AuthorizedActions", [])
             if a.get("Service", "s3") == "s3"
         )
+        if not acts and o["Name"] in SAME_NAMED:
+            acts = [o["Name"]]
         writes = any(props(actions[a]).get("IsWrite", False) for a in acts if a in actions)
         rows.append((o["Name"], acts, writes))
     width = max(max(len(r[1]) for r in rows), 1)

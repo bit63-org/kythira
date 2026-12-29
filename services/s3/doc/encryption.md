@@ -48,6 +48,22 @@ objects, nothing deduplicates.
 
 DSSE-KMS (`aws:kms:dsse`) answers `NotImplemented`.
 
+## Changing an object's encryption
+
+`UpdateObjectEncryption` (`PUT /bucket/key?encryption`) moves an SSE-S3
+or SSE-KMS object, or one version of it, to SSE-KMS under another key,
+with or without a bucket key, without touching its bytes. It opens the
+object's data key as the caller (`kms:Decrypt` on the old key) and wraps
+it again under the new key (`kms:Encrypt`, or `kms:GenerateDataKey` for a
+bucket key), then swaps the stored wrapped key in one index entry. ETag,
+checksums, storage class and modification time stay as they were, and
+reads from then on need only the new key: revoking the old one afterwards
+loses nothing. As on S3, the new key must be a full key ARN in the bucket
+owner's account, the target is always SSE-KMS, and unencrypted, SSE-C and
+DSSE-KMS objects are refused, as are versions under a legal hold or any
+retention. The call needs `s3:UpdateObjectEncryption`, and the KMS needs
+the provider to support `Encrypt` (Kythira's KMS and AWS KMS both do).
+
 ## Copies, replication and the archive tier
 
 A copy re-encrypts when the destination's keys differ from the source's.

@@ -100,6 +100,11 @@ struct request_facts {
     std::vector<std::pair<std::string, std::string>> existing_tags;
     std::vector<std::pair<std::string, std::string>> bucket_tags;
     std::optional<std::string> location_constraint;  ///< CreateBucket's body
+    /// `UpdateObjectEncryption`'s body: the encryption and key it asks for,
+    /// as the `s3:x-amz-server-side-encryption*` keys (no header carries
+    /// them there).
+    std::optional<std::string> body_sse;
+    std::optional<std::string> body_sse_kms_key_id;
     std::string partition = "aws";
 };
 
@@ -220,7 +225,12 @@ struct action_info {
         }
     };
     for (const auto& key : it->second.keys) {
-        if (key.starts_with("s3:x-amz-")) {
+        if (key == "s3:x-amz-server-side-encryption" && f.body_sse) {
+            add(key, *f.body_sse);
+        } else if (key == "s3:x-amz-server-side-encryption-aws-kms-key-id" &&
+                   f.body_sse_kms_key_id) {
+            add(key, *f.body_sse_kms_key_id);
+        } else if (key.starts_with("s3:x-amz-")) {
             if (auto v = header(f, key.substr(3))) {
                 add(key, *v);
             }
