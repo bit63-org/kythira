@@ -234,10 +234,20 @@ Kythira stream with one shard per few thousand servers; otherwise it is
 an append-only segment log on the data nodes (the module's own
 `usage_log`), with the same interface.
 
-Inventory digests: the server group keeps the SHA-256 of the committed
-inventory body; an incoming inventory with the same digest is
-acknowledged without a commit. This makes a reconnect storm cost
-handshakes and reads, not writes.
+Inventory digests: the fleet node compares the SHA-256 of an incoming
+inventory's body with the committed one's (cached per server, read from
+the server group after a reconnect); an equal one is not committed
+again. This makes a reconnect storm cost handshakes and reads, not
+inventory writes.
+
+Acknowledgements stay cumulative: the server group acknowledges a report
+sequence only when every one before it is committed, and helm forgets
+what was acknowledged. So a usage report on the stream and an unchanged
+inventory are still named to the server group, by sequence number only
+(`submit_reports_command::_kept_elsewhere`, eight bytes each), in order
+with the reports it records. Acknowledging them from the fleet node's
+memory instead would lose the acknowledgement with the node, and the
+group would wait for a sequence helm no longer has.
 
 ## Silence tracker
 

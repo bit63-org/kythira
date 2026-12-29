@@ -52,3 +52,10 @@ target_link_libraries(ec2_stream_refs_test PRIVATE kythira_ec2_fleet)
 # certified.
 kythira_ec2_test(ec2_credentials_test "${_ec2_dir}tests/ec2_credentials_test.cpp")
 target_link_libraries(ec2_credentials_test PRIVATE kythira_ec2_fleet)
+
+# Task 10, Requirement 7: the usage stream (the module's segment log and
+# the Kinesis variant), metering deltas and exactly-once totals across
+# crashes, usage acknowledged after the stream write, the inventory
+# digest short-circuit, and migration between Raft and the stream.
+kythira_ec2_test(ec2_usage_stream_test "${_ec2_dir}tests/ec2_usage_stream_test.cpp")
+target_link_libraries(ec2_usage_stream_test PRIVATE kythira_ec2_fleet)
