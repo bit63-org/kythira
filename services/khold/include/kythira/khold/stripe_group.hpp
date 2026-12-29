@@ -1041,6 +1041,39 @@ public:
         return std::ranges::any_of(cuts, [&](const CutInfo& c) { return c.cut_id == cut_id; });
     }
 
+    // The column chunks cut `cut_id` must upload (task 27e), in order;
+    // nothing on a member that does not hold the cut.
+    [[nodiscard]] auto pending_chunks(std::uint64_t cut_id) const
+        -> std::optional<std::vector<std::uint64_t>> {
+        const std::lock_guard lock{_mu};
+        if (!_store) {
+            return std::nullopt;
+        }
+        auto r = _store->pending_chunks(cut_id);
+        if (!r) {
+            return std::nullopt;
+        }
+        return std::move(*r);
+    }
+    // Column blocks [lba, + out / block size) as cut `cut_id` froze them
+    // (BlockStore::read_frozen): true when every block read clean, false
+    // when one is bad, nothing when the cut is gone or the store fails.
+    // Safe from an uploader's own thread: the group's lock covers it
+    // against the applies that preserve chunks.
+    [[nodiscard]] auto read_frozen(std::uint64_t cut_id, std::uint64_t lba,
+                                   std::span<std::byte> out, std::span<std::uint32_t> crcs)
+        -> std::optional<bool> {
+        const std::lock_guard lock{_mu};
+        if (!_store) {
+            return std::nullopt;
+        }
+        auto r = _store->read_frozen(cut_id, lba, out, crcs);
+        if (!r) {
+            return std::nullopt;
+        }
+        return r->empty();
+    }
+
     [[nodiscard]] auto layout() const -> std::optional<proto::VolumeLayout> {
         const std::lock_guard lock{_mu};
         return _layout;

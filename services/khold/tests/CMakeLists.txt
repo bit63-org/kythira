@@ -56,6 +56,15 @@ kythira_khold_test(khold_block_store_cut_test khold_block_store_cut_test.cpp)
 # store (KYTHIRA_KHOLD_FUZZ_ITERATIONS).
 kythira_khold_test(khold_snapshot_geometry_test khold_snapshot_geometry_test.cpp)
 kythira_khold_test(khold_snapshot_geometry_fuzz_test khold_snapshot_geometry_fuzz_test.cpp)
+# Task 27e, Requirement 17.1: one group's column upload against an
+# in-memory object store: chunks stored under their digests, holes left
+# out, unchanged chunks taken from the base part (checked against its
+# digest), only what the store lacks sent, and every failure (bad base,
+# bad frozen block, stop, a store that keeps failing) without a part.
+if(TARGET kythira_khold_ak_objstore)
+    kythira_khold_test(khold_column_upload_test khold_column_upload_test.cpp
+        kythira_khold_ak_objstore)
+endif()
 
 # Task 7, Requirements 1.2, 3.1 to 3.6, 5.1, 6.1, 7.2, 8.1 to 8.4 and 12.1:
 # the stripe group's command codec, geometry, admission, QoS share,
@@ -146,9 +155,16 @@ kythira_khold_test(khold_node_files_test khold_node_files_test.cpp OpenSSL::Cryp
 # Three node servers on the in-process multi_raft fabric found a group
 # from the controller's layouts, serve writes and reads, reopen their
 # replicas after a restart, and let a replacement join as a learner while
-# the member it replaces retires; plus the peer wire's codecs.
+# the member it replaces retires; snapshot cuts and uploads (tasks 27d,
+# 27e); plus the peer wire's codecs.
 kythira_khold_test(khold_node_server_test khold_node_server_test.cpp)
 target_link_libraries(khold_node_server_test PRIVATE kythira_test_support)
+# Its snapshot upload case (task 27e) needs antikythera's object store
+# client, which only an OpenSSL build compiles.
+if(TARGET kythira_khold_ak_objstore)
+    target_link_libraries(khold_node_server_test PRIVATE kythira_khold_ak_objstore)
+    target_compile_definitions(khold_node_server_test PRIVATE KYTHIRA_KHOLD_HAS_OBJSTORE=1)
+endif()
 set_tests_properties(khold_node_server_test PROPERTIES
     LABELS "integration;khold;khold-module" TIMEOUT 300)
 

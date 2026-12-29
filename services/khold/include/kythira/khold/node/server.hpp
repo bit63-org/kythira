@@ -51,6 +51,14 @@
 //     did, `detail` the number of groups covered (prepare: so the
 //     controller can tell whether every group's leader was reached). An
 //     op is executed at most once; a resent op gets its outcome again.
+//   - Snapshot upload (task 27e): snapshot_upload starts one uploader
+//     thread per led group of the volume holding the cut (ServerOptions::
+//     upload, normally upload_column()), reports snapshot_progress while
+//     they run, and once a group's part is stored proposes its
+//     cut_done(ok, part) (RaftLocalGroup::complete_cut); the op answers
+//     `ok` when every one committed. A group whose leadership moves stops
+//     its uploader and answers `stale_epoch`: the controller sends the
+//     upload to the new leader, which starts the column again.
 //
 // Threading: one driving thread owns the groups, the gateway and every
 // table here. Everything else (peer requests, gateway sessions, layouts)
@@ -68,6 +76,7 @@
 #include <kythira/khold/group_command.hpp>
 #include <kythira/khold/local_group.hpp>
 #include <kythira/khold/node_id.hpp>
+#include <kythira/khold/node/column_upload.hpp>
 #include <kythira/khold/node/peer_wire.hpp>
 #include <kythira/khold/scrub.hpp>
 #include <kythira/khold/stripe_group.hpp>
@@ -97,6 +106,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
@@ -184,6 +194,16 @@ template<typename LogEngine> struct ServerOptions {
     // Every report the node makes (ReportOutbox::put in the daemon). Runs
     // on the driving thread.
     std::function<void(proto::ReportBody)> report;
+    // Snapshot uploads (task 27e): runs one group's column upload, on the
+    // uploader's own thread, against store `store_id` (one the daemon is
+    // configured with; it sets the job's key prefix), normally through
+    // upload_column(). Without it snapshot_upload answers `unsupported`.
+    std::function<std::expected<UploadResult, UploadError>(
+        std::uint32_t store_id, ColumnUploadJob job, const ReadFrozen& read,
+        const std::function<void(const UploadProgress&)>& progress, std::stop_token stop)>
+        upload;
+    // How often a running upload reports snapshot_progress.
+    std::chrono::milliseconds progress_interval{std::chrono::milliseconds{1000}};
 
     std::chrono::milliseconds turn{std::chrono::milliseconds{2}};
     std::chrono::milliseconds layout_retry{std::chrono::milliseconds{300}};
@@ -269,6 +289,7 @@ public:
             _thread.join();
         }
         _inbox->close();
+        _uploads.clear();  // stops and joins the uploaders
         for (const auto& [id, f] : _forwards) {
             _gateway->remove_group(id);
         }
@@ -519,6 +540,7 @@ private:
             }
         }
         serve_waiting_copies(now);
+        watch_uploads(now);
         if (now >= _next_suspect) {
             _next_suspect = now + _o.suspect_interval;
             relay_suspect();
@@ -607,14 +629,15 @@ private:
     }
 
     // One group's answer to op `op_id`: the first refusal decides.
-    auto op_answered(std::uint64_t op_id, CutStatus s) -> void {
+    auto op_answered(std::uint64_t op_id, CutStatus s) -> void { op_answered(op_id, op_status(s)); }
+    auto op_answered(std::uint64_t op_id, proto::OpStatus s) -> void {
         const auto it = _ops.find(op_id);
         if (it == _ops.end() || it->second.done) {
             return;
         }
         auto& rec = it->second;
-        if (s != CutStatus::ok && rec.outcome.status == proto::OpStatus::ok) {
-            rec.outcome.status = op_status(s);
+        if (s != proto::OpStatus::ok && rec.outcome.status == proto::OpStatus::ok) {
+            rec.outcome.status = s;
         }
         if (--rec.outstanding == 0) {
             rec.done = true;
@@ -666,10 +689,42 @@ private:
             finish(proto::OpStatus::stale_epoch);  // the volume moved on
             return;
         }
+        if (const auto* u = std::get_if<proto::SnapshotUpload>(&op.args)) {
+            if (!_o.upload) {
+                finish(proto::OpStatus::unsupported);
+                return;
+            }
+            std::vector<std::pair<std::uint64_t, ColumnUploadJob>> jobs;
+            for (auto& [id, h] : _hosted) {
+                if (h.volume != op.volume_id || !h.local->leadership().leading) {
+                    continue;
+                }
+                if (_uploads.contains(id)) {
+                    finish(proto::OpStatus::unsupported);  // one upload per group at a time
+                    return;
+                }
+                auto job = upload_job(id, h, *u);
+                if (!job) {
+                    finish(proto::OpStatus::unknown_cut);
+                    return;
+                }
+                jobs.emplace_back(id, std::move(*job));
+            }
+            if (jobs.empty()) {
+                finish(proto::OpStatus::stale_epoch);  // leads none of them now
+                return;
+            }
+            out.detail = jobs.size();
+            remember(op.op_id, OpRecord{out, jobs.size(), false});
+            for (auto& [id, job] : jobs) {
+                start_upload(op.op_id, id, u->store_id, std::move(job));
+            }
+            return;
+        }
         if (kind != proto::VolumeOpKind::snapshot_prepare &&
             kind != proto::VolumeOpKind::snapshot_commit &&
             kind != proto::VolumeOpKind::snapshot_abort) {
-            finish(proto::OpStatus::unsupported);  // upload and clone: tasks 27e, 28
+            finish(proto::OpStatus::unsupported);  // clone: task 28
             return;
         }
         if (led.empty()) {
@@ -697,6 +752,167 @@ private:
             }
         }
         finish(status);
+    }
+
+    // ── snapshot upload (task 27e) ──────────────────────────────────────────
+
+    struct Upload {
+        std::uint64_t op_id{0};
+        std::uint64_t volume{0};
+        std::uint64_t cut{0};
+        std::uint64_t term{0};
+        UploadProgress progress;
+        std::jthread thread;  // last: joined before the rest goes
+    };
+
+    // Group `id`'s share of `u`, or nothing when it cannot upload the cut:
+    // no layout or geometry yet, or this replica does not hold the cut open.
+    [[nodiscard]] static auto upload_job(std::uint64_t id, const Hosted& h,
+                                         const proto::SnapshotUpload& u)
+        -> std::optional<ColumnUploadJob> {
+        const auto layout = h.group->layout();
+        if (!layout || !h.group->open_cuts().contains(u.cut_id)) {
+            return std::nullopt;
+        }
+        auto geometry = SnapshotGeometry::of(*layout);
+        const auto g = std::ranges::find(layout->groups, id, &proto::StripeGroup::group_id);
+        auto pending = h.group->pending_chunks(u.cut_id);
+        if (!geometry || g == layout->groups.end() || !pending) {
+            return std::nullopt;
+        }
+        const auto base = h.group->cut_base();
+        return ColumnUploadJob{
+            .geometry = *geometry,
+            .group = static_cast<std::uint16_t>(g - layout->groups.begin()),
+            .volume_id = layout->volume_id,
+            .lineage_id = layout->lineage_id,
+            .cut_id = u.cut_id,
+            .base_cut = base.cut_id,
+            .base_part = base.part,
+            .pending = std::move(*pending),
+            .prefix = {},
+        };
+    }
+
+    auto start_upload(std::uint64_t op_id, std::uint64_t id, std::uint32_t store_id,
+                      ColumnUploadJob job) -> void {
+        auto& h = _hosted.at(id);
+        auto& up = _uploads[id];
+        up.op_id = op_id;
+        up.volume = job.volume_id;
+        up.cut = job.cut_id;
+        up.term = h.local->leadership().term;
+        up.progress.chunks_total = job.pending.size();
+        up.thread = std::jthread([this, group = h.group, run = _o.upload, store_id, op_id, id,
+                                  job = std::move(job)](std::stop_token stop) mutable {
+            const auto cut = job.cut_id;
+            const ReadFrozen read =
+                [group, cut](std::uint64_t lba, std::span<std::byte> out,
+                             std::span<std::uint32_t> crcs) -> std::expected<bool, UploadError> {
+                const auto r = group->read_frozen(cut, lba, out, crcs);
+                if (!r) {
+                    return std::unexpected(UploadError::read_failed);
+                }
+                return *r;
+            };
+            const auto progress = [this, op_id, id](const UploadProgress& p) {
+                post([this, op_id, id, p] {
+                    if (auto it = _uploads.find(id);
+                        it != _uploads.end() && it->second.op_id == op_id) {
+                        it->second.progress = p;
+                    }
+                });
+            };
+            auto r = run(store_id, std::move(job), read, progress, stop);
+            post([this, op_id, id, r = std::move(r)] { upload_finished(op_id, id, r); });
+        });
+    }
+
+    [[nodiscard]] static auto upload_status(UploadError e) -> proto::OpStatus {
+        switch (e) {
+            case UploadError::stopped:
+                return proto::OpStatus::stale_epoch;  // leadership moved
+            case UploadError::bad_job:
+                return proto::OpStatus::unknown_cut;
+            case UploadError::base_missing:
+            case UploadError::base_corrupt:
+            case UploadError::read_failed:
+            case UploadError::lost_block:
+            case UploadError::store_failed:
+            case UploadError::hash_failed:
+                return proto::OpStatus::io_error;
+        }
+        return proto::OpStatus::io_error;
+    }
+
+    auto send_progress(std::uint64_t volume, std::uint64_t cut, const UploadProgress& p,
+                       proto::SnapshotState state) -> void {
+        if (_o.report) {
+            _o.report(proto::ReportBody{proto::SnapshotProgress{.volume_id = volume,
+                                                                .cut_id = cut,
+                                                                .chunks_done = p.chunks_done,
+                                                                .chunks_total = p.chunks_total,
+                                                                .bytes_uploaded = p.bytes_uploaded,
+                                                                .state = state,
+                                                                .slot = 0,
+                                                                .manifest_name = {}}});
+        }
+    }
+
+    // An uploader's result, on the driving thread: its part goes into the
+    // group's log, or the op hears why not.
+    auto upload_finished(std::uint64_t op_id, std::uint64_t id,
+                         const std::expected<UploadResult, UploadError>& r) -> void {
+        const auto it = _uploads.find(id);
+        if (it == _uploads.end() || it->second.op_id != op_id) {
+            return;
+        }
+        const auto volume = it->second.volume;
+        const auto cut = it->second.cut;
+        auto progress = r ? r->progress : it->second.progress;
+        _uploads.erase(it);  // the thread has returned: a quick join
+        if (!r) {
+            send_progress(volume, cut, progress, proto::SnapshotState::failed);
+            op_answered(op_id, upload_status(r.error()));
+            return;
+        }
+        send_progress(volume, cut, progress, proto::SnapshotState::uploading);
+        const auto h = _hosted.find(id);
+        if (h == _hosted.end()) {
+            op_answered(op_id, proto::OpStatus::stale_epoch);
+            return;
+        }
+        h->second.local->complete_cut(cut, r->part,
+                                      [this, op_id](CutAnswer a) { op_answered(op_id, a.status); });
+    }
+
+    // Stops uploaders whose group this server no longer leads in the term
+    // they started in, and reports the rest's progress, one report per
+    // volume and cut.
+    auto watch_uploads(clock::time_point now) -> void {
+        if (_uploads.empty()) {
+            return;
+        }
+        std::map<std::pair<std::uint64_t, std::uint64_t>, UploadProgress> sum;
+        for (auto& [id, up] : _uploads) {
+            const auto h = _hosted.find(id);
+            const bool leads = h != _hosted.end() && h->second.local->leadership().leading &&
+                               h->second.local->leadership().term == up.term;
+            if (!leads) {
+                up.thread.request_stop();
+            }
+            auto& s = sum[{up.volume, up.cut}];
+            s.chunks_done += up.progress.chunks_done;
+            s.chunks_total += up.progress.chunks_total;
+            s.bytes_uploaded += up.progress.bytes_uploaded;
+        }
+        if (now < _next_progress) {
+            return;
+        }
+        _next_progress = now + _o.progress_interval;
+        for (const auto& [key, p] : sum) {
+            send_progress(key.first, key.second, p, proto::SnapshotState::uploading);
+        }
     }
 
     auto remember(std::uint64_t op_id, OpRecord rec) -> void {
@@ -1550,6 +1766,7 @@ private:
     // Snapshot ops by op_id, the oldest first in _op_order.
     std::map<std::uint64_t, OpRecord> _ops;
     std::deque<std::uint64_t> _op_order;
+    clock::time_point _next_progress{};
 
     // Handed to the host's factories during create_group().
     std::optional<std::pair<log_engine, std::shared_ptr<sink_type>>> _opening;
@@ -1561,6 +1778,9 @@ private:
 
     mutable std::mutex _stats_mu;
     ServerStats _stats;
+
+    // Last, so destroyed first: the uploader threads use the rest.
+    std::map<std::uint64_t, Upload> _uploads;  // by group
 };
 
 }  // namespace kythira::khold::node

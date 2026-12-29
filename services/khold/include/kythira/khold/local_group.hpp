@@ -65,6 +65,7 @@
 #include "kythira/khold/stripe_group.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -498,6 +499,53 @@ public:
             return {CutStatus::not_leader, term, 0};
         }
         return {CutStatus::ok, term, 0};
+    }
+
+    // Ends an uploaded cut (task 27e): on the leader, proposes
+    // `cut_done(ok, part)`, which makes the part the group's base, and
+    // answers `ok` once it commits. `not_leader` off the leader (or when
+    // the proposal fails there), `failed` for a cut the group no longer
+    // has open, was given up here, or is already being ended.
+    auto complete_cut(std::uint64_t cut_id, const std::array<std::byte, 32>& part, CutDone done)
+        -> void {
+        const auto term = _node.get_current_term();
+        if (!_node.is_leader() || _group->is_witness()) {
+            done({CutStatus::not_leader, term, 0});
+            return;
+        }
+        if (_given_up.contains(cut_id) || _ending.contains(cut_id) ||
+            !_group->open_cuts().contains(cut_id) ||
+            std::ranges::all_of(part, [](std::byte b) { return b == std::byte{0}; })) {
+            done({CutStatus::failed, term, 0});
+            return;
+        }
+        _ending.insert(cut_id);
+        auto shared = std::make_shared<CutDone>(std::move(done));
+        _node
+            .submit_command(encode_command(cut_done_command({cut_id, CutOutcome::ok, part})),
+                            _options.attempt_timeout)
+            .thenValue([post = _post, self = this->weak_from_this(), cut_id, term, shared](auto&&) {
+                post([self, cut_id, term, shared] {
+                    if (auto s = self.lock()) {
+                        s->_ending.erase(cut_id);
+                    }
+                    (*shared)({CutStatus::ok, term, 0});
+                });
+            })
+            .thenError([post = _post, self = this->weak_from_this(), cut_id, term,
+                        shared](const std::exception_ptr&) {
+                post([self, cut_id, term, shared] {
+                    auto status = CutStatus::not_leader;
+                    if (auto s = self.lock()) {
+                        s->_ending.erase(cut_id);
+                        if (s->_node.is_leader()) {
+                            status = CutStatus::failed;
+                        }
+                    }
+                    (*shared)({status, term, 0});
+                });
+            })
+            .detach();
     }
 
     // Whether this leader holds answers for a cut now.
