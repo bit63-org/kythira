@@ -64,7 +64,12 @@
 // layout for the state (mirror flags, phase, peer), advances when every
 // khold end has committed it and the host says the hold end has acted on
 // it, and records the copier's progress mark so that a new leader resumes
-// the copy there. Cut-over is one committed state: the target's layout
+// the copy there. An attached volume leaves mirror for copy only once
+// every attachment's initiator has also reported that it writes to both
+// ends (AttachmentState::mirroring): the khold members applying the epoch
+// says nothing about the initiators, and a guest write the copier read
+// past before its initiator mirrored would reach only the source and be
+// lost at cut-over. Cut-over is one committed state: the target's layout
 // drops the mirror, the source's drops its attachments (fencing their
 // generations), and the source is deleted once fenced. Stop before
 // cut-over drops the mirror and deletes the target; after cut-over, a
@@ -944,6 +949,10 @@ public:
                 case proto::GroupFaultKind::no_space:
                     break;  // the leader holds it lagging or answers no_space
             }
+        } else if (const auto* a = std::get_if<proto::AttachmentStatus>(&report.body)) {
+            if (a->state == proto::AttachmentState::mirroring) {
+                note_mirroring(report.server_id, *a);
+            }
         } else if (const auto* c = std::get_if<proto::Capacity>(&report.body)) {
             const auto* known = _inventory->server(report.server_id);
             if (known == nullptr) {
@@ -1273,6 +1282,7 @@ public:
         _proposed_migrations.clear();
         _proposed_migration_ends.clear();
         _hold_ready.clear();
+        _mirroring.clear();
         for (const auto& m : s.migrations) {
             _migrations[m.id] = m;
         }
@@ -1935,6 +1945,7 @@ private:
             const auto m = it->second;
             _migrations.erase(it);
             _hold_ready.erase(m.id);
+            _mirroring.erase(m.id);
             _transport->migration_changed(m, true);
             // The end that no longer serves goes (its attachments are
             // already gone from its layout).
@@ -2039,6 +2050,52 @@ private:
         return true;
     }
 
+    // The attachments a migration's initiators mirror: its khold end's
+    // layout's (the target's holds the source's from prepare on).
+    [[nodiscard]] auto mirrored_attachments(const MigrationRecord& m) const
+        -> const std::vector<proto::VolumeAttachment>* {
+        for (const auto& end : {m.target, m.source}) {
+            if (end.backend != proto::MirrorBackend::khold) {
+                continue;
+            }
+            const auto it = _volumes.find(end.volume_id);
+            return it == _volumes.end() ? nullptr : &it->second.layout.attachments;
+        }
+        return nullptr;
+    }
+
+    // An initiator says it writes to the migration's target as well: the
+    // report names the target volume and comes from the attachment's
+    // server, and the attachment and generation must be one it mirrors.
+    auto note_mirroring(std::uint64_t server, const proto::AttachmentStatus& a) -> void {
+        for (const auto& [id, m] : _migrations) {
+            if (m.state != MigrationState::mirror || m.target.volume_id != a.volume_id) {
+                continue;
+            }
+            const auto* atts = mirrored_attachments(m);
+            if (atts == nullptr ||
+                std::ranges::none_of(*atts, [&](const proto::VolumeAttachment& v) {
+                    return v.attachment_id == a.attachment_id && v.generation == a.generation &&
+                           v.server_id == server;
+                })) {
+                continue;
+            }
+            _mirroring[id].insert({a.attachment_id, a.generation});
+        }
+    }
+
+    // Every attachment of the migration has reported mirroring.
+    [[nodiscard]] auto initiators_mirror(const MigrationRecord& m) const -> bool {
+        const auto* atts = mirrored_attachments(m);
+        if (atts == nullptr) {
+            return false;
+        }
+        const auto it = _mirroring.find(m.id);
+        return std::ranges::all_of(*atts, [&](const proto::VolumeAttachment& v) {
+            return it != _mirroring.end() && it->second.contains({v.attachment_id, v.generation});
+        });
+    }
+
     // Moves each migration on when its ends have caught up.
     auto drive_migrations(Time now) -> void {
         for (const auto& [id, m] : _migrations) {
@@ -2056,6 +2113,9 @@ private:
                     propose_migration(next, false);
                     break;
                 case MigrationState::mirror:
+                    if (!initiators_mirror(m)) {
+                        break;  // a guest write could still reach only the source
+                    }
                     next.state = MigrationState::copy;
                     propose_migration(next, false);
                     break;
@@ -2102,6 +2162,11 @@ private:
     std::map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>> _proposed_migration_ends;
     // Soft: the state each migration's hold end last acted on (host).
     std::map<std::uint64_t, MigrationState> _hold_ready;
+    // Soft: per migration in state mirror, the (attachment, generation)
+    // pairs whose initiators reported mirroring. Initiators report again
+    // on every layout they follow while mirroring, so a new leader, which
+    // sends every layout again, hears them again.
+    std::map<std::uint64_t, std::set<std::pair<std::uint64_t, std::uint32_t>>> _mirroring;
 };
 
 }  // namespace kythira::khold::controller
