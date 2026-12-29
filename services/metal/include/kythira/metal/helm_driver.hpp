@@ -38,6 +38,23 @@
 /// - `set_next_boot` does nothing: helm boots an antikythera host from the
 ///   boot image it holds every time.
 ///
+/// ### Power-on policy (az-cold-start task 2c)
+///
+/// helm keeps a `power_policy` (antikythera link record 24) and holds its
+/// host in reset for `tier_delay + slot x slot_interval + jitter` after
+/// helm's own power returns, with no controller up. `apply_power_policy`
+/// gives the relay's `PowerPolicy` op the host's tier and metal's whole
+/// wait (`helm_timing`): metal already spread its hosts by domain, tier,
+/// slot and jitter (task 2a), so helm is asked to wait exactly that long,
+/// as the tier delay (up to helm's 1800 s) plus the rest in one-second
+/// slots, with no jitter of its own. helm has no setting that keeps a host
+/// off after power returns, so a policy of `always_off` (a host with no
+/// slot in its domain's budget) fails, as does a wait over helm's hour.
+/// The relay stores a new version only when the timing changed, so the
+/// call costs nothing when it did not. helm answers nothing, so what
+/// `apply_power_policy` and `read_power_policy` report is what the EC2
+/// module holds to send to helm whenever it connects.
+///
 /// ### Sanitize
 ///
 /// `helm_drive_sanitizer` runs a `SERVICE_VM` sanitize for each service VM
@@ -107,6 +124,55 @@ inline constexpr std::uint16_t helm_status_unreported = 0xFFFF;
     return "status " + std::to_string(s);
 }
 
+/// The release timing the relay holds for a server's helm.
+struct helm_power_policy {
+    std::uint64_t version = 0;
+    std::uint8_t tier = 0;
+    std::uint16_t slot = 0;
+    std::uint16_t tier_delay_s = 0;
+    std::uint16_t slot_interval_ms = 0;
+    std::uint16_t max_jitter_ms = 0;
+
+    friend auto operator==(const helm_power_policy&, const helm_power_policy&) -> bool = default;
+};
+
+/// helm's limits (antikythera `power_policy.hpp`).
+inline constexpr std::uint32_t helm_max_tier_delay_s = 1800;
+inline constexpr std::uint32_t helm_max_wait_s = 3600;
+inline constexpr std::uint16_t helm_wait_slot_ms = 1000;
+
+/// What metal asks a helm host's helm for `policy` at `tier`: the whole
+/// wait as the tier delay plus one-second slots, no jitter, or why helm
+/// cannot do it.
+[[nodiscard]] inline auto helm_timing(const power_on_policy& policy, std::uint8_t tier)
+    -> tpm2::decoded<helm_power_policy> {
+    if (policy.restore != power_restore::always_on) {
+        return tpm2::failed(
+            "helm powers its host on whenever its own power returns; it has no setting that "
+            "keeps the host off (the policy is " +
+            std::string(to_string(policy.restore)) + ")");
+    }
+    if (policy.delay_s > helm_max_wait_s) {
+        return tpm2::failed("a wait of " + std::to_string(policy.delay_s) +
+                            " s is more than helm's limit of an hour");
+    }
+    const auto delay = std::min(policy.delay_s, helm_max_tier_delay_s);
+    return helm_power_policy{.tier = std::min<std::uint8_t>(tier, max_power_on_tier),
+                             .slot = static_cast<std::uint16_t>(policy.delay_s - delay),
+                             .tier_delay_s = static_cast<std::uint16_t>(delay),
+                             .slot_interval_ms = helm_wait_slot_ms};
+}
+
+/// What a helm holding `p` does after its power returns, in the BMC terms
+/// of the settings check: power the host on, after the wait before jitter
+/// (whole seconds).
+[[nodiscard]] inline auto helm_held(const helm_power_policy& p) -> power_policy_state {
+    const auto wait_ms = (std::uint64_t{p.tier_delay_s} * 1000) +
+                         (std::uint64_t{p.slot} * std::uint64_t{p.slot_interval_ms});
+    return {.restore = power_restore::always_on,
+            .delay_s = static_cast<std::uint32_t>(wait_ms / 1000)};
+}
+
 /// One order's answer from the relay.
 struct helm_order {
     std::uint64_t seq = 0;
@@ -139,6 +205,9 @@ struct helm_status {
     std::uint8_t split = 0;
     std::vector<helm_service_vm> vms;
     std::vector<helm_sanitized_drive> sanitized;
+    /// The power policy the EC2 module holds for helm (task 2c); nothing
+    /// when it holds none, or from a relay that predates it.
+    std::optional<helm_power_policy> power_policy;
 
     [[nodiscard]] auto outcome(std::string_view origin) const -> const helm_outcome* {
         const auto it = std::ranges::find(outcomes, origin, &helm_outcome::origin);
@@ -201,6 +270,45 @@ using tpm2::failed;
 }
 
 }  // namespace helm_detail
+
+/// A stored power policy as the relay's `Status` shows it, strictly.
+[[nodiscard]] inline auto decode_helm_power_policy(const boost::json::object& o)
+    -> tpm2::decoded<helm_power_policy> {
+    namespace d = helm_detail;
+    const auto version = d::u64_at(o, "Version");
+    const auto tier = d::u64_at(o, "Tier");
+    const auto slot = d::u64_at(o, "Slot");
+    const auto delay = d::u64_at(o, "TierDelaySeconds");
+    const auto interval = d::u64_at(o, "SlotIntervalMs");
+    const auto jitter = d::u64_at(o, "MaxJitterMs");
+    if (!version || *version == 0 || !tier || *tier > max_power_on_tier || !slot ||
+        *slot > 0xFFFF || !delay || *delay > helm_max_tier_delay_s || !interval ||
+        *interval > 0xFFFF || !jitter || *jitter > 0xFFFF) {
+        return d::failed("a power policy field is missing or out of range");
+    }
+    return helm_power_policy{.version = *version,
+                             .tier = static_cast<std::uint8_t>(*tier),
+                             .slot = static_cast<std::uint16_t>(*slot),
+                             .tier_delay_s = static_cast<std::uint16_t>(*delay),
+                             .slot_interval_ms = static_cast<std::uint16_t>(*interval),
+                             .max_jitter_ms = static_cast<std::uint16_t>(*jitter)};
+}
+
+/// Decodes the relay's answer to `PowerPolicy`: the version it holds.
+[[nodiscard]] inline auto decode_helm_policy_answer(std::string_view body)
+    -> tpm2::decoded<std::uint64_t> {
+    namespace d = helm_detail;
+    auto o = d::parse_object(body);
+    if (!o) {
+        return d::failed(o.error());
+    }
+    const auto version = d::u64_at(*o, "Version");
+    const auto* changed = o->if_contains("Changed");
+    if (!version || *version == 0 || changed == nullptr || !changed->is_bool()) {
+        return d::failed("the helm relay's policy answer needs Version and a bool Changed");
+    }
+    return *version;
+}
 
 /// Decodes the relay's answer to `Power` or `ServiceVm`.
 [[nodiscard]] inline auto decode_helm_order(std::string_view body) -> tpm2::decoded<helm_order> {
@@ -321,6 +429,16 @@ using tpm2::failed;
         out.sanitized.push_back(
             {.service = *kind, .result = std::move(*result), .serial = std::move(*serial)});
     }
+    if (const auto* pp = o->if_contains("PowerPolicy"); pp != nullptr && !pp->is_null()) {
+        auto p = pp->is_object() ? decode_helm_power_policy(pp->get_object())
+                                 : tpm2::decoded<helm_power_policy>::fail("");
+        if (!p) {
+            return d::failed(
+                "a PowerPolicy needs Version, Tier, Slot, TierDelaySeconds, "
+                "SlotIntervalMs and MaxJitterMs in range");
+        }
+        out.power_policy = *p;
+    }
     return out;
 }
 
@@ -351,6 +469,25 @@ public:
         o["Action"] = action;
         o["Origin"] = origin;
         return order(o);
+    }
+
+    /// Gives the server's helm `p`'s timing; the answer is the version the
+    /// relay holds (the stored one when nothing changed).
+    [[nodiscard]] auto power_policy(std::uint64_t server, const helm_power_policy& p)
+        -> tpm2::decoded<std::uint64_t> {
+        boost::json::object o;
+        o["Op"] = "PowerPolicy";
+        o["Server"] = server;
+        o["Tier"] = p.tier;
+        o["Slot"] = p.slot;
+        o["TierDelaySeconds"] = p.tier_delay_s;
+        o["SlotIntervalMs"] = p.slot_interval_ms;
+        o["MaxJitterMs"] = p.max_jitter_ms;
+        auto r = call(o);
+        if (!r) {
+            return tpm2::failed(r.error());
+        }
+        return decode_helm_policy_answer(*r);
     }
 
     [[nodiscard]] auto status(std::uint64_t server, const std::string& origin_prefix)
@@ -410,6 +547,34 @@ public:
 
     /// Follows the host to its next step (the driver is kept per host).
     auto set_step(std::uint64_t seq) -> void { _step = seq; }
+    /// The host's power-on tier, which its helm policy names (task 2c).
+    auto set_tier(std::uint8_t tier) -> void { _tier = tier; }
+
+    [[nodiscard]] auto apply_power_policy(const power_on_policy& policy)
+        -> tpm2::decoded<power_policy_state> override {
+        auto want = helm_timing(policy, _tier);
+        if (!want) {
+            return tpm2::failed(want.error());
+        }
+        auto version = _relay.power_policy(_host, *want);
+        if (!version) {
+            return tpm2::failed(version.error());
+        }
+        return helm_held(*want);
+    }
+
+    [[nodiscard]] auto read_power_policy() -> tpm2::decoded<power_policy_state> override {
+        // An origin prefix no order has: only the link and the policy matter.
+        auto s = _relay.status(_host, helm_origin_prefix(_host) + "policy:");
+        if (!s) {
+            return tpm2::failed(s.error());
+        }
+        if (!s->power_policy) {
+            return tpm2::failed("the EC2 module holds no power policy for host " +
+                                std::to_string(_host) + "'s helm");
+        }
+        return helm_held(*s->power_policy);
+    }
 
     [[nodiscard]] auto read_state() -> tpm2::decoded<power_state> override {
         auto s = _relay.status(_host, helm_origin_prefix(_host));
@@ -480,6 +645,7 @@ private:
     helm_relay& _relay;
     std::uint64_t _host;
     std::uint64_t _step;
+    std::uint8_t _tier = max_power_on_tier;
 };
 
 /// The `helm` drivers of a boot node, one per host, kept across steps.
@@ -496,6 +662,7 @@ public:
             d = std::make_unique<helm_power_driver>(_relay, h.host_id, h.step.seq);
         }
         d->set_step(h.step.seq);
+        d->set_tier(h.power_on.tier);
         return d.get();
     }
 
