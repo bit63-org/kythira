@@ -48,9 +48,11 @@
 //     goes to every hosted group of its volume this server leads
 //     (snapshot_prepare, commit, abort; RaftLocalGroup::prepare_cut), and
 //     one `op_outcome` per op reports how they answered: `ok` only if all
-//     did, `detail` the number of groups covered (prepare: so the
-//     controller can tell whether every group's leader was reached). An
-//     op is executed at most once; a resent op gets its outcome again.
+//     did, `detail` a bitmask of the volume's group indices (bit g =
+//     layout group g) that answered `ok`, so the controller (task 27f)
+//     can tell which groups' leaders it reached and which of them a
+//     partial failure left done. An op is executed at most once; a
+//     resent op gets its outcome again.
 //   - Snapshot upload (task 27e): snapshot_upload starts one uploader
 //     thread per led group of the volume holding the cut (ServerOptions::
 //     upload, normally upload_column()), reports snapshot_progress while
@@ -58,7 +60,11 @@
 //     cut_done(ok, part) (RaftLocalGroup::complete_cut); the op answers
 //     `ok` when every one committed. A group whose leadership moves stops
 //     its uploader and answers `stale_epoch`: the controller sends the
-//     upload to the new leader, which starts the column again.
+//     upload to the new leader, which starts the column again. A group
+//     that already ended the cut with its part (its base is the cut)
+//     answers `ok` at once, and an upload of a cut the group is already
+//     uploading joins it, so the controller can resend an upload to
+//     every leader after a partial failure.
 //
 // Threading: one driving thread owns the groups, the gateway and every
 // table here. Everything else (peer requests, gateway sessions, layouts)
@@ -486,7 +492,7 @@ private:
 
     // An op's outcome while its groups answer, and after (resends).
     struct OpRecord {
-        proto::OpOutcome outcome;
+        proto::OpOutcome outcome;  // detail: the groups that answered ok
         std::size_t outstanding{0};
         bool done{false};
     };
@@ -634,15 +640,20 @@ private:
         }
     }
 
-    // One group's answer to op `op_id`: the first refusal decides.
-    auto op_answered(std::uint64_t op_id, CutStatus s) -> void { op_answered(op_id, op_status(s)); }
-    auto op_answered(std::uint64_t op_id, proto::OpStatus s) -> void {
+    // One group's answer to op `op_id` (`bit`: the group's index bit): the
+    // first refusal decides the status, and every `ok` sets its bit.
+    auto op_answered(std::uint64_t op_id, std::uint64_t bit, CutStatus s) -> void {
+        op_answered(op_id, bit, op_status(s));
+    }
+    auto op_answered(std::uint64_t op_id, std::uint64_t bit, proto::OpStatus s) -> void {
         const auto it = _ops.find(op_id);
         if (it == _ops.end() || it->second.done) {
             return;
         }
         auto& rec = it->second;
-        if (s != proto::OpStatus::ok && rec.outcome.status == proto::OpStatus::ok) {
+        if (s == proto::OpStatus::ok) {
+            rec.outcome.detail |= bit;
+        } else if (rec.outcome.status == proto::OpStatus::ok) {
             rec.outcome.status = s;
         }
         if (--rec.outstanding == 0) {
@@ -669,7 +680,7 @@ private:
                              .kind = kind,
                              .status = proto::OpStatus::ok,
                              .slot = 0};
-        std::vector<std::shared_ptr<RaftLocalGroup<node_type>>> led;
+        std::vector<std::pair<std::uint64_t, std::shared_ptr<RaftLocalGroup<node_type>>>> led;
         bool known = false;
         bool stale = false;
         for (auto& [id, h] : _hosted) {
@@ -679,7 +690,7 @@ private:
             known = true;
             stale = stale || h.group->layout_epoch() > op.epoch;
             if (h.local->leadership().leading) {
-                led.push_back(h.local);
+                led.emplace_back(group_bit(id, h), h.local);
             }
         }
         const auto finish = [&](proto::OpStatus st) {
@@ -700,28 +711,50 @@ private:
                 finish(proto::OpStatus::unsupported);
                 return;
             }
+            // Per led group: done already (its base is the cut), joining
+            // the upload of the cut it runs, refused, or a new uploader.
             std::vector<std::pair<std::uint64_t, ColumnUploadJob>> jobs;
+            std::vector<std::uint64_t> joins;
+            bool any = false;
             for (auto& [id, h] : _hosted) {
                 if (h.volume != op.volume_id || !h.local->leadership().leading) {
                     continue;
                 }
-                if (_uploads.contains(id)) {
-                    finish(proto::OpStatus::unsupported);  // one upload per group at a time
-                    return;
+                any = true;
+                const auto bit = group_bit(id, h);
+                if (h.group->cut_base().cut_id == u->cut_id) {
+                    out.detail |= bit;
+                    continue;
+                }
+                if (const auto up = _uploads.find(id); up != _uploads.end()) {
+                    if (up->second.cut == u->cut_id) {
+                        joins.push_back(id);
+                    } else if (out.status == proto::OpStatus::ok) {
+                        out.status = proto::OpStatus::unsupported;  // one upload per group
+                    }
+                    continue;
                 }
                 auto job = upload_job(id, h, *u);
                 if (!job) {
-                    finish(proto::OpStatus::unknown_cut);
-                    return;
+                    if (out.status == proto::OpStatus::ok) {
+                        out.status = proto::OpStatus::unknown_cut;
+                    }
+                    continue;
                 }
                 jobs.emplace_back(id, std::move(*job));
             }
-            if (jobs.empty()) {
+            if (!any) {
                 finish(proto::OpStatus::stale_epoch);  // leads none of them now
                 return;
             }
-            out.detail = jobs.size();
-            remember(op.op_id, OpRecord{out, jobs.size(), false});
+            if (jobs.empty() && joins.empty()) {
+                finish(out.status);
+                return;
+            }
+            remember(op.op_id, OpRecord{out, jobs.size() + joins.size(), false});
+            for (const auto id : joins) {
+                _uploads.at(id).joined.push_back(op.op_id);
+            }
             for (auto& [id, job] : jobs) {
                 start_upload(op.op_id, id, u->store_id, std::move(job));
             }
@@ -737,7 +770,6 @@ private:
             finish(proto::OpStatus::stale_epoch);  // leads none of them now
             return;
         }
-        out.detail = led.size();
         // A clone (task 28d) prepares a cut of kind `clone`: its pending
         // set is every written chunk, so the frozen view keeps all of
         // them. SnapshotCommit commits it and SnapshotAbort ends it once
@@ -754,29 +786,54 @@ private:
             const auto cut_kind = p != nullptr ? CutCommandKind::snapshot : CutCommandKind::clone;
             const auto timeout =
                 p != nullptr ? std::chrono::milliseconds{p->timeout_ms} : _o.clone_cut_timeout;
-            for (const auto& l : led) {
-                l->prepare_cut(cut_id, cut_kind, timeout, [this, op_id = op.op_id](CutAnswer a) {
-                    op_answered(op_id, a.status);
+            for (const auto& [bit, l] : led) {
+                l->prepare_cut(cut_id, cut_kind, timeout,
+                               [this, op_id = op.op_id, bit](CutAnswer a) {
+                                   op_answered(op_id, bit, a.status);
+                               });
+            }
+            return;
+        }
+        if (const auto* a = std::get_if<proto::SnapshotAbort>(&op.args)) {
+            remember(op.op_id, OpRecord{out, led.size(), false});
+            for (const auto& [bit, l] : led) {
+                l->abort_cut(a->cut_id, [this, op_id = op.op_id, bit](CutAnswer r) {
+                    op_answered(op_id, bit, r.status);
                 });
             }
             return;
         }
         auto status = proto::OpStatus::ok;
-        for (const auto& l : led) {
-            const auto a = std::holds_alternative<proto::SnapshotCommit>(op.args)
-                               ? l->commit_cut(std::get<proto::SnapshotCommit>(op.args).cut_id)
-                               : l->abort_cut(std::get<proto::SnapshotAbort>(op.args).cut_id);
-            if (a.status != CutStatus::ok && status == proto::OpStatus::ok) {
+        for (const auto& [bit, l] : led) {
+            const auto a = l->commit_cut(std::get<proto::SnapshotCommit>(op.args).cut_id);
+            if (a.status == CutStatus::ok) {
+                out.detail |= bit;
+            } else if (status == proto::OpStatus::ok) {
                 status = op_status(a.status);
             }
         }
         finish(status);
     }
 
+    // Group `id`'s bit in an op outcome's detail: its index in the layout.
+    [[nodiscard]] static auto group_bit(std::uint64_t id, const Hosted& h) -> std::uint64_t {
+        const auto layout = h.group->layout();
+        if (!layout) {
+            return 0;
+        }
+        const auto g = std::ranges::find(layout->groups, id, &proto::StripeGroup::group_id);
+        if (g == layout->groups.end()) {
+            return 0;
+        }
+        return std::uint64_t{1} << static_cast<unsigned>(g - layout->groups.begin());
+    }
+
     // ── snapshot upload (task 27e) ──────────────────────────────────────────
 
     struct Upload {
         std::uint64_t op_id{0};
+        std::vector<std::uint64_t> joined;  // later ops for the same cut
+        std::uint64_t bit{0};               // the group's bit in their outcomes
         std::uint64_t volume{0};
         std::uint64_t cut{0};
         std::uint64_t term{0};
@@ -818,6 +875,8 @@ private:
         auto& h = _hosted.at(id);
         auto& up = _uploads[id];
         up.op_id = op_id;
+        up.joined.clear();
+        up.bit = std::uint64_t{1} << job.group;
         up.volume = job.volume_id;
         up.cut = job.cut_id;
         up.term = h.local->leadership().term;
@@ -888,21 +947,29 @@ private:
         }
         const auto volume = it->second.volume;
         const auto cut = it->second.cut;
+        const auto bit = it->second.bit;
+        auto ops = std::move(it->second.joined);
+        ops.insert(ops.begin(), op_id);
         auto progress = r ? r->progress : it->second.progress;
         _uploads.erase(it);  // the thread has returned: a quick join
+        const auto answer = [this, ops, bit](proto::OpStatus st) {
+            for (const auto op : ops) {
+                op_answered(op, bit, st);
+            }
+        };
         if (!r) {
             send_progress(volume, cut, progress, proto::SnapshotState::failed);
-            op_answered(op_id, upload_status(r.error()));
+            answer(upload_status(r.error()));
             return;
         }
         send_progress(volume, cut, progress, proto::SnapshotState::uploading);
         const auto h = _hosted.find(id);
         if (h == _hosted.end()) {
-            op_answered(op_id, proto::OpStatus::stale_epoch);
+            answer(proto::OpStatus::stale_epoch);
             return;
         }
         h->second.local->complete_cut(cut, r->part,
-                                      [this, op_id](CutAnswer a) { op_answered(op_id, a.status); });
+                                      [answer](CutAnswer a) { answer(op_status(a.status)); });
     }
 
     // Stops uploaders whose group this server no longer leads in the term
