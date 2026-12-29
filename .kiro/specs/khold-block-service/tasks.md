@@ -688,6 +688,14 @@ start at once). 30-31 close the spec.
     `khold_testctl` implements both against an S3 store; a container
     scenario snapshots under load (Docker and rootless Podman) and
     checks each snapshot against the blocks acknowledged at the cut
+  - Part 1 (controller): snapshot records, the cut, abort and retry,
+    uploads resent after partial failures, attempts, assembly and sweep
+    requests, part floors and stored lineages in `ControllerState` and
+    its records; nodes answer snapshot ops with a group bitmask, end an
+    abort only once `cut_done(failed)` committed, and answer an upload of
+    a cut a group already ended (`khold_controller_snapshot_test`)
+  - Part 2 (left): `khold_testctl` assembles and sweeps against an S3
+    store, the node's store configuration, the container scenario
   - _Requirements: 17.1_
 
 - [ ] 28. Restore, hydration and clones

@@ -163,6 +163,14 @@ kythira_khold_test(khold_controller_placement_test khold_controller_placement_te
 # erasure, and a controller rebuilt from its exported state.
 kythira_khold_test(khold_controller_test khold_controller_test.cpp)
 
+# khold_controller's snapshots (task 27f, Requirements 11.1, 11.2, 11.8,
+# 11.9): records committed before any op, prepare and commit over every
+# group of a set, aborts confirmed by every group and retried with a new
+# cut, uploads resent to the current leaders, attempts and failure, one
+# cut per volume, sweeps that wait for uploads, lineage erasure, and a
+# controller rebuilt mid-cut and mid-upload.
+kythira_khold_test(khold_controller_snapshot_test khold_controller_snapshot_test.cpp)
+
 # khold's half of metal's host link (task 33; metal-host-lifecycle
 # Requirements 8.1-8.5, 10.1-10.7, 12.3): joins wait for the node, every
 # state but in_service cordons, drains ask once and poll, refusals with no

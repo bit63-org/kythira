@@ -503,8 +503,11 @@ loses nothing.
    volume (it still appends, commits and applies them), then proposes a
    `cut` entry (`CommandKind::cut`, the cut ID and kind in the entry)
    into each group of the volume it leads, and answers
-   `op_outcome(snapshot_prepare, ok, detail = the marker's index)` once
-   all of them have committed. A leader that is not leader (any more)
+   `op_outcome(snapshot_prepare, ok)` once all of them have committed.
+   Every snapshot op's outcome carries in `detail` the bitmask of the
+   volume's group indices that answered `ok` (bit g = layout group g),
+   so the controller knows which groups' leaders it reached and which
+   groups a partial failure left done. A leader that is not leader (any more)
    answers `stale_epoch`.
 2. *Commit.* When every group of every volume has answered, the
    controller sends `snapshot_commit(cut)`; leaders release the held
@@ -601,6 +604,40 @@ antikythera work.
 **Several snapshots.** At most one cut per volume is between prepare and
 `cut_done`; further `CreateSnapshot` calls queue in the controller in
 order. A multi-volume cut waits until none of its volumes has one.
+
+**Controller records** (task 27f). Each snapshot is a committed record
+(`s/<id>` in the EC2 module's khold record space) that moves through
+queued, cutting, uploading, completed, or failing and failed, and
+deleting. The cut ID is committed (cutting, with the next free cut ID)
+before any prepare goes out, so a new controller leader knows every cut
+that might be open in a group: it aborts a cutting one and requeues it,
+and resumes an uploading one. Prepare and abort go to each group's
+current leader (the newest-term leader the status reports name), commit
+to the servers that prepared. An abort counts only once every group
+answered `ok`, which a node gives once its `cut_done(failed)` has
+committed (or the group never had the cut), so no replica is left
+keeping a frozen view. Uploads are resent to the current leaders after
+a partial failure; a group that already ended the cut with its part
+answers `ok` at once, and a second upload of a cut a group is still
+uploading joins the first. Every failed round of uploads or assembly
+costs one committed attempt; the last one (`max_upload_attempts`) fails
+the snapshot, aborting its cut first. Op IDs are the cut, the volume's
+index in its set, the op kind and the attempt (or abort round), so an ID
+a node sees again always means the same op, and the `ok` it replays is
+still true: a group never reopens a cut it ended. While a snapshot of a
+volume is between its cut and its end, the volume cannot be resized
+(the cut's geometry must hold), deleted or migrated.
+
+A completed snapshot's cut becomes the volume's *part floor* (committed,
+`f/<volume>`): every group's base is a part of that cut or a later one,
+so parts below it are nobody's base. A lineage is *stored* (`o/<lineage>`)
+from its first upload until a sweep has left nothing of it. A sweep
+deletes the manifests of deleting snapshots, keeps those of completed
+ones, keeps each existing volume's parts at or above its floor, deletes
+every other part (all of a deleted volume's) and every chunk nothing
+kept names. The lineage's key is erased only once it has no volume, no
+snapshot and is not stored, so a volume deleted while its snapshots
+remain keeps its lineage alive.
 
 ### Phase 2: restore, hydration and clones (amendment, 2026-12-28)
 

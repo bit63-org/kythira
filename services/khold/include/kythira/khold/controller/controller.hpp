@@ -78,6 +78,7 @@
 
 #include <kythira/khold/controller/placement.hpp>
 #include <kythira/khold/khold_proto.hpp>
+#include <kythira/khold/snapshot_geometry.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -85,6 +86,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <set>
@@ -154,6 +156,79 @@ struct MigrationRecord {
     friend auto operator==(const MigrationRecord&, const MigrationRecord&) -> bool = default;
 };
 
+// ---- snapshots (task 27f; design "Phase 2: snapshots") --------------------
+
+enum class SnapshotState : std::uint8_t {
+    queued = 1,     // waits for its cut: one cut per volume at a time
+    cutting = 2,    // its cut ID is taken: prepare and commit, or abort
+    uploading = 3,  // the cut is consistent: groups upload, then the host assembles
+    failing = 4,    // given up: its cut is being aborted in every group
+    failed = 5,
+    completed = 6,  // `name` is the manifest's
+    deleting = 7,   // its manifest goes with the lineage's next sweep
+};
+
+// A snapshot as committed. The snapshots of a multi-volume CreateSnapshots
+// share `set_id` (the first one's ID) and one cut ID.
+struct SnapshotRecord {
+    std::uint64_t id{0};
+    std::uint64_t volume_id{0};
+    std::uint64_t lineage_id{0};
+    std::uint64_t set_id{0};
+    SnapshotState state{SnapshotState::queued};
+    std::uint64_t cut_id{0};    // from cutting on (0 while queued)
+    std::uint32_t attempts{0};  // uploads that failed so far
+    // From uploading on: the volume's geometry at the cut, and the
+    // volume's previous completed snapshot (zero for none).
+    SnapshotGeometry geometry;
+    proto::ManifestName parent{};
+    proto::ManifestName name{};  // completed and deleting: the manifest's SHA-256
+    friend auto operator==(const SnapshotRecord&, const SnapshotRecord&) -> bool = default;
+};
+
+// One snapshot of a CreateSnapshot(s) call.
+struct SnapshotSpec {
+    std::uint64_t snapshot_id{0};
+    std::uint64_t volume_id{0};
+};
+
+// The host interleaves the cut's parts (lineage-<id>/parts/<volume>/<cut>/
+// <g> for every g < geometry.width) into a version 2 manifest, stores it
+// at snapshot_manifest_key and answers Controller::manifest_assembled with
+// its name. Stores a manifest the same parts always give the same bytes,
+// so asking again is harmless.
+struct AssembleRequest {
+    std::uint64_t snapshot_id{0};
+    std::uint64_t volume_id{0};
+    std::uint64_t lineage_id{0};
+    std::uint64_t cut_id{0};
+    std::uint32_t store_id{0};
+    SnapshotGeometry geometry;
+    proto::ManifestName parent{};
+    friend auto operator==(const AssembleRequest&, const AssembleRequest&) -> bool = default;
+};
+
+// The host deletes the `remove` manifests of the lineage, then lists
+// lineage-<id>/chunks/ and parts/ and deletes every chunk that no `keep`
+// manifest and no kept part names, and every part that is not kept: a
+// part of volume v and cut c is kept when `floors` has v with c at or
+// above its floor (a volume missing from `floors` has none left). It
+// answers Controller::lineage_swept.
+struct SweepRequest {
+    std::uint64_t lineage_id{0};
+    std::uint32_t store_id{0};
+    std::vector<proto::ManifestName> remove;
+    std::vector<proto::ManifestName> keep;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> floors;  // (volume, cut), ascending
+    friend auto operator==(const SweepRequest&, const SweepRequest&) -> bool = default;
+};
+
+enum class AssembleError : std::uint8_t {
+    missing_part,  // a part is not there (or not yet): the upload runs again
+    bad_part,      // a part fails to decode or disagrees with the geometry
+    store_failed,  // the store refused or timed out
+};
+
 // What the controller wants committed before it acts.
 struct Decision {
     enum class Kind : std::uint8_t {
@@ -167,6 +242,7 @@ struct Decision {
         cordon,           // server_id takes nothing new; its replicas stay
         uncordon,         // server_id takes placements again (unless draining)
         server_returned,  // a lost server_id, drained, is back and empty
+        snapshot,         // snapshot records, the next cut ID, a part floor, a stored lineage
     };
     Kind kind{Kind::layout};
     std::uint64_t volume_id{0};
@@ -186,6 +262,14 @@ struct Decision {
     // delete_volume of a migration's end that no longer serves, whose
     // other end is on hold: the lineage lives on there, so its key stays.
     bool keep_lineage{false};
+    // snapshot: records as they are to be, and records that go.
+    std::vector<SnapshotRecord> snapshots;
+    std::vector<std::uint64_t> snapshots_removed;
+    std::uint64_t next_cut_id{0};  // non-zero: cut IDs below it are taken
+    // (volume, cut): the volume's parts below the cut are nobody's base.
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> part_floor;
+    // (lineage, stored): the store may hold objects of the lineage.
+    std::vector<std::pair<std::uint64_t, bool>> lineage_stored;
     friend auto operator==(const Decision&, const Decision&) -> bool = default;
 };
 
@@ -214,6 +298,12 @@ public:
         (void)m;
         (void)done;
     }
+    // Snapshots (task 27f). A host that never calls create_snapshots needs
+    // none of these. `op` is unsigned (key_id set): sign it and send it on
+    // op.server_id's controller link, as a layout.
+    virtual auto send_volume_op(const proto::VolumeOp& op) -> void { (void)op; }
+    virtual auto assemble_manifest(const AssembleRequest& r) -> void { (void)r; }
+    virtual auto sweep_lineage(const SweepRequest& r) -> void { (void)r; }
 };
 
 // A volume class's policy as numbers (design "Striping"; Requirement 5.1).
@@ -272,6 +362,15 @@ struct Options {
     Time silent_after{10'000};
     // Rebuilds one server may be source or target of at once (10.3).
     std::size_t max_rebuilds_per_server{2};
+    // Snapshots (task 27f): the prepare's hold (Requirement 11.9), the
+    // store the nodes and the host use, failed uploads before a snapshot
+    // fails (at most 31), the back-off after a failed cut, upload or
+    // sweep, and how long a commit or abort may go unanswered.
+    Time cut_timeout{100};
+    std::uint32_t snapshot_store{1};
+    std::uint32_t max_upload_attempts{8};
+    Time snapshot_retry{1000};
+    Time op_timeout{10'000};
 };
 
 // Why a replica is being replaced.
@@ -361,7 +460,10 @@ enum class Error : std::uint8_t {
     unknown_server,
     migrating,  // the volume is an end of a migration
     unknown_migration,
-    bad_state,  // the migration is past the point the call needs
+    bad_state,     // the migration (or snapshot) is past the point the call needs
+    snapshotting,  // a snapshot of the volume is between its cut and its end
+    duplicate_snapshot,
+    unknown_snapshot,
 };
 
 [[nodiscard]] constexpr auto to_string(Error e) noexcept -> const char* {
@@ -402,6 +504,12 @@ enum class Error : std::uint8_t {
             return "unknown_migration";
         case Error::bad_state:
             return "bad_state";
+        case Error::snapshotting:
+            return "snapshotting";
+        case Error::duplicate_snapshot:
+            return "duplicate_snapshot";
+        case Error::unknown_snapshot:
+            return "unknown_snapshot";
     }
     return "unknown";
 }
@@ -424,6 +532,10 @@ struct ControllerState {
     std::vector<std::uint64_t> lost;          // ascending server IDs
     std::vector<MigrationRecord> migrations;  // ascending IDs
     std::vector<std::uint64_t> cordoned;      // ascending server IDs
+    std::vector<SnapshotRecord> snapshots;    // ascending IDs
+    std::uint64_t next_cut_id{1};
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> part_floors;  // (volume, cut), ascending
+    std::vector<std::uint64_t> stored;                                 // ascending lineage IDs
     friend auto operator==(const ControllerState&, const ControllerState&) -> bool = default;
 };
 
@@ -463,6 +575,9 @@ public:
         for (const auto& end : {m.source, m.target}) {
             if (end.backend == B::khold && migrating(end.volume_id)) {
                 return std::unexpected(Error::migrating);
+            }
+            if (end.backend == B::khold && snapshotting(end.volume_id, true)) {
+                return std::unexpected(Error::snapshotting);
             }
         }
         MigrationRecord r;
@@ -729,6 +844,9 @@ public:
         if (migrating(volume)) {
             return std::unexpected(Error::migrating);
         }
+        if (snapshotting(volume, false)) {
+            return std::unexpected(Error::snapshotting);  // the cut's geometry must hold
+        }
         if (capacity_blocks < rec.layout.capacity_blocks) {
             return std::unexpected(Error::shrink);
         }
@@ -767,6 +885,9 @@ public:
     [[nodiscard]] auto delete_volume(std::uint64_t volume, Time now) -> std::expected<void, Error> {
         if (migrating(volume)) {
             return std::unexpected(Error::migrating);
+        }
+        if (snapshotting(volume, true)) {
+            return std::unexpected(Error::snapshotting);  // its snapshots outlive it once made
         }
         return delete_now(volume, now);
     }
@@ -842,6 +963,215 @@ public:
         return {};
     }
 
+    // ---- snapshots (task 27f; design "Phase 2: snapshots") -------------------
+    //
+    // A snapshot is committed queued, then takes a cut ID (committed:
+    // cutting) before any op goes out, so a new leader knows every cut
+    // that might be open in the groups and aborts it (design "The cut").
+    // Prepare goes to each group's leader (the newest-term leader its
+    // status reports say), commit to the servers that prepared, once every
+    // group of every volume of the set answered; anything else, or no
+    // answer within cut_timeout, aborts the cut in every group and
+    // requeues the set after snapshot_retry. Once committed uploading
+    // (with the volume's geometry and parent), each group's leader
+    // uploads its column; ops are per server and volume, and their
+    // outcomes' `detail` says which group indices are done, so a partial
+    // failure resends to the current leaders and finished groups answer at
+    // once. When every group is done the host assembles the manifest
+    // (Transport::assemble_manifest); its name completes the snapshot, and
+    // the cut becomes the volume's part floor: no group's base part is
+    // older. A failure costs an attempt (committed, so op IDs never repeat
+    // with another meaning); max_upload_attempts of them fail the
+    // snapshot, which aborts its cut first (failing, then failed).
+    //
+    // Deleting a completed or failed snapshot marks it deleting; the
+    // lineage's next sweep (Transport::sweep_lineage) removes its manifest
+    // and every chunk and part nothing kept names, and only then is the
+    // record gone. A lineage sweeps only while none of its snapshots
+    // uploads, and no upload starts while it sweeps, so a node's HEAD never
+    // races the deletion of the chunk it found. A lineage's key is erased
+    // once it has no volume, no snapshot and nothing in the store.
+    //
+    // Op IDs are (cut << 16) | (volume's index in the set << 8) | (kind <<
+    // 5) | n, n the upload attempt (committed) or the abort round: an ID
+    // seen again by a node means the same op, and an `ok` it replays is
+    // still true (a group that ended a cut never reopens it).
+
+    // Queues one snapshot per spec, all cut at one point (Requirements
+    // 11.1, 11.2). Refused for an unknown, pending or migrating volume, a
+    // volume twice, a taken snapshot ID, or a volume too large for a
+    // version 2 manifest (bad_spec).
+    [[nodiscard]] auto create_snapshots(std::span<const SnapshotSpec> specs, Time now)
+        -> std::expected<void, Error> {
+        if (specs.empty() || specs.size() > max_snapshot_set) {
+            return std::unexpected(Error::bad_spec);
+        }
+        Decision d;
+        d.kind = Decision::Kind::snapshot;
+        std::set<std::uint64_t> volumes;
+        for (const auto& spec : specs) {
+            if (spec.snapshot_id == 0 || !volumes.insert(spec.volume_id).second) {
+                return std::unexpected(Error::bad_spec);
+            }
+            if (_snapshots.contains(spec.snapshot_id) ||
+                _proposed_snapshots.contains(spec.snapshot_id) ||
+                std::ranges::any_of(d.snapshots,
+                                    [&](const auto& r) { return r.id == spec.snapshot_id; })) {
+                return std::unexpected(Error::duplicate_snapshot);
+            }
+            auto v = settled(spec.volume_id);
+            if (!v) {
+                return std::unexpected(v.error());
+            }
+            if (migrating(spec.volume_id)) {
+                return std::unexpected(Error::migrating);
+            }
+            if (!SnapshotGeometry::of((*v)->layout)) {
+                return std::unexpected(Error::bad_spec);
+            }
+            SnapshotRecord r;
+            r.id = spec.snapshot_id;
+            r.volume_id = spec.volume_id;
+            r.lineage_id = (*v)->layout.lineage_id;
+            r.set_id = specs.front().snapshot_id;
+            d.snapshots.push_back(r);
+        }
+        propose_snapshot(std::move(d), now);
+        return {};
+    }
+
+    // Deletes a snapshot (Requirement 11.8): a queued one at once, a
+    // completed or failed one through its lineage's next sweep. One whose
+    // cut is underway is refused (snapshotting), as is one being deleted
+    // already (bad_state).
+    [[nodiscard]] auto delete_snapshot(std::uint64_t id, Time now) -> std::expected<void, Error> {
+        const auto it = _snapshots.find(id);
+        if (it == _snapshots.end()) {
+            return std::unexpected(_proposed_snapshots.contains(id) ? Error::pending
+                                                                    : Error::unknown_snapshot);
+        }
+        if (_proposed_snapshots.contains(id)) {
+            return std::unexpected(Error::pending);
+        }
+        Decision d;
+        d.kind = Decision::Kind::snapshot;
+        switch (it->second.state) {
+            case SnapshotState::queued:
+                d.snapshots_removed.push_back(id);
+                break;
+            case SnapshotState::completed:
+            case SnapshotState::failed: {
+                auto r = it->second;
+                r.state = SnapshotState::deleting;
+                d.snapshots.push_back(r);
+                break;
+            }
+            case SnapshotState::deleting:
+                return std::unexpected(Error::bad_state);
+            case SnapshotState::cutting:
+            case SnapshotState::uploading:
+            case SnapshotState::failing:
+                return std::unexpected(Error::snapshotting);
+        }
+        propose_snapshot(std::move(d), now);
+        return {};
+    }
+
+    // The host's answer to assemble_manifest.
+    auto manifest_assembled(std::uint64_t snapshot_id, std::uint64_t cut_id,
+                            const std::expected<proto::ManifestName, AssembleError>& r, Time now)
+        -> void {
+        const auto it = _snapshots.find(snapshot_id);
+        if (_assembling.erase(snapshot_id) == 0 || it == _snapshots.end() ||
+            it->second.state != SnapshotState::uploading || it->second.cut_id != cut_id ||
+            _proposed_snapshots.contains(snapshot_id)) {
+            return;
+        }
+        if (!r) {
+            _uploaded.erase(snapshot_id);
+            upload_failed({it->second}, now);
+            return;
+        }
+        auto rec = it->second;
+        rec.state = SnapshotState::completed;
+        rec.name = *r;
+        Decision d;
+        d.kind = Decision::Kind::snapshot;
+        d.snapshots.push_back(rec);
+        d.part_floor = std::pair{rec.volume_id, rec.cut_id};
+        propose_snapshot(std::move(d), now);
+    }
+
+    // The host's answer to sweep_lineage.
+    auto lineage_swept(std::uint64_t lineage, bool ok, Time now) -> void {
+        const auto it = _sweeping.find(lineage);
+        if (it == _sweeping.end()) {
+            return;
+        }
+        auto covered = std::move(it->second);
+        _sweeping.erase(it);
+        if (!ok) {
+            _sweep_after[lineage] = now + _options.snapshot_retry;
+            return;
+        }
+        Decision d;
+        d.kind = Decision::Kind::snapshot;
+        for (const auto id : covered) {
+            if (const auto s = _snapshots.find(id); s != _snapshots.end() &&
+                                                    s->second.state == SnapshotState::deleting &&
+                                                    !_proposed_snapshots.contains(id)) {
+                d.snapshots_removed.push_back(id);
+            }
+        }
+        const bool empty =
+            !has_volume(lineage) && std::ranges::all_of(_snapshots, [&](const auto& kv) {
+                return kv.second.lineage_id != lineage ||
+                       std::ranges::find(d.snapshots_removed, kv.first) !=
+                           d.snapshots_removed.end();
+            });
+        if (empty && _stored.contains(lineage)) {
+            d.lineage_stored.emplace_back(lineage, false);
+        }
+        if (d.snapshots_removed.empty() && d.lineage_stored.empty()) {
+            return;
+        }
+        propose_snapshot(std::move(d), now);
+    }
+
+    [[nodiscard]] auto snapshot(std::uint64_t id) const -> const SnapshotRecord* {
+        const auto it = _snapshots.find(id);
+        return it == _snapshots.end() ? nullptr : &it->second;
+    }
+    // Chunks uploaded and pending over the snapshot's groups, as their
+    // leaders last reported them (snapshot_progress).
+    [[nodiscard]] auto snapshot_progress(std::uint64_t id) const
+        -> std::pair<std::uint64_t, std::uint64_t> {
+        const auto it = _snapshots.find(id);
+        if (it == _snapshots.end() || it->second.cut_id == 0) {
+            return {0, 0};
+        }
+        std::pair<std::uint64_t, std::uint64_t> sum{0, 0};
+        const auto& r = it->second;
+        for (auto p = _progress.lower_bound({r.volume_id, r.cut_id, 0});
+             p != _progress.end() && std::get<0>(p->first) == r.volume_id &&
+             std::get<1>(p->first) == r.cut_id;
+             ++p) {
+            sum.first += p->second.first;
+            sum.second += p->second.second;
+        }
+        return sum;
+    }
+    // A snapshot of `volume` is cut or being cut (or, with `queued`, waits
+    // for its cut).
+    [[nodiscard]] auto snapshotting(std::uint64_t volume, bool queued) const -> bool {
+        return std::ranges::any_of(_snapshots, [&](const auto& kv) {
+            const auto st = kv.second.state;
+            return kv.second.volume_id == volume &&
+                   (st == SnapshotState::cutting || st == SnapshotState::uploading ||
+                    st == SnapshotState::failing || (queued && st == SnapshotState::queued));
+        });
+    }
+
     // ---- the host's side -----------------------------------------------
 
     // `d` is committed: act on it.
@@ -894,12 +1224,24 @@ public:
                 }
                 refresh_accepts(d.server_id);
                 return;
+            case Decision::Kind::snapshot:
+                apply_snapshot(d, now);
+                return;
         }
     }
 
     // A proposal the host could not commit (it lost leadership, say): the
     // controller forgets it, as a new leader would never have seen it.
     auto abandoned(const Decision& d) -> void {
+        if (d.kind == Decision::Kind::snapshot) {
+            forget_proposal(d);
+            for (const auto& r : d.snapshots) {
+                if (r.state == SnapshotState::cutting) {
+                    _taking.erase(r.cut_id);  // the ID stays taken: never reused
+                }
+            }
+            return;
+        }
         if (d.kind == Decision::Kind::migration) {
             _proposed_migrations.erase(d.migration_id);
             _proposed_migration_ends.erase(d.migration_id);
@@ -933,7 +1275,7 @@ public:
                 const std::pair key{e.group_id, report.server_id};
                 auto& applied = _applied[key];
                 applied = std::max(applied, e.epoch);
-                _status[key] = {e.epoch, e.state, e.lagging != 0};
+                _status[key] = {e.epoch, e.state, e.lagging != 0, e.term};
                 if (e.state == proto::GroupMemberState::store_failed) {
                     _failed.insert(key);
                 }
@@ -982,6 +1324,13 @@ public:
             }
             (void)_inventory->set_server(std::move(s));  // same host as before
             refresh_accepts(report.server_id);
+        } else if (const auto* o = std::get_if<proto::OpOutcome>(&report.body)) {
+            on_outcome(report.server_id, *o, now);
+        } else if (const auto* p = std::get_if<proto::SnapshotProgress>(&report.body)) {
+            if (p->state == proto::SnapshotState::uploading) {
+                _progress[{p->volume_id, p->cut_id, report.server_id}] = {p->chunks_done,
+                                                                          p->chunks_total};
+            }
         }
     }
 
@@ -994,6 +1343,7 @@ public:
         finish_retiring();
         schedule(now);
         drive_migrations(now);
+        drive_snapshots(now);
         for (auto& [id, rec] : _volumes) {
             if (complete(rec, rec.layout.epoch)) {
                 publish_outer(rec);
@@ -1262,6 +1612,7 @@ public:
             s.migrations.push_back(m);
         }
         s.cordoned.assign(_cordoned.begin(), _cordoned.end());
+        export_snapshots(s);
         return s;
     }
 
@@ -1315,6 +1666,7 @@ public:
         for (const auto id : touched) {
             refresh_accepts(id);
         }
+        restore_snapshots(s);
     }
 
     // A stripe group's ID: unique per volume and group index (G <= 64).
@@ -1338,6 +1690,7 @@ private:
         std::uint64_t epoch{0};
         proto::GroupMemberState state{proto::GroupMemberState::follower};
         bool lagging{false};
+        std::uint64_t term{0};
     };
     using MemberKey = std::pair<std::uint64_t, std::uint64_t>;  // (group, server)
 
@@ -1807,13 +2160,12 @@ private:
         _volumes.erase(it);
         _published.erase(d.volume_id);
         _outer_sent.erase(d.volume_id);
-        const bool last = std::ranges::none_of(
-            _volumes, [&](const auto& kv) { return kv.second.layout.lineage_id == lineage; });
-        if (last && !d.keep_lineage && !std::ranges::binary_search(_erased, lineage)) {
-            Decision e;
-            e.kind = Decision::Kind::erase_lineage;
-            e.lineage_id = lineage;
-            _transport->propose(e);
+        _part_floors.erase(d.volume_id);  // its parts go with the lineage's next sweep
+        // The last volume of a lineage takes its key, unless the lineage's
+        // snapshots (or what is left of them in the store) still need it,
+        // or hold serves the lineage's other migration end (keep_lineage).
+        if (!d.keep_lineage) {
+            maybe_erase(lineage);
         }
     }
 
@@ -2138,6 +2490,773 @@ private:
         }
     }
 
+    // ---- snapshots (task 27f) -------------------------------------------------
+
+    static constexpr std::size_t max_snapshot_set = 64;  // volumes cut together
+
+    // One op of a round: to `server`, for snapshot `snapshot`'s volume,
+    // expected to cover the groups in `want`.
+    struct Ask {
+        std::uint64_t server{0};
+        std::uint64_t snapshot{0};
+        std::uint64_t op_id{0};
+        std::uint64_t epoch{0};
+        std::uint64_t want{0};
+        Time sent{0};
+        bool answered{false};
+        bool ok{false};
+        std::uint64_t detail{0};
+    };
+    struct Round {
+        Time started{0};
+        std::vector<Ask> asks;
+    };
+    using RoundKey = std::pair<std::uint64_t, proto::VolumeOpKind>;  // (cut, kind)
+
+    [[nodiscard]] static constexpr auto op_id_of(std::uint64_t cut, std::uint64_t index,
+                                                 proto::VolumeOpKind kind, std::uint32_t n)
+        -> std::uint64_t {
+        return (cut << 16U) | ((index & 0xFFU) << 8U) | (static_cast<std::uint64_t>(kind) << 5U) |
+               (n & 0x1FU);
+    }
+    [[nodiscard]] static constexpr auto all_groups(std::size_t width) -> std::uint64_t {
+        return width >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << width) - 1;
+    }
+    [[nodiscard]] auto volume_groups(std::uint64_t volume) const -> std::uint64_t {
+        const auto it = _volumes.find(volume);
+        return it == _volumes.end() ? 0 : all_groups(it->second.layout.groups.size());
+    }
+    // The record's position among its set's records, by ID.
+    [[nodiscard]] auto set_index(const SnapshotRecord& r) const -> std::uint64_t {
+        return static_cast<std::uint64_t>(std::ranges::count_if(_snapshots, [&](const auto& kv) {
+            return kv.second.set_id == r.set_id && kv.first < r.id;
+        }));
+    }
+    // The newest-term leader the group's status reports name, or 0.
+    [[nodiscard]] auto leader_of(std::uint64_t group) const -> std::uint64_t {
+        std::uint64_t best = 0;
+        std::uint64_t term = 0;
+        for (auto it = _status.lower_bound({group, 0});
+             it != _status.end() && it->first.first == group; ++it) {
+            if (it->second.state == proto::GroupMemberState::leader &&
+                (best == 0 || it->second.term > term)) {
+                best = it->first.second;
+                term = it->second.term;
+            }
+        }
+        return best;
+    }
+    [[nodiscard]] auto has_volume(std::uint64_t lineage) const -> bool {
+        return std::ranges::any_of(
+            _volumes, [&](const auto& kv) { return kv.second.layout.lineage_id == lineage; });
+    }
+    [[nodiscard]] auto has_snapshot(std::uint64_t lineage) const -> bool {
+        return std::ranges::any_of(_snapshots,
+                                   [&](const auto& kv) { return kv.second.lineage_id == lineage; });
+    }
+    // The records of cut `cut` in one of `states`, not being decided on.
+    [[nodiscard]] auto cut_records(std::uint64_t cut,
+                                   std::initializer_list<SnapshotState> states) const
+        -> std::vector<SnapshotRecord> {
+        std::vector<SnapshotRecord> out;
+        for (const auto& [id, r] : _snapshots) {
+            if (r.cut_id == cut && std::ranges::find(states, r.state) != states.end() &&
+                !_proposed_snapshots.contains(id)) {
+                out.push_back(r);
+            }
+        }
+        return out;
+    }
+    [[nodiscard]] auto uploaded_all(const SnapshotRecord& r) const -> bool {
+        const auto it = _uploaded.find(r.id);
+        const auto full = all_groups(r.geometry.width);
+        return it != _uploaded.end() && (it->second & full) == full;
+    }
+
+    auto propose_snapshot(Decision d, Time now) -> void {
+        (void)now;
+        for (const auto& r : d.snapshots) {
+            _proposed_snapshots.insert(r.id);
+        }
+        for (const auto id : d.snapshots_removed) {
+            _proposed_snapshots.insert(id);
+        }
+        for (const auto& [lineage, _] : d.lineage_stored) {
+            _proposed_lineages.insert(lineage);
+        }
+        _transport->propose(d);
+    }
+
+    auto forget_proposal(const Decision& d) -> void {
+        for (const auto& r : d.snapshots) {
+            _proposed_snapshots.erase(r.id);
+        }
+        for (const auto id : d.snapshots_removed) {
+            _proposed_snapshots.erase(id);
+        }
+        for (const auto& [lineage, _] : d.lineage_stored) {
+            _proposed_lineages.erase(lineage);
+        }
+    }
+
+    auto apply_snapshot(const Decision& d, Time now) -> void {
+        forget_proposal(d);
+        std::set<std::uint64_t> lineages;
+        std::set<std::uint64_t> fresh;  // cuts this controller took, now committed
+        for (const auto& r : d.snapshots) {
+            _snapshots[r.id] = r;
+            lineages.insert(r.lineage_id);
+            if (r.state != SnapshotState::uploading) {
+                _uploaded.erase(r.id);
+                _assembling.erase(r.id);
+            }
+            if (r.state != SnapshotState::cutting && r.state != SnapshotState::failing) {
+                _aborted.erase(r.id);
+            }
+            if (r.state == SnapshotState::cutting && _taking.erase(r.cut_id) != 0) {
+                fresh.insert(r.cut_id);
+            }
+        }
+        for (const auto id : d.snapshots_removed) {
+            if (const auto it = _snapshots.find(id); it != _snapshots.end()) {
+                lineages.insert(it->second.lineage_id);
+                _snapshots.erase(it);
+            }
+            _uploaded.erase(id);
+            _assembling.erase(id);
+            _aborted.erase(id);
+        }
+        _next_cut = std::max(_next_cut, d.next_cut_id);
+        _cut_next = std::max(_cut_next, _next_cut);
+        if (d.part_floor && _volumes.contains(d.part_floor->first)) {
+            auto& floor = _part_floors[d.part_floor->first];
+            floor = std::max(floor, d.part_floor->second);
+        }
+        for (const auto& [lineage, stored] : d.lineage_stored) {
+            if (stored) {
+                _stored.insert(lineage);
+            } else {
+                _stored.erase(lineage);
+            }
+            lineages.insert(lineage);
+        }
+        for (const auto cut : fresh) {
+            start_prepare(cut, now);
+        }
+        for (const auto lineage : lineages) {
+            maybe_erase(lineage);
+        }
+    }
+
+    // A lineage with no volume, no snapshot and nothing stored loses its key.
+    auto maybe_erase(std::uint64_t lineage) -> void {
+        if (lineage == 0 || has_volume(lineage) || has_snapshot(lineage) ||
+            _stored.contains(lineage) || _proposed_lineages.contains(lineage) ||
+            std::ranges::binary_search(_erased, lineage)) {
+            return;
+        }
+        Decision e;
+        e.kind = Decision::Kind::erase_lineage;
+        e.lineage_id = lineage;
+        _transport->propose(e);
+    }
+
+    // Asks for each record's volume, one per server leading some of its
+    // groups; nothing if a group has no known leader.
+    template<typename N>
+    [[nodiscard]] auto leader_asks(const std::vector<SnapshotRecord>& records,
+                                   proto::VolumeOpKind kind, N n) const
+        -> std::optional<std::vector<Ask>> {
+        std::vector<Ask> asks;
+        for (const auto& r : records) {
+            const auto v = _volumes.find(r.volume_id);
+            if (v == _volumes.end()) {
+                return std::nullopt;
+            }
+            const auto& l = v->second.layout;
+            std::map<std::uint64_t, std::uint64_t> want;
+            for (std::size_t g = 0; g < l.groups.size(); ++g) {
+                const auto server = leader_of(l.groups[g].group_id);
+                if (server == 0) {
+                    return std::nullopt;
+                }
+                want[server] |= std::uint64_t{1} << g;
+            }
+            const auto id = op_id_of(r.cut_id, set_index(r), kind, n(r));
+            for (const auto& [server, mask] : want) {
+                asks.push_back({.server = server,
+                                .snapshot = r.id,
+                                .op_id = id,
+                                .epoch = l.epoch,
+                                .want = mask,
+                                .sent = Time{0},
+                                .answered = false,
+                                .ok = false,
+                                .detail = 0});
+            }
+        }
+        return asks;
+    }
+
+    auto send(Ask& a, proto::VolumeOpKind kind, Time now) -> void {
+        const auto it = _snapshots.find(a.snapshot);
+        if (it == _snapshots.end()) {
+            return;
+        }
+        const auto& r = it->second;
+        proto::VolumeOp op;
+        op.key_id = _options.key_id;
+        op.server_id = a.server;
+        op.volume_id = r.volume_id;
+        op.epoch = a.epoch;
+        op.op_id = a.op_id;
+        switch (kind) {
+            case proto::VolumeOpKind::snapshot_prepare:
+                op.args = proto::SnapshotPrepare{
+                    .cut_id = r.cut_id,
+                    .timeout_ms = static_cast<std::uint32_t>(
+                        std::max<std::int64_t>(1, _options.cut_timeout.count()))};
+                break;
+            case proto::VolumeOpKind::snapshot_commit:
+                op.args = proto::SnapshotCommit{.cut_id = r.cut_id, .uploader = a.server};
+                break;
+            case proto::VolumeOpKind::snapshot_abort:
+                op.args = proto::SnapshotAbort{.cut_id = r.cut_id};
+                break;
+            case proto::VolumeOpKind::snapshot_upload:
+                op.args = proto::SnapshotUpload{.cut_id = r.cut_id,
+                                                .store_id = _options.snapshot_store,
+                                                .parent_manifest = r.parent};
+                break;
+            default:
+                return;
+        }
+        a.sent = now;
+        _transport->send_volume_op(op);
+    }
+
+    auto start_round(std::uint64_t cut, proto::VolumeOpKind kind, std::vector<Ask> asks, Time now)
+        -> void {
+        auto& round = _rounds[{cut, kind}];
+        round.started = now;
+        round.asks = std::move(asks);
+        for (auto& a : round.asks) {
+            send(a, kind, now);
+        }
+    }
+
+    // Every record's groups answered ok in the round.
+    [[nodiscard]] auto covers(const Round& round) const -> bool {
+        std::map<std::uint64_t, std::uint64_t> done;
+        for (const auto& a : round.asks) {
+            done[a.snapshot] |= a.ok ? a.detail : 0;
+        }
+        return std::ranges::all_of(done, [&](const auto& kv) {
+            const auto it = _snapshots.find(kv.first);
+            const auto full = it == _snapshots.end() ? 0 : volume_groups(it->second.volume_id);
+            return full != 0 && (kv.second & full) == full;
+        });
+    }
+
+    auto start_prepare(std::uint64_t cut, Time now) -> void {
+        auto records = cut_records(cut, {SnapshotState::cutting});
+        if (records.empty()) {
+            return;
+        }
+        auto asks = leader_asks(records, proto::VolumeOpKind::snapshot_prepare,
+                                [](const SnapshotRecord&) { return 0U; });
+        if (!asks) {
+            requeue(records, now);  // nothing went out for this cut
+            return;
+        }
+        start_round(cut, proto::VolumeOpKind::snapshot_prepare, std::move(*asks), now);
+    }
+
+    auto start_commit(std::uint64_t cut, const std::vector<Ask>& prepared, Time now) -> void {
+        std::vector<Ask> asks;
+        for (const auto& p : prepared) {
+            auto a = p;
+            a.op_id = (p.op_id & ~std::uint64_t{0xFF}) |
+                      (static_cast<std::uint64_t>(proto::VolumeOpKind::snapshot_commit) << 5U);
+            a.answered = false;
+            a.ok = false;
+            a.detail = 0;
+            asks.push_back(a);
+        }
+        start_round(cut, proto::VolumeOpKind::snapshot_commit, std::move(asks), now);
+    }
+
+    auto start_abort(std::uint64_t cut, Time now) -> void {
+        auto records = cut_records(cut, {SnapshotState::cutting, SnapshotState::failing});
+        if (records.empty()) {
+            return;
+        }
+        const auto n = ++_abort_rounds[cut];
+        auto asks = leader_asks(records, proto::VolumeOpKind::snapshot_abort,
+                                [n](const SnapshotRecord&) { return n; });
+        if (!asks) {
+            _round_after[{cut, proto::VolumeOpKind::snapshot_abort}] =
+                now + _options.snapshot_retry;
+            return;
+        }
+        start_round(cut, proto::VolumeOpKind::snapshot_abort, std::move(*asks), now);
+    }
+
+    auto start_upload(std::uint64_t cut, Time now) -> void {
+        std::vector<SnapshotRecord> records;
+        for (const auto& r : cut_records(cut, {SnapshotState::uploading})) {
+            if (_assembling.contains(r.id)) {
+                continue;
+            }
+            if (uploaded_all(r)) {
+                assemble(r);
+            } else {
+                records.push_back(r);
+            }
+        }
+        if (records.empty()) {
+            return;
+        }
+        auto asks = leader_asks(records, proto::VolumeOpKind::snapshot_upload,
+                                [](const SnapshotRecord& r) { return r.attempts; });
+        if (!asks) {
+            _round_after[{cut, proto::VolumeOpKind::snapshot_upload}] =
+                now + _options.snapshot_retry;
+            return;
+        }
+        start_round(cut, proto::VolumeOpKind::snapshot_upload, std::move(*asks), now);
+    }
+
+    auto assemble(const SnapshotRecord& r) -> void {
+        _assembling.insert(r.id);
+        _transport->assemble_manifest({.snapshot_id = r.id,
+                                       .volume_id = r.volume_id,
+                                       .lineage_id = r.lineage_id,
+                                       .cut_id = r.cut_id,
+                                       .store_id = _options.snapshot_store,
+                                       .geometry = r.geometry,
+                                       .parent = r.parent});
+    }
+
+    // Back to queued after the cut was aborted (or never sent), to be cut
+    // again after snapshot_retry.
+    auto requeue(const std::vector<SnapshotRecord>& records, Time now) -> void {
+        Decision d;
+        d.kind = Decision::Kind::snapshot;
+        for (auto r : records) {
+            _cut_after[r.set_id] = now + _options.snapshot_retry;
+            r.state =
+                r.state == SnapshotState::failing ? SnapshotState::failed : SnapshotState::queued;
+            if (r.state == SnapshotState::queued) {
+                r.cut_id = 0;
+            }
+            d.snapshots.push_back(r);
+        }
+        if (!d.snapshots.empty()) {
+            propose_snapshot(std::move(d), now);
+        }
+    }
+
+    // Every group of the set committed the cut: it is consistent.
+    auto cut_committed(std::uint64_t cut, Time now) -> void {
+        auto records = cut_records(cut, {SnapshotState::cutting});
+        Decision d;
+        d.kind = Decision::Kind::snapshot;
+        for (auto r : records) {
+            const auto v = _volumes.find(r.volume_id);
+            auto geometry = v == _volumes.end()
+                                ? std::expected<SnapshotGeometry, GeometryError>{std::unexpected(
+                                      GeometryError::bad_layout)}
+                                : SnapshotGeometry::of(v->second.layout);
+            if (!geometry) {
+                r.state = SnapshotState::failing;  // cannot happen: resize waits
+            } else {
+                r.state = SnapshotState::uploading;
+                r.geometry = *geometry;
+                r.parent = latest_completed(r.volume_id);
+                if (!_stored.contains(r.lineage_id) &&
+                    std::ranges::none_of(d.lineage_stored,
+                                         [&](const auto& s) { return s.first == r.lineage_id; })) {
+                    d.lineage_stored.emplace_back(r.lineage_id, true);
+                }
+            }
+            d.snapshots.push_back(r);
+        }
+        if (!d.snapshots.empty()) {
+            propose_snapshot(std::move(d), now);
+        }
+    }
+
+    [[nodiscard]] auto latest_completed(std::uint64_t volume) const -> proto::ManifestName {
+        const SnapshotRecord* best = nullptr;
+        for (const auto& [_, r] : _snapshots) {
+            if (r.volume_id == volume && r.state == SnapshotState::completed &&
+                (best == nullptr || r.cut_id > best->cut_id)) {
+                best = &r;
+            }
+        }
+        return best == nullptr ? proto::ManifestName{} : best->name;
+    }
+
+    // An upload or assembly that failed costs each record an attempt; the
+    // last one fails the snapshot (its cut is aborted first).
+    auto upload_failed(const std::vector<SnapshotRecord>& records, Time now) -> void {
+        Decision d;
+        d.kind = Decision::Kind::snapshot;
+        for (auto r : records) {
+            _round_after[{r.cut_id, proto::VolumeOpKind::snapshot_upload}] =
+                now + _options.snapshot_retry;
+            ++r.attempts;
+            if (r.attempts >= std::min<std::uint32_t>(_options.max_upload_attempts, 31)) {
+                r.state = SnapshotState::failing;
+            }
+            d.snapshots.push_back(r);
+        }
+        if (!d.snapshots.empty()) {
+            propose_snapshot(std::move(d), now);
+        }
+    }
+
+    auto on_outcome(std::uint64_t server, const proto::OpOutcome& o, Time now) -> void {
+        const auto cut = o.op_id >> 16U;
+        const auto kind = static_cast<proto::VolumeOpKind>((o.op_id >> 5U) & 0x7U);
+        if (o.kind != kind) {
+            return;
+        }
+        const RoundKey key{cut, kind};
+        const auto it = _rounds.find(key);
+        if (it == _rounds.end()) {
+            return;
+        }
+        for (auto& a : it->second.asks) {
+            if (a.op_id == o.op_id && a.server == server && !a.answered) {
+                a.answered = true;
+                a.ok = o.status == proto::OpStatus::ok;
+                a.detail = o.detail;
+            }
+        }
+        advance(key, now);
+    }
+
+    // Moves a round on once its answers (or its time) are in.
+    auto advance(const RoundKey& key, Time now) -> void {
+        const auto it = _rounds.find(key);
+        if (it == _rounds.end()) {
+            return;
+        }
+        auto& round = it->second;
+        const auto [cut, kind] = key;
+        const bool all = std::ranges::all_of(round.asks, &Ask::answered);
+        const bool refused =
+            std::ranges::any_of(round.asks, [](const Ask& a) { return a.answered && !a.ok; });
+        switch (kind) {
+            case proto::VolumeOpKind::snapshot_prepare:
+            case proto::VolumeOpKind::snapshot_commit: {
+                const auto limit = kind == proto::VolumeOpKind::snapshot_prepare
+                                       ? _options.cut_timeout
+                                       : _options.op_timeout;
+                const bool late = now - round.started >= limit;
+                if (!refused && !late && !all) {
+                    return;
+                }
+                const bool ok = !refused && all && covers(round);
+                const auto asks = std::move(round.asks);
+                _rounds.erase(it);
+                if (!ok) {
+                    start_abort(cut, now);
+                } else if (kind == proto::VolumeOpKind::snapshot_prepare) {
+                    start_commit(cut, asks, now);
+                } else {
+                    cut_committed(cut, now);
+                }
+                return;
+            }
+            case proto::VolumeOpKind::snapshot_abort: {
+                for (const auto& a : round.asks) {
+                    if (a.answered && a.ok) {
+                        _aborted[a.snapshot] |= a.detail;
+                    }
+                }
+                if (!all && now - round.started < _options.op_timeout) {
+                    return;
+                }
+                _rounds.erase(it);
+                const auto records =
+                    cut_records(cut, {SnapshotState::cutting, SnapshotState::failing});
+                const bool done = std::ranges::all_of(records, [&](const SnapshotRecord& r) {
+                    const auto full = volume_groups(r.volume_id);
+                    const auto a = _aborted.find(r.id);
+                    return full != 0 && a != _aborted.end() && (a->second & full) == full;
+                });
+                if (done) {
+                    _abort_rounds.erase(cut);
+                    requeue(records, now);
+                } else {
+                    _round_after[key] = now + _options.snapshot_retry;
+                }
+                return;
+            }
+            case proto::VolumeOpKind::snapshot_upload: {
+                for (const auto& a : round.asks) {
+                    if (a.answered) {
+                        _uploaded[a.snapshot] |= a.detail;  // a refusal's `ok` groups are done too
+                    }
+                }
+                std::set<std::uint64_t> in_round;
+                for (const auto& a : round.asks) {
+                    in_round.insert(a.snapshot);
+                }
+                std::vector<SnapshotRecord> failed;
+                for (const auto id : in_round) {
+                    const auto r = _snapshots.find(id);
+                    if (r == _snapshots.end() || r->second.state != SnapshotState::uploading ||
+                        _proposed_snapshots.contains(id) || _assembling.contains(id)) {
+                        continue;
+                    }
+                    if (uploaded_all(r->second)) {
+                        assemble(r->second);
+                    } else if (all) {
+                        failed.push_back(r->second);
+                    }
+                }
+                if (all) {
+                    _rounds.erase(it);
+                    upload_failed(failed, now);
+                }
+                return;
+            }
+            default:
+                _rounds.erase(it);
+                return;
+        }
+    }
+
+    auto drive_snapshots(Time now) -> void {
+        // Rounds: an uploader whose group moved to another leader has
+        // stopped (it answers stale_epoch, or nothing if it died); the rest
+        // are resent until answered (a node replays its outcome).
+        std::vector<RoundKey> keys;
+        for (auto& [key, round] : _rounds) {
+            keys.push_back(key);
+            for (auto& a : round.asks) {
+                if (a.answered) {
+                    continue;
+                }
+                if (key.second == proto::VolumeOpKind::snapshot_upload && moved(a)) {
+                    a.answered = true;
+                    a.ok = false;
+                    a.detail = 0;
+                } else if (now - a.sent >= _options.retry) {
+                    send(a, key.second, now);
+                }
+            }
+        }
+        for (const auto& key : keys) {
+            advance(key, now);
+        }
+        take_cuts(now);
+        // Cuts this controller has no round for: one it found cutting after
+        // a restore (or whose round failed) is aborted, an uploading one
+        // uploads unless its lineage sweeps, a failing one is aborted.
+        std::set<std::uint64_t> cuts;
+        for (const auto& [id, r] : _snapshots) {
+            if (r.cut_id != 0 && !_proposed_snapshots.contains(id)) {
+                cuts.insert(r.cut_id);
+            }
+        }
+        for (const auto cut : cuts) {
+            using K = proto::VolumeOpKind;
+            const auto due = [&](K kind) {
+                const auto a = _round_after.find({cut, kind});
+                return a == _round_after.end() || now >= a->second;
+            };
+            const bool cutting = !_rounds.contains({cut, K::snapshot_prepare}) &&
+                                 !_rounds.contains({cut, K::snapshot_commit}) &&
+                                 !_taking.contains(cut);
+            if (cutting && !_rounds.contains({cut, K::snapshot_abort}) && due(K::snapshot_abort) &&
+                !cut_records(cut, {SnapshotState::cutting, SnapshotState::failing}).empty()) {
+                _round_after.erase({cut, K::snapshot_abort});
+                start_abort(cut, now);
+            }
+            if (!_rounds.contains({cut, K::snapshot_upload}) && due(K::snapshot_upload)) {
+                const auto up = cut_records(cut, {SnapshotState::uploading});
+                if (!up.empty() && std::ranges::none_of(up, [&](const SnapshotRecord& r) {
+                        return _sweeping.contains(r.lineage_id);
+                    })) {
+                    _round_after.erase({cut, K::snapshot_upload});
+                    start_upload(cut, now);
+                }
+            }
+        }
+        sweep(now);
+    }
+
+    // The leader of a group the ask expected `server` to cover has changed.
+    [[nodiscard]] auto moved(const Ask& a) const -> bool {
+        const auto r = _snapshots.find(a.snapshot);
+        if (r == _snapshots.end()) {
+            return true;
+        }
+        const auto v = _volumes.find(r->second.volume_id);
+        if (v == _volumes.end()) {
+            return true;
+        }
+        const auto& groups = v->second.layout.groups;
+        for (std::size_t g = 0; g < groups.size(); ++g) {
+            if ((a.want & (std::uint64_t{1} << g)) != 0) {
+                const auto now_leads = leader_of(groups[g].group_id);
+                if (now_leads != 0 && now_leads != a.server) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Queued sets, oldest first, take a cut once none of their volumes has
+    // one and every group has a leader; a set waiting for a volume holds
+    // back younger sets on that volume.
+    auto take_cuts(Time now) -> void {
+        std::map<std::uint64_t, std::vector<SnapshotRecord>> sets;
+        for (const auto& [_, r] : _snapshots) {
+            if (r.state == SnapshotState::queued) {
+                sets[r.set_id].push_back(r);
+            }
+        }
+        std::set<std::uint64_t> busy;  // volumes with a cut, or an older set waiting
+        for (const auto& [id, r] : _snapshots) {
+            if (r.state == SnapshotState::cutting || r.state == SnapshotState::uploading ||
+                r.state == SnapshotState::failing || _proposed_snapshots.contains(id)) {
+                busy.insert(r.volume_id);
+            }
+        }
+        for (auto& [set, records] : sets) {
+            const auto after = _cut_after.find(set);
+            const bool ready = (after == _cut_after.end() || now >= after->second) &&
+                               std::ranges::none_of(records,
+                                                    [&](const SnapshotRecord& r) {
+                                                        return busy.contains(r.volume_id) ||
+                                                               _proposed_snapshots.contains(r.id) ||
+                                                               migrating(r.volume_id) ||
+                                                               !_volumes.contains(r.volume_id);
+                                                    }) &&
+                               std::ranges::all_of(records, [&](const SnapshotRecord& r) {
+                                   const auto& l = _volumes.at(r.volume_id).layout;
+                                   return std::ranges::all_of(l.groups, [&](const auto& g) {
+                                       return leader_of(g.group_id) != 0;
+                                   });
+                               });
+            for (const auto& r : records) {
+                busy.insert(r.volume_id);
+            }
+            if (!ready) {
+                continue;
+            }
+            const auto cut = std::max(_cut_next, _next_cut);
+            _cut_next = cut + 1;
+            _cut_after.erase(set);
+            Decision d;
+            d.kind = Decision::Kind::snapshot;
+            d.next_cut_id = cut + 1;
+            for (auto r : records) {
+                r.state = SnapshotState::cutting;
+                r.cut_id = cut;
+                d.snapshots.push_back(r);
+            }
+            _taking.insert(cut);
+            propose_snapshot(std::move(d), now);
+        }
+    }
+
+    // One sweep per lineage, while none of its snapshots uploads.
+    auto sweep(Time now) -> void {
+        std::set<std::uint64_t> lineages;
+        for (const auto& [id, r] : _snapshots) {
+            if (r.state == SnapshotState::deleting && !_proposed_snapshots.contains(id)) {
+                lineages.insert(r.lineage_id);
+            }
+        }
+        for (const auto lineage : _stored) {
+            if (!has_volume(lineage) && !has_snapshot(lineage)) {
+                lineages.insert(lineage);  // what is left of it in the store goes
+            }
+        }
+        for (const auto lineage : lineages) {
+            const auto after = _sweep_after.find(lineage);
+            if (_sweeping.contains(lineage) || _proposed_lineages.contains(lineage) ||
+                (after != _sweep_after.end() && now < after->second)) {
+                continue;
+            }
+            bool blocked = false;
+            SweepRequest req;
+            req.lineage_id = lineage;
+            req.store_id = _options.snapshot_store;
+            std::vector<std::uint64_t> covered;
+            for (const auto& [id, r] : _snapshots) {
+                if (r.lineage_id != lineage) {
+                    continue;
+                }
+                if (r.state == SnapshotState::uploading || _proposed_snapshots.contains(id)) {
+                    blocked = true;
+                    break;
+                }
+                if (r.state == SnapshotState::deleting) {
+                    covered.push_back(id);
+                    if (r.name != proto::ManifestName{}) {
+                        req.remove.push_back(r.name);
+                    }
+                } else if (r.state == SnapshotState::completed) {
+                    req.keep.push_back(r.name);
+                }
+            }
+            if (blocked) {
+                continue;
+            }
+            for (const auto& [vid, rec] : _volumes) {
+                if (rec.layout.lineage_id == lineage) {
+                    const auto f = _part_floors.find(vid);
+                    req.floors.emplace_back(vid, f == _part_floors.end() ? 0 : f->second);
+                }
+            }
+            _sweep_after.erase(lineage);
+            _sweeping[lineage] = std::move(covered);
+            _transport->sweep_lineage(req);
+        }
+    }
+
+    auto export_snapshots(ControllerState& s) const -> void {
+        for (const auto& [_, r] : _snapshots) {
+            s.snapshots.push_back(r);
+        }
+        s.next_cut_id = _next_cut;
+        s.part_floors.assign(_part_floors.begin(), _part_floors.end());
+        s.stored.assign(_stored.begin(), _stored.end());
+    }
+
+    auto restore_snapshots(const ControllerState& s) -> void {
+        _snapshots.clear();
+        for (const auto& r : s.snapshots) {
+            _snapshots[r.id] = r;
+        }
+        _next_cut = std::max<std::uint64_t>(s.next_cut_id, 1);
+        _cut_next = _next_cut;
+        _part_floors = {s.part_floors.begin(), s.part_floors.end()};
+        _stored = {s.stored.begin(), s.stored.end()};
+        _proposed_snapshots.clear();
+        _proposed_lineages.clear();
+        _taking.clear();
+        _rounds.clear();
+        _round_after.clear();
+        _abort_rounds.clear();
+        _aborted.clear();
+        _uploaded.clear();
+        _assembling.clear();
+        _sweeping.clear();
+        _sweep_after.clear();
+        _cut_after.clear();
+        _progress.clear();
+    }
+
     Transport* _transport;
     Inventory* _inventory;
     Options _options;
@@ -2176,6 +3295,29 @@ private:
     // on every layout they follow while mirroring, so a new leader, which
     // sends every layout again, hears them again.
     std::map<std::uint64_t, std::set<std::pair<std::uint64_t, std::uint32_t>>> _mirroring;
+    // Snapshots, committed.
+    std::map<std::uint64_t, SnapshotRecord> _snapshots;
+    std::uint64_t _next_cut{1};
+    std::map<std::uint64_t, std::uint64_t> _part_floors;  // volume -> cut
+    std::set<std::uint64_t> _stored;                      // lineages
+    // Snapshots, soft (a new leader starts over from the committed records).
+    std::set<std::uint64_t> _proposed_snapshots;  // records in a decision in flight
+    std::set<std::uint64_t> _proposed_lineages;   // stored flags in a decision in flight
+    std::uint64_t _cut_next{1};                   // the next cut ID to take
+    std::set<std::uint64_t> _taking;              // cuts proposed by this controller
+    std::map<RoundKey, Round> _rounds;
+    std::map<RoundKey, Time> _round_after;                 // back-off before the next round
+    std::map<std::uint64_t, std::uint32_t> _abort_rounds;  // cut -> abort rounds sent
+    std::map<std::uint64_t, std::uint64_t> _aborted;       // snapshot -> groups that ended the cut
+    std::map<std::uint64_t, std::uint64_t> _uploaded;      // snapshot -> groups done
+    std::set<std::uint64_t> _assembling;
+    std::map<std::uint64_t, std::vector<std::uint64_t>> _sweeping;  // lineage -> records covered
+    std::map<std::uint64_t, Time> _sweep_after;
+    std::map<std::uint64_t, Time> _cut_after;  // set -> back-off after a failed cut
+    // (volume, cut, server) -> (chunks done, chunks total), as reported.
+    std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>,
+             std::pair<std::uint64_t, std::uint64_t>>
+        _progress;
 };
 
 }  // namespace kythira::khold::controller
