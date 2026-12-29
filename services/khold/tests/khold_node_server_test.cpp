@@ -8,11 +8,14 @@
 // leader, take writes and read them back; a restarted member opens its
 // replica rather than seeding it again; a replacement member joins as a
 // learner, the leader brings it in, and the member it replaces retires;
-// reports carry every hosted group. Also the peer wire's codecs.
+// reports carry every hosted group; snapshot cuts hold answers (task 27d)
+// and uploads store the leader's column (task 27e). Also the peer wire's
+// codecs.
 
 #define BOOST_TEST_MODULE khold_node_server_test
 #include <boost/test/unit_test.hpp>
 
+#include "khold_memory_object_store.hpp"
 #include "khold_raft_group.hpp"
 #include "khold_test_layout.hpp"
 #include "multi_raft_test_fabric.hpp"
@@ -27,17 +30,22 @@
 #include <folly/init/Init.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
+#include <string_view>
 #include <vector>
 
 #if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
@@ -113,6 +121,8 @@ constexpr std::uint32_t bs = 4096;
 constexpr std::uint32_t unit = 64 * 1024;
 constexpr std::uint64_t capacity = 256;
 constexpr std::size_t max_servers = 5;
+constexpr std::uint32_t snapshot_store = 1;
+constexpr std::string_view snapshot_prefix = "snaps";
 
 auto base_layout(std::uint64_t epoch) -> proto::VolumeLayout {
     return khold_test::layout(epoch, capacity, bs, unit, 1);
@@ -164,6 +174,8 @@ public:
     std::array<std::unique_ptr<server_t>, max_servers + 1> servers;
     std::mutex mu;
     std::vector<proto::ReportBody> reports;
+    // The snapshot store every server uploads to (task 27e).
+    std::shared_ptr<khold_test::MemoryStore> store = std::make_shared<khold_test::MemoryStore>();
 
     auto start(std::uint64_t id, bool gateway_only = false) -> server_t& {
         raft_config_t cfg{.node_id = id,
@@ -201,6 +213,19 @@ public:
             const std::lock_guard lock{mu};
             reports.push_back(std::move(b));
         };
+#if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+        o.upload = [store = store](
+                       std::uint32_t store_id, kh::ColumnUploadJob job, const kh::ReadFrozen& read,
+                       const std::function<void(const kh::UploadProgress&)>& progress,
+                       std::stop_token stop) -> std::expected<kh::UploadResult, kh::UploadError> {
+            if (store_id != snapshot_store) {
+                return std::unexpected(kh::UploadError::store_failed);
+            }
+            job.prefix = snapshot_prefix;
+            return kh::upload_column(job, *store, read, progress, stop);
+        };
+#endif
+        o.progress_interval = 50ms;
         servers[id] = std::make_unique<server_t>(std::move(cfg), std::move(o));
         servers[id]->start();
         return *servers[id];
@@ -966,3 +991,122 @@ BOOST_AUTO_TEST_CASE(snapshot_ops_cut_the_group_and_hold_answers_until_commit) {
     BOOST_REQUIRE(krg::wait_until([&] { return open(leader).empty() && open(follower).empty(); }));
     BOOST_REQUIRE(c.reads(4, std::byte{0x22}, 1));
 }
+
+#if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+// Task 27e: snapshot_upload stores the leader's column of a committed cut,
+// ends the cut with its part, which becomes the group's base, and the next
+// cut uploads only the chunks that changed since.
+BOOST_AUTO_TEST_CASE(snapshot_upload_stores_the_column_and_ends_the_cut) {
+    Cluster c;
+    for (std::uint64_t id = 1; id <= 3; ++id) {
+        c.start(id);
+    }
+    const auto l = base_layout(1);
+    for (std::uint64_t id = 1; id <= 3; ++id) {
+        c.send_layout(id, l);
+    }
+    BOOST_REQUIRE(krg::wait_until([&] { return c.leader().has_value(); }));
+    BOOST_REQUIRE(c.write_ok(3, std::byte{0x11}, 1));
+    const auto leader = *c.leader();
+    const auto follower = leader == 1 ? 2U : 1U;
+    const auto open = [&](std::uint64_t id) {
+        return c.on(id, [&] { return c.servers[id]->local(group)->group()->open_cuts(); });
+    };
+    const auto base = [&](std::uint64_t id) {
+        return c.on(id, [&] { return c.servers[id]->local(group)->group()->cut_base(); });
+    };
+    std::uint64_t op = 10;
+    const auto cut = [&](std::uint64_t cut_id) {
+        c.servers[leader]->accept_volume_op(
+            snapshot_op(leader, op, proto::SnapshotPrepare{.cut_id = cut_id, .timeout_ms = 3000}));
+        const auto prepared = outcome(c, op++);
+        BOOST_REQUIRE(prepared.has_value());
+        BOOST_REQUIRE((prepared->status == proto::OpStatus::ok));
+        c.servers[leader]->accept_volume_op(
+            snapshot_op(leader, op, proto::SnapshotCommit{.cut_id = cut_id, .uploader = leader}));
+        const auto committed = outcome(c, op++);
+        BOOST_REQUIRE(committed.has_value());
+        BOOST_REQUIRE((committed->status == proto::OpStatus::ok));
+    };
+    const auto upload = [&](std::uint64_t to, std::uint64_t cut_id) {
+        c.servers[to]->accept_volume_op(
+            snapshot_op(to, op,
+                        proto::SnapshotUpload{
+                            .cut_id = cut_id, .store_id = snapshot_store, .parent_manifest = {}}));
+        return outcome(c, op++);
+    };
+    const auto part = [&](std::uint64_t cut_id) {
+        const auto bytes = c.store->copy(kh::part_key(snapshot_prefix, khold_test::lineage_id,
+                                                      khold_test::volume_id, cut_id, 0));
+        BOOST_REQUIRE(bytes.has_value());
+        auto p = kh::decode_part(*bytes);
+        BOOST_REQUIRE(p.has_value());
+        return std::make_pair(*p, ak::objstore::sha256_digest(*bytes).value());
+    };
+    // A column chunk (16 blocks at SU 64 KiB) with `blocks` set.
+    const auto chunk = [&](const std::map<std::uint64_t, std::byte>& blocks) {
+        std::vector<std::byte> b(std::size_t{16} * bs, std::byte{0});
+        for (const auto& [lba, fill] : blocks) {
+            std::fill_n(b.begin() + static_cast<std::ptrdiff_t>((lba % 16) * bs), bs, fill);
+        }
+        return ak::objstore::sha256_digest(b).value();
+    };
+
+    cut(7);
+    // Only the leader uploads, and only a cut the group holds.
+    const auto stale = upload(follower, 7);
+    BOOST_REQUIRE(stale.has_value());
+    BOOST_TEST((stale->status == proto::OpStatus::stale_epoch));
+    const auto unknown = upload(leader, 9);
+    BOOST_REQUIRE(unknown.has_value());
+    BOOST_TEST((unknown->status == proto::OpStatus::unknown_cut));
+
+    const auto first = upload(leader, 7);
+    BOOST_REQUIRE(first.has_value());
+    BOOST_TEST((first->status == proto::OpStatus::ok));
+    BOOST_TEST(first->detail == 1U);
+    const auto [p7, d7] = part(7);
+    BOOST_TEST(p7.chunks.size() == 16U);
+    BOOST_TEST((p7.chunks[0] == chunk({{3, std::byte{0x11}}})));
+    BOOST_TEST(std::all_of(p7.chunks.begin() + 1, p7.chunks.end(), &kh::ColumnPart::is_hole));
+    // The cut is over on every data replica, and the part is the base.
+    BOOST_REQUIRE(krg::wait_until([&] { return open(leader).empty() && open(follower).empty(); }));
+    BOOST_TEST(base(leader).cut_id == 7U);
+    BOOST_TEST((base(leader).part == d7));
+    BOOST_REQUIRE(krg::wait_until([&] { return base(follower).cut_id == 7U; }));
+    BOOST_TEST((base(follower).part == d7));
+    {
+        const std::lock_guard lock{c.mu};
+        BOOST_TEST(std::ranges::any_of(c.reports, [](const proto::ReportBody& r) {
+            const auto* p = std::get_if<proto::SnapshotProgress>(&r);
+            return p != nullptr && p->cut_id == 7 && p->chunks_done == 16 &&
+                   p->state == proto::SnapshotState::uploading;
+        }));
+    }
+
+    // The next cut: chunk 1 written, chunk 0 untouched, so only chunk 1 is
+    // read and sent; chunk 0's digest comes from the base.
+    BOOST_REQUIRE(c.write_ok(20, std::byte{0x22}, 1));
+    cut(8);
+    const auto second = upload(leader, 8);
+    BOOST_REQUIRE(second.has_value());
+    BOOST_TEST((second->status == proto::OpStatus::ok));
+    const auto [p8, d8] = part(8);
+    BOOST_TEST((p8.chunks[0] == p7.chunks[0]));
+    BOOST_TEST((p8.chunks[1] == chunk({{20, std::byte{0x22}}})));
+    BOOST_TEST(kh::ColumnPart::is_hole(p8.chunks[2]));
+    BOOST_REQUIRE(krg::wait_until([&] { return base(follower).cut_id == 8U; }));
+    BOOST_TEST((base(follower).part == d8));
+    {
+        const std::lock_guard lock{c.mu};
+        BOOST_TEST(std::ranges::any_of(c.reports, [](const proto::ReportBody& r) {
+            const auto* p = std::get_if<proto::SnapshotProgress>(&r);
+            return p != nullptr && p->cut_id == 8 && p->chunks_total == 1;
+        }));
+    }
+    // An upload of a cut already ended finds nothing to upload.
+    const auto again = upload(leader, 8);
+    BOOST_REQUIRE(again.has_value());
+    BOOST_TEST((again->status == proto::OpStatus::unknown_cut));
+}
+#endif

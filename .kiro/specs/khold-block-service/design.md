@@ -508,8 +508,9 @@ into `changes` so the next cut uploads them again.
 
 **Upload.** `snapshot_upload(cut, store)` asks each group's leader to
 upload its column. For each pending chunk in order it reads the frozen
-view (CRC-checked as any read; a bad block is repaired from a peer first,
-and a lost block fails the upload with `io_error`), hashes the chunk,
+view (CRC-checked as any read; a bad or lost block fails the upload with
+`io_error`, and repairing a bad one from a peer's frozen view first comes
+with the peer cut read that clones need), hashes the chunk,
 `HEAD`s `lineage-<id>/chunks/<sha256>` and `PUT`s it if missing. A
 chunk whose frozen blocks are all unwritten is a hole and is not stored.
 It then writes the column's *part*
