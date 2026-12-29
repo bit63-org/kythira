@@ -63,6 +63,10 @@ if [ "${mode}" = compose ]; then
     trap '"${compose[@]}" logs ddb-1 ddb-2 ddb-3 > "${out}/nodes.log" 2>&1 || true;
           "${compose[@]}" down -v --remove-orphans' EXIT
     "${compose[@]}" up -d ddb-1 ddb-2 ddb-3 driver
+    # Freeze the Podman bridge's MAC before clients come and go, or each
+    # container joining or leaving can cost the others their DNS for
+    # seconds (scripts/pin-bridge-mac.sh). No-op under Docker.
+    KYTHIRA_CONTAINER_RUNTIME="${runtime}" "${root}/scripts/pin-bridge-mac.sh" $("${compose[@]}" ps -q)
     driver() { "${compose[@]}" exec -T driver python3 /tools/chaos_driver.py "$@"; }
     kill_node() { "${compose[@]}" kill -s KILL "ddb-$1"; }
     start_node() { "${compose[@]}" start "ddb-$1"; }
