@@ -37,3 +37,11 @@ target_link_libraries(ec2_batch_signer_test PRIVATE kythira_ec2_fleet)
 # and followers that stay reference-consistent across leader changes.
 kythira_ec2_test(ec2_vpc_stream_test "${_ec2_dir}tests/ec2_vpc_stream_test.cpp")
 target_link_libraries(ec2_vpc_stream_test PRIVATE kythira_ec2_fleet)
+
+# Task 3, Requirements 1.2, 1.4, 3.1-3.3, 3.5: stream references in
+# outboxes (newest per server and VPC), frames for a member from its
+# applied sequence, the frame store's cache and per-server token
+# buckets, inline frames and FrameNotice, and moving between co-located
+# and split tiers.
+kythira_ec2_test(ec2_stream_refs_test "${_ec2_dir}tests/ec2_stream_refs_test.cpp")
+target_link_libraries(ec2_stream_refs_test PRIVATE kythira_ec2_fleet)
