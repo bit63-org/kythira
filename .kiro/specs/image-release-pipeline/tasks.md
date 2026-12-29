@@ -142,6 +142,15 @@ still need Clark's go to create.
 - [ ] 9. Audit job: weekly CloudTrail `Sign` events per fleet key against
   the ledger; read-only role; fails on an unmatched signature.
   _Requirements: 3.6, 8.4_
+  - [x] 9a. `releases/audit_signs.py`: CloudTrail `Sign` events for the
+    fleet's keys (paged `lookup-events`) matched to each ledger entry's
+    `signing` window and per-key counts, which `sign_release.py` now
+    records; approved signing outside releases (the db certificate, the
+    proof, a failed sign run) is a reviewed `--extra` record. Tested
+    against `fake_aws.py`'s CloudTrail stand-in.
+  - [ ] 9b. The scheduled job and its read-only role (CloudTrail
+    lookup, store read), in the provisioning script as a dry run;
+    creating the role needs Clark's go with task 3b.
 
 - [ ] 10. Key rotation and retirement: `retired-key-ids` refusal, the
   two-release rotation as a documented runbook with a test-fleet run

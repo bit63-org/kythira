@@ -32,6 +32,7 @@ question 4). Two other kinds sharing a file are refused.
 """
 
 import argparse
+import datetime
 import hashlib
 import json
 import pathlib
@@ -91,7 +92,12 @@ def load_build(build_dir, profile):
     return m
 
 
+def now_utc():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def secure_boot_sign(data, db_key, db_cert, epoch, sbverify, aws):
+    # One kms:Sign (or file key) call per UKI: the audit counts them.
     signed = sb_sign.sign_pe(data, db_key, db_cert, epoch, aws)
     if sbverify:
         with tempfile.TemporaryDirectory(prefix="sign-release-sbverify-") as tmp:
@@ -148,6 +154,11 @@ def sign_release(a, profile, log=print):
 
     signed_files = {}   # build file -> (signed path, digest, image dir)
     entries = []
+    # What the weekly audit matches CloudTrail's Sign events against
+    # (Requirement 8.4): when this stage signed, and how many signatures
+    # each key made. sb_sign and kms_sign make exactly one Sign call per
+    # signature; public keys come from GetPublicKey, which is not Sign.
+    signing = {"started": now_utc(), "calls": {"image": 0, "db": 0}}
     with tempfile.TemporaryDirectory(prefix="sign-release-") as tmp:
         tmp = pathlib.Path(tmp)
         packs = tmp / "packs"
@@ -165,6 +176,7 @@ def sign_release(a, profile, log=print):
                 if kind in UKI_KINDS:
                     log(f"{name}: Secure Boot signing")
                     data = secure_boot_sign(data, a.db_key, db_cert, epoch, a.sbverify, a.aws)
+                    signing["calls"]["db"] += 1
                 path = tmp / f"{name}.img"
                 path.write_bytes(data)
                 service = img.get("service") if kind == "service-vm" else None
@@ -175,6 +187,7 @@ def sign_release(a, profile, log=print):
                 if digest != sha256(data):
                     raise SignReleaseError(f"{name}: packed as {digest}, not its SHA-256")
                 log(f"{name}: signing descriptor and release")
+                signing["calls"]["image"] += 2
                 sign_records(a.ak_bin, image_dir, a.image_key, profile["image-keys"], a.aws)
                 signed_files[file] = (path, digest, image_dir)
                 dest = out / "images" / digest
@@ -203,6 +216,8 @@ def sign_release(a, profile, log=print):
              "channel": a.channel, "epoch": epoch, "kythira": a.kythira,
              "antikythera": a.antikythera, "profile": profile["digest"],
              "toolchain": m.get("toolchain", {}), "images": entries,
+             "signing": {**signing, "finished": now_utc(),
+                         "image_key": a.image_key, "db_key": a.db_key},
              "approver": a.approver, "run": a.run}
     (out / "release.json").write_text(json.dumps(entry, indent=1, sort_keys=True) + "\n")
     return entry
