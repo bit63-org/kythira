@@ -17,6 +17,10 @@ FAKE_S3_DIR (one subdirectory per bucket), with put-object's
 --if-none-match * refused as S3 refuses it (PreconditionFailed) when the
 key exists. FAKE_S3_FAIL_PUT=KEY makes the put of that key fail.
 
+`aws cloudtrail lookup-events` answers from FAKE_CLOUDTRAIL, a JSON list
+of events in the CLI's shape, two per page with NextToken, filtered by
+--start-time / --end-time.
+
 Real KMS semantics kept: ED25519_SHA_512 with MessageType RAW is pure
 Ed25519 over the message; RSASSA_PKCS1_V1_5_SHA_256 with MessageType
 DIGEST signs a 32-byte SHA-256 digest; any other pairing is refused.
@@ -79,16 +83,35 @@ def s3api(argv):
     print(json.dumps({"ETag": '"x"'}))
 
 
+def cloudtrail(argv):
+    import datetime
+
+    def t(text):
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    with open(os.environ["FAKE_CLOUDTRAIL"]) as f:
+        events = json.load(f)
+    lo, hi = t(opt(argv, "--start-time")), t(opt(argv, "--end-time"))
+    events = [e for e in events if lo <= t(e["EventTime"]) < hi]
+    start = int(opt(argv, "--next-token") or 0)
+    page = {"Events": events[start:start + 2]}
+    if start + 2 < len(events):
+        page["NextToken"] = str(start + 2)
+    print(json.dumps(page))
+
+
 def main(argv):
     log_path = os.environ.get("FAKE_KMS_LOG") or os.environ.get("FAKE_AWS_LOG")
     if log_path:
         with open(log_path, "a") as log:
             log.write(json.dumps(argv) + "\n")
+    if argv[:2] == ["cloudtrail", "lookup-events"]:
+        cloudtrail(argv)
+        return
     if argv[:1] == ["s3api"] and len(argv) > 1:
         s3api(argv)
         return
     if argv[:1] != ["kms"] or len(argv) < 2:
-        fail("only kms and s3api are faked")
+        fail("only kms, s3api and cloudtrail lookup-events are faked")
     with open(os.environ["FAKE_KMS_KEYS"]) as f:
         keys = json.load(f)
     key_id = opt(argv, "--key-id")

@@ -159,6 +159,9 @@ class EndToEndTest(Fixture):
         self.assertEqual(disc["digest"], wipe["digest"])
         self.assertNotEqual(disc["digest"], sha(STUB.read_bytes()))
         self.assertEqual(host["role"], "khold")
+        # Two image-key signatures per packed image, one db-key signature
+        # per UKI: what the audit expects from CloudTrail.
+        self.assertEqual(entry["signing"]["calls"], {"image": 6, "db": 2})
         self.assertEqual(vm["service"], "khold")
         out = self.tmp / "out"
         for e in (disc, host):
