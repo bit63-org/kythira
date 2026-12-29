@@ -134,6 +134,7 @@ the node settings every Kythira daemon takes (`KYTHIRA_NODE_ID`,
 | `EC2_PROPOSE_TIMEOUT_MS` | how long a write waits for its commit (default 5000, at least 100) |
 | `EC2_LINK_PORT` | helm's management link (TLS 1.3, mutual), on `EC2_LISTEN`'s host; needs `EC2_LINK_CA` (the CA helm's link certificates chain to); serves `EC2_LINK_CERT` / `EC2_LINK_KEY` (default the node's) |
 | `EC2_ADMIN_PORT` | the internal mutual-TLS listener for the admin calls (`POST /kythira-ec2/v1/admin`), answering only the URI SANs in `EC2_ADMIN_CLIENTS` whose certificates chain to `EC2_ADMIN_CA` (default the node CA) |
+| `EC2_HELM_CLIENTS` | the URI SANs (comma-separated) that may call metal's helm relay (`POST /kythira-ec2/v1/helm`) on the admin listener; their certificates chain to `EC2_ADMIN_CA` too. Separate from `EC2_ADMIN_CLIENTS`: each list opens its own path only |
 | `EC2_SIGNER_PKCS11_URI` | the token holding the controller's Ed25519 keys, e.g. `pkcs11:token=ec2?module-path=/usr/lib/softhsm/libsofthsm2.so&pin-source=/run/ec2-pin`; a key's `Ref` is its label. Without it nothing is signed |
 | `EC2_STORAGE_CA_CERT`, `EC2_STORAGE_CA_KEY` | the storage CA that answers storage roles' certificate requests; without it none are answered |
 | `EC2_FLEET_INTERVAL_MS` | how often the server group's leader signs and answers (default 500) |
