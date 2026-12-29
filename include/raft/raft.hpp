@@ -2181,6 +2181,11 @@ private:
     // so does every data voter `cfg` does not record as lagging.
     [[nodiscard]] auto data_clauses_hold(log_index_type n,
                                          const cluster_configuration_type& cfg) const -> bool;
+    // Whether this node, a witness under all_in_sync, may grant a vote or
+    // pre-vote to data voter `candidate` whose log fails the up-to-date
+    // check against its own. See handle_request_vote().
+    [[nodiscard]] auto witness_vouches_for(const node_id_type& candidate,
+                                           log_index_type candidate_last_index) const -> bool;
     // The leader's member deadline check, from the heartbeat tick: records
     // a data follower that missed it as lagging, and a lagging member that
     // caught up as in sync. Returns whether it appended an entry.
@@ -2583,6 +2588,50 @@ auto node<Types>::data_clauses_hold(log_index_type n, const cluster_configuratio
         }
     }
     return any_data;
+}
+
+template<raft_types Types>
+auto node<Types>::witness_vouches_for(const node_id_type& candidate,
+                                      log_index_type candidate_last_index) const -> bool {
+    // Under all_in_sync an entry commits only once every data voter that
+    // the configuration in force at its index does not record as lagging
+    // holds it (data_clauses_hold). So when no configuration in force from
+    // this node's commit index on records `candidate` lagging, every entry
+    // that can have committed is on the candidate, and whatever this
+    // witness holds past the candidate's log was never acknowledged: the
+    // candidate is as safe a leader as Raft's check would allow. Without
+    // this a witness one uncommitted descriptor ahead of the only surviving
+    // data voter refuses it forever, and as a witness never campaigns
+    // itself, the group never elects again (khold's "controller, one
+    // server lost" container scenario).
+    //
+    // Entries before a lagging marker can commit without the member when
+    // the marker does, and an `in_sync` marker is appended only once the
+    // member holds the leader's commit index; hence "from the commit index
+    // on": a marker this witness has not seen commit leaves the answer to
+    // Raft's own check. A joint configuration does too.
+    if constexpr (!requires { _configuration.witnesses(); }) {
+        return false;
+    } else {
+        if (commit_rule_locked() != kythira::commit_rule::all_in_sync ||
+            _configuration.is_joint_consensus() || !is_witness_locked(_node_id) ||
+            candidate == _node_id || has_witness_in(_configuration, candidate) ||
+            std::ranges::find(_configuration.nodes(), candidate) == _configuration.nodes().end() ||
+            candidate_last_index < _commit_index) {
+            return false;
+        }
+        if (is_lagging_in(_configuration, candidate) ||
+            is_lagging_in(configuration_at(_commit_index), candidate)) {
+            return false;
+        }
+        for (auto it = _log.rbegin(); it != _log.rend() && it->index() > _commit_index; ++it) {
+            if (it->type() == entry_type::configuration &&
+                is_lagging_in(deserialize_configuration<node_id_type>(it->command()), candidate)) {
+                return false;
+            }
+        }
+        return true;
+    }
 }
 
 template<raft_types Types> auto node<Types>::lagging_members() const -> std::vector<node_id_type> {
@@ -6993,6 +7042,10 @@ auto node<Types>::handle_request_vote(const request_vote_request_type& request)
         candidate_log_up_to_date = (request.last_log_index() >= my_last_log_index);
     }
     // else: candidate's last log term is lower - candidate is not up-to-date
+    if (!candidate_log_up_to_date &&
+        witness_vouches_for(request.candidate_id(), request.last_log_index())) {
+        candidate_log_up_to_date = true;
+    }
 
     if (!candidate_log_up_to_date) {
         _logger.debug("Denying vote: candidate log not up-to-date",
@@ -7134,6 +7187,10 @@ auto node<Types>::handle_request_pre_vote(const request_pre_vote_request_type& r
         candidate_log_up_to_date = true;
     } else if (request.last_log_term() == my_last_log_term) {
         candidate_log_up_to_date = (request.last_log_index() >= my_last_log_index);
+    }
+    if (!candidate_log_up_to_date &&
+        witness_vouches_for(request.candidate_id(), request.last_log_index())) {
+        candidate_log_up_to_date = true;
     }
 
     if (!candidate_log_up_to_date) {

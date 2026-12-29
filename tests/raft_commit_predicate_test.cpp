@@ -14,6 +14,9 @@
 //     Once it returns and catches up it is recorded in sync, and writes
 //     need it again.
 //     A write before the marker never commits until the marker does.
+//  2a. A witness ahead of the other data replica only by writes that did
+//     not commit still votes for it once the leader is gone; one that
+//     holds writes committed while that replica was lagging never does.
 //  3. Losing the witness never pauses writes, and records nobody lagging.
 //  4. The `majority` option commits on a majority (with at least one data
 //     replica) without waiting for the other data replica.
@@ -210,6 +213,63 @@ BOOST_AUTO_TEST_CASE(a_write_waits_for_its_lagging_marker_to_commit,
         c.tick();
         return f.isReady();
     }));
+}
+
+BOOST_AUTO_TEST_CASE(a_witness_ahead_of_the_in_sync_data_replica_still_elects_it,
+                     *boost::unit_test::timeout(60)) {
+    // The leader dies with a write the witness holds and the other data
+    // replica does not, before the member deadline. Under all_in_sync that
+    // write cannot have committed, so the witness's longer log must not
+    // keep it from voting for the data replica: a witness never campaigns,
+    // and refusing would stop the group for good (found by khold's
+    // "controller, one server lost" container scenario).
+    cluster c{cluster::default_config(), all_in_sync()};
+    int next = 0;
+    auto* l = settle(c, next);
+    const auto lid = l->get_node_id();
+    const auto follower = other_data(*l);
+    c.isolate(follower);
+    const int unacked = next++;
+    auto f = l->submit_command(command(unacked), std::chrono::milliseconds{5000});
+    BOOST_REQUIRE(wait_until(
+        [&] {
+            c.tick();
+            return c.stored(witness_id).normal > c.stored(follower).normal;
+        },
+        member_deadline / 2));
+    BOOST_REQUIRE(!f.isReady());
+    c.crash(lid);
+    c.heal();
+
+    auto* now_leading = c.elect(std::chrono::milliseconds{5000});
+    BOOST_REQUIRE(now_leading != nullptr);
+    BOOST_TEST(now_leading->get_node_id() == follower);
+    // It records the dead leader lagging and goes on writing with the
+    // witness.
+    BOOST_TEST(submit(c, *now_leading, next++, std::chrono::milliseconds{5000}));
+    BOOST_TEST(is_lagging(*now_leading, lid));
+}
+
+BOOST_AUTO_TEST_CASE(a_witness_never_elects_a_data_replica_recorded_lagging,
+                     *boost::unit_test::timeout(60)) {
+    // The other side of the case above: once the follower is recorded
+    // lagging, writes commit on the leader and the witness alone, so the
+    // witness must keep refusing it. The group stops instead of serving
+    // without those writes (design "Commit rule and lagging replicas").
+    cluster c{cluster::default_config(), all_in_sync()};
+    int next = 0;
+    auto* l = settle(c, next);
+    const auto lid = l->get_node_id();
+    const auto follower = other_data(*l);
+    c.isolate(follower);
+    const int acked = next++;
+    BOOST_REQUIRE(timed_submit(c, *l, acked).has_value());
+    BOOST_REQUIRE(is_lagging(*c.nodes[witness_id - 1], follower));
+    c.crash(lid);
+    c.heal();
+    c.run(std::chrono::milliseconds{1500});
+    BOOST_TEST(c.leader() == nullptr);
+    BOOST_TEST(!c.sinks[follower - 1]->holds(command(acked)));
 }
 
 BOOST_AUTO_TEST_CASE(losing_the_witness_never_pauses_writes, *boost::unit_test::timeout(60)) {
