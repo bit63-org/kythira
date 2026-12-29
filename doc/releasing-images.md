@@ -1,0 +1,109 @@
+# Releasing boot images
+
+How a fleet's boot images are built, signed and published: hosts' UKIs,
+service VM images, the boot node's iPXE binary, and antikythera's hull,
+helm guest, storage VM and card images. The design is
+`.kiro/specs/image-release-pipeline/`; the scripts are in `releases/`.
+
+A release is **per fleet**. Every image bakes the fleet's public trust
+anchors (image keys, controller keys, CAs) and the cell's boot name, so
+a release built for the test fleet is useless to production and the
+other way round.
+
+## Before the first release of a fleet
+
+These need Clark's own go, and each is a one-off:
+
+1. The fleet's AWS KMS keys (an Ed25519 image key, an RSA 2048 db key)
+   and its release role, created with
+   `scripts/ci-cloud-credentials/aws/provision-image-release-keys.sh`:
+   a dry run by default, `--apply` only after the go.
+2. The GitHub environment `image-release-<fleet>`, with Clark as its only
+   reviewer, holding the role's ARN. The sign job runs in it, so no
+   release is signed until Clark approves that run.
+3. The fleet profile, `releases/fleets/<fleet>.conf`: the image keys'
+   public halves, the db certificate, the CAs, the cell boot name
+   (`boot-url https://boot.<cell>.<zone>/`) and the channels. Check it
+   with `python3 releases/fleet_profile.py check releases/fleets/<fleet>.conf`.
+4. The db certificate in every host's UEFI `db`. BF2 hosts get it from
+   server-provisioning's Redfish steps; metal's `khold` and `s3_storage`
+   hosts have no such step yet, so it is enrolled by hand
+   (metal-host-lifecycle open question 6).
+5. Each boot node's TLS certificate carries `DNS:boot.<cell>.<zone>`,
+   issued by the profile's `boot-ca`, and the cell's resolver points
+   that name at the boot nodes.
+
+## Cutting a release
+
+1. Pin antikythera: `releases/antikythera.ref` names the antikythera
+   commit the release builds (the Metal Module workflow reads the same
+   file). Change it by pull request like any other source.
+2. Dispatch **Image release** (`.github/workflows/image-release.yml`)
+   with the fleet and the channel. The workflow:
+   - **resolves** the profile and the next release number from the
+     ledger (`v1/releases/<N>` in the fleet's store);
+   - **builds twice**, on a hosted runner and a bit63 runner, from the
+     builder container pinned by digest, with `releases/build-images.sh`
+     and antikythera's `release/build-images.sh`, then compares the two
+     with `releases/compare_builds.py`. Any byte that differs stops the
+     release; the diffoscope report is an artifact of the run;
+   - **waits for Clark** at the `image-release-<fleet>` environment;
+   - **signs** with `releases/sign_release.py`: Secure Boot signs each
+     UKI through KMS (`sb_sign.py`, checked with `sbverify`), packs every
+     image with `ak-image-pack`, then signs each descriptor and the
+     release record with the image key through KMS (`kms_sign.py`). The
+     keys never leave KMS;
+   - **publishes** from the fleet's runner, which holds no keys, with
+     `releases/publish.py`: the images to `v1/images/<digest>/`, the
+     ledger entry last and only once (`If-None-Match: *`), and each
+     Kythira image to metal with `PutImage`. It prints the
+     `KYTHIRA_METAL_DISCOVERY_IMAGE` and `_WIPE_IMAGE` settings for the
+     boot nodes.
+3. Roll the channel forward in the controller; hosts take the release
+   at their next boot or update.
+
+Every KMS signature a release makes is counted in its ledger entry's
+`signing` block. The audit job (`releases/audit_signs.py`) reads
+CloudTrail with a read-only role and fails on any signature with a
+fleet key that no release or approved extra accounts for.
+
+## Rotating or revoking a key
+
+See `releases/ROTATION.md`: an image key rotates across two releases,
+the db key needs the new certificate in `db` first, and a revoked image
+or certificate goes into `dbx` as an EFI signature list made by
+`releases/dbx_entry.py`.
+
+## What runs today
+
+The scripts and their tests are built and run end to end with local
+stand-ins (`releases/tests/fake_aws.py` for KMS, S3 and CloudTrail; file
+keys instead of KMS). The workflow so far has only the `sign-tools` job,
+which runs those tests on every pull request that touches the pipeline.
+Still to come, each needing the runners or Clark's go: the builder
+container and the two build jobs (task 6b), the sign job and its
+environment (7b), the publish job (8b), the audit job (9b), and the real
+keys and role (3b).
+
+To try a release locally:
+
+```sh
+python3 releases/fleet_profile.py make-run-keys /tmp/rk
+python3 releases/fleet_profile.py resolve releases/fleets/test.conf \
+    --run-keys /tmp/rk --out /tmp/rp.json
+releases/build-images.sh --profile /tmp/rp.json --epoch 1767225600 \
+    --bin BUILD/bin --ak-bin AK_BUILD/src --kernel-src LINUX \
+    --ipxe-src IPXE --out /tmp/rel
+python3 releases/sign_release.py --build /tmp/rel --profile /tmp/rp.json \
+    --number 1 --channel dev --image-key file:/tmp/rk/image.key \
+    --db-key file:/tmp/rk/db.key --ak-bin AK_BUILD/src --out /tmp/sr \
+    --kythira "$(git rev-parse HEAD)" --antikythera "$(cat releases/antikythera.ref)" \
+    --approver local --run local
+python3 releases/publish.py /tmp/sr --store dir:/tmp/store \
+    --ak-image-sign AK_BUILD/src/ak-image-sign --image-keys "$(jq -r '.["image-keys"]' /tmp/rp.json)"
+```
+
+`make-run-keys` writes throwaway keys (`image.key`, `db.key` and
+`db.pem`, the CAs and the controller keys) and `resolve` puts their
+public halves into the profile, as the pull request job does: nothing
+signed this way is accepted by a real fleet.
