@@ -183,10 +183,15 @@ added to the layers. In addition:
    rendering SHALL be antikythera's `proto::ec2_id` and `parse_ec2_id`
    (`src/proto/ec2_id.hpp`), so a subnet ID reads the same in the API and
    in the instance metadata service.
-2. VNIs SHALL be allocated per VPC from the 24-bit space, never reused;
-   MAC addresses SHALL be allocated from a configured locally
-   administered range and never reused (controller-interface
-   Requirement 4.2).
+2. VNIs SHALL be allocated per VPC from the 24-bit space and reused only
+   after every server that held one has reported it gone and a
+   quarantine (default 24 hours) has passed, each reuse raising the
+   VNI's incarnation; MAC addresses SHALL be allocated per VPC from a
+   configured locally administered range, unique within the VPC
+   including its gateway MAC, and freed with the interface
+   (controller-interface Requirement 4.2; amended by
+   ec2-controller-scale Requirement 4.3-4.4, which made both reusable).
+   VPC IDs stay 64-bit and are never reused.
 3. `ClientToken` SHALL make `RunInstances`, `CreateVolume`,
    `CreateSnapshot`, `CreateVpc`, `CreateNetworkInterface` and the other
    operations the model gives one idempotent as EC2 documents, across

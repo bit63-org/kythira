@@ -326,9 +326,21 @@ catalog group, allocated in blocks to each group so allocation does not
 round-trip to the catalog per call. The EC2 form is the prefix, `0`, and
 16 lower-case hex digits of the ID, so it has EC2's 17-digit shape and
 decodes back to the ID antikythera carries. Counters never go back, so
-IDs are never reused (Requirement 4.1). VNIs (24 bits) and MACs (the
-configured locally administered prefix, 24 or 32 bits of counter) are
-counters in the catalog too; running out is an error, never a wrap.
+IDs are never reused (Requirement 4.1).
+
+VNIs (24 bits) come from the catalog: a counter, and a free list of VNIs
+whose VPCs were deleted. `DeleteVpc` puts the VNI in quarantine with the
+servers that applied one of its maps; each committed inventory that no
+longer lists the VNI takes its server out (`vnis_held`), a server
+declared lost leaves every quarantine, and once the set is empty and 24
+hours have passed `sweep_vnis` frees it. Reuse raises the VNI's
+incarnation, which the VPC's frames and streams carry, so a frame of the
+old VPC is never taken for the new one. MACs are each VPC's own: the
+network group allocates them from 02:4b:59 plus a per-VPC 24-bit counter,
+then from the VPC's free list, never the gateway MAC 02:4b:59:ff:ff:fe;
+a busy VPC never writes the catalog for them. (Both were never-reused
+catalog counters until ec2-controller-scale task 6.) Running out is an
+error, never a wrap.
 
 ### Partitioning
 

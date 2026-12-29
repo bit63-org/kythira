@@ -477,7 +477,21 @@ private:
         for (const auto s : subnets) {
             (void)_store.submit(delete_subnet_command{std::string(account), s});
         }
-        (void)_store.submit(delete_vpc_command{std::string(account), vpc_id});
+        if (const auto r = _store.submit(delete_vpc_command{std::string(account), vpc_id});
+            r && r->ok()) {
+            free_vni(*r);
+        }
+    }
+
+    /// Puts a deleted VPC's VNI in the catalog's quarantine
+    /// (ec2-controller-scale Requirement 4.3). If the catalog cannot be
+    /// reached the VNI is simply never reused, which is the safe way to
+    /// fail.
+    auto free_vni(const network_result& deleted) -> void {
+        (void)_store.catalog(free_vni_command{._vni = deleted._vni,
+                                              ._incarnation = deleted._incarnation,
+                                              ._now_ms = vpc_detail::now_ms(),
+                                              ._servers = deleted._servers});
     }
 
     auto create_vpc_record(std::string account, ipv4_cidr cidr, bool ipv6, bool is_default,
@@ -503,6 +517,7 @@ private:
         c._account = std::move(account);
         c._vpc_id = *vpc_id;
         c._vni = static_cast<std::uint32_t>(vni->_first);
+        c._incarnation = vni->_incarnation == 0 ? 1 : vni->_incarnation;
         c._block_association_id = *assoc;
         c._cidr = cidr;
         if (ipv6) {
@@ -1669,6 +1684,7 @@ private:
         if (!r) {
             return r.err();
         }
+        free_vni(*r);
         return std::string(aws_ec2::return_true);
     }
 
@@ -2218,19 +2234,12 @@ private:
             if (!nid) {
                 return nid.err();
             }
-            const auto mac = _store.catalog(allocate_mac_command{});
-            if (!mac) {
-                return vpc_detail::unavailable();
-            }
-            if (mac->_status != catalog_status::ok) {
-                return aws_ec2::make_error(aws_ec2::codes::internal_error,
-                                           "The region has run out of MAC addresses.");
-            }
+            // The VPC's network group chooses the MAC from the VPC's own
+            // space (ec2-controller-scale Requirement 4.4): no catalog write.
             create_interface_command c;
             c._account = ctx._principal.account;
             c._interface_id = *nid;
             c._subnet_id = subnet;
-            c._mac = mac->_first;
             c._description = std::string(p.get("Description").value_or(""));
             c._ipv4 = in._ipv4;
             c._ipv4_count = in._ipv4_count;

@@ -53,6 +53,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <set>
 #include <optional>
 #include <span>
 #include <string>
@@ -129,6 +130,10 @@ struct catalog_config {
     unsigned _mac_counter_bits = 24;
     /// The largest block one request may take.
     std::uint64_t _max_block = 1U << 20U;
+    /// How long a freed VNI waits, after every server that held it has
+    /// reported it gone, before it is handed out again
+    /// (ec2-controller-scale Requirement 4.3).
+    std::int64_t _vni_quarantine_ms = 24LL * 60 * 60 * 1000;
 
     friend auto operator==(const catalog_config&, const catalog_config&) -> bool = default;
 };
@@ -151,6 +156,8 @@ struct allocate_ids_command {
     id_kind _kind = id_kind::instance;
     std::uint64_t _count = 0;
 };
+/// A VNI: a quarantined one whose time is up, under its next incarnation,
+/// before a never-used one (ec2-controller-scale Requirement 4.3).
 struct allocate_vni_command {};
 struct allocate_mac_command {};
 struct record_token_command {
@@ -174,9 +181,40 @@ struct set_default_vpc_command {
     std::uint64_t _vpc_id = 0;
 };
 
+/// A deleted VPC's VNI enters quarantine, waiting for `_servers` (those
+/// that held it) to report it gone (ec2-controller-scale task 6).
+struct free_vni_command {
+    std::uint32_t _vni = 0;
+    std::uint32_t _incarnation = 1;
+    std::int64_t _now_ms = 0;
+    std::vector<std::uint64_t> _servers{};
+};
+/// A server's committed inventory lists `_held`: it no longer holds every
+/// quarantined VNI not in it. A server declared lost sends `_lost`, which
+/// takes it out of every quarantine.
+struct vnis_held_command {
+    std::uint64_t _server = 0;
+    std::vector<std::uint32_t> _held{};
+    bool _lost = false;
+};
+/// Moves every quarantined VNI with no server left and its time passed to
+/// the free list. The catalog leader runs it from time to time.
+struct sweep_vnis_command {
+    std::int64_t _now_ms = 0;
+};
+
 using catalog_command =
     std::variant<allocate_ids_command, allocate_vni_command, allocate_mac_command,
-                 record_token_command, expire_tokens_command, set_default_vpc_command>;
+                 record_token_command, expire_tokens_command, set_default_vpc_command,
+                 free_vni_command, vnis_held_command, sweep_vnis_command>;
+
+/// A VNI waiting to be reused.
+struct vni_quarantine {
+    std::uint32_t _incarnation = 1;  ///< of the VPC that last used it
+    std::int64_t _freed_ms = 0;
+    std::set<std::uint64_t> _servers{};  ///< still holding it, by their inventories
+    friend auto operator==(const vni_quarantine&, const vni_quarantine&) -> bool = default;
+};
 
 enum class catalog_status : std::uint8_t {
     ok,
@@ -196,7 +234,11 @@ struct catalog_result {
     /// `duplicate`); expire_tokens: empty. set_default_vpc: `_first` is the
     /// account's default VPC afterwards (the current one on `mismatch`).
     std::string _result{};
+    /// expire_tokens: tokens removed; sweep_vnis: VNIs freed;
+    /// vnis_held: quarantines the server left.
     std::uint64_t _expired = 0;
+    /// allocate_vni: the VNI's incarnation (1 when never used before).
+    std::uint32_t _incarnation = 0;
 
     friend auto operator==(const catalog_result&, const catalog_result&) -> bool = default;
 };
@@ -214,10 +256,24 @@ inline constexpr std::uint8_t k_catalog_command_version = 1;
             } else if constexpr (std::is_same_v<T, record_token_command>) {
                 w.str(v._account).str(v._operation).str(v._token).str(v._fingerprint);
                 w.str(v._result).i64(v._now_ms).i64(v._retention_ms);
-            } else if constexpr (std::is_same_v<T, expire_tokens_command>) {
+            } else if constexpr (std::is_same_v<T, expire_tokens_command> ||
+                                 std::is_same_v<T, sweep_vnis_command>) {
+                // Both carry only the proposer's clock.
                 w.i64(v._now_ms);
             } else if constexpr (std::is_same_v<T, set_default_vpc_command>) {
                 w.str(v._account).u64(v._expected).u64(v._vpc_id);
+            } else if constexpr (std::is_same_v<T, free_vni_command>) {
+                w.u32(v._vni).u32(v._incarnation).i64(v._now_ms);
+                w.u32(static_cast<std::uint32_t>(v._servers.size()));
+                for (const auto x : v._servers) {
+                    w.u64(x);
+                }
+            } else if constexpr (std::is_same_v<T, vnis_held_command>) {
+                w.u64(v._server).boolean(v._lost);
+                w.u32(static_cast<std::uint32_t>(v._held.size()));
+                for (const auto x : v._held) {
+                    w.u32(x);
+                }
             }
         },
         c);
@@ -267,6 +323,30 @@ inline constexpr std::uint8_t k_catalog_command_version = 1;
             out = std::move(c);
             break;
         }
+        case 6: {
+            free_vni_command c;
+            c._vni = r.u32();
+            c._incarnation = r.u32();
+            c._now_ms = r.i64();
+            for (auto n = r.count(8); n > 0; --n) {
+                c._servers.push_back(r.u64());
+            }
+            out = std::move(c);
+            break;
+        }
+        case 7: {
+            vnis_held_command c;
+            c._server = r.u64();
+            c._lost = r.boolean();
+            for (auto n = r.count(4); n > 0; --n) {
+                c._held.push_back(r.u32());
+            }
+            out = std::move(c);
+            break;
+        }
+        case 8:
+            out = sweep_vnis_command{r.i64()};
+            break;
         default:
             throw ec2_codec_error("ec2 codec: unknown catalog command");
     }
@@ -277,7 +357,7 @@ inline constexpr std::uint8_t k_catalog_command_version = 1;
 [[nodiscard]] inline auto encode_result(const catalog_result& res) -> std::vector<std::byte> {
     codec::writer w;
     w.u8(static_cast<std::uint8_t>(res._status)).u64(res._first).u64(res._end).str(res._result);
-    w.u64(res._expired);
+    w.u64(res._expired).u32(res._incarnation);
     return w.take();
 }
 
@@ -290,6 +370,7 @@ inline constexpr std::uint8_t k_catalog_command_version = 1;
     out._end = r.u64();
     out._result = r.str();
     out._expired = r.u64();
+    out._incarnation = r.u32();
     r.expect_end("catalog result");
     return out;
 }
@@ -373,6 +454,19 @@ public:
             w.str(t._fingerprint).str(t._result).i64(t._created_ms).i64(t._expires_ms);
         }
         w.strings(default_vpc_strings());
+        // Version 4: the VNI free list and quarantines.
+        w.u32(static_cast<std::uint32_t>(_free_vnis.size()));
+        for (const auto& [vni, incarnation] : _free_vnis) {
+            w.u32(vni).u32(incarnation);
+        }
+        w.u32(static_cast<std::uint32_t>(_quarantine.size()));
+        for (const auto& [vni, q] : _quarantine) {
+            w.u32(vni).u32(q._incarnation).i64(q._freed_ms);
+            w.u32(static_cast<std::uint32_t>(q._servers.size()));
+            for (const auto x : q._servers) {
+                w.u64(x);
+            }
+        }
         return w.take();
     }
 
@@ -414,12 +508,32 @@ public:
                 defaults.emplace(account, v);
             }
         }
+        std::map<std::uint32_t, std::uint32_t> free_vnis;
+        std::map<std::uint32_t, vni_quarantine> quarantine;
+        if (version >= 4) {
+            for (auto n = r.count(8); n > 0; --n) {
+                const auto vni = r.u32();
+                free_vnis[vni] = r.u32();
+            }
+            for (auto n = r.count(20); n > 0; --n) {
+                const auto vni = r.u32();
+                vni_quarantine q;
+                q._incarnation = r.u32();
+                q._freed_ms = r.i64();
+                for (auto m = r.count(8); m > 0; --m) {
+                    q._servers.insert(r.u64());
+                }
+                quarantine.emplace(vni, std::move(q));
+            }
+        }
         r.expect_end("catalog snapshot");
         _next_id = next;
         _next_vni = vni;
         _next_mac = mac;
         _tokens = std::move(tokens);
         _default_vpcs = std::move(defaults);
+        _free_vnis = std::move(free_vnis);
+        _quarantine = std::move(quarantine);
         _last_applied = index;
     }
 
@@ -430,6 +544,12 @@ public:
         return _next_id.at(static_cast<std::size_t>(k));
     }
     [[nodiscard]] auto next_vni() const -> std::uint32_t { return _next_vni; }
+    [[nodiscard]] auto quarantined_vnis() const -> const std::map<std::uint32_t, vni_quarantine>& {
+        return _quarantine;
+    }
+    [[nodiscard]] auto free_vnis() const -> const std::map<std::uint32_t, std::uint32_t>& {
+        return _free_vnis;
+    }
     [[nodiscard]] auto token_count() const -> std::size_t { return _tokens.size(); }
     /// The account's default VPC, 0 when it has none.
     [[nodiscard]] auto default_vpc(std::string_view account) const -> std::uint64_t {
@@ -466,8 +586,9 @@ public:
 private:
     using token_key = std::tuple<std::string, std::string, std::string>;
     /// Version 2 added `network_interface_attachment` and the default VPCs
-    /// (task 10).
-    static constexpr std::uint8_t k_snapshot_version = 3;
+    /// (task 10); version 4 the VNI free list and quarantines
+    /// (ec2-controller-scale task 6).
+    static constexpr std::uint8_t k_snapshot_version = 4;
     static constexpr std::size_t k_id_kinds_v1 = 11;
 
     catalog_config _config;
@@ -480,6 +601,10 @@ private:
     std::uint64_t _next_mac = 1;
     std::map<token_key, token_record, std::less<>> _tokens;
     std::map<std::string, std::uint64_t, std::less<>> _default_vpcs;
+    /// VNIs ready for reuse, with the incarnation they were last used under;
+    /// lowest VNI first.
+    std::map<std::uint32_t, std::uint32_t> _free_vnis;
+    std::map<std::uint32_t, vni_quarantine> _quarantine;
     std::uint64_t _last_applied = 0;
 
     [[nodiscard]] auto default_vpc_strings() const
@@ -524,13 +649,66 @@ private:
     }
 
     auto apply_one(const allocate_vni_command&) -> catalog_result {
+        if (!_free_vnis.empty()) {
+            const auto it = _free_vnis.begin();
+            const auto vni = it->first;
+            const auto incarnation = it->second + 1;
+            _free_vnis.erase(it);
+            return {._first = vni, ._incarnation = incarnation};
+        }
         if (_next_vni == 0) {
             _next_vni = _config._first_vni;
         }
         if (_next_vni > k_max_vni) {
             return {._status = catalog_status::exhausted};
         }
-        return {._first = _next_vni++};
+        return {._first = _next_vni++, ._incarnation = 1};
+    }
+
+    auto apply_one(const free_vni_command& c) -> catalog_result {
+        if (c._vni < _config._first_vni || c._vni > k_max_vni || c._incarnation == 0) {
+            return {._status = catalog_status::invalid};
+        }
+        if (_next_vni == 0 || c._vni >= _next_vni || _free_vnis.contains(c._vni)) {
+            return {._status = catalog_status::invalid};  // never handed out, or already free
+        }
+        if (const auto it = _quarantine.find(c._vni); it != _quarantine.end()) {
+            // A retried proposal: keep the first freeing, its clock and set.
+            return {._first = c._vni, ._incarnation = it->second._incarnation};
+        }
+        vni_quarantine q{._incarnation = c._incarnation, ._freed_ms = c._now_ms};
+        q._servers.insert(c._servers.begin(), c._servers.end());
+        _quarantine.emplace(c._vni, std::move(q));
+        return {._first = c._vni, ._incarnation = c._incarnation};
+    }
+
+    auto apply_one(const vnis_held_command& c) -> catalog_result {
+        if (c._server == 0) {
+            return {._status = catalog_status::invalid};
+        }
+        const std::set<std::uint32_t> held(c._held.begin(), c._held.end());
+        std::uint64_t left = 0;
+        for (auto& [vni, q] : _quarantine) {
+            if ((c._lost || !held.contains(vni)) && q._servers.erase(c._server) > 0) {
+                ++left;
+            }
+        }
+        return {._expired = left};
+    }
+
+    auto apply_one(const sweep_vnis_command& c) -> catalog_result {
+        std::uint64_t freed = 0;
+        for (auto it = _quarantine.begin(); it != _quarantine.end();) {
+            if (it->second._servers.empty() &&
+                c._now_ms - it->second._freed_ms >= _config._vni_quarantine_ms) {
+                _free_vnis.emplace(it->first, it->second._incarnation);
+                it = _quarantine.erase(it);
+                ++freed;
+            } else {
+                ++it;
+            }
+        }
+        return {._expired = freed};
     }
 
     auto apply_one(const allocate_mac_command&) -> catalog_result {

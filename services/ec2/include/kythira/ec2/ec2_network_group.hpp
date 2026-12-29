@@ -73,6 +73,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <set>
@@ -93,6 +94,17 @@ inline constexpr std::size_t k_max_vpc_route_tables = 200;
 inline constexpr std::size_t k_max_vpc_routes = 4096;  ///< every table's, local included
 inline constexpr std::size_t k_max_table_nic_routes = 1000;
 inline constexpr std::size_t k_max_vpc_interfaces = 4096;
+/// A VPC's MACs (ec2-controller-scale Requirement 4.4): the locally
+/// administered prefix 02:4b:59 with a per-VPC 24-bit counter. The gateway
+/// MAC every VPC's VpcConfig names, 02:4b:59:ff:ff:fe
+/// (`network_frame_config`), and the all-ones value are never handed out.
+inline constexpr std::uint64_t k_vpc_mac_prefix = 0x02'4b'59'00'00'00ULL;
+inline constexpr std::uint32_t k_vpc_mac_last = 0xFF'FF'FDU;
+[[nodiscard]] constexpr auto vpc_mac_low(std::uint64_t mac) -> std::uint32_t {
+    return (mac & ~std::uint64_t{0xFF'FF'FF}) == k_vpc_mac_prefix
+               ? static_cast<std::uint32_t>(mac & 0xFF'FF'FFU)
+               : 0;
+}
 inline constexpr std::size_t k_max_vpc_addresses = 8192;  ///< per address family
 /// Addresses of one family on one interface (EC2's largest instance types
 /// allow 50 IPv4 addresses per interface).
@@ -362,6 +374,18 @@ struct vpc_record {
     std::set<std::uint64_t> _interfaces{};
     /// Each member server's newest applied map version.
     std::map<std::uint64_t, std::uint64_t> _applied{};
+    /// The VNI's reuse count (ec2-controller-scale Requirement 4.3).
+    std::uint32_t _incarnation = 1;
+    /// MACs are the VPC's own (ec2-controller-scale Requirement 4.4): a
+    /// counter over the low 24 bits, then the free list, oldest first.
+    std::uint32_t _next_mac = 1;
+    std::deque<std::uint64_t> _free_macs{};
+    /// Every server that ever applied one of the VPC's maps, kept when it
+    /// leaves: it may still hold the VNI, so DeleteVpc names each to the
+    /// catalog's quarantine (ec2-controller-scale Requirement 4.3).
+    std::set<std::uint64_t> _holders{};
+    /// Derived: the MACs the VPC's interfaces hold.
+    std::set<std::uint64_t> _macs{};
     friend auto operator==(const vpc_record&, const vpc_record&) -> bool = default;
 };
 
@@ -378,6 +402,8 @@ struct create_vpc_command {
     std::uint64_t _main_association_id = 0;
     bool _default = false;
     tag_map _tags{};
+    /// The VNI's incarnation from the catalog (ec2-controller-scale task 6).
+    std::uint32_t _incarnation = 1;
 };
 struct delete_vpc_command {
     std::string _account{};
@@ -475,6 +501,8 @@ struct create_interface_command {
     std::string _account{};
     std::uint64_t _interface_id = 0;
     std::uint64_t _subnet_id = 0;
+    /// 0: the VPC allocates one (ec2-controller-scale Requirement 4.4);
+    /// otherwise this one, which must be free in the VPC.
     std::uint64_t _mac = 0;
     std::string _description{};
     /// Asked-for IPv4 addresses (the primary first; without any, the
@@ -551,6 +579,10 @@ struct network_result {
     std::vector<ipv6_address> _ipv6{};
     /// create_route by InstanceId: the interface it resolved to.
     std::uint64_t _interface_id = 0;
+    /// create_interface: its MAC. create_vpc, delete_vpc: the VNI's
+    /// incarnation.
+    std::uint64_t _mac = 0;
+    std::uint32_t _incarnation = 0;
     friend auto operator==(const network_result&, const network_result&) -> bool = default;
 
     [[nodiscard]] auto ok() const -> bool { return _code.empty(); }
@@ -664,6 +696,9 @@ inline constexpr std::uint8_t k_network_command_version = 1;
                 put(w, v._ipv6);
                 w.u64(v._main_table_id).u64(v._main_association_id).boolean(v._default);
                 put(w, v._tags);
+                // Last, so a command committed before the incarnation
+                // existed still decodes (as incarnation 1).
+                w.u32(v._incarnation);
             } else if constexpr (std::is_same_v<T, delete_vpc_command>) {
                 w.str(v._account).u64(v._vpc_id);
             } else if constexpr (std::is_same_v<T, associate_vpc_cidr_command>) {
@@ -770,6 +805,7 @@ inline constexpr std::uint8_t k_network_command_version = 1;
             c._main_association_id = r.u64();
             c._default = r.boolean();
             c._tags = get_tags(r);
+            c._incarnation = r.remaining() > 0 ? r.u32() : 1;
             out = std::move(c);
             break;
         }
@@ -998,7 +1034,7 @@ inline constexpr std::uint8_t k_network_command_version = 1;
     put_list(w, res._servers, [&w](std::uint64_t s) { w.u64(s); });
     put_list(w, res._ipv4, [&w](std::uint32_t a) { w.u32(a); });
     put_list(w, res._ipv6, [&w](const ipv6_address& a) { put(w, a); });
-    w.u64(res._interface_id);
+    w.u64(res._interface_id).u64(res._mac).u32(res._incarnation);
     return w.take();
 }
 
@@ -1018,6 +1054,8 @@ inline constexpr std::uint8_t k_network_command_version = 1;
     out._ipv4 = get_list<std::uint32_t>(r, 4, [&r] { return r.u32(); });
     out._ipv6 = get_list<ipv6_address>(r, 16, [&r] { return get6(r); });
     out._interface_id = r.u64();
+    out._mac = r.u64();
+    out._incarnation = r.u32();
     r.expect_end("network result");
     return out;
 }
@@ -1131,7 +1169,9 @@ public:
     }
 
 private:
-    static constexpr std::uint8_t k_snapshot_version = 1;
+    /// Version 2 added each VPC's incarnation and MAC counter and free list
+    /// (ec2-controller-scale task 6).
+    static constexpr std::uint8_t k_snapshot_version = 2;
 
     std::map<std::uint64_t, vpc_record> _vpcs{};
     std::map<std::uint64_t, subnet_record> _subnets{};
@@ -1215,6 +1255,7 @@ private:
         r._vni = v._vni;
         r._config_version = v._config_version;
         r._map_version = v._map_version;
+        r._incarnation = v._incarnation;
         r._servers = members(v);
         return r;
     }
@@ -1227,6 +1268,7 @@ private:
         r._vni = v._vni;
         r._config_version = v._config_version;
         r._map_version = v._map_version;
+        r._incarnation = v._incarnation;
         r._servers = members(v);
         if (also && !std::ranges::binary_search(r._servers, *also)) {
             r._servers.insert(std::ranges::upper_bound(r._servers, *also), *also);
@@ -1242,6 +1284,7 @@ private:
         r._vni = v._vni;
         r._config_version = v._config_version;
         r._map_version = v._map_version;
+        r._incarnation = v._incarnation;
         r._servers = members(v);
         return r;
     }
@@ -1376,6 +1419,26 @@ private:
 
     auto check_vpc_block(const vpc_record* v, const ipv4_cidr& c) const
         -> std::optional<aws_ec2::error>;
+
+    /// The VPC's next free MAC: the counter until it runs out, then the
+    /// free list oldest first, skipping any an interface holds (one a
+    /// caller chose, or one given out before MACs were per VPC).
+    static auto take_mac(vpc_record& v) -> std::optional<std::uint64_t> {
+        while (v._next_mac <= k_vpc_mac_last) {
+            const auto mac = k_vpc_mac_prefix | v._next_mac++;
+            if (!v._macs.contains(mac)) {
+                return mac;
+            }
+        }
+        while (!v._free_macs.empty()) {
+            const auto mac = v._free_macs.front();
+            v._free_macs.pop_front();
+            if (!v._macs.contains(mac)) {
+                return mac;
+            }
+        }
+        return std::nullopt;
+    }
 };
 
 // ---- apply: VPCs ---------------------------------------------------------------
@@ -1437,6 +1500,7 @@ inline auto network_state_machine::apply_one(const create_vpc_command& c) -> net
     v._main_association_id = c._main_association_id;
     v._tags = c._tags;
     v._map_version = 1;
+    v._incarnation = c._incarnation == 0 ? 1 : c._incarnation;
     v._tables.insert(c._main_table_id);
 
     route_table_record t;
@@ -1467,6 +1531,10 @@ inline auto network_state_machine::apply_one(const delete_vpc_command& c) -> net
     r._vni = v->_vni;
     r._config_version = v->_config_version;
     r._map_version = v->_map_version;
+    r._incarnation = v->_incarnation;
+    // Every server that ever applied one of its maps may still hold the
+    // VNI: the catalog's quarantine waits for each to report it gone.
+    r._servers.assign(v->_holders.begin(), v->_holders.end());
     _tables.erase(v->_main_table_id);
     _vpcs.erase(c._vpc_id);
     return r;
@@ -1980,6 +2048,7 @@ inline auto network_state_machine::apply_one(const create_interface_command& c) 
         network_result r = unchanged(_vpcs.at(i->_vpc_id), true);
         r._ipv4 = i->_ipv4;
         r._ipv6 = i->_ipv6;
+        r._mac = i->_mac;
         return r;
     }
     auto* s = subnet_of(c._subnet_id, c._account);
@@ -1987,9 +2056,8 @@ inline auto network_state_machine::apply_one(const create_interface_command& c) 
         return subnet_not_found(c._subnet_id);
     }
     auto& v = _vpcs.at(s->_vpc_id);
-    if (c._interface_id == 0 || c._mac == 0) {
-        return fail(aws_ec2::codes::invalid_parameter_value,
-                    "The interface is missing an ID or MAC.");
+    if (c._interface_id == 0) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The interface is missing an ID.");
     }
     if (v._interfaces.size() >= k_max_vpc_interfaces) {
         return fail("NetworkInterfaceLimitExceeded",
@@ -2040,12 +2108,23 @@ inline auto network_state_machine::apply_one(const create_interface_command& c) 
             return fail("InvalidIPAddress.InUse", "The IPv6 address is already in use.");
         }
     }
+    // Checked last of the refusals: after the addresses, which EC2 names.
+    if (c._mac != 0 && (v._macs.contains(c._mac) || c._mac == (k_vpc_mac_prefix | 0xFF'FF'FEU) ||
+                        (c._mac & 0x01'00'00'00'00'00ULL) != 0)) {
+        return fail(aws_ec2::codes::invalid_parameter_value,
+                    "The MAC address is in use in the VPC, or is not a unicast address.");
+    }
+    const auto mac = c._mac != 0 ? std::optional{c._mac} : take_mac(v);
+    if (!mac) {
+        return fail("NetworkInterfaceLimitExceeded", "The VPC has no free MAC addresses.");
+    }
     interface_record i;
     i._id = c._interface_id;
     i._vpc_id = v._id;
     i._subnet_id = s->_id;
     i._account = c._account;
-    i._mac = c._mac;
+    i._mac = *mac;
+    v._macs.insert(*mac);
     i._description = c._description;
     i._tags = c._tags;
     for (const auto a : c._ipv4) {
@@ -2070,6 +2149,7 @@ inline auto network_state_machine::apply_one(const create_interface_command& c) 
     network_result r = unchanged(v);
     r._ipv4 = i._ipv4;
     r._ipv6 = i._ipv6;
+    r._mac = i._mac;
     v._interfaces.insert(i._id);
     _interfaces.emplace(i._id, std::move(i));
     return r;
@@ -2094,6 +2174,11 @@ inline auto network_state_machine::apply_one(const delete_interface_command& c) 
         release6(s, a);
     }
     // Routes to it stay, and read as blackhole (Requirement 11.8).
+    // Its MAC goes back to the VPC, behind every never-used one.
+    v._macs.erase(i->_mac);
+    if (vpc_mac_low(i->_mac) != 0) {
+        v._free_macs.push_back(i->_mac);
+    }
     v._interfaces.erase(c._interface_id);
     _interfaces.erase(c._interface_id);
     return unchanged(v);
@@ -2231,6 +2316,7 @@ inline auto network_state_machine::apply_one(const map_applied_command& c) -> ne
     if (!std::ranges::binary_search(members(*v), c._server_id)) {
         return unchanged(*v);  // a late report from a server that left
     }
+    v->_holders.insert(c._server_id);
     auto& applied = v->_applied[c._server_id];
     applied = std::max(applied, std::min(c._version, v->_map_version));
     return unchanged(*v);
@@ -2256,6 +2342,15 @@ inline auto network_state_machine::get_state() const -> std::vector<std::byte> {
         w.u32(static_cast<std::uint32_t>(v._applied.size()));
         for (const auto& [s, ver] : v._applied) {
             w.u64(s).u64(ver);
+        }
+        w.u32(v._incarnation).u32(v._next_mac);
+        w.u32(static_cast<std::uint32_t>(v._free_macs.size()));
+        for (const auto m : v._free_macs) {
+            w.u64(m);
+        }
+        w.u32(static_cast<std::uint32_t>(v._holders.size()));
+        for (const auto h : v._holders) {
+            w.u64(h);
         }
     }
     w.u32(static_cast<std::uint32_t>(_subnets.size()));
@@ -2307,7 +2402,8 @@ inline auto network_state_machine::restore_from_snapshot(const std::vector<std::
                                                          std::uint64_t index) -> void {
     using namespace network_codec;
     codec::reader r(data);
-    if (r.u8() != k_snapshot_version) {
+    const auto version = r.u8();
+    if (version < 1 || version > k_snapshot_version) {
         throw ec2_codec_error("ec2 codec: unknown network snapshot version");
     }
     std::map<std::uint64_t, vpc_record> vpcs;
@@ -2336,6 +2432,16 @@ inline auto network_state_machine::restore_from_snapshot(const std::vector<std::
         for (auto m = r.count(16); m > 0; --m) {
             const auto s = r.u64();
             v._applied[s] = r.u64();
+        }
+        if (version >= 2) {
+            v._incarnation = r.u32();
+            v._next_mac = r.u32();
+            for (auto m = r.count(8); m > 0; --m) {
+                v._free_macs.push_back(r.u64());
+            }
+            for (auto m = r.count(8); m > 0; --m) {
+                v._holders.insert(r.u64());
+            }
         }
         vpcs.emplace(v._id, std::move(v));
     }
@@ -2429,6 +2535,7 @@ inline auto network_state_machine::restore_from_snapshot(const std::vector<std::
             throw ec2_codec_error("ec2 codec: a network snapshot record names no VPC");
         }
         v->second._interfaces.insert(id);
+        v->second._macs.insert(i._mac);
     }
     _vpcs = std::move(vpcs);
     _subnets = std::move(subnets);
