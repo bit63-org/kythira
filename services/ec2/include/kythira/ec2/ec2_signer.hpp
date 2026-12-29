@@ -60,6 +60,7 @@
 
 #include "helm/mailbox.hpp"
 #include "proto/envelope.hpp"
+#include "proto/host_lifecycle.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -417,12 +418,42 @@ private:
 
 // ---- envelopes and frames -----------------------------------------------------
 
+/// The `HostPower` frame for host power order `seq` of `server` (task
+/// 16b), signed by `key` over `[0x00, 0x20)` as helm verifies it.
+[[nodiscard]] inline auto sign_host_power(signer& s, const signing_key& key, std::uint64_t server,
+                                          std::uint64_t seq, const outbox_command& c)
+    -> std::optional<std::vector<std::byte>> {
+    namespace p = ak::proto;
+    const auto order = decode_host_power_body(c._body);
+    if (!order) {
+        return std::nullopt;
+    }
+    auto frame = p::encode_host_power({.key_id = key._key_id,
+                                       .server_id = server,
+                                       .seq = seq,
+                                       .action = order->first,
+                                       .force = order->second});
+    if (!frame) {
+        return std::nullopt;
+    }
+    const auto sig = checked_sign(s, key, p::host_lifecycle_signed_bytes(*frame));
+    if (!sig) {
+        return std::nullopt;
+    }
+    p::set_host_lifecycle_signature(*frame, *sig);
+    return std::move(*frame);
+}
+
 /// The envelope for command `seq` of `server`, signed by `key`: the slot
-/// image from antikythera's encoder, signed over `[0x00, 0xC0)`.
+/// image from antikythera's encoder, signed over `[0x00, 0xC0)`. A host
+/// power order gets its `HostPower` frame instead (`sign_host_power`).
 [[nodiscard]] inline auto sign_envelope(signer& s, const signing_key& key, std::uint64_t server,
                                         std::uint64_t seq, const outbox_command& c)
     -> std::optional<std::vector<std::byte>> {
     namespace mb = ak::helm::mailbox;
+    if (c._type == k_host_power_command) {
+        return sign_host_power(s, key, server, seq, c);
+    }
     if (c._body.size() > mb::max_body) {
         return std::nullopt;
     }

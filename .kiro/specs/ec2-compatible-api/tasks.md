@@ -187,6 +187,12 @@ is one PR unless noted.
     the HSM module has Ed25519), so `ec2_node` wires `remote_signer` to
     the HSM until the KMS module adds it; wiring waits for `ec2_node` to
     serve (task 4's remainder).
+  - Later (December 28, 2026, metal-host-lifecycle task 16b): `host_power`
+    orders share the outbox and its sequence numbers (type 0x8015, signed
+    as a `HostPower` frame, sent as link record `host_power`), the server
+    record keeps helm's identity, service VM and sanitize reports, and
+    `ec2_helm_relay.hpp` serves metal's `helm` driver. Both run in a
+    daemon only once task 16 hosts the data layer.
 
 - [x] 7. Workflows and placement
   - Workflow records, the leader-side worker, idempotent steps,

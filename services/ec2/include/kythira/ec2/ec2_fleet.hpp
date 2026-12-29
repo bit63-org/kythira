@@ -375,8 +375,11 @@ public:
                 if (seq <= rec->_reported_command_seq) {
                     continue;
                 }
+                // A host power order goes as its own link record (task 16b).
                 out.push_back({._key = "env/" + std::to_string(seq),
-                               ._type = ak::proto::RecordType::envelope,
+                               ._type = c._type == k_host_power_command
+                                            ? ak::proto::RecordType::host_power
+                                            : ak::proto::RecordType::envelope,
                                ._payload = c._envelope});
             }
         }

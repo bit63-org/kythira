@@ -69,6 +69,24 @@
 ///   other than a signature, decode or server refusal shows that hull
 ///   accepted the key that signed it, which is what key retirement waits
 ///   for (`_accepted_keys`).
+/// - **Host power** (metal-host-lifecycle task 16b, antikythera
+///   server-provisioning Requirement 3): a `host_power` order is recorded
+///   in the same outbox under `k_host_power_command` (the type helm's
+///   `command_outcome` reports it with), its body `[action, force]`. It
+///   takes the server's next sequence number like any command, because
+///   helm runs mailbox envelopes and link records from one sequence space
+///   (`CommandRouter::claim_sequence`), so ordering and replay protection
+///   are the outbox's own. Its "envelope" is the signed `HostPower` frame
+///   itself, checked against what was recorded, and the fleet sends it as
+///   link record `host_power` rather than in an `Envelope`.
+/// - **Helm's identity and service VMs** (task 16b, hull-host-agent
+///   Requirement 11): the newest `hardware_identity` report, the newest
+///   `service_vm_state` per service, and the last `k_max_sanitized`
+///   `drive_sanitized` reports are kept apart from the report list (which
+///   each inventory clears), so metal can read a host's key custody,
+///   service VMs, socket split and sanitize results at any time. Recording
+///   a new `SERVICE_VM` sanitize drops that service's kept results, so
+///   every result kept after it answers it.
 ///
 /// Built only under `KYTHIRA_EC2_FLEET`: reports are decoded with
 /// antikythera's codecs.
@@ -78,6 +96,8 @@
 
 #include "helm/mailbox.hpp"
 #include "proto/envelope.hpp"
+#include "proto/host_lifecycle.hpp"
+#include "proto/link.hpp"
 #include "proto/report.hpp"
 
 #include <algorithm>
@@ -209,6 +229,38 @@ inline constexpr std::size_t k_max_outcomes = 1024;
 /// The status of a command hull ran (the inventory says so) whose outcome
 /// report never arrived.
 inline constexpr std::uint16_t k_outcome_unreported = 0xFFFF;
+/// `drive_sanitized` reports kept per server (task 16b); older ones are
+/// dropped. A host has at most 64 drives (`max_identity_drives`).
+inline constexpr std::size_t k_max_sanitized = 64;
+
+/// The outbox type of a `host_power` order: the command number helm's
+/// `command_outcome` names it by (antikythera `link_record_command`), so
+/// it can never collide with a mailbox type (all below 0x8000).
+inline constexpr std::uint16_t k_host_power_command =
+    ak::proto::link_record_command(ak::proto::RecordType::host_power);
+inline constexpr std::size_t k_host_power_body_size = 2;
+
+/// A host power order's outbox body: `[action, force]`.
+[[nodiscard]] inline auto host_power_body(ak::proto::HostPowerAction action, bool force)
+    -> std::vector<std::byte> {
+    return {static_cast<std::byte>(action), static_cast<std::byte>(force ? 1 : 0)};
+}
+
+/// The order an outbox body holds, or nullopt when it is not exactly an
+/// action helm knows and a force flag of 0 or 1.
+[[nodiscard]] inline auto decode_host_power_body(std::span<const std::byte> body)
+    -> std::optional<std::pair<ak::proto::HostPowerAction, bool>> {
+    if (body.size() != k_host_power_body_size) {
+        return std::nullopt;
+    }
+    const auto a = std::to_integer<std::uint8_t>(body[0]);
+    const auto f = std::to_integer<std::uint8_t>(body[1]);
+    if (a < static_cast<std::uint8_t>(ak::proto::HostPowerAction::on) ||
+        a > static_cast<std::uint8_t>(ak::proto::HostPowerAction::hold) || f > 1) {
+        return std::nullopt;
+    }
+    return std::pair{static_cast<ak::proto::HostPowerAction>(a), f == 1};
+}
 
 /// Capacity held for one instance until it runs or its launch compensates.
 struct reservation {
@@ -222,11 +274,13 @@ struct reservation {
 
 /// A command recorded for a server, and once signed its envelope.
 struct outbox_command {
-    std::uint16_t _type = 0;             ///< helm::mailbox::Type
-    std::vector<std::byte> _body{};      ///< the slot body, at most mailbox::max_body
-    std::string _origin{};               ///< who waits for it (a workflow step)
-    std::uint16_t _key_id = 0;           ///< 0 until signed
-    std::vector<std::byte> _envelope{};  ///< proto::Envelope payload; empty until signed
+    std::uint16_t _type = 0;         ///< helm::mailbox::Type, or k_host_power_command
+    std::vector<std::byte> _body{};  ///< the slot body, at most mailbox::max_body
+    std::string _origin{};           ///< who waits for it (a workflow step)
+    std::uint16_t _key_id = 0;       ///< 0 until signed
+    /// proto::Envelope payload (a HostPower frame for k_host_power_command);
+    /// empty until signed.
+    std::vector<std::byte> _envelope{};
     friend auto operator==(const outbox_command&, const outbox_command&) -> bool = default;
 };
 
@@ -282,6 +336,10 @@ struct server_record {
     std::map<std::string, outbox_frame> _frames{};
     std::deque<command_result> _outcomes{};
     std::set<std::uint16_t> _accepted_keys{};  ///< controller keys hull has accepted
+    // helm's identity and service VMs (task 16b), as sent
+    std::vector<std::byte> _identity{};  ///< the newest hardware_identity report
+    std::map<std::uint8_t, std::vector<std::byte>> _service_vms{};  ///< service -> newest state
+    std::deque<std::vector<std::byte>> _sanitized{};  ///< newest k_max_sanitized drive_sanitized
     // placement
     std::map<std::string, reservation> _reservations{};
 
@@ -412,7 +470,10 @@ struct server_group_result {
 };
 
 inline constexpr std::uint8_t k_server_command_version = 1;
-inline constexpr std::uint8_t k_server_snapshot_version = 3;
+inline constexpr std::uint8_t k_server_snapshot_version = 4;
+/// The oldest snapshot `restore_from_snapshot` still reads: version 3 has
+/// no identity or service VM reports (task 16b), which restore empty.
+inline constexpr std::uint8_t k_server_snapshot_oldest = 3;
 
 namespace detail {
 
@@ -685,6 +746,43 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
     return out;
 }
 
+/// The decoded newest hardware identity a server's helm reported, if any.
+[[nodiscard]] inline auto hardware_identity_of(const server_record& s)
+    -> std::optional<ak::proto::HardwareIdentity> {
+    if (s._identity.empty()) {
+        return std::nullopt;
+    }
+    auto rep = ak::proto::decode_report(s._identity);
+    if (!rep) {
+        return std::nullopt;
+    }
+    return std::get<ak::proto::HardwareIdentity>(rep->body);
+}
+
+/// The newest state of each of a server's service VMs, by service.
+[[nodiscard]] inline auto service_vm_states_of(const server_record& s)
+    -> std::vector<ak::proto::ServiceVmStateReport> {
+    std::vector<ak::proto::ServiceVmStateReport> out;
+    for (const auto& [service, bytes] : s._service_vms) {
+        if (auto rep = ak::proto::decode_report(bytes)) {
+            out.push_back(std::get<ak::proto::ServiceVmStateReport>(rep->body));
+        }
+    }
+    return out;
+}
+
+/// A server's kept drive_sanitized reports, oldest first.
+[[nodiscard]] inline auto sanitized_drives_of(const server_record& s)
+    -> std::vector<ak::proto::DriveSanitizedReport> {
+    std::vector<ak::proto::DriveSanitizedReport> out;
+    for (const auto& bytes : s._sanitized) {
+        if (auto rep = ak::proto::decode_report(bytes)) {
+            out.push_back(std::get<ak::proto::DriveSanitizedReport>(rep->body));
+        }
+    }
+    return out;
+}
+
 /// Placement's view of a server (design "Placement reserves before it
 /// commands"): what the newest inventory says is free, minus every
 /// reservation whose VM it does not list yet, and the NIC functions no
@@ -801,13 +899,22 @@ public:
                     w.u16(f);
                 }
             }
+            w.bytes(s._identity).u32(static_cast<std::uint32_t>(s._service_vms.size()));
+            for (const auto& [service, rep] : s._service_vms) {
+                w.u8(service).bytes(rep);
+            }
+            w.u32(static_cast<std::uint32_t>(s._sanitized.size()));
+            for (const auto& rep : s._sanitized) {
+                w.bytes(rep);
+            }
         }
         return w.take();
     }
 
     auto restore_from_snapshot(const std::vector<std::byte>& data, std::uint64_t index) -> void {
         codec::reader r(data);
-        if (r.u8() != k_server_snapshot_version) {
+        const auto version = r.u8();
+        if (version < k_server_snapshot_oldest || version > k_server_snapshot_version) {
             throw ec2_codec_error("ec2 codec: unknown server group snapshot version");
         }
         std::map<std::uint64_t, server_record> servers;
@@ -906,6 +1013,16 @@ public:
                 }
                 s._reservations[std::move(id)] = std::move(res);
             }
+            if (version >= 4) {
+                s._identity = r.bytes();
+                for (auto m = r.count(5); m > 0; --m) {
+                    const auto service = r.u8();
+                    s._service_vms[service] = r.bytes();
+                }
+                for (auto m = r.count(4); m > 0; --m) {
+                    s._sanitized.push_back(r.bytes());
+                }
+            }
             const auto id = s._server_id;
             servers.emplace(id, std::move(s));
         }
@@ -949,6 +1066,13 @@ public:
             return std::nullopt;
         }
         return std::get<ak::proto::Inventory>(rep->body);
+    }
+
+    /// The decoded newest hardware identity helm reported, if any.
+    [[nodiscard]] auto hardware_identity(std::uint64_t id) const
+        -> std::optional<ak::proto::HardwareIdentity> {
+        const auto* s = server(id);
+        return s == nullptr ? std::nullopt : hardware_identity_of(*s);
     }
 
 private:
@@ -1074,6 +1198,16 @@ private:
                               o->payload);
             }
         }
+        if (std::holds_alternative<p::HardwareIdentity>(rep.body)) {
+            s._identity = bytes;
+        } else if (const auto* vm = std::get_if<p::ServiceVmStateReport>(&rep.body)) {
+            s._service_vms[static_cast<std::uint8_t>(vm->service)] = bytes;
+        } else if (std::holds_alternative<p::DriveSanitizedReport>(rep.body)) {
+            s._sanitized.push_back(bytes);
+            while (s._sanitized.size() > k_max_sanitized) {
+                s._sanitized.pop_front();
+            }
+        }
         if (const auto* e = std::get_if<p::Enrollment>(&rep.body)) {
             s._transport_key = transport_key_record{._kem = e->kem, ._key = e->transport_key};
         } else if (const auto* cr = std::get_if<p::CertRequest>(&rep.body)) {
@@ -1171,6 +1305,9 @@ private:
         if (c._type == 0 || c._body.size() > ak::helm::mailbox::max_body) {
             return {._status = server_group_status::invalid};
         }
+        if (c._type == k_host_power_command && !decode_host_power_body(c._body)) {
+            return {._status = server_group_status::invalid};
+        }
         if (!c._origin.empty()) {
             for (const auto& [seq, cmd] : s->_commands) {
                 if (cmd._origin == c._origin) {
@@ -1182,6 +1319,19 @@ private:
                     return {._seq = o._seq};
                 }
             }
+        }
+        // A new sanitize of a service VM starts its results afresh, so a
+        // reader never takes an earlier sanitize's result for this one:
+        // hull runs commands in order and reports each drive after.
+        if (c._type == static_cast<std::uint16_t>(ak::helm::mailbox::Type::service_vm) &&
+            c._body.size() == ak::helm::mailbox::service_vm_body_len &&
+            c._body[0] == static_cast<std::byte>(ak::helm::mailbox::ServiceVmOp::sanitize)) {
+            const auto service = static_cast<ak::proto::ServiceKind>(c._body[1]);
+            std::erase_if(s->_sanitized, [service](const std::vector<std::byte>& bytes) {
+                const auto rep = ak::proto::decode_report(bytes);
+                return !rep ||
+                       std::get<ak::proto::DriveSanitizedReport>(rep->body).service == service;
+            });
         }
         // Requirement 5.5: never below what hull already ran.
         const auto seq = std::max(s->_command_seq, s->_reported_command_seq) + 1;
@@ -1207,6 +1357,20 @@ private:
             return {._status = it->second._envelope == c._envelope ? server_group_status::ok
                                                                    : server_group_status::stale,
                     ._seq = c._seq};
+        }
+        if (it->second._type == k_host_power_command) {
+            // A HostPower frame: this server, sequence number, key, action
+            // and force. Like an envelope, its signature is the signer's
+            // check (checked_sign) and helm's.
+            const auto p = ak::proto::decode_host_power(c._envelope);
+            const auto want = decode_host_power_body(it->second._body);
+            if (!p || !want || p->server_id != c._server_id || p->seq != c._seq ||
+                p->key_id != c._key_id || p->action != want->first || p->force != want->second) {
+                return {._status = server_group_status::mismatch};
+            }
+            it->second._key_id = c._key_id;
+            it->second._envelope = c._envelope;
+            return {._seq = c._seq};
         }
         // The envelope must be exactly the recorded command: this server,
         // this sequence number, type, key and body.
