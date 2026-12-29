@@ -87,6 +87,12 @@
 ///   service VMs, socket split and sanitize results at any time. Recording
 ///   a new `SERVICE_VM` sanitize drops that service's kept results, so
 ///   every result kept after it answers it.
+/// - **Reports kept elsewhere** (ec2-controller-scale task 10,
+///   Requirement 7): a submit may name report sequences whose reports the
+///   fleet kept out of the group (usage reports, once durable in the usage
+///   stream; an inventory equal to the committed one). They advance the
+///   acknowledged sequence in order with the recorded reports, so acks
+///   stay cumulative and gap-free, while their bytes never enter the log.
 ///
 /// Built only under `KYTHIRA_EC2_FLEET`: reports are decoded with
 /// antikythera's codecs.
@@ -370,6 +376,12 @@ struct submit_reports_command {
     std::uint64_t _boot_id = 0;
     std::int64_t _now_ms = 0;
     std::vector<std::vector<std::byte>> _reports;  ///< report payloads, in arrival order
+    /// Report sequences the fleet kept out of the group (ec2-controller-scale
+    /// task 10): usage reports durable in the usage stream, and inventories
+    /// equal to the committed one. Each advances the acknowledged sequence
+    /// as a recorded report would, in order with `_reports`, without its
+    /// bytes being committed. Ascending.
+    std::vector<std::uint64_t> _kept_elsewhere{};
 };
 struct declare_lost_command {
     std::uint64_t _server_id = 0;
@@ -555,6 +567,13 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
                 for (const auto& r : v._reports) {
                     w.bytes(r);
                 }
+                // Last, so a command without it encodes as before.
+                if (!v._kept_elsewhere.empty()) {
+                    w.u32(static_cast<std::uint32_t>(v._kept_elsewhere.size()));
+                    for (const auto seq : v._kept_elsewhere) {
+                        w.u64(seq);
+                    }
+                }
             } else if constexpr (std::is_same_v<T, declare_lost_command>) {
                 w.u64(v._server_id).i64(v._now_ms);
             } else if constexpr (std::is_same_v<T, reinstate_command>) {
@@ -626,6 +645,11 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
             c._now_ms = r.i64();
             for (auto n = r.count(4); n > 0; --n) {
                 c._reports.push_back(r.bytes());
+            }
+            if (r.remaining() > 0) {
+                for (auto n = r.count(8); n > 0; --n) {
+                    c._kept_elsewhere.push_back(r.u64());
+                }
             }
             out = std::move(c);
             break;
@@ -1134,7 +1158,26 @@ private:
         }
         s->_last_seen_ms = std::max(s->_last_seen_ms, c._now_ms);
         server_group_result out;
+        // Sequences kept elsewhere take their place in the order, contiguous
+        // like recorded ones.
+        std::size_t kept = 0;
+        const auto absorb = [&] {
+            while (kept < c._kept_elsewhere.size()) {
+                const auto seq = c._kept_elsewhere[kept];
+                if (seq <= s->_last_report_seq) {
+                    ++out._duplicates;
+                } else if (seq == s->_last_report_seq + 1) {
+                    s->_last_report_seq = seq;
+                    ++out._accepted;
+                } else {
+                    return;
+                }
+                ++kept;
+            }
+        };
+        absorb();
         for (const auto& bytes : c._reports) {
+            absorb();
             auto rep = ak::proto::decode_report(bytes);
             if (!rep) {
                 // The fleet decoded it before submitting, so only a codec
@@ -1162,6 +1205,7 @@ private:
             ++out._accepted;
             record(*s, *rep, bytes, out);
         }
+        absorb();
         out._acked_seq = s->_last_report_seq;
         return out;
     }
