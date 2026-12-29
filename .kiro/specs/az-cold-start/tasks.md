@@ -103,10 +103,22 @@ noted.
       digest (never a wipe token: a wiping host is told `wipe`), and the
       FAT record is only a hint: everything it names is checked against
       the boot node or the TPM before use.
-  - [ ] 4b. The image build (mkfs.fat in the host image, vfat and the
+  - [x] 4b. The image build (mkfs.fat in the host image, vfat and the
     code pages in the kernel) and the QEMU test: a host promoted to LKG,
     the boot node stopped, the machine powered on from its cache and
     serving with its last certificate; then an image change netboots.
+    Done (December 29, 2026): `build.sh --mkfat` (host images only;
+    `/usr/sbin/mkfs.fat` by default when present), the kernel's EFI
+    partition table, FAT, VFAT and code pages 437 and ISO 8859-1, and
+    `lifecycle_boot_check.py` `check_outage`. After the netbooted host
+    is in service and its image is its last-known-good, the node and
+    the machine lose power. The machine comes back first, disk-first in
+    its boot order, waits 30 s for a boot node and serves TLS with the
+    same certificate serial. Then the node comes back, and the next
+    boot from the copy is answered, enrolls again in place (task 10a)
+    and the host is still in service, with no netboot. The image change
+    is covered by `decide`'s unit tests in 4a, not in QEMU: it would
+    need a second signed image in the test.
 
 - [ ] 5. Pinned instances and standing sets in EC2
   - `PinnedForColdStart`, `ec2:PinInstanceForColdStart`, control-plane

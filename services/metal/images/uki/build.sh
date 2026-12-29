@@ -12,7 +12,8 @@
 #   host       the Kythira host image (task 7b-2b): the init, one node
 #              binary as its service (khold or S3 storage), the TPM key
 #              provider its TLS signs through, mke2fs for its data drives,
-#              and the image's service.env
+#              mkfs.fat for its boot cache (az-cold-start task 4), and the
+#              image's service.env
 #   service_vm the same content as a service VM image (task 7c-2), for
 #              antikythera's host image kind `service_vm`: no UKI, but the
 #              images/kernel/ service-vm kernel's vmlinux with the root
@@ -31,6 +32,7 @@
 #      /etc/kythira/boot-ca.pem, and /etc/resolv.conf pointing at the
 #      name servers the kernel's DHCP learned (/proc/net/pnp). A host
 #      image adds /usr/libexec/kythira/service, /usr/sbin/mke2fs,
+#      /usr/sbin/mkfs.fat (host only),
 #      /usr/lib/kythira/kythira-metal-tpm.so and /etc/kythira/service.env.
 #      No shell and no program but those: the build fails if one is
 #      staged;
@@ -51,7 +53,8 @@
 # Usage: services/metal/images/uki/build.sh --image discovery|host|service_vm
 #            --init BIN --kernel BZIMAGE --ca CA_PEM --out DIR
 #            (--key KEY --cert CERT | --unsigned)
-#            [--service BIN --provider SO [--mkfs BIN] [--service-env FILE]]
+#            [--service BIN --provider SO [--mkfs BIN] [--mkfat BIN]
+#             [--service-env FILE]]
 #            [--service-vm SERVICE --kernel-src LINUX_TREE --boot-url URL
 #             [--heartbeat tcp:HOST:PORT] [-j N]]
 #            [--service-vm khold --ak-khold BIN --service-env FILE
@@ -71,6 +74,9 @@
 #              the image's antikythera descriptor with the helm image keys)
 #   --provider host: the build's kythira-metal-tpm.so
 #   --mkfs     host: mke2fs to format blank data drives [/usr/sbin/mke2fs]
+#   --mkfat    host: mkfs.fat to format the boot cache [/usr/sbin/mkfs.fat];
+#              when the default is missing (no dosfstools) the image is
+#              built without it and its hosts keep netbooting every boot
 #   --service-env host: KEY=VALUE settings every host of the image shares;
 #              for the khold VM required, with its KYTHIRA_KHOLD_VM_*
 #              settings (image_khold_vm.hpp)
@@ -110,6 +116,8 @@ unsigned=0
 service=""
 provider=""
 mkfs="/usr/sbin/mke2fs"
+mkfat="/usr/sbin/mkfs.fat"
+mkfat_given=0
 service_env=""
 service_vm="s3_storage"
 kernel_src=""
@@ -133,6 +141,7 @@ while [[ $# -gt 0 ]]; do
         --service) service="$2"; shift 2 ;;
         --provider) provider="$2"; shift 2 ;;
         --mkfs) mkfs="$2"; shift 2 ;;
+        --mkfat) mkfat="$2"; mkfat_given=1; shift 2 ;;
         --service-env) service_env="$2"; shift 2 ;;
         --service-vm) service_vm="$2"; shift 2 ;;
         --kernel-src) kernel_src="$2"; shift 2 ;;
@@ -173,6 +182,12 @@ case "${image}" in
             [[ -z "${ak_khold}" ]] || die "--ak-khold is for --service-vm khold"
         fi
         [[ -f "${mkfs}" ]] || die "mke2fs not found: ${mkfs} (e2fsprogs)"
+        if [[ ! -f "${mkfat}" ]]; then
+            [[ "${mkfat_given}" == 0 ]] || die "mkfs.fat not found: ${mkfat} (dosfstools)"
+            [[ "${image}" != host ]] ||
+                log "no mkfs.fat at ${mkfat} (dosfstools): the image keeps no boot cache"
+            mkfat=""
+        fi
         [[ -z "${service_env}" || -f "${service_env}" ]] || die "no service.env at ${service_env}"
         ;;
     "") die "--image is required (discovery, host or service_vm)" ;;
@@ -290,6 +305,12 @@ if [[ "${image}" == host || "${image}" == service_vm ]]; then
     fi
     install -D -m 0755 "${mkfs}" "${root}/usr/sbin/mke2fs"
     copy_libs "${mkfs}"
+    if [[ "${image}" == host && -n "${mkfat}" ]]; then
+        [[ "$(readelf -h "${mkfat}")" == *"Advanced Micro Devices X86-64"* ]] ||
+            die "${mkfat} is not an x86-64 ELF"
+        install -D -m 0755 "${mkfat}" "${root}/usr/sbin/mkfs.fat"
+        copy_libs "${mkfat}"
+    fi
     if [[ -n "${service_env}" ]]; then
         install -m 0644 "${service_env}" "${root}/etc/kythira/service.env"
     fi
@@ -313,7 +334,8 @@ while IFS= read -r f; do
     [[ "${f}" == "${root}/init" ]] && continue
     if [[ "${image}" == host || "${image}" == service_vm ]]; then
         case "${f}" in
-            "${root}/usr/libexec/kythira/service" | "${root}/usr/sbin/mke2fs") continue ;;
+            "${root}/usr/libexec/kythira/service") continue ;;
+            "${root}/usr/sbin/mke2fs" | "${root}/usr/sbin/mkfs.fat") continue ;;
             "${root}/usr/libexec/kythira/ak-khold") [[ "${khold_vm}" -eq 1 ]] && continue ;;
         esac
     fi

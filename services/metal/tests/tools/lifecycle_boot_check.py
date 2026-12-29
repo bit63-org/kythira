@@ -42,6 +42,13 @@ and that the node answers TLS on its hold port (forwarded by QEMU) with
 the certificate the data layer issued to this host, chained to the host
 CA, its handshake signed in the TPM.
 
+With `--service` the check also takes the host through a zone outage
+(az-cold-start task 4): the image promoted itself to the drive's boot
+cache, the node and the machine lose power, the machine powers on from
+the drive (the firmware's order, as an unplanned power-on would) and
+serves with its last certificate after 30 s without a boot node, and
+once the node is back the next boot from the drive enrolls again.
+
 Exits 77 (skipped) when a tool is missing.
 """
 
@@ -176,10 +183,11 @@ class Machine:
     boots, powered as an operator would."""
 
     def __init__(self, d, ipxe_dir, vars_fd, forwards=(), mac=MAC, serial=SERIAL, tap="",
-                 drive=True, iommu=False):
+                 drive=True, iommu=False, drive_size="32M"):
         """`tap` puts the NIC on that tap device instead of QEMU's user
         network (whose TFTP serves `ipxe_dir`); `drive` gives it an NVMe
-        drive; `iommu` an Intel IOMMU (task 15b)."""
+        drive of `drive_size` (sparse); `iommu` an Intel IOMMU (task
+        15b)."""
         self.d = d
         self.ipxe_dir = ipxe_dir
         # (host port, guest port) pairs QEMU's user network forwards.
@@ -192,11 +200,12 @@ class Machine:
         self.tpm_dir = os.path.join(d, "tpm")
         os.makedirs(self.tpm_dir)
         if drive:
-            run(["truncate", "-s", "32M", os.path.join(d, "nvme.img")])
+            run(["truncate", "-s", drive_size, os.path.join(d, "nvme.img")])
         self.qemu = None
         self.tpm = None
         self.text = bytearray()
         self.boots = 0
+        self.last_serial = None
 
     def running(self):
         return self.qemu is not None and self.qemu.poll() is None
@@ -215,8 +224,12 @@ class Machine:
             self.tpm.wait()
             self.tpm = None
 
-    def power_on(self):
-        """Powers the machine on (or cycles it) to network boot."""
+    def power_on(self, local=False):
+        """Powers the machine on (or cycles it) to network boot: every
+        boot the metal workflow plans is a one-time network boot. With
+        `local`, the firmware's own order instead, the drive before the
+        network: what an unplanned power-on (an outage) boots
+        (az-cold-start task 4)."""
         self.power_off()
         self.boots += 1
         self.text.extend(f"\n==== boot {self.boots} ====\n".encode())
@@ -251,10 +264,12 @@ class Machine:
             *(["-device", "intel-iommu,intremap=on"] if self.iommu else []),
             "-netdev", netdev,
             "-device",
-            f"virtio-net-pci,netdev=n0,mac={self.mac},romfile=,bootindex=1,speed=25000,"
-            "duplex=full",
+            f"virtio-net-pci,netdev=n0,mac={self.mac},romfile=,bootindex={2 if local else 1},"
+            "speed=25000,duplex=full",
             *(["-drive", f"file={os.path.join(self.d, 'nvme.img')},format=raw,if=none,id=nvme",
-               "-device", "nvme,drive=nvme,serial=NVME-LIFE-1"] if self.drive else []),
+               "-device",
+               f"nvme,drive=nvme,serial=NVME-LIFE-1,bootindex={1 if local else 2}"]
+              if self.drive else []),
             "-serial", "mon:stdio", "-monitor", "none",
         ]
         self.qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -288,7 +303,8 @@ class Node:
         self.cli = cli
         self.ca = ca
         self.endpoint = f"https://127.0.0.1:{api_port}"
-        self.log = open(os.path.join(d, "node.log"), "wb")
+        # Appended to: the outage check starts the node a second time.
+        self.log = open(os.path.join(d, "node.log"), "ab")
         self.p = subprocess.Popen([binary], env=env, stdout=self.log, stderr=subprocess.STDOUT)
         self.d = d
 
@@ -362,16 +378,19 @@ def operate(node, machine, host_id, want, seconds):
     raise RuntimeError(f"host {host_id} did not reach {want}: last {last}")
 
 
-def check_host_image_node(machine, host_id, port, d, host_ca, host_ca_key):
+def check_host_image_node(machine, host_id, port, d, host_ca, host_ca_key, since=0,
+                          formatted=True, expect_serial=None):
     """The host image's half (task 7b-2b): its drive made ready, its node
-    started, and the node's TLS answered with this host's certificate.
-    Returns why not, or None."""
+    started, and the node's TLS answered with this host's certificate
+    (with `expect_serial`, that very certificate). Only console output
+    after `since` counts. Returns why not, or None."""
     end = time.time() + 180
-    for want in ("formatted and mounted at /var/lib/kythira/drive0",
+    for want in ("formatted and mounted at /var/lib/kythira/drive0" if formatted
+                 else "mounted at /var/lib/kythira/drive0",
                  "starting /usr/libexec/kythira/service"):
-        while want not in machine.console() and time.time() < end:
+        while want not in machine.console()[since:] and time.time() < end:
             time.sleep(1)
-        if want not in machine.console():
+        if want not in machine.console()[since:]:
             return f"the host image never said {want!r}"
     # A client of the hosts' own CA: the node checks peers against it.
     client_crt, client_key = leaf(d, "hold-client", host_ca, host_ca_key, "IP:127.0.0.1")
@@ -393,6 +412,10 @@ def check_host_image_node(machine, host_id, port, d, host_ca, host_ca_key):
             sans = [v for k, v in cert.get("subjectAltName", ()) if k == "URI"]
             if f"urn:kythira:metal:host:{host_id}" not in sans:
                 return f"the node's certificate names {sans}"
+            if expect_serial is not None and cert.get("serialNumber") != expect_serial:
+                return (f"the node presented certificate {cert.get('serialNumber')}, "
+                        f"not {expect_serial}")
+            machine.last_serial = cert.get("serialNumber")
             say(f"khold_node in the host image answered {version} as {want_cn}, "
                 f"verified against the host CA ({sans})")
             return None
@@ -400,6 +423,64 @@ def check_host_image_node(machine, host_id, port, d, host_ca, host_ca_key):
             last = str(e)
             time.sleep(2)
     return f"the host image's node never answered TLS on its hold port: {last}"
+
+
+def wait_console(machine, want, since, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        if want in machine.console()[since:]:
+            return True
+        time.sleep(1)
+    return want in machine.console()[since:]
+
+
+def check_outage(a, machine, node, env, d, api_port, ca, host_id, hold_port, host_ca,
+                 host_ca_key):
+    """az-cold-start task 4: the host made its netbooted image its
+    last-known-good copy; the zone loses power (the node, which is every
+    layer, and the machine); the machine comes back first, from its copy
+    on the drive, finds no boot node in 30 s and serves with the
+    certificate it last enrolled with, its keys unsealed from the TPM;
+    then the node comes back, and the next power-on from the copy is
+    answered, enrolls again and is in service. Returns the running node
+    and why not, or None."""
+    if "is this host's last-known-good" not in machine.console():
+        return node, "the netbooted host image did not become its last-known-good copy"
+    serial = machine.last_serial
+    machine.power_off()
+    node.close()
+    say("outage: the node and the machine lost power; the machine comes back first")
+    since = len(machine.console())
+    machine.power_on(local=True)
+    if not wait_console(machine, "boot cache: no boot node answered in 30 s", since, 300):
+        return node, "the machine did not boot its copy and wait 30 s for a boot node"
+    why = check_host_image_node(machine, host_id, hold_port, d, host_ca, host_ca_key,
+                                since=since, formatted=False, expect_serial=serial)
+    if why:
+        return node, f"from the copy: {why}"
+    say(f"from its last-known-good copy with the boot layer down, host {host_id} serves "
+        f"with its last certificate ({serial})")
+    machine.power_off()
+    node = Node(a.node, a.cli, env, d, api_port, ca)
+    if not node.ready():
+        return node, "the node did not come back"
+    since = len(machine.console())
+    machine.power_on(local=True)
+    if not wait_console(machine, "kythira-metal-image: enrolled: certificate until", since,
+                        300):
+        return node, "the copy did not enroll once its boot node was back"
+    if "netbooting" in machine.console()[since:]:
+        return node, "the copy netbooted though its boot node names it"
+    why = check_host_image_node(machine, host_id, hold_port, d, host_ca, host_ca_key,
+                                since=since, formatted=False)
+    if why:
+        return node, f"from the copy, answered: {why}"
+    h = node.host(host_id)
+    if h["State"] != "in_service":
+        return node, f"the host is {h['State']} after its boot from the copy"
+    say(f"with its boot node back, the copy enrolled again ({machine.last_serial}) and host "
+        f"{host_id} is in service")
+    return node, None
 
 
 def fail(why, machine=None, node=None):
@@ -425,6 +506,7 @@ def main():
                     help="a khold_node: the role image becomes the host image running it")
     ap.add_argument("--provider", default="", help="kythira-metal-tpm.so, with --service")
     ap.add_argument("--mkfs", default="/usr/sbin/mke2fs")
+    ap.add_argument("--mkfat", default="/usr/sbin/mkfs.fat")
     ap.add_argument("--timeout", type=int, default=1800)
     a = ap.parse_args()
     if bool(a.service) != bool(a.provider):
@@ -436,7 +518,7 @@ def main():
     for f in (OVMF_CODE, OVMF_VARS, "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"):
         if not os.path.exists(f):
             skip(f"{f} not found")
-    for f in (a.kernel, a.init, a.node, a.cli, *([a.service, a.provider, a.mkfs]
+    for f in (a.kernel, a.init, a.node, a.cli, *([a.service, a.provider, a.mkfs, a.mkfat]
                                                    if a.service else [])):
         if not os.path.exists(f):
             skip(f"{f} not built")
@@ -500,6 +582,7 @@ def main():
             run([a.uki_build, "--image", "host", "--init", a.init, "--kernel", a.kernel,
                  "--ca", ca, "--key", keys["db"][0], "--cert", keys["db"][1],
                  "--service", a.service, "--provider", a.provider, "--mkfs", a.mkfs,
+                 "--mkfat", a.mkfat,
                  "--service-env", service_env, "--out", host_dir])
             role_digest, role_pcr11 = stage(host_dir, "host")
             hold_port = free_port()
@@ -547,7 +630,10 @@ def main():
                                 "Pcr11": role_pcr11})
 
         # 1. Unknown: the discovery image reports it.
-        machine = Machine(d, ipxe_dir, vars_fd, [(hold_port, 7460)] if hold_port else [])
+        # The host image lays drive 0 out with its 1 GiB boot cache, so its
+        # drive must hold that twice.
+        machine = Machine(d, ipxe_dir, vars_fd, [(hold_port, 7460)] if hold_port else [],
+                          drive_size="4G" if a.service else "32M")
         machine.power_on()
         if not machine.wait_off(a.timeout // 4):
             return fail("the discovery boot did not power off", machine, node)
@@ -585,6 +671,10 @@ def main():
         say(f"host {host_id} in service after {len(tasks)} power tasks; checks {checks}")
         if a.service:
             why = check_host_image_node(machine, host_id, hold_port, d, host_ca, host_ca_key)
+            if why:
+                return fail(why, machine, node)
+            node, why = check_outage(a, machine, node, env, d, api_port, ca, host_id, hold_port,
+                                     host_ca, host_ca_key)
             if why:
                 return fail(why, machine, node)
         else:
