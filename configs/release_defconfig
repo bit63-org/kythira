@@ -38,3 +38,7 @@ CONFIG_DYNAMODB=y
 CONFIG_S3=y
 CONFIG_METAL=y
 CONFIG_KHOLD=y
+# The release builds the service VM images (Requirement 1.2), which only a
+# build with cardless antikythera hosts can run: metal-uki refuses to make
+# one from a kythira-metal-image built without it.
+CONFIG_ANTIKYTHERA_CARDLESS_HOSTS=y
