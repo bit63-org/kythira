@@ -704,7 +704,9 @@ start at once). 30-31 close the spec.
   - Done, part 2: `read_cut` on the peer channel (peer_wire.hpp): the
     source group's leader serves a chunk of an open cut's frozen view to
     clones' data members; Server::fetch_clone follows redirects to the
-    leader (node test a_clone_hydrates_from_the_source_cut)
+    leader; `CloneVolume` prepares a `clone` cut, whose frozen view reads
+    chunks unwritten at the cut as zeros (node test
+    a_clone_hydrates_from_the_source_cut, khold_block_store_cut_test)
   - Left: 28d must send a clone's members the source volume's layout and
     the source's members the clone's; the daemon's fetch_source from its
     configured stores (waits for
