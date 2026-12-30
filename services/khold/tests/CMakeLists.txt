@@ -69,6 +69,15 @@ if(TARGET kythira_khold_ak_objstore)
     kythira_khold_test(khold_column_upload_test khold_column_upload_test.cpp
         kythira_khold_ak_objstore)
 endif()
+# Task 28c, Requirements 17.1 and 17.2: a group's column content from a
+# snapshot or a version 1 image in an in-memory object store, each chunk
+# checked against its digest, runs of holes in one answer, and every
+# refusal (missing or misnamed manifest, another chunk size, content past
+# the volume, missing or corrupt chunks), through the node's workers.
+if(TARGET kythira_khold_ak_objstore)
+    kythira_khold_test(khold_hydration_source_test khold_hydration_source_test.cpp
+        kythira_khold_ak_objstore)
+endif()
 
 # Task 7, Requirements 1.2, 3.1 to 3.6, 5.1, 6.1, 7.2, 8.1 to 8.4 and 12.1:
 # the stripe group's command codec, geometry, admission, QoS share,
