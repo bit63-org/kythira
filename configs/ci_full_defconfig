@@ -166,3 +166,7 @@ CONFIG_KHOLD=y
 # configs/ci_no_cardless_defconfig is this file without it, and shows the
 # refusals a default build gives.
 CONFIG_ANTIKYTHERA_CARDLESS_HOSTS=y
+# EC2 may place a BlueField-2 server's storage in a VM on its host
+# (antikythera's cardless-host-option Requirement 5.5). Off by default; on
+# here so every leg builds that code.
+CONFIG_ANTIKYTHERA_HOST_STORAGE_VM=y

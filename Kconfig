@@ -681,6 +681,25 @@ config ANTIKYTHERA_CARDLESS_HOSTS
 
 	  Matches antikythera's AK_CARDLESS_HOSTS. Off by default.
 
+# antikythera's .kiro/specs/cardless-host-option/ (Requirement 5.5). EC2 reads
+# it as the KYTHIRA_ANTIKYTHERA_HOST_STORAGE_VM compile definition on its
+# target. It does not need ANTIKYTHERA_CARDLESS_HOSTS.
+config ANTIKYTHERA_HOST_STORAGE_VM
+	bool "Support antikythera hosts whose storage runs in a host VM"
+	default n
+	depends on EC2
+	help
+	  Lets EC2 choose the host_storage card placement for antikythera
+	  BlueField-2 servers: helm and oar-net stay on the card, and the
+	  storage service (oar-blk) runs in a storage VM on the host, which
+	  holds its keys in host memory. With it on, EC2's placement keeps
+	  tenants that require card-held keys off such servers.
+
+	  With it off, EC2 never chooses host_storage, and oar-blk stays
+	  on the card.
+
+	  Matches antikythera's AK_HOST_STORAGE_VM. Off by default.
+
 endmenu # Service Modules
 
 # (mainmenu close is implicit at EOF)
