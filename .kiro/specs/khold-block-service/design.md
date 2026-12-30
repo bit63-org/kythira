@@ -596,8 +596,9 @@ fetch always wins. Rules on the leader, before it appends:
   later hydrate would otherwise fill it with old data;
 - a write needs no wait.
 
-**Fetch.** For `snapshot` and `image` sources under the same lineage key
-the leader fetches the chunk object itself (antikythera's `Fetcher`,
+**Fetch.** For `snapshot` sources under the volume's own key (an `image`
+source is always foreign-keyed, the layout codec says so) the leader
+fetches the chunk object itself (antikythera's `Fetcher`,
 digest checked), cuts out its column's blocks, drops all-zero blocks
 (they read as zeros anyway), and proposes the `hydrate` entries and
 then the chunk's `hydrated` entry, which replicate to the other data
@@ -605,7 +606,13 @@ members like any write. For a
 `volume_cut` source (a clone) it reads the corresponding column of the
 source volume's frozen view from the source group's leader over the
 peer channel (`peer_wire.hpp`, a new `read_cut` request answered only by
-the source group's leader in its term). A clone keeps its source's `G`,
+the source group's leader in its term). The clone's members learn where
+the source's members are from the source volume's layout, and the
+source's members learn who may ask from the clone's: the controller
+sends each side the other's layout (28d). A source member answers
+`read_cut` only to a data member of a layout naming its volume as a
+`volume_cut` source, and only while it leads, naming the leader it knows
+otherwise. A clone keeps its source's `G`,
 `SU` and block size, so column `g` of the clone hydrates from column `g`
 of the source; a clone into another shape is a clone then a re-stripe
 (task 29). The source's cut stays open until every clone group reports

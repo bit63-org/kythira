@@ -701,8 +701,13 @@ start at once). 30-31 close the spec.
     cases restore_under_load, restore_leader_lost_mid_fetch,
     restore_guest_writes_race_hydration, restore_zero_waits_for_hydration,
     restore_under_another_key; khold_hydration_source_test
-  - Left: `read_cut` on the peer channel for clones; the daemon's
-    fetch_source from its configured stores (waits for
+  - Done, part 2: `read_cut` on the peer channel (peer_wire.hpp): the
+    source group's leader serves a chunk of an open cut's frozen view to
+    clones' data members; Server::fetch_clone follows redirects to the
+    leader (node test a_clone_hydrates_from_the_source_cut)
+  - Left: 28d must send a clone's members the source volume's layout and
+    the source's members the clone's; the daemon's fetch_source from its
+    configured stores (waits for
     KYTHIRA_KHOLD_SNAPSHOT_STORES, #1428); a replica added to a sourced
     group starts unhydrated and re-fetches what its log never marked (the
     group snapshot could carry the bitmap)

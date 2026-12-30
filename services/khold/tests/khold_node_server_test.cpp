@@ -499,6 +499,33 @@ BOOST_AUTO_TEST_CASE(peer_wire_round_trips) {
     }
     const std::array<std::byte, 1> unknown{std::byte{4}};
     BOOST_TEST(!kn::decode_copy_answer(unknown, bs).has_value());
+
+    // read_cut (task 28c): the request, and each answer's shape.
+    const kn::PeerRequest rc = kn::ReadCutRequest{7, 9, 3};
+    const auto rcb = kn::decode_request(kn::encode(rc));
+    BOOST_REQUIRE(rcb && std::holds_alternative<kn::ReadCutRequest>(*rcb));
+    BOOST_TEST(std::get<kn::ReadCutRequest>(*rcb).cut_id == 9U);
+    BOOST_TEST(std::get<kn::ReadCutRequest>(*rcb).chunk == 3U);
+    BOOST_TEST(!kn::decode_request(kn::encode(kn::PeerRequest{kn::ReadCutRequest{7, 0, 3}})));
+    const kn::ReadCutAnswer ok{kn::ReadCutStatus::ok, 0,
+                               std::vector<std::byte>(2 * bs, std::byte{7})};
+    BOOST_TEST((kn::decode_read_cut_answer(kn::encode(ok), bs) == ok));
+    const kn::ReadCutAnswer redirect{kn::ReadCutStatus::not_leader, 2, {}};
+    BOOST_TEST((kn::decode_read_cut_answer(kn::encode(redirect), bs) == redirect));
+    const kn::ReadCutAnswer gone{kn::ReadCutStatus::gone, 0, {}};
+    BOOST_TEST((kn::decode_read_cut_answer(kn::encode(gone), bs) == gone));
+    auto torn = kn::encode(ok);
+    torn.pop_back();  // not whole blocks
+    BOOST_TEST(!kn::decode_read_cut_answer(torn, bs).has_value());
+    auto extra = kn::encode(gone);
+    extra.push_back(std::byte{0});
+    BOOST_TEST(!kn::decode_read_cut_answer(extra, bs).has_value());
+    auto led = kn::encode(gone);
+    led[1] = std::byte{1};  // a leader on anything but not_leader
+    BOOST_TEST(!kn::decode_read_cut_answer(led, bs).has_value());
+    auto bad = kn::encode(gone);
+    bad[0] = std::byte{5};
+    BOOST_TEST(!kn::decode_read_cut_answer(bad, bs).has_value());
 }
 
 BOOST_AUTO_TEST_CASE(members_found_the_group_from_layouts_and_serve_writes) {
@@ -1110,3 +1137,132 @@ BOOST_AUTO_TEST_CASE(snapshot_upload_stores_the_column_and_ends_the_cut) {
     BOOST_TEST((again->status == proto::OpStatus::unknown_cut));
 }
 #endif
+
+// Task 28c: a clone of the volume, on two other servers, hydrates from an
+// open cut of the source through the source group's leader: it reads
+// what the source held at the cut, not what was written after, and its
+// own writes win. The source answers only clones' members, and only its
+// leader answers.
+BOOST_AUTO_TEST_CASE(a_clone_hydrates_from_the_source_cut) {
+    Cluster c;
+    for (std::uint64_t id = 1; id <= 5; ++id) {
+        c.start(id);
+    }
+    const auto src = base_layout(1);
+    for (std::uint64_t id = 1; id <= 3; ++id) {
+        c.send_layout(id, src);
+    }
+    BOOST_REQUIRE(krg::wait_until([&] { return c.leader().has_value(); }));
+    BOOST_REQUIRE(c.write_ok(3, std::byte{0x11}, 1));
+    BOOST_REQUIRE(c.write_ok(20, std::byte{0x22}, 1));
+    const auto leader = *c.leader();
+    c.servers[leader]->accept_volume_op(
+        snapshot_op(leader, 1, proto::SnapshotPrepare{.cut_id = 7, .timeout_ms = 3000}));
+    BOOST_REQUIRE(outcome(c, 1).has_value());
+    c.servers[leader]->accept_volume_op(
+        snapshot_op(leader, 2, proto::SnapshotCommit{.cut_id = 7, .uploader = leader}));
+    const auto committed = outcome(c, 2);
+    BOOST_REQUIRE(committed.has_value());
+    BOOST_REQUIRE((committed->status == proto::OpStatus::ok));
+    BOOST_REQUIRE(c.write_ok(3, std::byte{0x33}, 1));  // after the cut
+
+    // Before any clone layout reached it, the source refuses to answer.
+    const auto ask = [&](std::uint64_t to, std::uint64_t from) {
+        std::promise<std::vector<std::byte>> p;
+        auto f = p.get_future();
+        c.servers[to]->peer_request(from,
+                                    kn::encode(kn::PeerRequest{kn::ReadCutRequest{group, 7, 0}}),
+                                    [&p](std::vector<std::byte> b) { p.set_value(std::move(b)); });
+        BOOST_REQUIRE(f.wait_for(5s) == std::future_status::ready);
+        return kn::decode_read_cut_answer(f.get(), bs);
+    };
+    BOOST_TEST((ask(leader, 4)->status == kn::ReadCutStatus::not_ready));
+
+    constexpr std::uint64_t clone_group = 200;
+    auto clone = base_layout(1);
+    clone.volume_id = khold_test::volume_id + 1;
+    clone.groups[0].group_id = clone_group;
+    // Members in ascending server order: the witness (3), then 4 and 5.
+    auto& members = clone.groups[0].members;
+    members = {members[2], members[0], members[1]};
+    members[1].server_id = 4;
+    members[1].endpoint = khold_test::endpoint(4);
+    members[2].server_id = 5;
+    members[2].endpoint = khold_test::endpoint(5);
+    proto::LayoutSource from;
+    from.kind = proto::LayoutSourceKind::volume_cut;
+    from.chunk_shift = 16;
+    from.hydrate_mib_per_s = 64;
+    from.source_volume = khold_test::volume_id;
+    from.cut_id = 7;
+    clone.source = from;
+    clone.flags |= proto::layout_flags::sourced;
+    for (std::uint64_t id = 1; id <= 5; ++id) {
+        c.send_layout(id, clone);
+    }
+    for (const std::uint64_t id : {4U, 5U}) {
+        c.send_layout(id, src);
+    }
+    // A follower of the source names its leader.
+    const auto follower = leader == 1 ? 2U : 1U;
+    const auto redirect = ask(follower, 4);
+    BOOST_REQUIRE(redirect.has_value());
+    BOOST_TEST((redirect->status == kn::ReadCutStatus::not_leader));
+    BOOST_TEST(redirect->leader == leader);
+    // A server that is in no clone: still refused.
+    BOOST_TEST((ask(leader, 3)->status == kn::ReadCutStatus::not_ready));
+
+    const auto clone_read = [&](std::uint64_t lba) -> std::optional<std::byte> {
+        std::optional<std::byte> got;
+        const bool ok = krg::wait_until([&] {
+            for (const std::uint64_t id : {4U, 5U}) {
+                std::promise<kh::PartResult> p;
+                auto f = p.get_future();
+                c.servers[id]->post([&] {
+                    auto l = c.servers[id]->local(clone_group);
+                    if (!l) {
+                        p.set_value(kh::PartResult{proto::HoldV2Status::not_leader, 0, {}, {}});
+                        return;
+                    }
+                    kh::Part part;
+                    part.header.opcode = proto::HoldV2Opcode::read;
+                    part.header.volume_id = clone.volume_id;
+                    part.header.epoch = 1;
+                    part.header.attachment_id = khold_test::attachment_id;
+                    part.header.generation = khold_test::generation;
+                    part.header.group_id = clone_group;
+                    part.header.lba = lba;
+                    part.header.blocks = 1;
+                    l->serve(std::move(part),
+                             [&p](kh::PartResult r) { p.set_value(std::move(r)); });
+                });
+                if (f.wait_for(5s) != std::future_status::ready) {
+                    continue;
+                }
+                auto r = f.get();
+                if (r.status == proto::HoldV2Status::ok && r.data.size() == bs) {
+                    got = r.data.front();
+                    return true;
+                }
+            }
+            return false;
+        });
+        return ok ? got : std::nullopt;
+    };
+    BOOST_TEST((clone_read(3) == std::byte{0x11}));  // as at the cut
+    BOOST_TEST((clone_read(20) == std::byte{0x22}));
+    BOOST_TEST((clone_read(40) == std::byte{0}));
+    BOOST_TEST(c.servers[leader]->stats().cut_reads_served > 0U);
+    // The walker brings the whole column in on both of the clone's data
+    // members.
+    BOOST_REQUIRE(krg::wait_until([&] {
+        return std::ranges::all_of(std::array<std::uint64_t, 2>{4, 5}, [&](std::uint64_t id) {
+            return c.on(id, [&] {
+                auto l = c.servers[id]->local(clone_group);
+                return l && l->group()->unhydrated_chunks() == 0;
+            });
+        });
+    }));
+    // The source itself still reads its own newer write.
+    BOOST_REQUIRE(c.reads(3, std::byte{0x33}, 1));
+}

@@ -10,9 +10,11 @@ current list of outstanding work, see [TODO.md](TODO.md).
   yet copied waits while the leader fetches that piece from the object
   store and checks it, and a background copy fills in the rest at the
   volume's pace. Writes never wait, and a write always wins over the
-  copy. Images under another key are left to the attaching server to
-  fill, as with hold (khold task 28c, first part; clones and the node's
-  store settings come next).
+  copy. A clone of a volume reads what the volume held at the clone's
+  moment from the volume's own servers, while the volume goes on being
+  written. Images are left to the attaching server to fill, as with hold,
+  since khold cannot re-encrypt them (khold task 28c; the node's store
+  settings and the controller's side come next).
 
 - **khold replicas can track which parts of a restored volume are in
   place.** A replica of a volume made from a snapshot or image now keeps

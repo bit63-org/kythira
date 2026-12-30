@@ -9,12 +9,13 @@
 //  1. Each group of a width-2 volume restored from a version 2 snapshot
 //     gets exactly its column's chunks, checked against their digests,
 //     and runs of holes as one answer.
-//  2. A version 1 image (one data object) is read by range.
-//  3. A manifest that is missing, does not match its name, has another
-//     chunk size or holds content past the volume's end fails to open; a
+//  2. An image (always foreign-keyed: oar-blk hydrates it) or a foreign
+//     snapshot is refused; so is a manifest that is missing, does not
+//     match its name, has another chunk size or holds content past the
+//     volume's end; a
 //     chunk object that is missing fails, one that keeps reading corrupt
 //     or failing is unavailable, and one a retry fixes is fetched.
-//  4. HydrationSources answers through its workers, opens a group's
+//  3. HydrationSources answers through its workers, opens a group's
 //     source once, and says unavailable for a store it does not know.
 
 #define BOOST_TEST_MODULE khold_hydration_source_test
@@ -170,19 +171,6 @@ BOOST_AUTO_TEST_CASE(each_group_gets_its_column_from_a_snapshot, *boost::unit_te
     BOOST_TEST(seen.size() == volume_chunks);  // every chunk, once
 }
 
-BOOST_AUTO_TEST_CASE(a_version_1_image_is_read_by_range, *boost::unit_test::timeout(30)) {
-    Source s{false};
-    const auto geo = geometry(s.layout);
-    auto src = kn::ColumnSource::open(s.store, prefix, s.layout, s.group_id(1));
-    BOOST_REQUIRE(src.has_value());
-    for (std::uint64_t c = 0; c < (*src)->column_chunks(); ++c) {
-        const auto v = geo.to_volume(1, c);
-        auto got = (*src)->fetch(c);
-        BOOST_REQUIRE(got.has_value());
-        BOOST_TEST((holes.contains(v) ? got->data.empty() : got->data == chunk_bytes(v)));
-    }
-}
-
 BOOST_AUTO_TEST_CASE(bad_sources_and_chunks_are_refused, *boost::unit_test::timeout(30)) {
     using E = kh::SourceError;
     {
@@ -206,6 +194,17 @@ BOOST_AUTO_TEST_CASE(bad_sources_and_chunks_are_refused, *boost::unit_test::time
     }
     {
         Source s{true, shift, volume_chunks + 2};  // content past the volume's end
+        BOOST_TEST((kn::ColumnSource::open(s.store, prefix, s.layout, s.group_id(0)).error() ==
+                    E::failed));
+    }
+    {
+        Source s{false};  // an image
+        BOOST_TEST((kn::ColumnSource::open(s.store, prefix, s.layout, s.group_id(0)).error() ==
+                    E::failed));
+    }
+    {
+        Source s;  // a snapshot under another key
+        s.layout.source->flags = proto::source_flags::foreign_key;
         BOOST_TEST((kn::ColumnSource::open(s.store, prefix, s.layout, s.group_id(0)).error() ==
                     E::failed));
     }
