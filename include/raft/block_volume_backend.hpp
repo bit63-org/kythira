@@ -60,6 +60,12 @@ struct block_volume_condition {
     bool _io_suspended = false;
     bool _impaired = false;
     bool _loss_possible = false;
+    /// Restored from a snapshot or image and not every chunk is copied
+    /// yet: reads of the rest wait for the source. khold only.
+    bool _hydrating = false;
+    /// A fast snapshot restore that is not hydrated yet: the API reports
+    /// the volume `creating` and it cannot be attached. khold only.
+    bool _creating = false;
 };
 
 /// The backend's refusals, as the API maps them to its errors.

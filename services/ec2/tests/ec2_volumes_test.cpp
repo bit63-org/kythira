@@ -375,6 +375,10 @@ BOOST_FIXTURE_TEST_CASE(states_follow_the_master, fixture) {
     BOOST_TEST(element(ok("Action=DescribeVolumes&VolumeId.1=" + id), "status") == "creating");
     BOOST_TEST(element(ok("Action=DescribeVolumeStatus"), "status") == "insufficient-data");
     backend._conditions[n]._reported = 2;
+    // A fast snapshot restore stays creating until it is hydrated (khold).
+    backend._conditions[n]._creating = true;
+    BOOST_TEST(element(ok("Action=DescribeVolumes&VolumeId.1=" + id), "status") == "creating");
+    backend._conditions[n]._creating = false;
     BOOST_TEST(element(ok("Action=DescribeVolumes&VolumeId.1=" + id), "status") == "available");
     BOOST_TEST(element(ok("Action=DescribeVolumeStatus"), "status") == "ok");
     backend._conditions[n]._attachments = 1;

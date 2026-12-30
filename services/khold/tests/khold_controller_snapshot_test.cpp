@@ -9,6 +9,8 @@
 // the host, failure after the last attempt, one cut per volume, deletion
 // through lineage sweeps that wait for uploads, lineage erasure only once
 // nothing of it is left, and a controller rebuilt mid-cut and mid-upload.
+// Restores (task 28d): the source in the first layout, fast restores
+// creating until hydrated, and what waits for hydration.
 
 #define BOOST_TEST_MODULE khold_controller_snapshot_test
 #include <boost/test/unit_test.hpp>
@@ -120,8 +122,9 @@ struct World {
         return *rec;
     }
 
-    // Every member of every group of `volume` reports; the leaders as such.
-    auto report(std::uint64_t volume) -> void {
+    // Every member of every group of `volume` reports; the leaders as such,
+    // with `unhydrated` column chunks left.
+    auto report(std::uint64_t volume, std::uint32_t unhydrated = 0) -> void {
         const auto* rec = c.volume(volume);
         BOOST_REQUIRE(rec != nullptr);
         for (const auto& g : rec->layout.groups) {
@@ -136,7 +139,8 @@ struct World {
                                      .term = term,
                                      .state = m.server_id == leader
                                                   ? proto::GroupMemberState::leader
-                                                  : proto::GroupMemberState::follower});
+                                                  : proto::GroupMemberState::follower,
+                                     .unhydrated_chunks = unhydrated});
                 r.body = s;
                 c.on_report(r, now);
             }
@@ -186,6 +190,37 @@ struct World {
         BOOST_REQUIRE_GT(answer_all(Kind::snapshot_prepare), 0U);
         BOOST_REQUIRE_GT(answer_all(Kind::snapshot_commit), 0U);
         commit_all();
+    }
+
+    // Snapshot `id` of `volume`, completed with manifest name_of(`name`).
+    auto completed(std::uint64_t id, std::uint64_t volume, std::uint8_t name) -> void {
+        const kc::SnapshotSpec spec{.snapshot_id = id, .volume_id = volume};
+        BOOST_REQUIRE(c.create_snapshots({&spec, 1}, now).has_value());
+        commit_all();
+        cut();
+        c.tick(now);
+        BOOST_REQUIRE_GT(answer_all(Kind::snapshot_upload), 0U);
+        c.manifest_assembled(id, c.snapshot(id)->cut_id, name_of(name), now);
+        commit_all();
+        BOOST_REQUIRE(state(id) == SnapshotState::completed);
+    }
+
+    // A volume restored from `source`, its groups led by their first member.
+    auto restored(std::uint64_t id, std::uint64_t lineage, const kc::VolumeSource& source)
+        -> const kc::VolumeRecord& {
+        BOOST_REQUIRE(c.create_volume({.volume_id = id,
+                                       .lineage_id = lineage,
+                                       .capacity_blocks = 10 * gib / 4096,
+                                       .source = source},
+                                      now)
+                          .has_value());
+        commit_all();
+        const auto* rec = c.volume(id);
+        BOOST_REQUIRE(rec != nullptr);
+        for (const auto& g : rec->layout.groups) {
+            leaders[g.group_id] = {g.members.front().server_id, 1};
+        }
+        return *rec;
     }
 
     auto state(std::uint64_t id) -> SnapshotState {
@@ -673,4 +708,134 @@ BOOST_AUTO_TEST_CASE(a_volume_without_snapshots_still_erases_its_lineage_at_once
     w.commit_all();
     BOOST_CHECK(w.t.destroyed == std::vector<std::uint64_t>{100});
     BOOST_CHECK(w.c.create_snapshots({&spec, 1}, w.now).error() == Error::unknown_volume);
+}
+
+// Task 28d: a restore names its source in the volume's first layout. Under
+// the snapshot's own lineage the leaders fetch; under another the key is
+// foreign; an image is always foreign; fast restores need the volume's key.
+BOOST_AUTO_TEST_CASE(a_restore_names_its_source_in_the_first_layout,
+                     *boost::unit_test::timeout(30)) {
+    World w;
+    w.volume(1, 100);
+    w.completed(50, 1, 7);
+
+    const auto& same = w.restored(2, 100, {.snapshot_id = 50});
+    BOOST_REQUIRE(same.layout.source.has_value());
+    BOOST_CHECK((same.layout.flags & proto::layout_flags::sourced) != 0);
+    const auto& s = *same.layout.source;
+    BOOST_CHECK(s.kind == proto::LayoutSourceKind::snapshot);
+    BOOST_CHECK(s.manifest_name == name_of(7));
+    BOOST_CHECK_EQUAL(s.store_id, 1U);
+    BOOST_CHECK_EQUAL(s.chunk_shift, w.c.snapshot(50)->geometry.chunk_shift);
+    BOOST_CHECK_EQUAL(s.hydrate_mib_per_s, 64U);
+    BOOST_CHECK_EQUAL(s.flags, 0U);
+
+    const auto& other = w.restored(3, 200, {.snapshot_id = 50, .hydrate_mib_per_s = 10});
+    BOOST_CHECK_EQUAL(other.layout.source->flags, proto::source_flags::foreign_key);
+    BOOST_CHECK_EQUAL(other.layout.source->hydrate_mib_per_s, 10U);
+
+    const auto& image = w.restored(4, 300,
+                                   {.kind = kc::VolumeSource::Kind::image,
+                                    .store_id = 9,
+                                    .manifest_name = name_of(9),
+                                    .chunk_shift = 18});
+    BOOST_CHECK(image.layout.source->kind == proto::LayoutSourceKind::image);
+    BOOST_CHECK_EQUAL(image.layout.source->flags, proto::source_flags::foreign_key);
+    BOOST_CHECK_EQUAL(image.layout.source->chunk_shift, 18U);
+    BOOST_CHECK_EQUAL(image.layout.source->store_id, 9U);
+
+    const auto make = [&](std::uint64_t id, std::uint64_t lineage, std::uint64_t blocks,
+                          const kc::VolumeSource& src) {
+        return w.c.create_volume(
+            {.volume_id = id, .lineage_id = lineage, .capacity_blocks = blocks, .source = src},
+            w.now);
+    };
+    const auto blocks = 10 * gib / 4096;
+    BOOST_CHECK(make(5, 100, blocks, {.snapshot_id = 99}).error() == Error::unknown_snapshot);
+    BOOST_CHECK(make(5, 100, blocks / 2, {.snapshot_id = 50}).error() == Error::bad_spec);
+    BOOST_CHECK(make(5, 200, blocks, {.snapshot_id = 50, .fast = true}).error() ==
+                Error::bad_spec);  // foreign and fast
+    BOOST_CHECK(
+        make(5, 300, blocks, {.kind = kc::VolumeSource::Kind::image, .store_id = 9}).error() ==
+        Error::bad_spec);                                                    // no manifest
+    BOOST_CHECK(make(5, 100, 2 * blocks, {.snapshot_id = 50}).has_value());  // larger is fine
+}
+
+// Requirement 11.5 and design "Fast restore": a fast restore is creating,
+// and refuses attachments, until every group's leader reports its column
+// hydrated; the walk runs at the fast rate. Until then the volume cannot be
+// snapshotted or grown, nor its snapshot deleted; once hydrated, a later
+// report of chunks left does not make it creating again.
+BOOST_AUTO_TEST_CASE(a_fast_restore_is_creating_until_every_group_is_hydrated,
+                     *boost::unit_test::timeout(30)) {
+    World w;
+    w.volume(1, 100);
+    w.completed(50, 1, 7);
+    const auto& rec = w.restored(2, 100, {.snapshot_id = 50, .fast = true});
+    BOOST_CHECK_EQUAL(rec.layout.source->flags, proto::source_flags::fast);
+    BOOST_CHECK_EQUAL(rec.layout.source->hydrate_mib_per_s, 1000U);
+
+    auto h = w.c.volume_health(2);
+    BOOST_REQUIRE(h.has_value());
+    BOOST_CHECK(h->sourced && !h->hydrated && h->creating);
+    BOOST_CHECK(w.c.attach(2, 10, 6, proto::AttachMode::rw, w.now).error() == Error::hydrating);
+
+    w.report(2, 5);
+    h = w.c.volume_health(2);
+    BOOST_CHECK(h->creating);
+    BOOST_CHECK_EQUAL(h->unhydrated_chunks, 5U * rec.layout.groups.size());
+    const kc::SnapshotSpec snap{.snapshot_id = 60, .volume_id = 2};
+    BOOST_CHECK(w.c.create_snapshots({&snap, 1}, w.now).error() == Error::hydrating);
+    BOOST_CHECK(w.c.resize(2, 20 * gib / 4096, w.now).error() == Error::hydrating);
+    BOOST_CHECK(w.c.delete_snapshot(50, w.now).error() == Error::hydrating);
+
+    // One group hydrated is not enough.
+    const auto first = rec.layout.groups.front();
+    proto::Report r;
+    r.server_id = first.members.front().server_id;
+    proto::GroupStatus gs;
+    gs.entries.push_back({.volume_id = 2,
+                          .group_id = first.group_id,
+                          .epoch = rec.layout.epoch,
+                          .term = 1,
+                          .state = proto::GroupMemberState::leader,
+                          .unhydrated_chunks = 0});
+    r.body = gs;
+    w.c.on_report(r, w.now);
+    BOOST_CHECK(w.c.volume_health(2)->creating);
+
+    w.report(2, 0);
+    h = w.c.volume_health(2);
+    BOOST_CHECK(h->hydrated && !h->creating);
+    BOOST_CHECK(w.c.attach(2, 10, 6, proto::AttachMode::rw, w.now).has_value());
+    w.commit_all();
+    w.report(2, 3);  // a replacement leader with its own copy to fetch
+    BOOST_CHECK(w.c.volume_health(2)->hydrated);
+    BOOST_CHECK(w.c.create_snapshots({&snap, 1}, w.now).has_value());
+    w.commit_all();
+    BOOST_CHECK(w.c.delete_snapshot(50, w.now).has_value());
+}
+
+// A restore that is not fast attaches at once (reads wait for the source).
+BOOST_AUTO_TEST_CASE(a_lazy_restore_attaches_at_once, *boost::unit_test::timeout(30)) {
+    World w;
+    w.volume(1, 100);
+    w.completed(50, 1, 7);
+    w.restored(2, 100, {.snapshot_id = 50});
+    w.report(2, 4);
+    const auto h = w.c.volume_health(2);
+    BOOST_CHECK(h->sourced && !h->hydrated && !h->creating);
+    BOOST_CHECK(w.c.attach(2, 10, 6, proto::AttachMode::rw, w.now).has_value());
+    // Its snapshot stays until the restore is hydrated, even while the
+    // volume's first layout is only proposed.
+    BOOST_REQUIRE(w.c.create_volume({.volume_id = 3,
+                                     .lineage_id = 100,
+                                     .capacity_blocks = 10 * gib / 4096,
+                                     .source = kc::VolumeSource{.snapshot_id = 50}},
+                                    w.now)
+                      .has_value());
+    w.report(2, 0);
+    BOOST_CHECK(w.c.delete_snapshot(50, w.now).error() == Error::hydrating);  // volume 3
+    w.commit_all();
+    BOOST_CHECK(w.c.delete_snapshot(50, w.now).error() == Error::hydrating);
 }

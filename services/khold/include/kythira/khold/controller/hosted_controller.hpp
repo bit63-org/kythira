@@ -317,6 +317,8 @@ public:
         c._serving = h->groups != 0 && h->led == h->groups;
         c._io_suspended = (v->layout.flags & proto::layout_flags::io_suspended) != 0;
         c._impaired = (v->layout.flags & proto::layout_flags::impaired) != 0;
+        c._hydrating = h->sourced && !h->hydrated;
+        c._creating = h->creating;
         return c;
     }
 
