@@ -1143,6 +1143,12 @@ private:
     };
     std::unordered_map<node_id_type, append_in_flight> _append_in_flight;
 
+    // Followers with a stand-in heartbeat (see _append_in_flight) in flight;
+    // at most one each, so a follower that does not answer is held to the
+    // batch and one stand-in per group instead of one connection per tick.
+    // Cleared on election and by the stand-in's own completion.
+    std::unordered_set<node_id_type> _standin_in_flight;
+
     // Track unresponsive followers for monitoring
     std::unordered_set<node_id_type> _unresponsive_followers;
 
@@ -9165,6 +9171,7 @@ auto node<Types>::become_leader() -> void {
     // Initialize leader-specific state
     _last_append_sent.clear();
     _append_in_flight.clear();
+    _standin_in_flight.clear();
     auto last_log_idx = get_last_log_index();
     auto init_peer = [&](const node_id_type& peer_id) {
         if (peer_id != _node_id) {
@@ -9704,6 +9711,31 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
             if (!heartbeat_only) {
                 _append_in_flight.erase(busy);
             }
+            // At most one stand-in per half heartbeat interval. Every
+            // client command and every host tick (2 ms in multi-raft)
+            // replicates, and while a batch is in flight nothing counts the
+            // follower as covered, so each of those used to send a
+            // stand-in. Against a follower that answers slowly or not at
+            // all (restarting, resetting connections) each stand-in held a
+            // connection through its retries, and the leader filled the
+            // follower's connection cap with them: every later request,
+            // the batch's own retries included, was reset, and nothing
+            // committed for minutes (khold docker colocated run, 12-30).
+            // Half an interval keeps the follower's gap between messages
+            // at no more than one heartbeat interval for any tick rate; one
+            // stand-in in flight at a time (_standin_in_flight) bounds what
+            // a follower that never answers can hold.
+            if (heartbeat_only && !need_snapshot) {
+                if (_standin_in_flight.contains(target)) {
+                    return;
+                }
+                if (const auto sent = _last_append_sent.find(target);
+                    sent != _last_append_sent.end() &&
+                    now - sent->second._at < _heartbeat_interval / 2) {
+                    return;
+                }
+                _standin_in_flight.insert(target);
+            }
         }
 
         if (!need_snapshot) {
@@ -9766,6 +9798,14 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                            {"leader_commit", std::to_string(_commit_index)}});
 
             timeout = _config.append_entries_timeout();
+            // A stand-in that has not come back in half an election timeout
+            // is too late to keep the follower's timer anyway; waiting the
+            // full RPC timeout for it only kept the next one from going
+            // (one stand-in in flight at a time, above).
+            if (heartbeat_only) {
+                timeout = std::min(timeout, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                _config.election_timeout_min() / 2));
+            }
         }
     }
     // _mutex released — safe to do blocking I/O now.
@@ -9799,14 +9839,26 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
             return _network_client.send_append_entries(target, request, timeout);
         };
 
-        // Execute with retry using ErrorHandler (exponential backoff with jitter)
+        // Execute with retry using ErrorHandler (exponential backoff with
+        // jitter). A stand-in is sent once: the next tick sends another
+        // anyway, so a retried one only ever arrived after its replacement
+        // and held a connection to the follower while it waited.
+        std::optional<typename append_entries_error_handler_t::retry_policy> policy;
+        if (heartbeat_only) {
+            policy = typename append_entries_error_handler_t::retry_policy{
+                .initial_delay = std::chrono::milliseconds{100},
+                .max_delay = std::chrono::milliseconds{100},
+                .backoff_multiplier = 2.0,
+                .jitter_factor = 0.0,
+                .max_attempts = 1};
+        }
         auto response_future = _append_entries_error_handler.execute_with_retry(
-            "append_entries", std::move(rpc_operation));
+            "append_entries", std::move(rpc_operation), policy);
 
         // Handle response asynchronously using thenTry to get folly::Try<response>
         std::move(response_future)
-            .thenTry([this, target, next_idx, entry_count, start_time, sent_term, sent_at,
-                      stop_flag = _stop_flag, scope = _async_scope](auto try_response) {
+            .thenTry([this, target, next_idx, entry_count, heartbeat_only, start_time, sent_term,
+                      sent_at, stop_flag = _stop_flag, scope = _async_scope](auto try_response) {
                 // The ticket is what makes this guard load-bearing rather than
                 // advisory: while it is held, stop()'s drain cannot return, so
                 // `this` cannot be destroyed underneath the body below.
@@ -9822,6 +9874,9 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                 std::unique_lock<std::mutex> lock(_mutex);
 
                 // This RPC's slot, if it held one and nothing replaced it.
+                if (heartbeat_only) {
+                    _standin_in_flight.erase(target);
+                }
                 if (entry_count != 0) {
                     if (const auto it = _append_in_flight.find(target);
                         it != _append_in_flight.end() && it->second._next_index == next_idx) {
@@ -9855,7 +9910,14 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                     }
 
                     _unresponsive_followers.insert(target);
-                    _last_append_sent.erase(target);
+                    // A failed stand-in keeps its send time, so the
+                    // half-interval spacing above still holds: a follower
+                    // that refuses connections at once would otherwise be
+                    // sent a stand-in on every tick. A failed batch is
+                    // resent on the next tick.
+                    if (!heartbeat_only) {
+                        _last_append_sent.erase(target);
+                    }
                     note_peer_rpc_failure(target);
 
                     _metrics.set_metric_name("raft_append_entries_failed");
@@ -10030,6 +10092,11 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                                                           {"error", e.what()}});
 
         _unresponsive_followers.insert(target);
+        // No reply handler will run to free the stand-in's slot.
+        if (heartbeat_only) {
+            const std::lock_guard<std::mutex> lock(_mutex);
+            _standin_in_flight.erase(target);
+        }
     }
     warn_if_slow_append_send(target, send_entered, lock_acquired, start_time);
 }
