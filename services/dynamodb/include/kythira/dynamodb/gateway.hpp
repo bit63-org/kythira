@@ -2065,6 +2065,29 @@ private:
         if (target.starts_with(handoff::k_prefix)) {
             return handoff_call(req, by_identity);
         }
+        if constexpr (!serves_ops) {
+            // A front end without the data role serves no forwarded op, so
+            // it says so at once. Peers still dial it as a voter when it
+            // was one: the route rows a front end is given keep an
+            // evacuated, released node among the voters (the map lags the
+            // membership), and its peer-gateway address is now this front
+            // end. Answered past the check below instead, the op waited
+            // on `settle_namespaces`, whose lock is held across a catalog
+            // call that, on this node, is itself sent to that address: the
+            // first catalog call of a front end recreated without data
+            // stalled every request on it for the forward timeout (20 s),
+            // and every peer that sent it an op lost the answer
+            // (run_migration.sh, "clients on ddb-1, a front end without
+            // data", then "data apart: ddb-3 down"). A refusal moves the
+            // sender to the next node in milliseconds.
+            if (target == k_forward_path) {
+                auto res = gateway_detail::text_reply(
+                    http::status::not_found, req.version(),
+                    "this node holds no replica (roles " + _config.roles.to_string() + ")\n");
+                res.set(k_roles_header, _config.roles.to_string());
+                return res;
+            }
+        }
         if (!_ready.load() || !settle_namespaces()) {
             https::response res{http::status::service_unavailable, req.version()};
             res.prepare_payload();
