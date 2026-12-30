@@ -50,6 +50,7 @@
 #include <kythira/ec2/ec2_codec.hpp>
 
 #include <raft/aws_ec2_protocol.hpp>
+#include <raft/aws_request_authorizer.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -102,9 +103,10 @@ public:
                                                      const kms_context& context)
         -> kms_result<kms_bytes> = 0;
     /// A grant on the tenant's key for the EC2 principal to Encrypt and
-    /// Decrypt under `context`, made with the caller's account's rights
-    /// (EBS's grant). Answers the grant ID.
-    virtual auto create_grant(std::string_view key, std::string_view account,
+    /// Decrypt under `context`, made with the rights of `caller`, the
+    /// principal whose CreateVolume asked for the key (EBS's grant).
+    /// Answers the grant ID.
+    virtual auto create_grant(std::string_view key, const aws_auth::principal_context& caller,
                               const kms_context& context) -> kms_result<std::string> = 0;
     virtual auto encrypt(std::string_view key, std::span<const std::byte> plaintext,
                          const kms_context& context) -> kms_result<kms_bytes> = 0;
@@ -327,9 +329,10 @@ public:
     }
 
     /// Gives `lineage` its key and wrapped data key (once; a ready
-    /// lineage answers at once). `kms_key` is the volume's KmsKeyId ARN.
-    auto provision(std::string_view account, std::uint64_t lineage, std::string_view kms_key)
-        -> std::optional<aws_ec2::error> {
+    /// lineage answers at once). `kms_key` is the volume's KmsKeyId ARN;
+    /// `caller` creates the grant on it.
+    auto provision(std::string_view account, std::uint64_t lineage, std::string_view kms_key,
+                   const aws_auth::principal_context& caller) -> std::optional<aws_ec2::error> {
         auto existing = _store.lineage(account, lineage);
         if (!existing) {
             lineage_record l;
@@ -365,7 +368,7 @@ public:
         kms_bytes stored = *wrapped;
         std::string grant;
         if (!existing->_tenant_key.empty()) {
-            const auto g = _kms.create_grant(existing->_tenant_key, account, ctx);
+            const auto g = _kms.create_grant(existing->_tenant_key, caller, ctx);
             if (!g) {
                 return failed(g.failure());
             }

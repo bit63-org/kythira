@@ -1145,7 +1145,7 @@ private:
                 (*put != volume_record_status::ok && *put != volume_record_status::duplicate)) {
                 return unavailable();
             }
-            if (auto e = _keys.provision(v._account, v._lineage, v._kms_key)) {
+            if (auto e = _keys.provision(v._account, v._lineage, v._kms_key, ctx._principal)) {
                 (void)_records.submit(fail_volume_command{v._account, v._id});
                 return *e;
             }

@@ -61,8 +61,11 @@ public:
     /// `request` signed at `now` as this service, with the principal it
     /// serves forwarded. Every header the KMS reads is signed. Exposed so
     /// tests can hand the result to a front end without a network.
+    /// `forward`: the forwarding headers (the principal served and
+    /// `kms:ViaService`); without them the request is the service's own.
     [[nodiscard]] auto sign(const kms_request& request, std::chrono::system_clock::time_point now,
-                            std::string_view host) const -> kms_signed_request {
+                            std::string_view host, bool forward = true) const
+        -> kms_signed_request {
         const auto t = std::chrono::floor<std::chrono::seconds>(now);
         const auto date = sigv4::detail::format_amz_date(t);
         kms_signed_request out;
@@ -72,16 +75,19 @@ public:
             {"Content-Type", "application/x-amz-json-1.1"},
             {"X-Amz-Date", date},
             {"X-Amz-Target", "TrentService." + request.operation},
-            {std::string(kms_forwarding::principal_header),
-             kms_forwarding::encode_principal(request.principal)},
-            {std::string(kms_forwarding::via_service_header), request.via_service},
         };
         std::string signed_names = "content-type;host;x-amz-date;x-amz-target";
         if (!_config.session_token.empty()) {
             out.headers.emplace_back("X-Amz-Security-Token", _config.session_token);
             signed_names += ";x-amz-security-token";
         }
-        signed_names += ";x-kythira-principal;x-kythira-via-service";
+        if (forward) {
+            out.headers.emplace_back(std::string(kms_forwarding::principal_header),
+                                     kms_forwarding::encode_principal(request.principal));
+            out.headers.emplace_back(std::string(kms_forwarding::via_service_header),
+                                     request.via_service);
+            signed_names += ";x-kythira-principal;x-kythira-via-service";
+        }
         const sigv4::credential_scope scope{date.substr(0, 8), _config.region, "kms"};
         out.headers.emplace_back("Authorization",
                                  "AWS4-HMAC-SHA256 Credential=" + _config.access_key_id + "/" +
@@ -109,10 +115,27 @@ public:
             return refusal(400, "UnsupportedOperationException",
                            request.operation + " is not taken through a service");
         }
+        return send(request, true);
+    }
+
+    /// One call as the service itself, not for a caller: any operation,
+    /// authorized as the service's own credentials (the EC2 module's
+    /// lineage keys, which live in its own account). `principal` and
+    /// `via_service` are not sent.
+    [[nodiscard]] auto call_as_self(std::string_view operation, std::string body)
+        -> aws_json_response {
+        kms_request request;
+        request.operation = std::string(operation);
+        request.body = std::move(body);
+        return send(request, false);
+    }
+
+private:
+    [[nodiscard]] auto send(const kms_request& request, bool forward) -> aws_json_response {
         const auto host = host_of(_config.endpoint);
         kms_signed_request r;
         try {
-            r = sign(request, std::chrono::system_clock::now(), host);
+            r = sign(request, std::chrono::system_clock::now(), host, forward);
         } catch (const std::exception& e) {
             return refusal(500, "KMSInternalException", e.what());
         }
@@ -131,7 +154,6 @@ public:
         return {static_cast<int>(res->first), res->second};
     }
 
-private:
     /// "host:port" of "https://host:port", as the Host header carries it
     /// and the KMS's SigV4 check signs it.
     [[nodiscard]] static auto host_of(std::string_view url) -> std::string {

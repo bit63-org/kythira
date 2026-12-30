@@ -450,11 +450,36 @@ is one PR unless noted.
     test: the two lists refused across, `Status` on a member helm did
     not link to, an order retried on another member recorded once and
     sent to helm as `host_power`.
-  - 12a-3. The volume groups: volume records and the master's committed
-    state on the host, the router's backends (hold through the master,
-    khold through its hosted controller) ticked on the leader, the
-    volume operations served instead of refused, replica status and
-    lease requests from the fleet to the volume group's leader.
+  - 12a-3. The volume groups, in four steps:
+    - 12a-3a. The lineage keys' `kms_client` over Kythira's KMS
+      (`ec2_kms_client.hpp`). A lineage key lives in the EC2 service's
+      own account with a policy admitting only EC2's principal (Clark
+      chose this on 2026-12-30 over the tenant's account), so every
+      call on it goes
+      to the KMS listener as EC2 itself
+      (`kms_https_endpoint::call_as_self`). A tenant key's grant is
+      created as the principal whose CreateVolume asked (the KMS's
+      forwarding path, `kms:ViaService` ec2), never the account's root,
+      and names EC2 as grantee and retiring principal, so the outer
+      Encrypt, later Decrypts and RetireGrant are EC2's own. Kythira's
+      KMS does not take CreateGrant on the forwarding path yet (a
+      second open question with Clark); until it does, a `KmsKeyId`
+      create fails with `InvalidKMSKey.InvalidState`. Unit tests over
+      fake transports; the KMS module's client test signs a call
+      without the forwarding headers.
+    - 12a-3b. The volume kind: volume records, lineages and the
+      master's committed records as parts of one group; the master (and
+      the router) on its leader, ticked there; `block_volume_backend`
+      calls from any member forwarded to that leader (HMAC, as
+      proposals forward); the volume operations served with the KMS
+      client of 12a-3a (`EC2_KMS_*`).
+    - 12a-3c. The sink's link side: configs and ops signed and sent
+      through the server group's outbox, `lease_grant` records, volume
+      keys sealed by KMS to the attaching helm; replica reports and
+      lease requests from the fleet layer to the volume group's
+      leader; a fleet drain repeating `reconnecting` to each new leader.
+    - 12a-3d. khold's hosted controller beside the master for the
+      classes `EC2_VOLUME_BACKENDS` gives khold, composed by ec2_node.
   - _Requirements: 5.1-5.7, 6.1-6.4, 9.3-9.5, 15.5, 15.6_
 
 - [ ] 13. Instances
