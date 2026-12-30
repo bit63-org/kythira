@@ -179,15 +179,9 @@ public:
     [[nodiscard]] auto front_end() -> kythira::ec2::front_end<aws_auth::static_key_authorizer>& {
         return _front_end;
     }
-
-private:
-    ec2_region_stack(std::unique_ptr<ec2_local_stores> local, const ec2_node_options& o,
-                     std::vector<aws_auth::static_key> keys, instance_type_catalog types,
-                     std::string endpoint, clock_fn clock)
-        : ec2_region_stack(local->stores(), o, std::move(keys), std::move(types),
-                           std::move(endpoint), std::move(clock)) {
-        _local = std::move(local);
-    }
+    /// The account settings' EBS defaults, for the volume operations a
+    /// data layer adds (their default KMS key).
+    [[nodiscard]] auto ebs_defaults() const -> const ebs_defaults_service& { return _ebs_defaults; }
 
     /// Page tokens sealed with `page_key`, or else with a key of this
     /// process, in which case a token outlives neither a restart nor
@@ -202,6 +196,15 @@ private:
             throw std::runtime_error("ec2: no randomness for the page-token key");
         }
         return std::make_shared<const aws_query::marker_sealer>(key);
+    }
+
+private:
+    ec2_region_stack(std::unique_ptr<ec2_local_stores> local, const ec2_node_options& o,
+                     std::vector<aws_auth::static_key> keys, instance_type_catalog types,
+                     std::string endpoint, clock_fn clock)
+        : ec2_region_stack(local->stores(), o, std::move(keys), std::move(types),
+                           std::move(endpoint), std::move(clock)) {
+        _local = std::move(local);
     }
 
     /// The in-process stores, when the stack owns them (the delegating

@@ -466,12 +466,23 @@ is one PR unless noted.
       does for EBS (Clark's choice, 2026-12-30). Unit tests over
       fake transports; the KMS module's client test signs a call
       without the forwarding headers.
-    - 12a-3b. The volume kind: volume records, lineages and the
-      master's committed records as parts of one group; the master (and
-      the router) on its leader, ticked there; `block_volume_backend`
-      calls from any member forwarded to that leader (HMAC, as
-      proposals forward); the volume operations served with the KMS
-      client of 12a-3a (`EC2_KMS_*`).
+    - [x] 12a-3b. The volume kind (group kind 5, parts 7 and 8): volume
+      records, lineages and the master's committed records as parts of
+      one group (`replicated_volume_record_store`). The master and the
+      router on its leader (`ec2_volume_host.hpp`), rebuilt after a
+      no-op barrier when the member starts leading, ticked every
+      `EC2_VOLUME_INTERVAL_MS`, and dropped when it stops;
+      `block_volume_backend` calls from any other member sent to that
+      leader (`ec2_volume_forward.hpp`, HMAC as proposals forward).
+      The volume operations are served only with `EC2_KMS_ENDPOINT`
+      and `EC2_KMS_SERVICE_ARN` (the client of 12a-3a over
+      `kms_https_endpoint`, EC2's own credentials from `AWS_*`). Until
+      12a-3c the master's outputs are counted and dropped, no lease
+      grant leaves (`lease_valid` false; 12a-3c takes the Raft leader
+      lease for it) and no storage server registers, so a create
+      answers `InsufficientVolumeCapacity`. Three-member test: the
+      master only on the leader, calls from a follower answered there,
+      a new master after the leader stops.
     - 12a-3c. The sink's link side: configs and ops signed and sent
       through the server group's outbox, `lease_grant` records, volume
       keys sealed by KMS to the attaching helm; replica reports and
