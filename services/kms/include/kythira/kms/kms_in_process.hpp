@@ -12,8 +12,9 @@
 // the consumer's caller with kms:ViaService set to the consumer, so a key
 // policy reads the same whether the consumer is co-located or forwards
 // over HTTPS from another cluster (raft/kms_https_client.hpp). Only the
-// service operations are taken (kms_forwarding::service_operations); key
-// administration goes through the listener.
+// service operations are taken (kms_forwarding::service_operations: the
+// data-key calls, and CreateGrant, as EBS makes on a customer's key);
+// other key administration goes through the listener.
 
 #include <raft/module_interfaces.hpp>
 

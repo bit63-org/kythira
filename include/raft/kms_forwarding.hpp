@@ -42,8 +42,14 @@ inline constexpr std::string_view principal_header = "x-kythira-principal";
 inline constexpr std::string_view via_service_header = "x-kythira-via-service";
 
 /// The operations a service may make for its callers (`kms_endpoint`).
-inline constexpr std::array<std::string_view, 6> service_operations = {
-    "Decrypt",  "DescribeKey", "Encrypt", "GenerateDataKey", "GenerateDataKeyWithoutPlaintext",
+/// CreateGrant is among them as in AWS, where EBS creates the grant on a
+/// customer's key that lets it decrypt that volume's data key: the call
+/// is authorized as the caller, so it needs the caller's own
+/// kms:CreateGrant on the key, and a key policy can narrow it with
+/// kms:ViaService. Other key administration is not taken.
+inline constexpr std::array<std::string_view, 7> service_operations = {
+    "CreateGrant", "Decrypt",         "DescribeKey",
+    "Encrypt",     "GenerateDataKey", "GenerateDataKeyWithoutPlaintext",
     "ReEncrypt"};
 
 [[nodiscard]] inline auto is_service_operation(std::string_view op) -> bool {

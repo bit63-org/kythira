@@ -462,9 +462,8 @@ is one PR unless noted.
       forwarding path, `kms:ViaService` ec2), never the account's root,
       and names EC2 as grantee and retiring principal, so the outer
       Encrypt, later Decrypts and RetireGrant are EC2's own. Kythira's
-      KMS does not take CreateGrant on the forwarding path yet (a
-      second open question with Clark); until it does, a `KmsKeyId`
-      create fails with `InvalidKMSKey.InvalidState`. Unit tests over
+      KMS takes CreateGrant on the forwarding path for this, as AWS
+      does for EBS (Clark's choice, 2026-12-30). Unit tests over
       fake transports; the KMS module's client test signs a call
       without the forwarding headers.
     - 12a-3b. The volume kind: volume records, lineages and the
