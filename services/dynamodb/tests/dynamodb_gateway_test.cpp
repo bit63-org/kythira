@@ -13,7 +13,9 @@
 
 #include <kythira/dynamodb/backend.hpp>
 #include <kythira/dynamodb/gateway.hpp>
+#include <kythira/dynamodb/forward_op.hpp>
 #include <kythira/dynamodb/gateway_relay.hpp>
+#include <kythira/dynamodb/remote_backend.hpp>
 
 #include <raft/memory_kv_engine.hpp>
 #include <raft/private_file.hpp>
@@ -24,6 +26,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/json.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -2090,4 +2093,55 @@ BOOST_AUTO_TEST_CASE(a_gateway_apart_is_configured_by_its_front_ends) {
     // A voter whose gateway hands calls to front ends elsewhere.
     own["KYTHIRA_DYNAMODB_ROLES"] = "gateway,data,segments";
     BOOST_TEST(config_error(own) == "ok");
+}
+
+// A front end without the data role refuses a forwarded op at once, even
+// when its own first catalog call is sent to itself. That happens in the
+// layer migration (run_migration.sh): a voter evacuated, released and
+// recreated as a front end stays among the voters of the route rows the
+// data nodes hand out, under its old peer-gateway address, which is now
+// this front end's. Answered after the namespace check, the forwarded op
+// waited on the lock the catalog call that sent it was holding: every
+// request on the front end stalled for the forward timeout, and so did
+// every peer that sent it an op.
+BOOST_AUTO_TEST_CASE(a_front_end_without_data_refuses_forwarded_ops_at_once) {
+    using remote_type = ddb::remote_backend<std::uint64_t, std::uint64_t>;
+    auto cfg = config_of(split_env());
+    cfg.cluster.forward_secret = std::string(k_forward_secret);
+    cfg.roles = kythira::layers::role_set::parse("gateway,front_end");
+    const ddb::forward_client client(
+        ddb::forward_client_config{.secret = std::string(k_forward_secret),
+                                   .tls = false,
+                                   .timeout = std::chrono::milliseconds{8000}},
+        {});
+    // Its only data node is itself, as the released node finds itself
+    // among the voters.
+    std::atomic<std::uint16_t> self{0};
+    ddb::raft_backend_options options;
+    options.deadline = std::chrono::milliseconds{1000};
+    remote_type remote(
+        {"self:8000"},
+        [&](const std::string&, const std::string& op) {
+            return ddb::forward_op(client, ddb::forward_peer{"127.0.0.1", self.load()}, op);
+        },
+        options);
+    ddb::gateway<remote_type> gw(cfg, remote);
+    gw.start();
+    self = gw.port();
+
+    // A peer's op: refused at once, naming the roles.
+    auto started = std::chrono::steady_clock::now();
+    const auto refused = signed_post(gw.port(), ddb::k_forward_path, "op", k_forward_secret);
+    BOOST_TEST(refused.result_int() == 404U);
+    BOOST_TEST(refused.body().find("holds no replica") != std::string::npos);
+    BOOST_TEST((std::chrono::steady_clock::now() - started < std::chrono::seconds(2)));
+
+    // A client's call: the catalog call it waits on reaches no data node
+    // and gives up at the backend's deadline, not after the forward
+    // timeout spent on the front end's own lock.
+    started = std::chrono::steady_clock::now();
+    const auto unsettled = signed_call(gw.port(), "ListTables", "{}");
+    BOOST_TEST(unsettled.result_int() == 503U);
+    BOOST_TEST((std::chrono::steady_clock::now() - started < std::chrono::seconds(5)));
+    gw.stop();
 }
