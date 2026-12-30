@@ -136,6 +136,13 @@ if(KYTHIRA_EC2_FLEET)
     kythira_ec2_test(ec2_proto_vectors_test ec2_proto_vectors_test.cpp)
     target_link_libraries(ec2_proto_vectors_test PRIVATE kythira_ec2_fleet)
 
+    # antikythera cardless-host-option task 8, its Requirement 7: the
+    # storage acceptance policy in the server group (each storage mode
+    # against each setting, refusing new servers, cordoning servers in
+    # service, the audit) and the profile switches the build pins.
+    kythira_ec2_test(ec2_storage_policy_test ec2_storage_policy_test.cpp)
+    target_link_libraries(ec2_storage_policy_test PRIVATE kythira_ec2_fleet)
+
     # Task 5, Requirements 5.1-5.4, 5.6, 5.7, 6.4, 17.1, 17.2: the server
     # group, link sessions over the real link codecs, simulated helms (with
     # the seeded exactly-once property test) and storage-role enrollment

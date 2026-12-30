@@ -308,21 +308,31 @@ BOOST_AUTO_TEST_CASE(a_version_3_snapshot_restores_without_helms_reports) {
     group_cluster g;
     g.run(register_cmd(s7));
     g.run(create_vm(1));
-    auto v4 = g.leader.get_state();
-    // Version 4 appended, per server: identity bytes (u32 length), service
-    // VM count (u32) and sanitized count (u32), all empty here.
-    BOOST_REQUIRE(v4.size() > 12U);
+    auto v5 = g.leader.get_state();
+    // Version 5 appended, per server, admitted, refused and cordoned
+    // (3 bytes), and after the servers the storage policy (3 bytes) and
+    // its change count (u32): 10 bytes, all zero here with one server.
+    // Version 4 appended before them, per server: identity bytes (u32
+    // length), service VM count (u32) and sanitized count (u32), all
+    // empty here.
+    BOOST_REQUIRE(v5.size() > 22U);
     BOOST_REQUIRE(
-        std::all_of(v4.end() - 12, v4.end(), [](std::byte b) { return b == std::byte{0}; }));
-    std::vector<std::byte> v3(v4.begin(), v4.end() - 12);
+        std::all_of(v5.end() - 22, v5.end(), [](std::byte b) { return b == std::byte{0}; }));
+    std::vector<std::byte> v4(v5.begin(), v5.end() - 10);
+    v4[0] = std::byte{4};
+    std::vector<std::byte> v3(v5.begin(), v5.end() - 22);
     v3[0] = std::byte{3};
+    for (const auto* old : {&v4, &v3}) {
+        ec2::server_group_state_machine restored;
+        restored.restore_from_snapshot(*old, 9);
+        BOOST_TEST((restored.get_state() == v5));
+        BOOST_TEST(!restored.storage_policy_now()._set);
+    }
     ec2::server_group_state_machine restored;
-    restored.restore_from_snapshot(v3, 9);
-    BOOST_TEST((restored.get_state() == v4));
     v3[0] = std::byte{2};
     BOOST_CHECK_THROW(restored.restore_from_snapshot(v3, 9), ec2::ec2_codec_error);
-    v4[0] = std::byte{5};
-    BOOST_CHECK_THROW(restored.restore_from_snapshot(v4, 9), ec2::ec2_codec_error);
+    v5[0] = std::byte{6};
+    BOOST_CHECK_THROW(restored.restore_from_snapshot(v5, 9), ec2::ec2_codec_error);
 }
 
 // ---- the relay ----------------------------------------------------------------

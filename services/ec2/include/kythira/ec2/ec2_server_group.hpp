@@ -94,6 +94,27 @@
 ///   acknowledged sequence in order with the recorded reports, so acks
 ///   stay cumulative and gap-free, while their bytes never enter the log.
 ///
+/// - **Storage acceptance** (antikythera cardless-host-option Requirement
+///   7): the group holds the region's storage policy, whether it accepts
+///   hosts that give tenant VMs direct-attached drives and hosts that run
+///   their storage oar in a host VM, both off until an operator sets
+///   them (`set_storage_policy`, every change kept with its origin and
+///   reason in a bounded audit list). A server's modes come from its
+///   newest `hardware_identity`. A server not yet admitted whose modes the
+///   policy refuses is refused like an unknown one: its link-up and
+///   submits answer `refused`, so the fleet closes the link, and placement
+///   sees nothing. A server already admitted (an accepted identity, or a
+///   reservation) whose modes become refused, by a new image or a policy
+///   change, is cordoned instead: placement sees nothing, its link and
+///   running instances stay, and it leaves only by the normal drain. The
+///   decision is made in the group, so every replica makes it alike.
+///   Nothing is judged until the first `set_storage_policy` commits (the
+///   leader's fleet pass commits the profile's settings at once), so a
+///   log written before this existed replays as it did; that first
+///   change counts every server already holding an identity, an
+///   inventory or a reservation as admitted, so an upgrade cordons
+///   rather than cuts off a server in service.
+///
 /// Built only under `KYTHIRA_EC2_FLEET`: reports are decoded with
 /// antikythera's codecs.
 
@@ -348,9 +369,94 @@ struct server_record {
     std::deque<std::vector<std::byte>> _sanitized{};  ///< newest k_max_sanitized drive_sanitized
     // placement
     std::map<std::string, reservation> _reservations{};
+    // storage acceptance (cardless-host-option Requirement 7)
+    bool _admitted = false;      ///< in service: an accepted identity or a reservation
+    std::uint8_t _refused = 0;   ///< storage_mode bits refusing a server not admitted
+    std::uint8_t _cordoned = 0;  ///< storage_mode bits cordoning an admitted server
 
     friend auto operator==(const server_record&, const server_record&) -> bool = default;
 };
+
+// ---- storage acceptance ------------------------------------------------
+
+/// A host's storage modes (cardless-host-option Requirement 7.2), as bits.
+enum storage_mode : std::uint8_t {
+    storage_mode_direct_drives = 0x01,    ///< whole NVMe drives handed to tenant VMs
+    storage_mode_host_storage_vm = 0x02,  ///< the storage oar runs in a host VM
+};
+
+/// `block_interfaces`' bit for antikythera's `GuestBlockInterface::
+/// direct_drive` (5, so bit 5-1). Spelled out because the pinned
+/// antikythera-proto predates the value; its codec refuses the bit until
+/// the pin moves, so an identity showing it does not decode yet and such
+/// a host has no identity here (not admitted, offered nothing).
+inline constexpr std::uint8_t k_direct_drive_interface_bit = 0x10;
+
+/// The storage modes a hardware identity shows: direct drives by the
+/// `direct_drive` block interface, a host storage VM by `storage_vms`
+/// above zero. Both mirror the host's signed, measured hull.conf.
+[[nodiscard]] inline auto storage_modes_of(const ak::proto::HardwareIdentity& h) -> std::uint8_t {
+    std::uint8_t out = 0;
+    if ((h.block_interfaces & k_direct_drive_interface_bit) != 0) {
+        out |= storage_mode_direct_drives;
+    }
+    if (h.storage_vms != 0) {
+        out |= storage_mode_host_storage_vm;
+    }
+    return out;
+}
+
+/// The names of `modes`, as the server's status shows them.
+[[nodiscard]] inline auto storage_mode_names(std::uint8_t modes) -> std::string {
+    std::string out;
+    if ((modes & storage_mode_direct_drives) != 0) {
+        out = "direct_drives";
+    }
+    if ((modes & storage_mode_host_storage_vm) != 0) {
+        out += out.empty() ? "host_storage_vm" : ", host_storage_vm";
+    }
+    return out;
+}
+
+/// The region's storage acceptance settings; both false until set.
+struct storage_policy {
+    bool _accept_direct_drives = false;
+    bool _accept_host_storage_vm = false;
+    bool _set = false;  ///< an operator (or the profile) has set it
+
+    [[nodiscard]] auto accepted() const -> std::uint8_t {
+        return static_cast<std::uint8_t>(
+            (_accept_direct_drives ? storage_mode_direct_drives : 0) |
+            (_accept_host_storage_vm ? storage_mode_host_storage_vm : 0));
+    }
+    friend auto operator==(const storage_policy&, const storage_policy&) -> bool = default;
+};
+
+/// One audited change of the storage policy.
+struct storage_policy_change {
+    std::uint64_t _index = 0;  ///< the log index that applied it
+    std::int64_t _at_ms = 0;   ///< the proposer's clock
+    storage_policy _from{};
+    storage_policy _to{};
+    std::string _origin{};  ///< who: an admin client identity, `profile`, `build`
+    std::string _reason{};
+    friend auto operator==(const storage_policy_change&, const storage_policy_change&)
+        -> bool = default;
+};
+inline constexpr std::size_t k_max_policy_changes = 256;
+
+/// A server's admission, as the admin API and metal show it: `refused:
+/// <modes>`, `cordoned: <modes>`, `admitted`, or `pending` (no accepted
+/// identity or reservation yet).
+[[nodiscard]] inline auto admission_of(const server_record& s) -> std::string {
+    if (s._refused != 0) {
+        return "refused: " + storage_mode_names(s._refused);
+    }
+    if (s._cordoned != 0) {
+        return "cordoned: " + storage_mode_names(s._cordoned);
+    }
+    return s._admitted ? "admitted" : "pending";
+}
 
 // ---- commands ----------------------------------------------------------
 
@@ -445,13 +551,22 @@ struct release_command {
     std::uint64_t _server_id = 0;
     std::string _id{};
 };
+/// Sets the storage policy (both settings at once) and audits the change.
+/// Setting what is already set changes nothing and records nothing.
+struct set_storage_policy_command {
+    bool _accept_direct_drives = false;
+    bool _accept_host_storage_vm = false;
+    std::int64_t _now_ms = 0;
+    std::string _origin{};
+    std::string _reason{};
+};
 
 using server_command =
     std::variant<register_server_command, link_up_command, link_down_command,
                  submit_reports_command, declare_lost_command, reinstate_command,
                  record_certificate_command, set_expected_command, record_command_command,
                  store_envelope_command, store_frame_command, reserve_command, release_command,
-                 drop_frames_command>;
+                 drop_frames_command, set_storage_policy_command>;
 
 enum class server_group_status : std::uint8_t {
     ok,
@@ -464,9 +579,10 @@ enum class server_group_status : std::uint8_t {
                      ///< older frame
     mismatch,        ///< an envelope that is not the recorded command
     insufficient,    ///< the server cannot take the reservation
+    refused,         ///< the storage policy refuses the server's storage modes
 };
 inline constexpr std::uint8_t k_max_server_group_status =
-    static_cast<std::uint8_t>(server_group_status::insufficient);
+    static_cast<std::uint8_t>(server_group_status::refused);
 
 struct server_group_result {
     server_group_status _status = server_group_status::ok;
@@ -481,10 +597,40 @@ struct server_group_result {
         -> bool = default;
 };
 
+/// The `set_storage_policy` the leader commits to settle the policy, or
+/// nullopt when it is settled: while none is set, the starting settings
+/// (`want_*`, the profile's switches) as far as the build supports them,
+/// origin `profile`; once set, a setting the build cannot accept turned
+/// off, origin `build`.
+[[nodiscard]] inline auto storage_policy_to_settle(const storage_policy& now, bool want_direct,
+                                                   bool want_host_vm, bool built_direct,
+                                                   bool built_host_vm, std::int64_t now_ms)
+    -> std::optional<set_storage_policy_command> {
+    if (!now._set) {
+        return set_storage_policy_command{._accept_direct_drives = want_direct && built_direct,
+                                          ._accept_host_storage_vm = want_host_vm && built_host_vm,
+                                          ._now_ms = now_ms,
+                                          ._origin = "profile",
+                                          ._reason = "the EC2 profile's starting settings"};
+    }
+    if ((now._accept_direct_drives && !built_direct) ||
+        (now._accept_host_storage_vm && !built_host_vm)) {
+        return set_storage_policy_command{
+            ._accept_direct_drives = now._accept_direct_drives && built_direct,
+            ._accept_host_storage_vm = now._accept_host_storage_vm && built_host_vm,
+            ._now_ms = now_ms,
+            ._origin = "build",
+            ._reason = "this kythira build cannot accept a mode the policy accepted"};
+    }
+    return std::nullopt;
+}
+
 inline constexpr std::uint8_t k_server_command_version = 1;
-inline constexpr std::uint8_t k_server_snapshot_version = 4;
+inline constexpr std::uint8_t k_server_snapshot_version = 5;
 /// The oldest snapshot `restore_from_snapshot` still reads: version 3 has
-/// no identity or service VM reports (task 16b), which restore empty.
+/// no identity or service VM reports (task 16b), which restore empty;
+/// version 4 has no storage acceptance, which restores as no policy set
+/// (nothing judged yet, as before).
 inline constexpr std::uint8_t k_server_snapshot_oldest = 3;
 
 namespace detail {
@@ -543,6 +689,16 @@ inline auto read_expected(codec::reader& r) -> expected_state {
 inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
     return r.bytes();
 }
+inline auto write_policy(codec::writer& w, const storage_policy& p) -> void {
+    w.boolean(p._accept_direct_drives).boolean(p._accept_host_storage_vm).boolean(p._set);
+}
+inline auto read_policy(codec::reader& r) -> storage_policy {
+    storage_policy p;
+    p._accept_direct_drives = r.boolean();
+    p._accept_host_storage_vm = r.boolean();
+    p._set = r.boolean();
+    return p;
+}
 
 }  // namespace detail
 
@@ -597,6 +753,9 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
                 w.u64(v._server_id).str(v._id);
             } else if constexpr (std::is_same_v<T, drop_frames_command>) {
                 w.u64(v._server_id).str(v._prefix);
+            } else if constexpr (std::is_same_v<T, set_storage_policy_command>) {
+                w.boolean(v._accept_direct_drives).boolean(v._accept_host_storage_vm);
+                w.i64(v._now_ms).str(v._origin).str(v._reason);
             }
         },
         c);
@@ -738,6 +897,16 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
             out = std::move(c);
             break;
         }
+        case 14: {
+            set_storage_policy_command c;
+            c._accept_direct_drives = r.boolean();
+            c._accept_host_storage_vm = r.boolean();
+            c._now_ms = r.i64();
+            c._origin = r.str();
+            c._reason = r.str();
+            out = std::move(c);
+            break;
+        }
         default:
             throw ec2_codec_error("ec2 codec: unknown server command");
     }
@@ -814,7 +983,9 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
 /// nothing.
 [[nodiscard]] inline auto capacity_of(const server_record& s) -> placement_candidate {
     placement_candidate c{._server = s._server_id, ._domain = s._domain};
-    if (s._status != server_status::up || s._inventory.empty()) {
+    // A server the storage policy refuses or cordons takes nothing new.
+    if (s._status != server_status::up || s._inventory.empty() || s._refused != 0 ||
+        s._cordoned != 0) {
         return c;
     }
     const auto rep = ak::proto::decode_report(s._inventory);
@@ -931,6 +1102,15 @@ public:
             for (const auto& rep : s._sanitized) {
                 w.bytes(rep);
             }
+            w.boolean(s._admitted).u8(s._refused).u8(s._cordoned);
+        }
+        detail::write_policy(w, _policy);
+        w.u32(static_cast<std::uint32_t>(_policy_changes.size()));
+        for (const auto& c : _policy_changes) {
+            w.u64(c._index).i64(c._at_ms);
+            detail::write_policy(w, c._from);
+            detail::write_policy(w, c._to);
+            w.str(c._origin).str(c._reason);
         }
         return w.take();
     }
@@ -1047,11 +1227,37 @@ public:
                     s._sanitized.push_back(r.bytes());
                 }
             }
+            if (version >= 5) {
+                s._admitted = r.boolean();
+                s._refused = r.u8();
+                s._cordoned = r.u8();
+                if (((s._refused | s._cordoned) &
+                     ~(storage_mode_direct_drives | storage_mode_host_storage_vm)) != 0) {
+                    throw ec2_codec_error("ec2 codec: unknown storage mode in a server record");
+                }
+            }
             const auto id = s._server_id;
             servers.emplace(id, std::move(s));
         }
+        storage_policy policy;
+        std::deque<storage_policy_change> changes;
+        if (version >= 5) {
+            policy = detail::read_policy(r);
+            for (auto m = r.count(34); m > 0; --m) {
+                storage_policy_change c;
+                c._index = r.u64();
+                c._at_ms = r.i64();
+                c._from = detail::read_policy(r);
+                c._to = detail::read_policy(r);
+                c._origin = r.str();
+                c._reason = r.str();
+                changes.push_back(std::move(c));
+            }
+        }
         r.expect_end("server group snapshot");
         _servers = std::move(servers);
+        _policy = policy;
+        _policy_changes = std::move(changes);
         _last_applied = index;
     }
 
@@ -1092,6 +1298,13 @@ public:
         return std::get<ak::proto::Inventory>(rep->body);
     }
 
+    /// The region's storage acceptance settings and their audited changes,
+    /// oldest first (at most `k_max_policy_changes`).
+    [[nodiscard]] auto storage_policy_now() const -> const storage_policy& { return _policy; }
+    [[nodiscard]] auto storage_policy_changes() const -> const std::deque<storage_policy_change>& {
+        return _policy_changes;
+    }
+
     /// The decoded newest hardware identity helm reported, if any.
     [[nodiscard]] auto hardware_identity(std::uint64_t id) const
         -> std::optional<ak::proto::HardwareIdentity> {
@@ -1120,6 +1333,10 @@ private:
         }
         if (s->_status == server_status::lost) {
             return {._status = server_group_status::lost};
+        }
+        if (s->_refused != 0) {
+            // Refused like an unknown server: the fleet closes the link.
+            return {._status = server_group_status::refused};
         }
         s->_status = server_status::up;
         s->_connected = true;
@@ -1151,6 +1368,9 @@ private:
         }
         if (s->_status == server_status::lost) {
             return {._status = server_group_status::lost};
+        }
+        if (s->_refused != 0) {
+            return {._status = server_group_status::refused, ._acked_seq = s->_last_report_seq};
         }
         if (c._boot_id != s->_boot_id) {
             s->_boot_id = c._boot_id;
@@ -1204,6 +1424,15 @@ private:
             s->_last_report_seq = rep->report_seq;
             ++out._accepted;
             record(*s, *rep, bytes, out);
+            if (s->_refused != 0) {
+                // The identity just recorded shows a refused mode: keep it
+                // (the status names why) and close the link.
+                s->_connected = false;
+                return {._status = server_group_status::refused,
+                        ._acked_seq = s->_last_report_seq,
+                        ._accepted = out._accepted,
+                        ._duplicates = out._duplicates};
+            }
         }
         absorb();
         out._acked_seq = s->_last_report_seq;
@@ -1244,6 +1473,7 @@ private:
         }
         if (std::holds_alternative<p::HardwareIdentity>(rep.body)) {
             s._identity = bytes;
+            admit(s);
         } else if (const auto* vm = std::get_if<p::ServiceVmStateReport>(&rep.body)) {
             s._service_vms[static_cast<std::uint8_t>(vm->service)] = bytes;
         } else if (std::holds_alternative<p::DriveSanitizedReport>(rep.body)) {
@@ -1265,6 +1495,59 @@ private:
             s._reports.pop_front();
             ++s._reports_dropped;
         }
+    }
+
+    /// Judges a server against the storage policy (once one is set).
+    auto admit(server_record& s) const -> void {
+        if (!_policy._set) {
+            return;
+        }
+        const auto id = hardware_identity_of(s);
+        const auto modes = id ? storage_modes_of(*id) : std::uint8_t{0};
+        const auto refused = static_cast<std::uint8_t>(modes & ~_policy.accepted());
+        if (s._admitted) {
+            s._refused = 0;
+            s._cordoned = refused;
+            return;
+        }
+        s._refused = refused;
+        s._cordoned = 0;
+        if (refused == 0 && id) {
+            s._admitted = true;
+        }
+    }
+
+    auto apply_one(const set_storage_policy_command& c) -> server_group_result {
+        const storage_policy to{._accept_direct_drives = c._accept_direct_drives,
+                                ._accept_host_storage_vm = c._accept_host_storage_vm,
+                                ._set = true};
+        if (to == _policy) {
+            return {};
+        }
+        if (!_policy._set) {
+            // The first policy: every server already in service is
+            // admitted, so it is cordoned, not cut off.
+            for (auto& [id, s] : _servers) {
+                s._admitted = s._admitted || !s._identity.empty() || !s._inventory.empty() ||
+                              !s._reservations.empty();
+            }
+        }
+        _policy_changes.push_back({._index = _last_applied,
+                                   ._at_ms = c._now_ms,
+                                   ._from = _policy,
+                                   ._to = to,
+                                   ._origin = c._origin,
+                                   ._reason = c._reason});
+        while (_policy_changes.size() > k_max_policy_changes) {
+            _policy_changes.pop_front();
+        }
+        _policy = to;
+        server_group_result out;
+        for (auto& [id, s] : _servers) {
+            admit(s);
+            out._findings += (s._refused | s._cordoned) != 0 ? 1U : 0U;
+        }
+        return out;
     }
 
     auto apply_one(const declare_lost_command& c) -> server_group_result {
@@ -1486,6 +1769,9 @@ private:
             }
         }
         s->_reservations[c._id] = std::move(r);
+        // Something was placed here: the server is in service, so a mode
+        // it shows later cordons it rather than cutting it off.
+        s->_admitted = true;
         return {};
     }
 
@@ -1516,6 +1802,8 @@ private:
     }
 
     std::map<std::uint64_t, server_record> _servers{};
+    storage_policy _policy{};
+    std::deque<storage_policy_change> _policy_changes{};
     std::uint64_t _last_applied = 0;
 };
 
