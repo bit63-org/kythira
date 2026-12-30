@@ -766,6 +766,13 @@ public:
         if (c && c->is_cut()) {
             apply_cut(*c, index);
         }
+        if (c && c->kind == CommandKind::hydrated && _store) {
+            // At commit, not at append: by now every hydrate entry before
+            // it is committed too, so no truncation can take their blocks
+            // back (BlockStore::mark_hydrated). A range the store refuses
+            // came from a leader with another geometry; it marks nothing.
+            (void)_store->mark_hydrated(c->lba, c->blocks);
+        }
         // A reconcile (or settling zero) rewrites blocks with the content
         // every clean replica already holds; a member that missed it keeps
         // its own suspect mark for whatever it had wrong. Counting it as a
@@ -1490,6 +1497,12 @@ public:
         const std::lock_guard lock{_mu};
         return _store ? _store->written_blocks() : 0;
     }
+    // Column chunks still awaiting their source (task 28b; 0 for a
+    // witness and a volume with no source), for group_status.
+    [[nodiscard]] auto unhydrated_chunks() const -> std::uint64_t {
+        const std::lock_guard lock{_mu};
+        return _store ? _store->unhydrated_chunks() : 0;
+    }
 
 private:
     // begin_reconcile()'s commands for `r` (lock held): written runs as
@@ -1645,6 +1658,7 @@ private:
             case CommandKind::layout:
             case CommandKind::cut:
             case CommandKind::cut_done:
+            case CommandKind::hydrated:  // at apply: see apply()
                 break;
         }
         if (!r) {

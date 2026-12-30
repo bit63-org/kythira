@@ -142,6 +142,24 @@ BOOST_AUTO_TEST_CASE(command_codec_round_trips_and_refuses, *boost::unit_test::t
     bad_flags.flags = 0x80;
     BOOST_CHECK(kh::decode_command(kh::encode_command(bad_flags), bs).error() ==
                 kh::CommandError::bad_flags);
+    // `hydrated` (task 28b): a range and nothing else, any length.
+    kh::GroupCommand marker;
+    marker.kind = kh::CommandKind::hydrated;
+    marker.lba = 4096;
+    marker.blocks = kh::GroupCommand::max_blocks * 4;
+    BOOST_CHECK(*kh::decode_command(kh::encode_command(marker), bs) == marker);
+    auto marker_bad = marker;
+    marker_bad.blocks = 0;
+    BOOST_CHECK(kh::decode_command(kh::encode_command(marker_bad), bs).error() ==
+                kh::CommandError::bad_length);
+    marker_bad = marker;
+    marker_bad.flags = kh::command_flags::settles;
+    BOOST_CHECK(kh::decode_command(kh::encode_command(marker_bad), bs).error() ==
+                kh::CommandError::bad_flags);
+    marker_bad.flags = 0;
+    marker_bad.crcs = {1};
+    BOOST_CHECK(kh::decode_command(kh::encode_command(marker_bad), bs).error() ==
+                kh::CommandError::bad_length);
     auto bad_kind = bytes;
     bad_kind[3] = std::byte{9};
     BOOST_CHECK(kh::decode_command(bad_kind, bs).error() == kh::CommandError::bad_kind);

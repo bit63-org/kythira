@@ -49,6 +49,10 @@ kythira_khold_test(khold_block_store_fuzz_test khold_block_store_fuzz_test.cpp)
 # Task 27c: the block store's changed-chunk bitmap and copy-on-write cut
 # views, with a crash at every step of a cut workload.
 kythira_khold_test(khold_block_store_cut_test khold_block_store_cut_test.cpp)
+# Task 28b: the hydration bitmap (source holes hydrated from the start,
+# the read and zero wait rules, completing hydrates, a bit durable only
+# after its content), with a crash at every step of a hydration workload.
+kythira_khold_test(khold_block_store_hydration_test khold_block_store_hydration_test.cpp)
 
 # Task 27b, Requirement 17.1: the snapshot geometry against the stripe
 # group's block mapping, the column part codec's vector, refusals and

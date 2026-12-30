@@ -33,6 +33,8 @@
 //                  zero on failed)
 //        (cut and cut_done carry lba 0 and blocks 0; their descriptor is
 //        the command itself with the flag, design "Phase 2: snapshots")
+//        hydrated: nothing; lba and blocks name the column range whose
+//        chunks it marks (task 28b; any length, not bounded by max_blocks)
 //
 // The block size is the group's, so a command alone does not say how
 // long its payload is; decode() takes it.
@@ -57,6 +59,7 @@ enum class CommandKind : std::uint8_t {
     layout = 5,     // a VolumeLayout the controller signed
     cut = 6,        // a snapshot or clone cut point (task 27d)
     cut_done = 7,   // ends a cut: uploaded (ok) or given up (failed)
+    hydrated = 8,   // marks the column chunks of a range hydrated (task 28b)
 };
 
 // The body of a `cut` command.
@@ -264,7 +267,7 @@ struct GroupCommand {
         return std::unexpected(CommandError::bad_version);
     }
     if (*k < static_cast<std::uint8_t>(CommandKind::write) ||
-        *k > static_cast<std::uint8_t>(CommandKind::cut_done)) {
+        *k > static_cast<std::uint8_t>(CommandKind::hydrated)) {
         return std::unexpected(CommandError::bad_kind);
     }
     if ((*flags & ~command_flags::all) != 0) {
@@ -283,6 +286,12 @@ struct GroupCommand {
     }
     if ((c.flags & command_flags::lost) != 0 && (c.flags & command_flags::settles) == 0) {
         return std::unexpected(CommandError::bad_flags);
+    }
+    if (c.kind == CommandKind::hydrated) {
+        if (c.blocks == 0 || (c.flags & ~command_flags::descriptor) != 0 || r.remaining() != 0) {
+            return std::unexpected(CommandError::bad_length);
+        }
+        return c;
     }
     if (c.is_cut()) {
         const auto want = c.kind == CommandKind::cut ? CutBody::size : CutDoneBody::size;

@@ -669,10 +669,19 @@ start at once). 30-31 close the spec.
     and cut); vectors; oar-blk's khold initiator ignores it; port bump
   - _Requirements: 17.1_
 
-- [ ] 28b. Block store hydration state
+- [x] 28b. Block store hydration state
   - `hydration` bitmap created from the source manifest's holes;
     `hydrate` with `completes`; the read and zero wait rules' queries;
     `unhydrated_chunks` and `hydrated_bytes`; crash tests
+  - Done: `BlockStore::enable_hydration` (the caller passes the starting
+    bitmap: computing it from the manifest is the leader's, 28c),
+    `read_waits_for`, `zero_waits_for`, `next_unhydrated`, progress
+    counts; a `hydrated` command marks a range's chunks when it applies
+    (at commit, never at append); group_status carries
+    `unhydrated_chunks` (`khold_block_store_hydration_test`, with
+    a crash at every step)
+  - Left: `hydrated_bytes` has no field in khold's `group_status` entry
+    (antikythera adds it with the volume `hydrated` state, 28d)
   - _Requirements: 17.1, 17.2_
 
 - [ ] 28c. Hydration on the leader

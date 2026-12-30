@@ -88,6 +88,17 @@
 // so a cut reads as it stood while later writes go on (see
 // snapshot_format and "Snapshot tracking" below).
 //
+// **Hydration** (task 28b; design "Phase 2: restore, hydration and
+// clones"). A replica of a volume made from a source (a snapshot, an
+// image or another volume's cut) also keeps a `hydration` bitmap, set
+// for every column chunk whose source content is in place: holes in the
+// source from the start (if the caller knows them), the rest when the
+// stripe group applies a committed `hydrated` entry after the chunk's
+// `hydrate` entries. It is written only inside sync(), after `data` and `meta`
+// are durable, so a durable bit always means durable content; a bit lost
+// to a crash only costs fetching the chunk again (hydrate never
+// overwrites written blocks). See "Hydration" below.
+//
 // Not thread-safe: the stripe group serializes calls.
 
 #include <kythira/khold/file_layer.hpp>
@@ -433,8 +444,9 @@ inline auto remove_range(std::vector<BlockRange>& ranges, BlockRange r) -> void 
 // removes it.
 namespace snapshot_format {
 
-inline constexpr std::uint64_t changes_magic = 0x4547'4E41'4843'484B;  // "KHCHANGE"
-inline constexpr std::uint64_t cut_magic = 0x4154'5354'5543'484B;      // "KHCUTSTA"
+inline constexpr std::uint64_t hydration_magic = 0x5441'5244'5948'484B;  // "KHHYDRAT"
+inline constexpr std::uint64_t changes_magic = 0x4547'4E41'4843'484B;    // "KHCHANGE"
+inline constexpr std::uint64_t cut_magic = 0x4154'5354'5543'484B;        // "KHCUTSTA"
 inline constexpr std::uint16_t version = 1;
 inline constexpr std::size_t header_size = 64;
 inline constexpr std::size_t crc_at = 60;
@@ -517,6 +529,56 @@ inline auto put_crc(std::span<std::byte> header, std::uint32_t crc) noexcept -> 
         return std::nullopt;
     }
     return *shift;
+}
+
+// `hydration` (task 28b), beside `changes`, the same way:
+//   [0, 64)       magic u64 "KHHYDRAT" | version u16 = 1 |
+//                 chunk_shift u8 | 0 u8 | 0 u32 | chunk_count u64 |
+//                 source_chunks u64 (chunks the source holds, not holes) |
+//                 0 [24] | crc32c u32 at 60
+//   [4096, ...)   the bitmap, set = hydrated
+struct HydrationHeader {
+    std::uint8_t chunk_shift{0};
+    std::uint64_t source_chunks{0};
+};
+
+[[nodiscard]] inline auto encode_hydration_header(const HydrationHeader& hh, std::uint64_t chunks)
+    -> std::array<std::byte, header_size> {
+    std::array<std::byte, header_size> h{};
+    std::vector<std::byte> buf;
+    ak::wire::Writer w{buf};
+    w.le64(hydration_magic);
+    w.le16(version);
+    w.u8(hh.chunk_shift);
+    w.u8(0);
+    w.le32(0);
+    w.le64(chunks);
+    w.le64(hh.source_chunks);
+    std::memcpy(h.data(), buf.data(), buf.size());
+    put_crc(h, ak::crc32c::of(std::span{h}.first(crc_at)));
+    return h;
+}
+
+[[nodiscard]] inline auto decode_hydration_header(std::span<const std::byte> h,
+                                                  std::uint64_t capacity)
+    -> std::optional<HydrationHeader> {
+    if (h.size() != header_size || ak::crc32c::of(h.first(crc_at)) != get_crc(h)) {
+        return std::nullopt;
+    }
+    ak::wire::Reader r{h.first(crc_at)};
+    const auto m = r.le64();
+    const auto v = r.le16();
+    const auto shift = r.u8();
+    const auto z0 = r.u8();
+    const auto z1 = r.le32();
+    const auto n = r.le64();
+    const auto src = r.le64();
+    if (!m || !v || !shift || !z0 || !z1 || !n || !src || *m != hydration_magic || *v != version ||
+        *z0 != 0 || *z1 != 0 || *shift > max_chunk_shift || *n != chunk_count(capacity, *shift) ||
+        *src > *n || !all_zero(r.rest())) {
+        return std::nullopt;
+    }
+    return HydrationHeader{*shift, *src};
 }
 
 // A state file's CRC: over its header's first 60 bytes and its bitmap.
@@ -681,6 +743,9 @@ public:
         if (auto r = store->load_tracking(); !r) {
             return std::unexpected(r.error());
         }
+        if (auto r = store->load_hydration(); !r) {
+            return std::unexpected(r.error());
+        }
         return store;
     }
 
@@ -712,7 +777,7 @@ public:
     [[nodiscard]] auto failed() const noexcept -> bool { return _failed_errno != 0; }
     // Whether sync() has anything to make durable.
     [[nodiscard]] auto needs_sync() const noexcept -> bool {
-        return _dirty || _header_dirty || _changes_dirty;
+        return _dirty || _header_dirty || _changes_dirty || _hydration_dirty;
     }
     // The errno of the failure; 0 while the store is healthy.
     [[nodiscard]] auto failure() const noexcept -> int { return _failed_errno; }
@@ -730,6 +795,9 @@ public:
         std::vector<const File*> more;
         if (_changes) {
             more.push_back(_changes.get());
+        }
+        if (_hydration) {
+            more.push_back(_hydration.get());
         }
         for (const auto& c : _cuts) {
             more.insert(more.end(),
@@ -799,7 +867,9 @@ public:
 
     // Fills the blocks of [lba, ...) that were never written (or were
     // zeroed since), leaving written ones as they are: a mirror
-    // migration's copier (task 18). Returns how many it filled.
+    // migration's copier (task 18), and a sourced volume's hydration
+    // (task 28b; mark_hydrated() says when a chunk is complete). Returns
+    // how many blocks it filled.
     [[nodiscard]] auto hydrate(std::uint64_t lba, std::span<const std::byte> data,
                                std::span<const std::uint32_t> crcs)
         -> std::expected<std::uint64_t, StoreError> {
@@ -996,7 +1066,7 @@ public:
             }
         }
         if (!_dirty && !_header_dirty) {
-            return {};
+            return sync_hydration();
         }
         if (auto r = _data->sync(); !r) {
             return fail(r.error());
@@ -1006,7 +1076,7 @@ public:
         }
         _dirty = false;
         _header_dirty = false;
-        return {};
+        return sync_hydration();
     }
 
     // The highest log index whose entry the replica has applied durably.
@@ -1142,6 +1212,199 @@ public:
             at = from + n;
         }
         return std::optional<std::uint64_t>{};
+    }
+
+    // ── Hydration (task 28b; design "Phase 2: restore, hydration and
+    // clones") ──────────────────────────────────────────────────────────────
+    //
+    // A sourced volume's replica knows which column chunks hold their
+    // source content. The leader asks before it appends: a read that
+    // touches a never-written block of an unhydrated chunk waits for that
+    // chunk (read_waits_for), and so does a zero that touches an
+    // unhydrated chunk at all (zero_waits_for), because a zeroed block is
+    // unwritten and a later hydrate would fill it with the old content.
+    // A write needs no wait: hydrate never overwrites it.
+
+    // Turns hydration on with column chunks of `chunk_blocks` blocks;
+    // `hydrated` is the starting bitmap (bitmap_bytes(chunks) bytes, set
+    // for every chunk the source holds as a hole). Durable on return.
+    // Again with the same chunk size it changes nothing (a restart sees
+    // the layout again): the bitmap on disk is newer than the source's.
+    [[nodiscard]] auto enable_hydration(std::uint64_t chunk_blocks,
+                                        std::span<const std::uint8_t> hydrated)
+        -> std::expected<void, StoreError> {
+        namespace s = snapshot_format;
+        if (failed()) {
+            return std::unexpected(StoreError::failed);
+        }
+        if (!std::has_single_bit(chunk_blocks) ||
+            std::countr_zero(chunk_blocks) > s::max_chunk_shift) {
+            return std::unexpected(StoreError::bad_request);
+        }
+        const auto shift = static_cast<std::uint8_t>(std::countr_zero(chunk_blocks));
+        if (_hydration) {
+            if (shift != _hydration_header.chunk_shift) {
+                return std::unexpected(StoreError::bad_request);
+            }
+            return {};
+        }
+        const auto chunks = s::chunk_count(capacity_blocks(), shift);
+        if (hydrated.size() != s::bitmap_bytes(chunks) || s::stray_bits(hydrated, chunks)) {
+            return std::unexpected(StoreError::bad_request);
+        }
+        std::vector<std::uint8_t> bits(hydrated.begin(), hydrated.end());
+        const auto unhydrated = count_clear(bits, chunks);
+        const s::HydrationHeader hh{shift, unhydrated};
+        auto file = _files->open(_dir / hydration_name, true);
+        if (!file) {
+            return fail(file.error());
+        }
+        // The bitmap, then the header, as for `changes`.
+        if (auto r = (*file)->truncate(0); !r) {
+            return fail(r.error());
+        }
+        if (auto r = (*file)->pwrite(s::changes_bitmap_offset, std::as_bytes(std::span{bits}));
+            !r) {
+            return fail(r.error());
+        }
+        if (auto r = (*file)->sync(); !r) {
+            return fail(r.error());
+        }
+        if (auto r = (*file)->pwrite(0, s::encode_hydration_header(hh, chunks)); !r) {
+            return fail(r.error());
+        }
+        if (auto r = (*file)->sync(); !r) {
+            return fail(r.error());
+        }
+        if (auto r = _files->sync_dir(_dir); !r) {
+            return fail(r.error());
+        }
+        _hydration_header = hh;
+        _hydration_bits = std::move(bits);
+        _unhydrated = unhydrated;
+        _hydration = std::move(*file);
+        return {};
+    }
+
+    [[nodiscard]] auto hydrating() const noexcept -> bool { return _hydration != nullptr; }
+    // Blocks per hydration chunk (1 while not hydrating).
+    [[nodiscard]] auto hydration_chunk_blocks() const noexcept -> std::uint64_t {
+        return std::uint64_t{1} << _hydration_header.chunk_shift;
+    }
+    // Whether column chunk `c` holds its source content (always, for a
+    // volume with no source).
+    [[nodiscard]] auto hydrated(std::uint64_t c) const noexcept -> bool {
+        return !_hydration ||
+               c >=
+                   snapshot_format::chunk_count(capacity_blocks(), _hydration_header.chunk_shift) ||
+               snapshot_format::bit(_hydration_bits, c);
+    }
+    // group_status: chunks still to fetch, and progress over the chunks
+    // the source holds (whole chunks, so a short last chunk counts whole).
+    [[nodiscard]] auto unhydrated_chunks() const noexcept -> std::uint64_t { return _unhydrated; }
+    [[nodiscard]] auto source_bytes() const noexcept -> std::uint64_t {
+        return _hydration_header.source_chunks * hydration_chunk_blocks() * block_size();
+    }
+    [[nodiscard]] auto hydrated_bytes() const noexcept -> std::uint64_t {
+        return (_hydration_header.source_chunks - _unhydrated) * hydration_chunk_blocks() *
+               block_size();
+    }
+
+    // The unhydrated chunks a read of [lba, lba + blocks) waits for: those
+    // where the range touches a block never written (or zeroed). Written
+    // blocks are current whatever the source holds.
+    [[nodiscard]] auto read_waits_for(std::uint64_t lba, std::uint64_t blocks)
+        -> std::expected<std::vector<std::uint64_t>, StoreError> {
+        if (auto r = usable(lba, blocks); !r) {
+            return std::unexpected(r.error());
+        }
+        std::vector<std::uint64_t> out;
+        if (!_hydration || _unhydrated == 0 || blocks == 0) {
+            return out;
+        }
+        const auto shift = _hydration_header.chunk_shift;
+        for (auto c = lba >> shift; c <= (lba + blocks - 1) >> shift; ++c) {
+            if (hydrated(c)) {
+                continue;
+            }
+            const auto from = std::max(lba, c << shift);
+            const auto to = std::min(lba + blocks, (c + 1) << shift);
+            auto entries = read_entries(from, to - from);
+            if (!entries) {
+                return std::unexpected(entries.error());
+            }
+            if (std::ranges::any_of(*entries, [](const auto& e) {
+                    return (e.flags & block_store_format::flag_written) == 0;
+                })) {
+                out.push_back(c);
+            }
+        }
+        return out;
+    }
+
+    // The unhydrated chunks a zero of [lba, lba + blocks) waits for: every
+    // one it touches.
+    [[nodiscard]] auto zero_waits_for(std::uint64_t lba, std::uint64_t blocks) const
+        -> std::vector<std::uint64_t> {
+        std::vector<std::uint64_t> out;
+        if (!_hydration || _unhydrated == 0 || blocks == 0 || lba >= capacity_blocks()) {
+            return out;
+        }
+        const auto shift = _hydration_header.chunk_shift;
+        const auto last = std::min(lba + blocks, capacity_blocks()) - 1;
+        for (auto c = lba >> shift; c <= last >> shift; ++c) {
+            if (!hydrated(c)) {
+                out.push_back(c);
+            }
+        }
+        return out;
+    }
+
+    // The next unhydrated chunk at or after `from` (the background
+    // walker's cursor), if any.
+    [[nodiscard]] auto next_unhydrated(std::uint64_t from) const noexcept
+        -> std::optional<std::uint64_t> {
+        if (!_hydration || _unhydrated == 0) {
+            return std::nullopt;
+        }
+        const auto chunks =
+            snapshot_format::chunk_count(capacity_blocks(), _hydration_header.chunk_shift);
+        for (auto c = from; c < chunks; ++c) {
+            if (!snapshot_format::bit(_hydration_bits, c)) {
+                return c;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Marks every column chunk [lba, lba + blocks) touches hydrated, durably
+    // at the next sync() (an applied `hydrated` entry). The caller marks a
+    // chunk only once everything the source holds for it has been stored
+    // by hydrate() and committed: the bit is written after `data` and
+    // `meta` are durable, so a durable bit always means durable content.
+    // Marking at commit rather than at append matters, because an appended
+    // entry can still be truncated and its range rewritten by a reconcile
+    // from a leader that never had the source's blocks. Without hydration
+    // this does nothing; a range past the end is bad_request.
+    [[nodiscard]] auto mark_hydrated(std::uint64_t lba, std::uint64_t blocks)
+        -> std::expected<void, StoreError> {
+        if (blocks == 0 || lba >= capacity_blocks() || blocks > capacity_blocks() - lba) {
+            return std::unexpected(StoreError::bad_request);
+        }
+        if (!_hydration) {
+            return {};
+        }
+        const auto shift = _hydration_header.chunk_shift;
+        for (auto c = lba >> shift; c <= (lba + blocks - 1) >> shift; ++c) {
+            if (!snapshot_format::bit(_hydration_bits, c)) {
+                snapshot_format::set_bit(_hydration_bits, c);
+                --_unhydrated;
+                _hydration_lo = std::min(_hydration_lo, c / 8);
+                _hydration_hi = std::max(_hydration_hi, c / 8);
+                _hydration_dirty = true;
+            }
+        }
+        return {};
     }
 
     // ── Snapshot tracking (task 27c; design "Phase 2: snapshots") ──────────
@@ -1453,6 +1716,7 @@ private:
     static constexpr const char* data_name = "data";
     static constexpr const char* meta_name = "meta";
     static constexpr const char* changes_name = "changes";
+    static constexpr const char* hydration_name = "hydration";
     static constexpr const char* state_name = "state";
     static constexpr const char* preserved_name = "preserved";
     static constexpr const char* frozen_data_name = "frozen.data";
@@ -1756,6 +2020,87 @@ private:
         return {};
     }
 
+    [[nodiscard]] static auto count_clear(std::span<const std::uint8_t> bits,
+                                          std::uint64_t chunks) noexcept -> std::uint64_t {
+        std::uint64_t set = 0;
+        for (const auto b : bits) {
+            set += static_cast<std::uint64_t>(std::popcount(b));
+        }
+        return chunks - set;
+    }
+
+    // The hydration bits set since the last sync, after `data` and `meta`
+    // made their content durable (sync()).
+    [[nodiscard]] auto sync_hydration() -> std::expected<void, StoreError> {
+        if (!_hydration_dirty) {
+            return {};
+        }
+        const auto bytes = std::as_bytes(
+            std::span{_hydration_bits}.subspan(_hydration_lo, _hydration_hi - _hydration_lo + 1));
+        if (auto r =
+                _hydration->pwrite(snapshot_format::changes_bitmap_offset + _hydration_lo, bytes);
+            !r) {
+            return fail(r.error());
+        }
+        if (auto r = _hydration->sync(); !r) {
+            return fail(r.error());
+        }
+        _hydration_dirty = false;
+        _hydration_lo = std::numeric_limits<std::size_t>::max();
+        _hydration_hi = 0;
+        return {};
+    }
+
+    // Loads `hydration` (open()). A file without a valid header is one
+    // enable_hydration() never finished: the volume is not hydrating
+    // yet, and the next layout turns it on again.
+    [[nodiscard]] auto load_hydration() -> std::expected<void, StoreError> {
+        namespace s = snapshot_format;
+        if (!_files->exists(_dir / hydration_name)) {
+            return {};
+        }
+        auto file = _files->open(_dir / hydration_name, false);
+        if (!file) {
+            return fail(file.error());
+        }
+        std::array<std::byte, s::header_size> header{};
+        auto size = (*file)->size();
+        if (!size) {
+            return fail(size.error());
+        }
+        if (*size >= s::changes_bitmap_offset) {
+            if (auto r = (*file)->pread(0, header); !r) {
+                return fail(r.error());
+            }
+        }
+        const auto hh = s::decode_hydration_header(header, capacity_blocks());
+        if (!hh) {
+            return {};
+        }
+        const auto chunks = s::chunk_count(capacity_blocks(), hh->chunk_shift);
+        std::vector<std::uint8_t> bits(s::bitmap_bytes(chunks));
+        if (*size != s::changes_bitmap_offset + bits.size()) {
+            return std::unexpected(StoreError::bad_meta);
+        }
+        if (auto r =
+                (*file)->pread(s::changes_bitmap_offset, std::as_writable_bytes(std::span{bits}));
+            !r) {
+            return fail(r.error());
+        }
+        if (s::stray_bits(bits, chunks)) {
+            return std::unexpected(StoreError::bad_meta);
+        }
+        const auto unhydrated = count_clear(bits, chunks);
+        if (unhydrated > hh->source_chunks) {
+            return std::unexpected(StoreError::bad_meta);
+        }
+        _hydration_header = *hh;
+        _hydration_bits = std::move(bits);
+        _unhydrated = unhydrated;
+        _hydration = std::move(*file);
+        return {};
+    }
+
     // Loads `changes` and the open cuts (open()), removing what a crash
     // left half made.
     [[nodiscard]] auto load_tracking() -> std::expected<void, StoreError> {
@@ -2014,6 +2359,13 @@ private:
     std::vector<std::uint8_t> _changes_bits;
     std::uint8_t _chunk_shift{0};
     bool _changes_dirty{false};  // begin_cut's clear, durable at sync()
+    std::unique_ptr<File> _hydration;
+    snapshot_format::HydrationHeader _hydration_header;
+    std::vector<std::uint8_t> _hydration_bits;
+    std::uint64_t _unhydrated{0};
+    bool _hydration_dirty{false};  // bits set since the last sync
+    std::size_t _hydration_lo{std::numeric_limits<std::size_t>::max()};
+    std::size_t _hydration_hi{0};
     std::vector<Cut> _cuts;
     std::uint64_t _entry_index{std::numeric_limits<std::uint64_t>::max()};
 };
