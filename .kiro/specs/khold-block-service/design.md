@@ -565,10 +565,19 @@ interleave them in volume order and store the version 2 manifest
 (lineage, parent = the volume's previous completed snapshot, block size,
 chunk shift) at `snapshot_manifest_key`. Its SHA-256 is the snapshot's
 name, committed with the snapshot as `completed`. The controller never
-holds digests: a 1 TiB volume's manifest is 32 MiB. The host is the
+holds digests: a 1 TiB volume's manifest is 32 MiB. Version 2 allows
+2^24 chunks (16 TiB volumes at 1 MiB chunks, a 512 MiB manifest;
+antikythera #370), so a reader that must take any snapshot (khold's
+restore, 28c) streams it with `stream_manifest` instead of holding it. The host is the
 EC2 module's volume group leader in production and `khold_testctl` in
 tests; it needs the store's credentials, khold nodes need them only to
-write chunks and parts of the lineages they serve.
+write chunks and parts of the lineages they serve. A version 2 manifest
+is always marked encrypted (the chunks are the volume's ciphertext under
+the lineage key); its key ID names the lineage: the lineage ID
+little-endian in the first 8 bytes and `khold-ln` in the last 8
+(`lineage_key_id`), which a restoring reader maps to the lineage's key.
+Both host requests are one library (`controller/snapshot_host.hpp`)
+that each host runs against its `ObjectStore`.
 
 **Deletion and garbage collection** (Requirement 11.8). Deleting a
 snapshot deletes its manifest; then the controller asks its host to

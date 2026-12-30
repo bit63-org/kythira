@@ -5,7 +5,8 @@
 # A co-located khold cluster under load (.kiro/specs/khold-block-service/
 # task 13; Requirements 1.2, 2.2, 6.3, 14.1 and 16.1-16.3).
 #
-#   run.sh BIN_DIR [colocated|split|migrate|reattach|bench|controller|evacuate]
+#   run.sh BIN_DIR [colocated|split|migrate|reattach|bench|controller|evacuate|
+#                   snapshot]
 #
 # BIN_DIR holds khold_node and khold_testctl. Three khold_node containers
 # (khold-1 and khold-2 data members, khold-3 the log-only witness) serve
@@ -62,6 +63,19 @@
 # left to take its replicas and is refused, and a refresh in_service
 # cancels it.
 #
+# Snapshot (task 27f, Requirements 11.1-11.3 and 11.8) runs the
+# controller as above with an object store: `khold_testctl s3`, an S3
+# stand-in in its own container, which the nodes upload columns to and
+# the controller's host assembles manifests in and sweeps. Under load the
+# controller takes three snapshots, the ops reaching the nodes as signed
+# files in each node's op directory; each must read back from the store
+# as one point in time of the load's writes (khold_testctl
+# snapshot-check: every load thread's slice a prefix at one pass and the
+# rest at the pass before, split on a request). Then a fourth of the
+# quiet volume must hold the last pass everywhere, one snapshot is
+# deleted, its manifest must be gone after the sweep, and the others
+# must still read back whole.
+#
 # Container rules (CLAUDE.md): the runtime comes from
 # KYTHIRA_CONTAINER_RUNTIME (default docker; rootless podman works the
 # same), nothing has a static IP (Raft peers and certificates use the
@@ -82,14 +96,15 @@
 
 set -euo pipefail
 
-bin=$(cd "${1:?usage: run.sh BIN_DIR [colocated|split|migrate|reattach|bench|controller|evacuate]}" && pwd)
+bin=$(cd "${1:?usage: run.sh BIN_DIR [colocated|split|migrate|reattach|bench|controller|evacuate|snapshot]}" && pwd)
 mode=${2:-colocated}
 case "$mode" in
     colocated) nodes=(1 2 3); member_roles=gateway,data ;;
     split) nodes=(1 2 3 4); member_roles=data ;;
     migrate | reattach | bench) nodes=(1 2 3 4); member_roles=gateway,data ;;
-    controller | evacuate) nodes=(1 2 3 4); member_roles=gateway,data ;;
-    *) echo "run.sh: mode must be colocated, split, migrate, reattach, bench, controller or evacuate" >&2
+    controller | evacuate | snapshot) nodes=(1 2 3 4); member_roles=gateway,data ;;
+    *) echo "run.sh: mode must be colocated, split, migrate, reattach, bench, controller," \
+            "evacuate or snapshot" >&2
        exit 2 ;;
 esac
 runtime=${KYTHIRA_CONTAINER_RUNTIME:-docker}
@@ -111,7 +126,7 @@ log() { printf '%s run.sh: %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 remove_all() {
     local c
     for c in "${prefix}-1" "${prefix}-2" "${prefix}-3" "${prefix}-4" "${prefix}-load" \
-        "${prefix}-ctl"; do
+        "${prefix}-ctl" "${prefix}-s3"; do
         "$runtime" rm -f "$c" >/dev/null 2>&1 || true
     done
 }
@@ -124,7 +139,7 @@ cleanup() {
             "$runtime" logs "${prefix}-$n" 2>&1 | tail -n 60 || true
         done
     fi
-    if ((rc != 0)) && [[ "$mode" == controller || "$mode" == evacuate ]]; then
+    if ((rc != 0)) && [[ "$mode" == controller || "$mode" == evacuate || "$mode" == snapshot ]]; then
         log "---- ${prefix}-ctl log (last 60 lines)"
         "$runtime" logs "${prefix}-ctl" 2>&1 | tail -n 60 || true
     fi
@@ -156,13 +171,25 @@ fi
 # In controller and evacuate modes node 4 is a storage server like the others: the
 # controller decides who holds what.
 gateway_only=4
-if [[ "$mode" == controller || "$mode" == evacuate || "$mode" == migrate || "$mode" == reattach ||
+if [[ "$mode" == controller || "$mode" == evacuate || "$mode" == snapshot || "$mode" == migrate || "$mode" == reattach ||
       "$mode" == bench ]]; then
     gateway_only=0
+fi
+# Snapshot mode: the S3 stand-in by name, anonymous (it checks no
+# signature), and snapshot ops in a directory beside each node's layouts.
+snapshot_env=()
+if [[ "$mode" == snapshot ]]; then
+    printf 'endpoint = http://%s-s3:9000\nbucket = snaps\nprefix = khold\n' "$prefix" \
+        >"$work/store.conf"
+    chmod 0644 "$work/store.conf"
 fi
 
 start_node() {
     local n=$1 roles=$member_roles
+    if [[ "$mode" == snapshot ]]; then
+        snapshot_env=(-e KYTHIRA_KHOLD_OP_DIR="/work/layouts/$n/ops"
+                      -e KYTHIRA_KHOLD_SNAPSHOT_STORES=1=/work/store.conf)
+    fi
     if ((n == gateway_only)); then
         roles=gateway
     fi
@@ -183,6 +210,7 @@ start_node() {
         -e KYTHIRA_KHOLD_LAYOUT_DIR="/work/layouts/$n" \
         -e KYTHIRA_KHOLD_REPORT_DIR="/work/reports/$n" \
         -e KYTHIRA_KHOLD_BIND=0.0.0.0 \
+        "${snapshot_env[@]}" \
         "$image" sh -c "until [ -s /work/pki/node-$n.key ]; do sleep 0.2; done
             trap 'kill -TERM \$pid 2>/dev/null; exit 0' TERM
             while :; do
@@ -237,8 +265,91 @@ layout() {
 }
 if [[ "$mode" == split || "$mode" == reattach ]]; then
     layout 1 --gateway "4=${prefix}-4"
-elif [[ "$mode" != controller && "$mode" != evacuate ]]; then
+elif [[ "$mode" != controller && "$mode" != evacuate && "$mode" != snapshot ]]; then
     layout 1
+fi
+
+if [[ "$mode" == snapshot ]]; then
+    "$runtime" run -d --name "${prefix}-s3" --network "$net" --network-alias "${prefix}-s3" \
+        --user "$uid:$uid" -v "$bin:/opt/khold:ro,z" \
+        "$image" /opt/khold/khold_testctl s3 --port 9000 >/dev/null
+    "$runtime" run -d --name "${prefix}-ctl" --network "$net" --user "$uid:$uid" \
+        -v "$bin:/opt/khold:ro,z" -v "$work:/work:z" \
+        "$image" /opt/khold/khold_testctl controller --key /work/pki/controller.seed --key-id 1 \
+        --volume "$volume" --capacity-blocks 262144 --stripe-unit 1048576 \
+        --server "1=${prefix}-1" --server "2=${prefix}-2" --server "3=${prefix}-3" \
+        --server "4=${prefix}-4" --attach "$attachment=$initiator" --out /work/layouts \
+        --reports /work/reports --commands /work/commands \
+        --snapshot-store /work/store.conf >/dev/null
+    status() { cat "$work/layouts/status" 2>/dev/null || true; }
+    snapshot_line() { sed -n "s/^$1 //p" "$work/layouts/snapshots" 2>/dev/null || true; }
+    wait_snapshot() {  # ID STATE SECONDS: prints the manifest
+        local i line
+        for ((i = 0; i < $3 * 5; i++)); do
+            line=$(snapshot_line "$1")
+            if [[ "$line" == "$2 "* ]]; then
+                printf '%s\n' "${line#* }"
+                return 0
+            fi
+            if [[ "$line" == failed* ]]; then
+                break
+            fi
+            sleep 0.2
+        done
+        log "snapshot $1 did not reach $2 in $3 s (it is: ${line:-absent})" >&2
+        return 1
+    }
+    check() {  # MANIFEST ARGS...
+        local m=$1
+        shift
+        testctl snapshot-check --store /work/store.conf --lineage "$volume" --manifest "$m" \
+            --blocks "$blocks" --threads 4 --io-blocks 32 "$@"
+    }
+    for ((i = 0; i < 600; i++)); do
+        [[ "$(status)" =~ "attached 1" ]] && break
+        sleep 0.2
+    done
+    [[ "$(status)" =~ "attached 1" ]] || { log "never attached: $(status)"; exit 1; }
+    log "controller: $(status)"
+    log "step 1: write and read back $blocks blocks"
+    testctl load "${load_args[@]}" --rounds 1
+    passes=8
+    "$runtime" run -d --name "${prefix}-load" --network "$net" --user "$uid:$uid" \
+        -v "$bin:/opt/khold:ro,z" -v "$work:/work:z" \
+        "$image" /opt/khold/khold_testctl load "${load_args[@]}" --rounds "$passes" >/dev/null
+    log "step 2: three snapshots under load"
+    declare -A manifest
+    # A pass takes several seconds; spaced like this each snapshot lands
+    # in a later pass than the first, whose writes change nothing.
+    for id in 1 2 3; do
+        sleep $((id == 1 ? 12 : 8))
+        touch "$work/commands/snapshot-$id"
+        manifest[$id]=$(wait_snapshot "$id" completed 120)
+        log "snapshot $id: ${manifest[$id]}"
+    done
+    rc=$("$runtime" wait "${prefix}-load")
+    "$runtime" logs "${prefix}-load" 2>&1
+    if [[ "$rc" != 0 ]]; then
+        log "the load under snapshots failed ($rc)"
+        exit 1
+    fi
+    for id in 1 2 3; do
+        check "${manifest[$id]}"
+    done
+    log "step 3: a snapshot of the quiet volume holds the last pass"
+    touch "$work/commands/snapshot-4"
+    manifest[4]=$(wait_snapshot 4 completed 120)
+    check "${manifest[4]}" --expect-pass "$passes"
+    log "step 4: delete snapshot 2; the sweep keeps what the others need"
+    touch "$work/commands/unsnapshot-2"
+    wait_snapshot 2 gone 120 >/dev/null
+    check "${manifest[2]}" --gone 1
+    for id in 1 3 4; do
+        check "${manifest[$id]}"
+    done
+    touch "$work/commands/stop"
+    log "passed ($mode)"
+    exit 0
 fi
 
 if [[ "$mode" == controller || "$mode" == evacuate ]]; then

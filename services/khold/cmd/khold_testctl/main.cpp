@@ -19,11 +19,16 @@
 //                a mismatch or when the cluster stops answering
 //   bench        measurement rows (task 23)
 //   controller   the controller library for one volume: placement,
-//                attach, replacements of lost or drained servers (task 11);
-//                with --metal-listen it also serves metal's host link
-//                (task 33)
+//                attach, replacements of lost or drained servers (task 11),
+//                and snapshots (task 27f): ops written where ak-khold
+//                would put them, manifests assembled and lineages swept
+//                in an S3 store; with --metal-listen it also serves
+//                metal's host link (task 33)
 //   metal        metal's registry leader's calls to khold over that link:
 //                join, refresh, drain (polled), absence (task 33)
+//   s3           a stand-in S3 endpoint, in memory (s3_standin.hpp)
+//   snapshot-check  reads a snapshot back from the store and checks it is
+//                a point in time of what `load` wrote
 //
 // Every command prints what it did, one line, so a scenario's log reads as
 // a transcript.
@@ -34,6 +39,14 @@
 #include <kythira/khold/khold_proto.hpp>
 #include <kythira/khold/node/dev_pki.hpp>
 #include <kythira/khold/node/ed25519.hpp>
+#if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+#include <kythira/khold/controller/snapshot_host.hpp>
+#include <kythira/khold/node/snapshot_stores.hpp>
+
+#include "objstore/image_manifest.hpp"
+#endif
+
+#include "s3_standin.hpp"
 
 #if defined(KYTHIRA_KHOLD_TESTCTL_METAL) && KYTHIRA_KHOLD_TESTCTL_METAL
 #include "metal_link.hpp"
@@ -476,6 +489,70 @@ public:
     auto destroy_lineage_key(std::uint64_t lineage) -> void override {
         std::cout << "controller: lineage " << lineage << " key destroyed\n";
     }
+    // Snapshot ops go where ak-khold would write them for the node:
+    // <out>/<server>/ops/, named so that name order is send order across
+    // restarts of this process (its start time, then a counter).
+    auto send_volume_op(const proto::VolumeOp& op) -> void override {
+        const auto frame = _signer->sign_volume_op(op);
+        if (!frame) {
+            fail("a volume op does not encode");
+        }
+        char name[48];
+        std::snprintf(name, sizeof name, "%016llx-%08llx.vop",
+                      static_cast<unsigned long long>(_started),
+                      static_cast<unsigned long long>(++_ops));
+        const auto dir = _out / std::to_string(op.server_id) / "ops";
+        std::filesystem::create_directories(dir);
+        write_atomic(dir / name, *frame);
+    }
+    auto assemble_manifest(const kc::AssembleRequest& r) -> void override {
+        _assemble.push_back(r);
+    }
+    auto sweep_lineage(const kc::SweepRequest& r) -> void override { _sweep.push_back(r); }
+
+    // The host's side of what the controller asked (snapshot_host.hpp),
+    // answered at once, as a host with a worker would answer later.
+    auto host(kc::Controller& c, kc::Time now) -> void {
+#if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+        while (!_assemble.empty() || !_sweep.empty()) {
+            const auto deadline = ak::objstore::ObjectStore::Clock::now() + 30s;
+            if (!_assemble.empty()) {
+                const auto r = _assemble.front();
+                _assemble.pop_front();
+                const auto* s = store(r.store_id);
+                auto name =
+                    s == nullptr
+                        ? std::expected<proto::ManifestName, kc::AssembleError>{std::unexpected(
+                              kc::AssembleError::store_failed)}
+                        : kc::assemble_snapshot_manifest(*s->store, s->prefix, r, deadline);
+                std::cout << "controller: snapshot " << r.snapshot_id << " manifest "
+                          << (name ? hex(*name) : std::string("refused")) << "\n"
+                          << std::flush;
+                c.manifest_assembled(r.snapshot_id, r.cut_id, name, now);
+                continue;
+            }
+            const auto r = _sweep.front();
+            _sweep.pop_front();
+            const auto* s = store(r.store_id);
+            const bool ok =
+                s != nullptr && kc::sweep_snapshot_lineage(*s->store, s->prefix, r, deadline);
+            std::cout << "controller: lineage " << r.lineage_id << " swept, removed "
+                      << r.remove.size() << " manifests, kept " << r.keep.size() << ": "
+                      << (ok ? "ok" : "failed") << "\n"
+                      << std::flush;
+            c.lineage_swept(r.lineage_id, ok, now);
+        }
+#else
+        (void)c;
+        (void)now;
+#endif
+    }
+#if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+    auto add_store(std::uint32_t id, kn::SnapshotStore s) -> void { _stores.add(id, std::move(s)); }
+    [[nodiscard]] auto store(std::uint32_t id) const -> const kn::SnapshotStore* {
+        return _stores.find(id);
+    }
+#endif
 
     // Commits what was proposed, including what committing proposes.
     auto commit(kc::Controller& c, kc::Time now) -> void {
@@ -492,7 +569,35 @@ private:
     std::uint64_t _volume;
     std::uint64_t _compute;
     std::deque<kc::Decision> _proposed;
+    std::uint64_t _started{
+        static_cast<std::uint64_t>(std::chrono::system_clock::now().time_since_epoch().count())};
+    std::uint64_t _ops{0};
+    std::deque<kc::AssembleRequest> _assemble;
+    std::deque<kc::SweepRequest> _sweep;
+#if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+    kn::SnapshotStores _stores;
+#endif
 };
+
+auto state_name(kc::SnapshotState s) -> const char* {
+    switch (s) {
+        case kc::SnapshotState::queued:
+            return "queued";
+        case kc::SnapshotState::cutting:
+            return "cutting";
+        case kc::SnapshotState::uploading:
+            return "uploading";
+        case kc::SnapshotState::failing:
+            return "failing";
+        case kc::SnapshotState::failed:
+            return "failed";
+        case kc::SnapshotState::completed:
+            return "completed";
+        case kc::SnapshotState::deleting:
+            return "deleting";
+    }
+    return "?";
+}
 
 auto read_file(const std::filesystem::path& p) -> std::vector<std::byte> {
     std::ifstream in(p, std::ios::binary);
@@ -543,7 +648,23 @@ auto cmd_controller(const Args& a) -> int {
     kc::Options options;
     options.key_id = a.num<std::uint16_t>("key-id", 1);
     options.retry = kc::Time{500};
+    // Ops and reports each cross a directory here, scanned on a period, so
+    // a cut needs longer than the 100 ms a sideband would give it.
+    options.cut_timeout = kc::Time{a.num<std::uint32_t>("cut-timeout-ms", 2000)};
+    options.snapshot_store = a.num<std::uint32_t>("store-id", 1);
     TestTransport t{signer, out, volume, compute};
+    const auto store_file = a.get("snapshot-store", "");
+    if (!store_file.empty()) {
+#if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+        auto s = kn::load_snapshot_store(store_file);
+        if (!s) {
+            fail("--snapshot-store: " + s.error());
+        }
+        t.add_store(options.snapshot_store, std::move(*s));
+#else
+        fail("--snapshot-store: built without the object store client");
+#endif
+    }
     kc::Controller c{t, inv, options};
     const auto t0 = std::chrono::steady_clock::now();
     auto now = [&] {
@@ -599,6 +720,8 @@ auto cmd_controller(const Args& a) -> int {
     bool attached = false;
     bool attach_asked = false;
     std::string last_status;
+    std::string last_snapshots;
+    std::set<std::uint64_t> asked;  // snapshot IDs a command named
     while (std::chrono::steady_clock::now() - t0 < limit) {
         // Reports, with what ak-khold's self-test adds to capacity.
         for (const auto id : servers) {
@@ -650,6 +773,14 @@ auto cmd_controller(const Args& a) -> int {
                 r = c.drain(id, now());
             } else if (verb == "undrain") {
                 r = c.undrain(id, now());
+            } else if (verb == "snapshot") {
+                const kc::SnapshotSpec spec{.snapshot_id = id, .volume_id = volume};
+                r = c.create_snapshots(std::span{&spec, 1}, now());
+                if (r) {
+                    asked.insert(id);
+                }
+            } else if (verb == "unsnapshot") {
+                r = c.delete_snapshot(id, now());
             } else {
                 continue;
             }
@@ -662,6 +793,30 @@ auto cmd_controller(const Args& a) -> int {
         t.commit(c, now());
         c.tick(now());
         t.commit(c, now());
+        t.host(c, now());
+        t.commit(c, now());
+        // <out>/snapshots: "ID STATE MANIFEST" per snapshot, the manifest
+        // in hex once completed ("-" before).
+        {
+            std::string snaps;
+            for (const auto sid : asked) {
+                const auto* sr = c.snapshot(sid);
+                if (sr == nullptr) {
+                    snaps += std::to_string(sid) + " gone -\n";
+                    continue;
+                }
+                const bool named = sr->state == kc::SnapshotState::completed ||
+                                   sr->state == kc::SnapshotState::deleting;
+                snaps += std::to_string(sid) + " " + state_name(sr->state) + " " +
+                         (named ? hex(sr->name) : std::string("-")) + "\n";
+            }
+            if (snaps != last_snapshots) {
+                last_snapshots = snaps;
+                write_atomic(out / "snapshots",
+                             std::as_bytes(std::span{snaps.data(), snaps.size()}));
+                std::cout << "controller: snapshots\n" << snaps << std::flush;
+            }
+        }
         if (!attach_asked) {
             if (auto g = c.attach(volume, attachment, compute, proto::AttachMode::rw, now())) {
                 attach_asked = true;
@@ -1253,6 +1408,8 @@ auto fill(std::span<std::byte> block, std::uint64_t lba, std::uint32_t round) ->
         std::memcpy(block.data() + i, &v, 8);
     }
     std::memcpy(block.data(), &lba, sizeof lba);
+    const std::uint64_t r = round;
+    std::memcpy(block.data() + 8, &r, sizeof r);  // snapshot-check reads it back
 }
 
 auto cmd_load(const Args& a) -> int {
@@ -1472,6 +1629,147 @@ auto cmd_bench(const Args& a) -> int {
     return 0;
 }
 
+// ---- s3, snapshot-check ---------------------------------------------------
+
+auto cmd_s3(const Args& a) -> int {
+    khold_testctl::s3::Server server;
+    server.serve(a.get("bind", "0.0.0.0"), a.num<std::uint16_t>("port", 9000));
+    return 0;
+}
+
+#if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+// Reads snapshot --manifest of --lineage back from --store and checks it
+// against what `load` writes (task 27f). Each of the load's threads writes
+// its slice of the first --blocks blocks in LBA order, one request of
+// --io-blocks at a time, pass after pass, and every block carries its LBA
+// and pass (fill()). A point in time of that is, per slice, a prefix at
+// some pass r and the rest at r - 1 (pass 0: never written, zeros), the
+// boundary on a request. A cut that let some group run ahead of another,
+// lost an acknowledged write or kept half a request shows up as a slice
+// that is not. --expect-pass R also requires every block at R (a
+// snapshot of a quiet volume). --gone instead checks the manifest is
+// absent (a deleted snapshot after its sweep).
+auto cmd_snapshot_check(const Args& a) -> int {
+    namespace os = ak::objstore;
+    auto st = kn::load_snapshot_store(a.get("store"));
+    if (!st) {
+        fail(st.error());
+    }
+    const auto lineage = a.num<std::uint64_t>("lineage");
+    const auto name = os::parse_image_name(a.get("manifest"));
+    if (!name) {
+        fail("--manifest is not 64 hex digits");
+    }
+    const auto deadline = os::ObjectStore::Clock::now() + 120s;
+    const auto key = os::snapshot_manifest_key(st->prefix, lineage, os::image_name_hex(*name));
+    const auto bytes = st->store->get(
+        key, os::manifest_header_size_chunked + (std::size_t{os::max_snapshot_chunks} * 32U),
+        deadline);
+    if (a.get("gone", "0") == "1") {
+        if (bytes || bytes.error() != os::FetchError::not_found) {
+            std::cerr << "snapshot-check: " << a.get("manifest") << " is still in the store\n";
+            return 1;
+        }
+        std::cout << "snapshot-check: " << a.get("manifest") << " gone, as expected\n";
+        return 0;
+    }
+    if (!bytes) {
+        fail(std::string("manifest: ") + os::to_string(bytes.error()));
+    }
+    const auto m = os::decode_named_manifest(*bytes, *name);
+    if (!m || !m->chunked || m->lineage_id != lineage) {
+        fail("the manifest does not decode as this lineage's snapshot");
+    }
+    const auto bs = m->logical_block_size;
+    const auto blocks =
+        std::min<std::uint64_t>(a.num<std::uint64_t>("blocks"), m->image_bytes / bs);
+    const auto threads = std::max<std::uint32_t>(1, a.num<std::uint32_t>("threads", 4));
+    const auto io_blocks = std::max<std::uint32_t>(1, a.num<std::uint32_t>("io-blocks", 8));
+    const auto expect = a.all("expect-pass").empty()
+                            ? std::optional<std::uint64_t>{}
+                            : std::optional{a.num<std::uint64_t>("expect-pass")};
+    const auto chunks_prefix = os::lineage_chunks_prefix(st->prefix, lineage);
+
+    // The pass of every block, fetching each chunk once.
+    std::vector<std::uint64_t> pass(blocks, 0);
+    std::uint64_t bad = 0;
+    std::vector<std::byte> chunk;
+    std::int64_t have = -1;
+    std::vector<std::byte> want(bs);
+    for (std::uint64_t b = 0; b < blocks; ++b) {
+        const auto offset = b * bs;
+        const auto c = static_cast<std::uint32_t>(offset >> m->chunk_shift);
+        if (m->is_hole(c)) {
+            continue;  // pass 0
+        }
+        if (have != static_cast<std::int64_t>(c)) {
+            auto got =
+                st->store->get(os::chunk_key(chunks_prefix, os::image_name_hex(m->chunks[c])),
+                               m->chunk_length(c), deadline);
+            if (!got || !os::chunk_matches(*m, c, *got)) {
+                fail("chunk " + std::to_string(c) + " is missing or does not match the manifest");
+            }
+            chunk = std::move(*got);
+            have = c;
+        }
+        const auto block = std::span(chunk).subspan(offset - m->chunk_offset(c), bs);
+        if (std::ranges::all_of(block, [](std::byte x) { return x == std::byte{0}; })) {
+            continue;
+        }
+        std::uint64_t lba = 0;
+        std::uint64_t r = 0;
+        std::memcpy(&lba, block.data(), sizeof lba);
+        std::memcpy(&r, block.data() + 8, sizeof r);
+        fill(want, b, static_cast<std::uint32_t>(r));
+        if (lba != b || r == 0 || !std::ranges::equal(want, block)) {
+            if (++bad <= 5) {
+                std::cerr << "snapshot-check: block " << b << " is no pass of itself (lba " << lba
+                          << ", pass " << r << ")\n";
+            }
+            continue;
+        }
+        pass[b] = r;
+    }
+
+    // Each slice: a prefix at r, the rest at r - 1, split on a request.
+    const std::uint64_t slice = (blocks + threads - 1) / threads;
+    std::string summary;
+    for (std::uint32_t t = 0; t < threads; ++t) {
+        const auto from = std::uint64_t{t} * slice;
+        const auto to = std::min(blocks, from + slice);
+        if (from >= to) {
+            continue;
+        }
+        const auto hi = pass[from];
+        auto split = from;
+        while (split < to && pass[split] == hi) {
+            ++split;
+        }
+        const bool tail_ok = std::all_of(pass.begin() + static_cast<std::ptrdiff_t>(split),
+                                         pass.begin() + static_cast<std::ptrdiff_t>(to),
+                                         [&](std::uint64_t p) { return hi > 0 && p == hi - 1; });
+        const bool aligned = split == to || (split - from) % io_blocks == 0;
+        const bool expected = !expect || (split == to && hi == *expect);
+        summary += " [" + std::to_string(from) + "," + std::to_string(to) + "): pass " +
+                   std::to_string(hi) + " to " + std::to_string(split) +
+                   (split < to ? ", then " + std::to_string(hi - 1) : std::string{});
+        if (!tail_ok || !aligned || !expected) {
+            std::cerr << "snapshot-check: slice [" << from << "," << to
+                      << ") is no point in time: pass " << hi << " up to " << split << ", then";
+            for (auto b = split; b < to && b < split + 8; ++b) {
+                std::cerr << " " << pass[b];
+            }
+            std::cerr << (aligned ? "" : " (split inside a request)")
+                      << (expected ? "" : " (expected every block at the given pass)") << "\n";
+            ++bad;
+        }
+    }
+    std::cout << "snapshot-check: " << a.get("manifest").substr(0, 16) << "..." << summary
+              << (bad == 0 ? ": ok" : ": FAILED") << "\n";
+    return bad == 0 ? 0 : 1;
+}
+#endif
+
 auto usage() -> const char* {
     return "usage: khold_testctl COMMAND --option value ...\n"
            "  keygen    --out SEEDFILE [--id N]           prints ID:PUBLICHEX\n"
@@ -1492,13 +1790,20 @@ auto usage() -> const char* {
            "  controller --key SEEDFILE [--key-id N] --volume ID --capacity-blocks N\n"
            "            --server ID=HOST... --attach ATTACHMENT=SERVER --out DIR\n"
            "            --reports DIR --commands DIR [--link-mbps 25000] [--drive-gib 64]\n"
-           "            [--seconds 1800]   runs the controller library for one volume\n"
+           "            [--seconds 1800] [--snapshot-store FILE] [--store-id 1]\n"
+           "            [--cut-timeout-ms 2000]\n"
            "            [--metal-listen PORT (--metal-plaintext 1 | --metal-cert PEM\n"
-           "             --metal-key PEM --metal-ca PEM)]   also serves metal's host link\n"
+           "             --metal-key PEM --metal-ca PEM)]   runs the controller library for\n"
+           "            one volume; commands snapshot-ID and unsnapshot-ID, states in\n"
+           "            DIR/snapshots; also serves metal's host link\n"
            "  metal     --url http(s)://HOST:PORT [--cert PEM --key PEM --ca PEM] --host ID\n"
            "            --call join|refresh|drain|absence [--state in_service] [--force 0|1]\n"
            "            [--rack R --spine S --power-domain P] [--until done|refused|pending]\n"
-           "            [--seconds 600]   metal's calls to khold; 3 on an unwanted refusal\n";
+           "            [--seconds 600]   metal's calls to khold; 3 on an unwanted refusal\n"
+           "  s3        [--bind 0.0.0.0] [--port 9000]   a stand-in S3 endpoint in memory, path "
+           "style, no auth\n"
+           "  snapshot-check --store FILE --lineage ID --manifest HEX --blocks N\n"
+           "            [--threads 4] [--io-blocks 8] [--expect-pass R] [--gone 1]\n";
 }
 
 }  // namespace
@@ -1535,6 +1840,14 @@ auto main(int argc, char** argv) -> int {
 #if defined(KYTHIRA_KHOLD_TESTCTL_METAL) && KYTHIRA_KHOLD_TESTCTL_METAL
         if (cmd == "metal") {
             return cmd_metal(a);
+        }
+#endif
+        if (cmd == "s3") {
+            return cmd_s3(a);
+        }
+#if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+        if (cmd == "snapshot-check") {
+            return cmd_snapshot_check(a);
         }
 #endif
         std::cerr << "khold_testctl: unknown command '" << cmd << "'\n" << usage();

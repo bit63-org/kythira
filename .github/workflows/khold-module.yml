@@ -19,8 +19,10 @@
 #     every node killed and restarted, co-located (task 13) and split
 #     with a gateway-only node (task 14), one moved between the two
 #     layouts under load (task 15), one re-attached across hold wire
-#     versions (task 20), and one run by the controller library, which
-#     replaces a server lost under load (task 11).
+#     versions (task 20), one run by the controller library, which
+#     replaces a server lost under load (task 11), and one whose
+#     snapshots, taken under load into an S3 stand-in, must each read
+#     back as a point in time (task 27f).
 #
 # g++-13, not clang++-18 like the other module workflows: antikythera's
 # headers use std::expected, which libstdc++ 13 hides from Clang 18, so the
@@ -369,6 +371,13 @@ jobs:
         env:
           KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
         run: src/services/khold/docker/cluster/run.sh bin evacuate
+      # Task 27f: snapshots under load through the controller, an S3
+      # stand-in for the store; each must read back as one point in time
+      # of the load, and a deleted one's sweep must keep the others whole.
+      - name: Snapshots under load, one deleted (${{ matrix.runtime }})
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
+        run: src/services/khold/docker/cluster/run.sh bin snapshot
 
       # Task 23: loopback measurement rows (no thresholds: numbers from a
       # shared runner only show trends), co-located and split, on the

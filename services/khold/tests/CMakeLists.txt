@@ -68,6 +68,12 @@ kythira_khold_test(khold_snapshot_geometry_fuzz_test khold_snapshot_geometry_fuz
 if(TARGET kythira_khold_ak_objstore)
     kythira_khold_test(khold_column_upload_test khold_column_upload_test.cpp
         kythira_khold_ak_objstore)
+    # Task 27f: the controller host's side against an in-memory store: a
+    # cut's parts interleaved into a version 2 manifest (refusing missing,
+    # stray and unreadable parts), and a lineage swept to what its kept
+    # manifests and parts name, deleting nothing when it cannot tell.
+    kythira_khold_test(khold_snapshot_host_test khold_snapshot_host_test.cpp
+        kythira_khold_ak_objstore)
 endif()
 # Task 28c, Requirements 17.1 and 17.2: a group's column content from a
 # snapshot in an in-memory object store, each chunk checked against its

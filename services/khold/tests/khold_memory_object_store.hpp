@@ -31,7 +31,9 @@ class MemoryStore final : public objstore::ObjectStore {
 public:
     std::map<std::string, std::vector<std::byte>> objects;
     std::vector<std::string> puts;
+    std::vector<std::string> removes;
     int fail_next{0};
+    std::size_t page_size{1000};  // keys per list() page
 
     // An object's bytes, under the lock (for tests racing an uploader).
     [[nodiscard]] auto copy(std::string_view key) -> std::optional<std::vector<std::byte>> {
@@ -89,6 +91,36 @@ public:
         }
         objects[std::string(key)].assign(bytes.begin(), bytes.end());
         puts.emplace_back(key);
+        return {};
+    }
+
+    auto list(std::string_view prefix, std::string_view start_after, Clock::time_point)
+        -> std::expected<objstore::ListPage, objstore::FetchError> override {
+        const std::lock_guard lock{_mu};
+        if (auto f = failing()) {
+            return std::unexpected(*f);
+        }
+        objstore::ListPage page;
+        for (auto it = objects.upper_bound(std::string(start_after)); it != objects.end(); ++it) {
+            if (!it->first.starts_with(prefix)) {
+                continue;
+            }
+            if (page.objects.size() == page_size) {
+                page.truncated = true;
+                break;
+            }
+            page.objects.push_back({.key = it->first, .size = it->second.size()});
+        }
+        return page;
+    }
+    auto remove(std::string_view key, Clock::time_point)
+        -> std::expected<void, objstore::FetchError> override {
+        const std::lock_guard lock{_mu};
+        if (auto f = failing()) {
+            return std::unexpected(*f);
+        }
+        objects.erase(std::string(key));
+        removes.emplace_back(key);
         return {};
     }
 
