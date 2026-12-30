@@ -659,10 +659,20 @@ def gateway_apart(binary, work):
 
 
 def stored_bytes(path):
+    """Bytes in the files under a node's store, which may be live.
+
+    A running node keeps writing while this walks: the chunk store writes
+    each chunk under tmp/, links it to its final name and unlinks the
+    temporary name, so a file listed a moment ago can be gone when it is
+    measured. Such a file is skipped; its bytes are under the final name.
+    """
     total = 0
     for root, _, files in os.walk(path):
         for name in files:
-            total += os.path.getsize(os.path.join(root, name))
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except FileNotFoundError:
+                pass
     return total
 
 
