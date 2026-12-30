@@ -1700,13 +1700,19 @@ inline constexpr double k_min_entries_per_append_entries = 1.0;
 /// RPCs per committed entry, bracketing every configuration this suite has
 /// ever measured with room on both sides. Observed: 2.2 (20 ms tick, 16 in
 /// flight) to 11.0 (300 ops/sec open loop) across tasks 8, 11 and 12, and
-/// 2.65-3.20 on this exact Tier A row across three future backends. The floor
-/// is below one AppendEntries per follower, which a three-node group cannot
-/// commit without; the ceiling is five times the highest ever seen. What it
+/// 2.65-3.20 on this exact Tier A row across three future backends, until
+/// stand-in heartbeats were limited to one in flight per follower and two per
+/// heartbeat interval (12-30): 1.30-1.42 since, on the boost backend. Those
+/// earlier numbers were mostly stand-ins, one per command and per tick.
+///
+/// The floor is structural: with `k_in_flight` commands outstanding, one
+/// AppendEntries carries at most that many entries, so a three-node group
+/// needs at least two sends per `k_in_flight` commits, 0.25 here; heartbeats
+/// only add to it. The ceiling is five times the highest ever seen. What it
 /// catches is a replication round that stopped coalescing entirely, or one
 /// that started retrying without bound — both structural, neither
 /// machine-dependent.
-inline constexpr double k_min_rpcs_per_commit = 1.5;
+inline constexpr double k_min_rpcs_per_commit = 0.25;
 inline constexpr double k_max_rpcs_per_commit = 60.0;
 
 /// A "did anything happen at all" floor, and deliberately not a performance
