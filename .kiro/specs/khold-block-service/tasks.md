@@ -499,14 +499,30 @@ start at once). 30-31 close the spec.
     copier's attachment 0 only while their layout is a migration end
   - _Requirements: 15.3, 15.5_
 
-- [ ] 19. **(antikythera)** Mirror migration, oar-blk and hold side
+- [x] 19. **(antikythera)** Mirror migration, oar-blk and hold side
   - oar-blk mirror backend (writes to both, reads from the source,
     cut-over on the new epoch)
   - hold as a mirror source and target: per-block written bits for
     `hydrate`, the copier's reads
   - _Requirements: 15.3_
+  - Done (December 29, 2026) in bit63-org/antikythera#371 (hold:
+    `SourceKind::mirror` targets reuse the unhydrated bitmap, guest
+    writes clear it, kind none at cut-over forgets it; the hold volume
+    master's `adopt_attachments`, `end_mirror` and `attach_copier`) and
+    bit63-org/antikythera#372 (oar-blk's `MirrorBackend` wraps every
+    network attachment and follows the khold ends' layouts;
+    `AttachmentState::mirroring`), with the controller waiting for every
+    initiator to report mirroring before the copy (kythira#1394)
 
-- [ ] 20. Migration tests: backends and protocol versions
+- [ ] 19a. **(antikythera)** Mirror migrations for storage VM attachments
+  - Unowned follow-up of task 19: an attachment served through the
+    storage VM (oar-blk's `StorageRole` path on cardless hosts) does not
+    follow a hold ↔ khold move yet; only `MirrorBackend` attachments do.
+    The storage VM's volume must open the second end, mirror and cut
+    over the same way, and report mirroring
+  - _Requirements: 15.3_
+
+- [x] 20. Migration tests: backends and protocol versions
   - hold → khold → hold, attached and detached, with a stop and a
     reversal midway, under mixed load, checking Requirement 15.5
   - Version 1 initiator through a gateway ↔ version 2 initiator direct,
@@ -514,8 +530,27 @@ start at once). 30-31 close the spec.
   - Protocol versions done: `docker/cluster/run.sh reattach` (version 1
     through the split layout's gateway, re-attached co-located under a
     new generation for version 2, then split again for version 1, the
-    first generation fenced). The hold ↔ khold part waits for the hold
-    side (task 19, antikythera)
+    first generation fenced)
+  - Backends done (December 30, 2026): `khold_backend_migration_sim_test`
+    runs hold → khold → hold attached under load and detached, a hold →
+    khold move stopped midway and then run again, and a move back to
+    hold stopped midway, with both real control planes (khold's
+    controller and antikythera's hold volume master, driven through the
+    calls the master documents for a hold end, as the EC2 data layer
+    will), real khold groups and copier, and an initiator that follows
+    the layouts as oar-blk's `MirrorBackend` does. The hold data path is
+    modelled (the primary's applied config decides who may write; a
+    mirror target's per-block bits); the real one under a migration is
+    task 22's harbor case. It found two controller bugs, both only with
+    hold at the other end: a migration's delete of its khold end erased
+    the lineage, destroying the key the hold end still used (antikythera's
+    master did the same for its end: `Master::delete_migrated`,
+    bit63-org/antikythera#383), and the layout that drops the attachment
+    at a stop (hold → khold) or cut-over (khold → hold), which is how the
+    initiator learns the mirror is over, went to members only, so the
+    guest kept writing to a fenced end. `MigrationRecord` now commits the
+    attachments it started with, and their servers hear every khold
+    end's layout until the migration ends
   - _Requirements: 15.3-15.5, 20.4_
 
 - [x] 21. EC2 module integration

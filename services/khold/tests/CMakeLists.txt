@@ -117,6 +117,27 @@ set_tests_properties(khold_sim_test PROPERTIES TIMEOUT 1800 PROCESSORS 4)
 kythira_khold_test(khold_mirror_sim_test khold_sim/khold_mirror_sim_test.cpp)
 set_tests_properties(khold_mirror_sim_test PROPERTIES TIMEOUT 600 PROCESSORS 4)  # real time too
 
+# Task 20, Requirements 15.3 and 15.5: volumes moving between hold and
+# khold under load, hold -> khold -> hold attached and detached and each
+# way stopped midway, with both real control planes (khold's controller
+# and antikythera's hold volume master, which the test drives as the
+# host does), real khold groups and copier, and a modelled hold data
+# path. The hold master is compiled from the sources the overlay port
+# installs, as services/ec2/ does (reused when the EC2 module built it).
+if(TARGET kythira_ec2_ak_hold_master)
+    set(KYTHIRA_KHOLD_TEST_HOLD_MASTER kythira_ec2_ak_hold_master)
+else()
+    add_library(kythira_khold_test_hold_master STATIC ${ANTIKYTHERA_PROTO_HOLD_MASTER_SOURCES})
+    target_link_libraries(kythira_khold_test_hold_master PUBLIC antikythera::proto)
+    target_compile_features(kythira_khold_test_hold_master PUBLIC cxx_std_23)
+    # antikythera's code, checked by antikythera's own tidy and fuzz legs.
+    set_target_properties(kythira_khold_test_hold_master PROPERTIES CXX_CLANG_TIDY "")
+    set(KYTHIRA_KHOLD_TEST_HOLD_MASTER kythira_khold_test_hold_master)
+endif()
+kythira_khold_test(khold_backend_migration_sim_test khold_sim/khold_backend_migration_sim_test.cpp
+                   ${KYTHIRA_KHOLD_TEST_HOLD_MASTER})
+set_tests_properties(khold_backend_migration_sim_test PROPERTIES TIMEOUT 900 PROCESSORS 4)
+
 # Task 9, Requirements 11.3, 11.4, 13.1, 13.2, 14.2 and 16.4: the
 # co-located gateway function against scripted local groups (who may open
 # a session, attachment checks, redirects only to layout members,
