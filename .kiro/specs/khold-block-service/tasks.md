@@ -690,6 +690,22 @@ start at once). 30-31 close the spec.
     foreign-key sources, `read_cut` on the peer channel for clones;
     `group_status` progress; sim cases (leader loss mid-fetch, guest
     write racing a hydrate)
+  - Done, part 1: RaftLocalGroup's read and zero waits, fetch through
+    `RaftLocalGroupOptions::fetch_source`, `hydrate` entries then a
+    `hydrated` entry once they commit, the paced walker, runs of source
+    holes in one entry, `not_hydrated` and oar-blk's covering hydrate
+    writes for foreign keys; a sourced layout turns hydration on with the
+    source's chunk (also the snapshot tracking chunk now, matching
+    SnapshotGeometry); node/hydration_source.hpp reads a group's column
+    from a snapshot or image manifest (streamed, digests checked); sim
+    cases restore_under_load, restore_leader_lost_mid_fetch,
+    restore_guest_writes_race_hydration, restore_zero_waits_for_hydration,
+    restore_under_another_key; khold_hydration_source_test
+  - Left: `read_cut` on the peer channel for clones; the daemon's
+    fetch_source from its configured stores (waits for
+    KYTHIRA_KHOLD_SNAPSHOT_STORES, #1428); a replica added to a sourced
+    group starts unhydrated and re-fetches what its log never marked (the
+    group snapshot could carry the bitmap)
   - _Requirements: 17.1, 17.2_
 
 - [ ] 28d. Controller restores and clones

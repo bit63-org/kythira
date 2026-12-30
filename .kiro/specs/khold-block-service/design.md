@@ -619,6 +619,15 @@ re-encrypts and sends `hydrate` writes, which complete a chunk when they
 cover it. A background walk runs only while attached, in oar-blk, as it
 does for hold.
 
+**Starting state and holes.** Every replica turns hydration on when it
+applies the first sourced layout, with every chunk of its column
+unhydrated: nothing on a follower reads the manifest. The leader learns
+the holes as it fetches (a hole answer names how many holes follow) and
+proposes one `hydrated` entry for each run, so a mostly empty source
+costs a few entries, not one a chunk. A sourced volume's chunk, for
+hydration and for snapshot tracking alike, is the source's chunk
+(`chunk_shift`), which is what its later snapshots' geometry uses.
+
 **Background walker.** For same-key sources each group's leader hydrates
 its unhydrated column chunks in order from the start, paced at
 `hydrate_mib_per_s / G` with one chunk of burst, skipping chunks already
