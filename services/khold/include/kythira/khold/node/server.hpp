@@ -213,6 +213,9 @@ template<typename LogEngine> struct ServerOptions {
     std::chrono::milliseconds status_interval{std::chrono::milliseconds{1000}};
     std::chrono::milliseconds copy_wait{std::chrono::milliseconds{300}};
     std::chrono::milliseconds propose_timeout{std::chrono::milliseconds{1000}};
+    // How long a clone cut's prepare holds acknowledgements for its commit
+    // (antikythera's CloneVolume carries no timeout; SnapshotPrepare does).
+    std::chrono::milliseconds clone_cut_timeout{std::chrono::milliseconds{100}};
 };
 
 // The counters /metrics shows.
@@ -726,8 +729,8 @@ private:
         }
         if (kind != proto::VolumeOpKind::snapshot_prepare &&
             kind != proto::VolumeOpKind::snapshot_commit &&
-            kind != proto::VolumeOpKind::snapshot_abort) {
-            finish(proto::OpStatus::unsupported);  // clone: task 28
+            kind != proto::VolumeOpKind::snapshot_abort && kind != proto::VolumeOpKind::clone) {
+            finish(proto::OpStatus::unsupported);
             return;
         }
         if (led.empty()) {
@@ -735,13 +738,26 @@ private:
             return;
         }
         out.detail = led.size();
-        if (const auto* p = std::get_if<proto::SnapshotPrepare>(&op.args)) {
+        // A clone (task 28d) prepares a cut of kind `clone`: its pending
+        // set is every written chunk, so the frozen view keeps all of
+        // them. SnapshotCommit commits it and SnapshotAbort ends it once
+        // the clone is hydrated; it is never uploaded.
+        const auto* p = std::get_if<proto::SnapshotPrepare>(&op.args);
+        const auto* cl = std::get_if<proto::CloneVolume>(&op.args);
+        if (p != nullptr || cl != nullptr) {
+            if (cl != nullptr && cl->cut_id == 0) {
+                finish(proto::OpStatus::unknown_cut);
+                return;
+            }
             remember(op.op_id, OpRecord{out, led.size(), false});
-            const auto timeout = std::chrono::milliseconds{p->timeout_ms};
+            const auto cut_id = p != nullptr ? p->cut_id : cl->cut_id;
+            const auto cut_kind = p != nullptr ? CutCommandKind::snapshot : CutCommandKind::clone;
+            const auto timeout =
+                p != nullptr ? std::chrono::milliseconds{p->timeout_ms} : _o.clone_cut_timeout;
             for (const auto& l : led) {
-                l->prepare_cut(
-                    p->cut_id, CutCommandKind::snapshot, timeout,
-                    [this, op_id = op.op_id](CutAnswer a) { op_answered(op_id, a.status); });
+                l->prepare_cut(cut_id, cut_kind, timeout, [this, op_id = op.op_id](CutAnswer a) {
+                    op_answered(op_id, a.status);
+                });
             }
             return;
         }

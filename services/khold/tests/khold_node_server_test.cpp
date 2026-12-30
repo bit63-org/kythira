@@ -1156,9 +1156,14 @@ BOOST_AUTO_TEST_CASE(a_clone_hydrates_from_the_source_cut) {
     BOOST_REQUIRE(c.write_ok(3, std::byte{0x11}, 1));
     BOOST_REQUIRE(c.write_ok(20, std::byte{0x22}, 1));
     const auto leader = *c.leader();
-    c.servers[leader]->accept_volume_op(
-        snapshot_op(leader, 1, proto::SnapshotPrepare{.cut_id = 7, .timeout_ms = 3000}));
-    BOOST_REQUIRE(outcome(c, 1).has_value());
+    // A clone cut: CloneVolume prepares it, SnapshotCommit commits it.
+    c.servers[leader]->accept_volume_op(snapshot_op(
+        leader, 1,
+        proto::CloneVolume{
+            .cut_id = 7, .new_volume_id = khold_test::volume_id + 1, .new_replica_gen = 0}));
+    const auto prepared = outcome(c, 1);
+    BOOST_REQUIRE(prepared.has_value());
+    BOOST_REQUIRE((prepared->status == proto::OpStatus::ok));
     c.servers[leader]->accept_volume_op(
         snapshot_op(leader, 2, proto::SnapshotCommit{.cut_id = 7, .uploader = leader}));
     const auto committed = outcome(c, 2);

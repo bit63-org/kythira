@@ -1689,8 +1689,13 @@ public:
         if (auto r = usable(lba, blocks); !r) {
             return std::unexpected(r.error());
         }
+        // A clone cut's pending set is every chunk written at the cut, so
+        // any other chunk was unwritten then and reads as zeros (whatever
+        // the guest wrote there since). A snapshot cut's other chunks are
+        // in the group's base part, not here.
+        const bool clone = cut->info.kind == CutKind::clone;
         for (auto c = lba >> _chunk_shift; c <= (lba + blocks - 1) >> _chunk_shift; ++c) {
-            if (!s::bit(cut->pending, c)) {
+            if (!clone && !s::bit(cut->pending, c)) {
                 return std::unexpected(StoreError::bad_request);
             }
         }
@@ -1700,6 +1705,12 @@ public:
             const auto end = std::min(lba + blocks, (c + 1) << _chunk_shift);
             const auto part = out.subspan((at - lba) * bs, (end - at) * bs);
             const auto part_crcs = crcs.subspan(at - lba, end - at);
+            if (!s::bit(cut->pending, c)) {
+                std::ranges::fill(part, std::byte{0});
+                std::ranges::fill(part_crcs, std::uint32_t{0});  // unwritten, as read_from says
+                at = end;
+                continue;
+            }
             auto r = s::bit(cut->preserved, c)
                          ? read_from(*cut->frozen_data, *cut->frozen_meta, at, part, part_crcs)
                          : read_from(*_data, *_meta, at, part, part_crcs);

@@ -157,6 +157,7 @@ struct khold_options {
     std::chrono::milliseconds heartbeat{std::chrono::milliseconds{100}};
     std::chrono::milliseconds member_deadline{std::chrono::milliseconds{1000}};
     std::chrono::milliseconds rpc_timeout{std::chrono::milliseconds{500}};
+    std::chrono::milliseconds clone_cut_timeout{std::chrono::milliseconds{100}};
     bool scrub{true};
     kythira::log_level log_level{kythira::log_level::warning};
 };
@@ -173,6 +174,7 @@ struct khold_options {
            "  KYTHIRA_KHOLD_LAYOUT_SCAN_MS     layout directory scan period     [200]\n"
            "  KYTHIRA_KHOLD_ELECTION_MIN_MS, _ELECTION_MAX_MS, _HEARTBEAT_MS,\n"
            "  KYTHIRA_KHOLD_MEMBER_DEADLINE_MS, _RPC_TIMEOUT_MS  group Raft timings\n"
+           "  KYTHIRA_KHOLD_CLONE_CUT_TIMEOUT_MS  a clone cut's prepare hold      [100]\n"
            "  KYTHIRA_KHOLD_SCRUB              scrub replicas (0 to turn off)   [1]\n";
 }
 
@@ -286,6 +288,7 @@ inline auto flag(std::string_view name, std::string_view text) -> bool {
     ms("KYTHIRA_KHOLD_HEARTBEAT_MS", o.heartbeat);
     ms("KYTHIRA_KHOLD_MEMBER_DEADLINE_MS", o.member_deadline);
     ms("KYTHIRA_KHOLD_RPC_TIMEOUT_MS", o.rpc_timeout);
+    ms("KYTHIRA_KHOLD_CLONE_CUT_TIMEOUT_MS", o.clone_cut_timeout);
     if (o.election_max <= o.election_min) {
         throw std::invalid_argument(
             "KYTHIRA_KHOLD_ELECTION_MAX_MS must exceed KYTHIRA_KHOLD_ELECTION_MIN_MS");
@@ -403,6 +406,7 @@ public:
         kn::ServerOptions<log_engine_type> so;
         so.server_id = _server_id;
         so.drives = _opt.drives;
+        so.clone_cut_timeout = _opt.clone_cut_timeout;
         so.state_dir = _data_dir / "state";
         so.files = std::make_shared<kh::PosixFileLayer>();
         so.space = space;

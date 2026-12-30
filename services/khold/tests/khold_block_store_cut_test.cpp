@@ -338,6 +338,16 @@ BOOST_AUTO_TEST_CASE(a_clone_cut_keeps_every_written_chunk, *boost::unit_test::t
     BOOST_REQUIRE(s->begin_cut(2, 4, kh::CutKind::clone).has_value());
     BOOST_TEST(*s->pending_chunks(2) == (Chunks{1, 5, 12}), boost::test_tools::per_element());
     BOOST_TEST((s->cuts().front().kind == kh::CutKind::clone));
+    // A chunk unwritten at the cut reads as zeros in the clone's frozen
+    // view, even after the guest writes it (task 28d: read_cut serves it).
+    s->set_entry_index(5);
+    write(*s, 48, payload(16, 52));
+    const auto frozen = read_cut(*s, 2, 16, 48);  // chunks 1-3
+    BOOST_TEST(frozen.bad.empty());
+    const auto first = payload(1, 50);
+    BOOST_TEST(std::ranges::equal(std::span{frozen.data}.subspan(bs, bs), first.data));
+    BOOST_TEST(std::ranges::all_of(std::span{frozen.data}.subspan(16 * bs),
+                                   [](std::byte b) { return b == std::byte{0}; }));
 }
 
 BOOST_AUTO_TEST_CASE(cuts_and_their_copies_survive_a_reopen, *boost::unit_test::timeout(30)) {

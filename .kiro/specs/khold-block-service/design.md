@@ -655,7 +655,12 @@ of chunks not yet copied wait for one peer read. A clone cut's pending
 set is every written chunk, and the source keeps preserving chunks the
 guest overwrites until the cut ends, so a long clone of a busy volume
 costs up to the volume's size in side files; the capacity report counts
-side files as allocated.
+side files as allocated. A chunk outside the pending set was unwritten
+at the cut, so the frozen view reads it as zeros whatever the guest wrote
+there since. On the wire the prepare is antikythera's `CloneVolume` op
+(the controller's commit and abort are the snapshot ones); it carries no
+timeout, so a node holds acknowledgements for a clone cut's commit for
+its own `KYTHIRA_KHOLD_CLONE_CUT_TIMEOUT_MS` (100 ms).
 
 **Crash safety.** `changes` and `hydration` are written with `data` and
 `meta` and synced with them. Replaying entries past the apply mark
