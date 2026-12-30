@@ -404,6 +404,98 @@ BOOST_AUTO_TEST_CASE(a_split_replayed_after_its_seal_reached_disk_still_names_th
     std::filesystem::remove_all(fdir, ec);
 }
 
+// A node killed after a split's engine batch but before the host saved the
+// layout naming the children restarts with the parent on its old, wider
+// range, so the host replays the split entry as one not yet made. In the
+// window the child may already have applied writes of its own. The replay
+// must change nothing: cutting again closed the stream the split opened
+// (this node's streams were then named one epoch apart from every other
+// replica's) and wrote the child's metadata back to the split point, so the
+// child applied its writes again, found their items already there and
+// logged nothing for them (the chaos scenario's "items with no stream
+// record" with no hole in any shard).
+BOOST_AUTO_TEST_CASE(a_split_replayed_on_the_old_range_after_the_engine_took_it_changes_nothing) {
+    replica r("split-replayed-wide");
+    (void)r.put(k_a1);
+    (void)r.put(R"({"pk":{"S":"zzz"},"sk":{"N":"1"}})");
+    const auto cut = std::max(key_of("a"), key_of("zzz"));
+    const char* above = key_of("a") < cut ? R"({"pk":{"S":"zzz"},"sk":{"N":"2"}})"
+                                          : R"({"pk":{"S":"a"},"sk":{"N":"2"}})";
+    const auto children = r.sm.split_at({cut});
+    BOOST_REQUIRE(children.size() == 1U);
+    const auto parent_state = *r.sm.change_log();
+
+    // The child applies a conditional put before the kill.
+    item_sm child;
+    child.set_change_log(r.store.get());
+    child.open(r.engine, children[0]);
+    const auto put = ddb::encode_item_command(
+        replica::command(ddb::item_command::kind::put, above,
+                         R"j({"ConditionExpression":"attribute_not_exists(pk)"})j", k_now));
+    const std::uint64_t child_index = r.index + 5;
+    (void)child.apply(bytes_of(put), child_index);
+    BOOST_REQUIRE(child.change_log()->current.last_seq == 1U);
+    const auto child_state = *child.change_log();
+
+    // The restart: the layout still names the parent's old range.
+    r.store.reset();
+    r.store = store_at(r.dir);
+    item_sm reopened;
+    reopened.set_change_log(r.store.get());
+    reopened.open(r.engine, ddb::table_range(k_table));
+    const auto again = reopened.split_at({cut});
+    BOOST_REQUIRE(again.size() == 1U);
+    BOOST_TEST((again[0] == children[0]));
+    BOOST_TEST((reopened.range() == r.sm.range()));
+    BOOST_TEST((reopened.change_log() == std::optional{parent_state}));
+
+    // The child comes back where it was, and its replayed put changes
+    // nothing it has not already logged.
+    item_sm child_again;
+    child_again.set_change_log(r.store.get());
+    child_again.open(r.engine, children[0]);
+    BOOST_TEST(child_again.applied_index() == child_index);
+    BOOST_TEST((child_again.change_log() == std::optional{child_state}));
+    (void)child_again.apply(bytes_of(put), child_index);
+    BOOST_TEST(child_again.read_changes(1).size() == 1U);
+}
+
+// A lagging node may get the child from a peer's snapshot before it applies
+// the split itself. The split then still closes the parent's stream, as
+// every other replica did, and leaves the installed child as it is.
+BOOST_AUTO_TEST_CASE(a_split_applied_after_its_child_was_installed_keeps_the_child) {
+    replica peer("split-installed-peer");
+    replica lagging("split-installed-lagging");
+    for (auto* r : {&peer, &lagging}) {
+        (void)r->put(k_a1);
+        (void)r->put(R"({"pk":{"S":"zzz"},"sk":{"N":"1"}})");
+    }
+    const auto cut = std::max(key_of("a"), key_of("zzz"));
+    const auto children = peer.sm.split_at({cut});
+    BOOST_REQUIRE(children.size() == 1U);
+    item_sm peer_child;
+    peer_child.set_change_log(peer.store.get());
+    peer_child.open(peer.engine, children[0]);
+
+    const auto snap = peer.dir / "child-snap";
+    const auto manifest = peer_child.checkpoint(snap);
+    item_sm installed;
+    installed.set_change_log(lagging.store.get());
+    installed.open(lagging.engine, children[0]);
+    const std::uint64_t at = peer.index + 7;
+    installed.ingest(snap, manifest, at);
+    const auto child_record = lagging.engine.get(kythira::column_family::meta, cut);
+    BOOST_REQUIRE(child_record.has_value());
+
+    BOOST_REQUIRE(lagging.sm.split_at({cut}).size() == 1U);
+    BOOST_TEST((lagging.sm.change_log() == peer.sm.change_log()));
+    item_sm reread;
+    reread.set_change_log(lagging.store.get());
+    reread.open(lagging.engine, children[0]);
+    BOOST_TEST((lagging.engine.get(kythira::column_family::meta, cut) == child_record));
+    BOOST_TEST((reread.change_log() == peer_child.change_log()));
+}
+
 BOOST_AUTO_TEST_CASE(a_merge_continues_both_streams_in_one) {
     replica r("merge");
     (void)r.put(k_a1);

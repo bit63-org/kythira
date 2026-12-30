@@ -959,25 +959,44 @@ public:
                     "dynamo_item_state_machine: split inside an item collection");
             }
         }
+        // A child whose metadata the engine already holds keeps it. A cut
+        // is a partition bucket, never an item key, and a merge or a drop
+        // erases a group's start record, so the record is there only when
+        // this split already reached the engine: the node was killed after
+        // this batch but before the host saved the layout naming the
+        // children, and restarted with this group on its old, wider range,
+        // which the host takes for a split not yet made. By then the child
+        // may have applied writes of its own; writing its applied index
+        // back to the split point made it apply them again, find their
+        // items already there and log nothing for them (the chaos
+        // scenario's "items with no stream record", with no hole in any
+        // shard).
+        std::vector<bool> present(cuts.size());
         std::vector<kythira::key_range> children;
         kythira::write_batch batch;
         for (std::size_t i = 0; i < cuts.size(); ++i) {
             children.push_back(kythira::key_range{
                 cuts[i],
                 i + 1 < cuts.size() ? std::optional<std::string>(cuts[i + 1]) : _range.end});
-            put_applied_at(batch, cuts[i], _applied);
+            present[i] = engine().get(kythira::column_family::meta, cuts[i]).has_value();
+            if (!present[i]) {
+                put_applied_at(batch, cuts[i], _applied);
+            }
         }
         drop_stray_tail();
-        if (_log_state) {
+        if (_log_state && !split_already_logged(cuts.front(), present.front())) {
             // Sealing the open stream needs its records here.
             repair_change_tail();
             // Every resulting group, this one included, continues the
             // closed stream in a new one (the lineage Streams shows).
             auto next = successor_state({close_current()}, _log_state->epoch + 1,
                                         _log_state->last_ms, _log_state->closed);
-            for (const auto& cut : cuts) {
-                next.current.key = change_stream_key(cut, next.epoch);
-                batch.put(kythira::column_family::meta, change_log_state_key(cut),
+            for (std::size_t i = 0; i < cuts.size(); ++i) {
+                if (present[i]) {
+                    continue;
+                }
+                next.current.key = change_stream_key(cuts[i], next.epoch);
+                batch.put(kythira::column_family::meta, change_log_state_key(cuts[i]),
                           encode_change_log_state(next));
             }
             next.current.key = change_stream_key(_range.start, next.epoch);
@@ -2176,6 +2195,37 @@ private:
 
     [[nodiscard]] auto close_current() const -> log_stream {
         return close_stream(_log_state->current);
+    }
+
+    /// Whether this group's stream already went through the split cutting
+    /// at `cut`, whose child record the engine holds when `child_present`
+    /// (`split_at`). The child's state names the stream the split closed,
+    /// so it names this group's open one only when this group has not cut
+    /// yet (a child replica created on this node from a peer's snapshot
+    /// before this group applied the split): then this group still closes
+    /// it. When it does not, the split's batch already closed the stream
+    /// and opened the one this group has now; closing that too would
+    /// number this node's streams an epoch apart from every other
+    /// replica's.
+    [[nodiscard]] auto split_already_logged(const std::string& cut, bool child_present) const
+        -> bool {
+        if (!child_present) {
+            return false;
+        }
+        const auto v = engine().get(kythira::column_family::meta, change_log_state_key(cut));
+        if (!v) {
+            return false;
+        }
+        const auto child = decode_change_log_state(*v);
+        if (!child) {
+            throw kythira::persistent_storage_error(
+                "dynamo_item_state_machine: corrupt change log state");
+        }
+        const auto& mine = _log_state->current.key;
+        return child->current.key != mine &&
+               std::ranges::find(child->current.parents, mine) == child->current.parents.end() &&
+               std::ranges::none_of(child->closed,
+                                    [&](const log_stream& c) { return c.key == mine; });
     }
 
     /// The state of a group that continues `parents` (now closed) in a new

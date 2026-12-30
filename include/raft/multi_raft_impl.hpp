@@ -2536,7 +2536,11 @@ auto multi_raft<Types, Key, GroupId>::apply_split(group_state& parent,
         // one batch, so a replay after a crash anywhere below finds the parent
         // already cut to the derived child's range. Cutting again would see
         // every key outside the narrowed range and produce nothing; the
-        // children's metadata is already in the engine, so skip it.
+        // children's metadata is already in the engine, so skip it. A host
+        // that reopens its groups from a saved layout older than the split
+        // opens the parent on its old range instead, so `split_at` runs
+        // again and must itself leave alone the children the engine holds
+        // (dynamo_item_state_machine::split_at does).
         const auto derived_range = detail::engine_range_of(cmd._children[derived_index]._range);
         if (parent_sm.range() == derived_range) {
             parts = cmd._children.size();
