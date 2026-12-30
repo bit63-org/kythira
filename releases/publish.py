@@ -379,6 +379,28 @@ def image_name(entry, img):
     return f"{entry['fleet']}-{entry['number']}-{img['role']}"
 
 
+def next_number(store):
+    """The ledger's next release number: one past the highest entry.
+
+    The ledger is dense (check_number refuses a gap), so this walks up
+    by doubling and then bisects, reading O(log N) entries.
+    """
+    if store.get("v1/releases/1") is None:
+        return 1
+    lo, hi = 1, 2
+    while store.get(f"v1/releases/{hi}") is not None:
+        lo, hi = hi, hi * 2
+        if hi > 1 << 31:
+            raise PublishError("the ledger has no end")
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if store.get(f"v1/releases/{mid}") is None:
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
 def check_number(store, entry, ledger_bytes):
     """The number must be the ledger's next, or this very release again."""
     n = entry["number"]
@@ -447,7 +469,9 @@ def publish(root, store, metal=None, store_bucket=None, store_prefix="", log=pri
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("release_dir")
+    ap.add_argument("release_dir", nargs="?")
+    ap.add_argument("--next-number", action="store_true",
+                    help="print the ledger's next release number and publish nothing")
     ap.add_argument("--store", required=True, help="s3://BUCKET[/PREFIX] or dir:PATH")
     ap.add_argument("--endpoint-url", help="the fleet's S3 endpoint (Kythira S3)")
     ap.add_argument("--metal", help="metal's admin API URL; leave out to skip PutImage")
@@ -461,6 +485,13 @@ def main(argv=None):
         if bool(a.ak_image_sign) != bool(a.image_keys):
             raise PublishError("--ak-image-sign and --image-keys go together")
         store = open_store(a.store, a.endpoint_url)
+        if a.next_number:
+            if a.release_dir:
+                raise PublishError("--next-number takes no release directory")
+            print(next_number(store))
+            return 0
+        if not a.release_dir:
+            raise PublishError("a release directory is required")
         bucket = store.bucket if isinstance(store, S3Store) else "local"
         prefix = store.prefix if isinstance(store, S3Store) else ""
         if a.ak_image_sign:
