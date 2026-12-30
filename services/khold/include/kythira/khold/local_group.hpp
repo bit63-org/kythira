@@ -52,6 +52,18 @@
 //     (writes and reads) instead of giving it, while its `cut` marker
 //     commits; see prepare_cut().
 //
+//   - hydration (task 28c; design "Phase 2: restore, hydration and
+//     clones"): on a volume made from a source, a read that touches a
+//     never-written block of an unhydrated column chunk, and a zero that
+//     touches an unhydrated chunk at all, wait while the leader fetches
+//     the chunk (SourceFetch), proposes its non-zero blocks as `hydrate`
+//     entries and, once they commit, the chunk's `hydrated` entry; a
+//     background walker does the same for every chunk in order at the
+//     layout's pace. For a source under another key the leader cannot
+//     fetch: such reads and zeros answer `not_hydrated`, and oar-blk's
+//     hydrate writes mark the chunks they cover once they commit. See
+//     "Hydration" below.
+//
 // Threading: every member function runs on the owner's driving thread.
 // Raft futures complete on other threads; their callbacks hand their work
 // to `Post`, which must queue it for that thread and must stay callable
@@ -71,6 +83,8 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <expected>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -165,6 +179,24 @@ struct CutAnswer {
 };
 using CutDone = std::function<void(CutAnswer)>;
 
+// A sourced group's column content (task 28c), as the node fetches it:
+// column chunk `chunk` of group `group_id` of `layout`'s source, exactly
+// its blocks (the last chunk of a column may be short), or nothing for a
+// chunk that is all zeros (a hole). `done` runs once, on any thread.
+enum class SourceError : std::uint8_t {
+    unavailable,  // try again later (store unreachable, peer not leading)
+    failed,       // the source cannot supply it (object missing, bad digest)
+};
+struct SourceData {
+    std::vector<std::byte> data;  // the chunk's blocks; empty: a hole
+    // With no data: how many chunks from `chunk` on are holes (at least
+    // 1), so a long empty stretch takes one `hydrated` entry, not one each.
+    std::uint64_t hole_chunks{1};
+};
+using SourceChunk = std::expected<SourceData, SourceError>;
+using SourceFetch = std::function<void(const proto::VolumeLayout& layout, std::uint64_t group_id,
+                                       std::uint64_t chunk, std::function<void(SourceChunk)> done)>;
+
 struct RaftLocalGroupOptions {
     // How long a proposal or a leadership check may take before the part
     // answers `io_suspended` (writes) or `not_leader` (reads).
@@ -194,6 +226,21 @@ struct RaftLocalGroupOptions {
     // is written again. The wait lets a drive that refused a read for a
     // moment (a remapped sector) answer again before giving up.
     std::chrono::milliseconds unrepairable_after{std::chrono::milliseconds{2000}};
+    // Hydration (task 28c). Without `fetch_source`, reads and zeros that
+    // need a chunk wait until `hydrate_wait` and answer `io_suspended`.
+    SourceFetch fetch_source;
+    // How long a read or zero waits for its chunks before it answers
+    // `io_suspended` (the initiator resends; the fetch goes on).
+    std::chrono::milliseconds hydrate_wait{std::chrono::milliseconds{5000}};
+    // Before a chunk whose fetch failed for now is tried again.
+    std::chrono::milliseconds hydrate_retry{std::chrono::milliseconds{200}};
+    // Fetches in flight at once (demand and walker together).
+    std::size_t max_hydrate_fetches{8};
+    // The walker's pace for the whole volume when the layout gives none
+    // (`hydrate_mib_per_s` 0): `fast` sources (Requirement 11.5) and the
+    // rest. Each group walks at its share, pace / G.
+    std::uint32_t default_hydrate_mib_per_s{64};
+    std::uint32_t fast_hydrate_mib_per_s{1000};
 };
 
 // `Node` is a kythira::node whose state machine is StripeGroupStateMachine
@@ -339,6 +386,24 @@ public:
             answer(proto::HoldV2Status::repairing);
             return;
         }
+        if (h.opcode != proto::HoldV2Opcode::write) {
+            // A zeroed block is unwritten: a later hydrate would fill it
+            // with the source's content, so the chunk hydrates first.
+            auto waits = _group->zero_waits_for(*col, h.blocks);
+            if (!waits.empty()) {
+                if (foreign_source()) {
+                    answer(proto::HoldV2Status::not_hydrated);
+                    return;
+                }
+                HydrationWait w;
+                w.chunks = std::move(waits);
+                w.deadline = clock::now() + _options.hydrate_wait;
+                w.part = std::move(part);
+                w.done = std::move(done);
+                wait_for_hydration(std::move(w));
+                return;
+            }
+        }
         GroupCommand c;
         c.lba = *col;
         c.blocks = h.blocks;
@@ -362,10 +427,17 @@ public:
         } else {
             c.kind = CommandKind::zero;  // the store punches whole fs blocks
         }
+        // oar-blk's hydrate writes for a source under another key: once
+        // one commits, the chunks it covers whole are marked.
+        const auto covered = c.kind == CommandKind::hydrate ? covered_chunks(*col, h.blocks)
+                                                            : std::optional<BlockRange>{};
         _node.submit_command(encode_command(c), _options.attempt_timeout)
-            .thenValue([post = _post, self = this->weak_from_this(), done, term](auto&&) {
-                post([self, done, term] {
+            .thenValue([post = _post, self = this->weak_from_this(), done, term, covered](auto&&) {
+                post([self, done, term, covered] {
                     if (auto s = self.lock()) {
+                        if (covered && s->still_leading(term)) {
+                            s->propose_hydrated(*covered, std::nullopt, term);
+                        }
                         s->give(done, PartResult{proto::HoldV2Status::ok, term, {}, {}});
                     }
                 });
@@ -395,7 +467,27 @@ public:
         if (_node.is_leader() && !_group->is_witness() && !_store_failed) {
             lead();
             drive_membership();
+            drive_hydration();
+        } else {
+            drop_hydration();
         }
+    }
+
+    // What hydration has done on this member while it led (task 28c).
+    struct HydrationStats {
+        std::uint64_t fetched{0};  // chunks fetched with content
+        std::uint64_t holes{0};    // chunks the source holds as zeros
+        std::uint64_t marked{0};   // `hydrated` entries committed
+        std::uint64_t retried{0};  // fetches that failed for now
+        std::uint64_t failed{0};   // chunks the source could not supply
+        std::size_t waiting{0};    // reads and zeros waiting now
+        std::size_t in_flight{0};  // chunks being fetched or proposed now
+    };
+    [[nodiscard]] auto hydration_stats() const -> HydrationStats {
+        auto out = _hstats;
+        out.waiting = _hwaiting.size();
+        out.in_flight = _fetching.size();
+        return out;
     }
 
     // ── snapshot cuts (task 27d) ────────────────────────────────────────────
@@ -637,6 +729,19 @@ private:
                 return;
             }
             _waiting.push_back(std::move(r));
+            return;
+        }
+        if (auto waits = _group->read_waits_for(r.column_lba, h.blocks); !waits.empty()) {
+            if (foreign_source()) {
+                answer(proto::HoldV2Status::not_hydrated);
+                return;
+            }
+            HydrationWait w;
+            w.chunks = std::move(waits);
+            w.deadline = clock::now() + _options.hydrate_wait;
+            w.done = r.done;
+            w.read = std::move(r);
+            wait_for_hydration(std::move(w));
             return;
         }
         PartResult out{proto::HoldV2Status::ok, r.term, {}, {}};
@@ -1176,6 +1281,349 @@ private:
         }
     }
 
+    // ── Hydration (task 28c) ───────────────────────────────────────────────
+    //
+    // Per chunk, one thing at a time on this leader: its fetch, then its
+    // `hydrate` entries, then (once those commit) its `hydrated` entry;
+    // the chunk stays in `_fetching` until that last proposal settles, so
+    // nothing proposes for it twice. Before proposing anything for a
+    // chunk the leader checks it is still unhydrated, on this thread, the
+    // same thread that lets a zero through once its chunk is hydrated: so
+    // no hydrate entry ever lands after a zero of a hydrated chunk, which
+    // would bring the old content back. Entries another leader left in
+    // the log are harmless: they apply before anything this one appends.
+
+    struct HydrationWait {
+        std::vector<std::uint64_t> chunks;
+        clock::time_point deadline{};
+        std::optional<Read> read;  // a read past its barrier, or else
+        Part part;                 // a zero, served again
+        PartDone done;
+    };
+
+    [[nodiscard]] auto source() const -> std::optional<proto::LayoutSource> {
+        const auto l = _group->layout();
+        return l ? l->source : std::nullopt;
+    }
+    [[nodiscard]] auto foreign_source() const -> bool {
+        const auto src = source();
+        return src && (src->flags & proto::source_flags::foreign_key) != 0;
+    }
+
+    // The column range of the whole chunks [col, col + blocks) covers (the
+    // column's short last chunk counts when the range reaches the end).
+    [[nodiscard]] auto covered_chunks(std::uint64_t col, std::uint64_t blocks) const
+        -> std::optional<BlockRange> {
+        const auto cb = _group->hydration_chunk_blocks();
+        const auto geo = _group->geometry();
+        if (cb == 0 || !geo || blocks == 0) {
+            return std::nullopt;
+        }
+        const auto end = col + blocks;
+        const auto first = (col + cb - 1) / cb * cb;
+        const auto last = end == geo->column_blocks() ? end : end / cb * cb;
+        if (last <= first) {
+            return std::nullopt;
+        }
+        return BlockRange{first, last - first};
+    }
+
+    auto wait_for_hydration(HydrationWait w) -> void {
+        for (const auto c : w.chunks) {
+            demand(c);
+        }
+        _hwaiting.push_back(std::move(w));
+    }
+
+    auto demand(std::uint64_t c) -> void {
+        if (_fetching.contains(c) || _hfailed.contains(c) ||
+            _fetching.size() >= _options.max_hydrate_fetches) {
+            return;
+        }
+        if (const auto at = _hretry.find(c); at != _hretry.end()) {
+            if (clock::now() < at->second) {
+                return;
+            }
+            _hretry.erase(at);
+        }
+        start_fetch(c, false);
+    }
+
+    auto start_fetch(std::uint64_t c, bool walker) -> void {
+        const auto layout = _group->layout();
+        if (!layout || !_options.fetch_source) {
+            _hretry[c] = clock::now() + _options.hydrate_retry;
+            return;
+        }
+        const auto term = _node.get_current_term();
+        _fetching.emplace(c, walker);
+        _options.fetch_source(
+            *layout, _group->group_id(), c,
+            [post = _post, self = this->weak_from_this(), c, term](SourceChunk r) {
+                auto shared = std::make_shared<SourceChunk>(std::move(r));
+                post([self, c, term, shared] {
+                    if (auto s = self.lock()) {
+                        s->on_fetched(c, term, std::move(*shared));
+                    }
+                });
+            });
+    }
+
+    auto on_fetched(std::uint64_t c, std::uint64_t term, SourceChunk r) -> void {
+        const auto it = _fetching.find(c);
+        const bool walker = it != _fetching.end() && it->second;
+        const auto drop = [&] { _fetching.erase(c); };
+        if (!still_leading(term) || _store_failed || _group->failed() || _group->hydrated(c)) {
+            drop();
+            return;
+        }
+        if (!r) {
+            drop();
+            if (r.error() == SourceError::failed) {
+                _hfailed.insert(c);
+                ++_hstats.failed;
+            } else {
+                _hretry[c] = clock::now() + _options.hydrate_retry;
+                ++_hstats.retried;
+            }
+            return;
+        }
+        const auto cb = _group->hydration_chunk_blocks();
+        const auto geo = _group->geometry();
+        const auto bs = _group->block_size();
+        if (cb == 0 || !geo || c * cb >= geo->column_blocks()) {
+            drop();
+            return;
+        }
+        const auto first = c * cb;
+        const auto len = std::min(cb, geo->column_blocks() - first);
+        auto& data = r->data;
+        if (walker) {
+            // The walker moves on while this chunk's entries commit; the
+            // token bucket alone paces it.
+            it->second = false;
+        }
+        if (!data.empty() && data.size() != len * bs) {
+            drop();
+            _hfailed.insert(c);  // the source disagrees with the layout
+            ++_hstats.failed;
+            return;
+        }
+        // Runs of non-zero blocks: zeros read as zeros already.
+        std::vector<GroupCommand> cmds;
+        const auto zero = [&](std::uint64_t b) {
+            const auto block = std::span{data}.subspan(b * bs, bs);
+            return std::ranges::all_of(block, [](std::byte x) { return x == std::byte{0}; });
+        };
+        for (std::uint64_t b = 0; b < len && !data.empty();) {
+            if (zero(b)) {
+                ++b;
+                continue;
+            }
+            auto e = b;
+            while (e < len && !zero(e) && e - b < GroupCommand::max_blocks) {
+                ++e;
+            }
+            GroupCommand h;
+            h.kind = CommandKind::hydrate;
+            h.lba = first + b;
+            h.blocks = static_cast<std::uint32_t>(e - b);
+            const auto bytes = std::span{data}.subspan(b * bs, (e - b) * bs);
+            h.payload.assign(bytes.begin(), bytes.end());
+            h.crcs = block_crcs(h.payload, bs);
+            cmds.push_back(std::move(h));
+            b = e;
+        }
+        if (cmds.empty()) {
+            // A hole, or a run of them: marked at once, up to the column's
+            // end and within what one entry can name.
+            const auto run = std::clamp<std::uint64_t>(
+                r->hole_chunks, 1, std::numeric_limits<std::uint32_t>::max() / cb);
+            const auto end = std::min(geo->column_blocks(), first + (run * cb));
+            _hstats.holes += (end - first + cb - 1) / cb;
+            propose_hydrated({first, end - first}, c, term);
+            if (walker) {
+                _walk_next = std::max(_walk_next, (end + cb - 1) / cb);
+                walk();
+            }
+            return;
+        }
+        const BlockRange range{first, len};
+        if (!_group->check_space(first, len)) {
+            drop();
+            _hretry[c] = clock::now() + _options.hydrate_retry;
+            return;
+        }
+        ++_hstats.fetched;
+        if (walker) {
+            _walk_tokens -= static_cast<double>(data.size());
+            walk();
+        }
+        // The marker goes in only after every hydrate entry committed: one
+        // refused before reaching the log must not leave a marker behind.
+        auto left = std::make_shared<std::size_t>(cmds.size());
+        auto ok = std::make_shared<bool>(true);
+        for (auto& cmd : cmds) {
+            const auto settled = [post = _post, self = this->weak_from_this(), c, term, range, left,
+                                  ok](bool committed) {
+                post([self, c, term, range, left, ok, committed] {
+                    auto s = self.lock();
+                    if (!s) {
+                        return;
+                    }
+                    *ok = *ok && committed;
+                    if (--*left != 0) {
+                        return;
+                    }
+                    if (*ok && s->still_leading(term) && !s->_group->hydrated(c)) {
+                        s->propose_hydrated(range, c, term);
+                    } else {
+                        s->_fetching.erase(c);
+                    }
+                });
+            };
+            _node.submit_command(encode_command(cmd), _options.attempt_timeout)
+                .thenValue([settled](auto&&) { settled(true); })
+                .thenError([settled](const std::exception_ptr&) { settled(false); })
+                .detach();
+        }
+    }
+
+    // Proposes the `hydrated` entry for `range`; `chunk` leaves
+    // `_fetching` once it settles.
+    auto propose_hydrated(BlockRange range, std::optional<std::uint64_t> chunk, std::uint64_t term)
+        -> void {
+        if (!still_leading(term)) {
+            if (chunk) {
+                _fetching.erase(*chunk);
+            }
+            return;
+        }
+        GroupCommand m;
+        m.kind = CommandKind::hydrated;
+        m.lba = range.lba;
+        m.blocks = static_cast<std::uint32_t>(range.blocks);
+        const auto settled = [post = _post, self = this->weak_from_this(), chunk](bool committed) {
+            post([self, chunk, committed] {
+                if (auto s = self.lock()) {
+                    if (committed) {
+                        ++s->_hstats.marked;
+                    }
+                    if (chunk) {
+                        s->_fetching.erase(*chunk);
+                    }
+                }
+            });
+        };
+        _node.submit_command(encode_command(m), _options.attempt_timeout)
+            .thenValue([settled](auto&&) { settled(true); })
+            .thenError([settled](const std::exception_ptr&) { settled(false); })
+            .detach();
+    }
+
+    // The walker's pace for this group, bytes per second.
+    [[nodiscard]] auto walk_rate() const -> double {
+        const auto l = _group->layout();
+        if (!l || !l->source || l->groups.empty()) {
+            return 0;
+        }
+        auto mib = l->source->hydrate_mib_per_s;
+        if (mib == 0) {
+            mib = (l->source->flags & proto::source_flags::fast) != 0
+                      ? _options.fast_hydrate_mib_per_s
+                      : _options.default_hydrate_mib_per_s;
+        }
+        return static_cast<double>(std::uint64_t{mib} << 20U) /
+               static_cast<double>(l->groups.size());
+    }
+
+    auto drive_hydration() -> void {
+        if (!_group->hydrating()) {
+            return;
+        }
+        const auto now = clock::now();
+        const auto term = _node.get_current_term();
+        if (term != _hterm) {
+            // A new term starts over: the last leader's failures may have
+            // been its own (a store it could not reach).
+            _hterm = term;
+            _hfailed.clear();
+            _hretry.clear();
+            _walk_next = 0;
+            _walk_tokens = 0;
+            _walk_at = now;
+        }
+        // Waiters whose chunks are in now are served again.
+        auto waiting = std::move(_hwaiting);
+        _hwaiting.clear();
+        for (auto& w : waiting) {
+            std::erase_if(w.chunks, [&](std::uint64_t c) { return _group->hydrated(c); });
+            const bool lost = std::ranges::any_of(
+                w.chunks, [&](std::uint64_t c) { return _hfailed.contains(c); });
+            if (w.chunks.empty()) {
+                if (w.read) {
+                    w.read->deadline = now + _options.attempt_timeout;
+                    finish_read(std::move(*w.read));
+                } else {
+                    serve(std::move(w.part), std::move(w.done));
+                }
+            } else if (lost) {
+                w.done(PartResult{proto::HoldV2Status::io_error, term, {}, {}});
+            } else if (now > w.deadline) {
+                w.done(PartResult{proto::HoldV2Status::io_suspended, term, {}, {}});
+            } else {
+                for (const auto c : w.chunks) {
+                    demand(c);
+                }
+                _hwaiting.push_back(std::move(w));
+            }
+        }
+        walk();
+    }
+
+    // The background walker (same-key sources; oar-blk walks foreign ones
+    // while attached): one fetch at a time, chunks in order, paced by a
+    // token bucket of one chunk's burst that fetched content drains.
+    auto walk() -> void {
+        if (foreign_source() || !_group->hydrating()) {
+            return;
+        }
+        const auto now = clock::now();
+        const auto rate = walk_rate();
+        const auto cb = _group->hydration_chunk_blocks();
+        const auto burst = static_cast<double>(cb * _group->block_size());
+        _walk_tokens = std::min(
+            burst, _walk_tokens + (rate * std::chrono::duration<double>(now - _walk_at).count()));
+        _walk_at = now;
+        const bool walking = std::ranges::any_of(_fetching, [](const auto& f) { return f.second; });
+        if (walking || _walk_tokens < 0 || _fetching.size() >= _options.max_hydrate_fetches ||
+            rate <= 0) {
+            return;
+        }
+        auto c = _group->next_unhydrated(_walk_next);
+        while (c && (_fetching.contains(*c) || _hfailed.contains(*c) ||
+                     (_hretry.contains(*c) && now < _hretry[*c]))) {
+            c = _group->next_unhydrated(*c + 1);
+        }
+        if (!c) {
+            _walk_next = 0;  // round again: retries and chunks in flight
+            return;
+        }
+        _walk_next = *c + 1;
+        _hretry.erase(*c);
+        start_fetch(*c, true);
+    }
+
+    // No longer leading: waiters go elsewhere; fetches in flight are
+    // dropped when they return.
+    auto drop_hydration() -> void {
+        auto waiting = std::move(_hwaiting);
+        _hwaiting.clear();
+        for (auto& w : waiting) {
+            w.done(PartResult{proto::HoldV2Status::not_leader, _node.get_current_term(), {}, {}});
+        }
+    }
+
     Node& _node;
     std::shared_ptr<StripeGroup> _group;
     Post _post;
@@ -1215,6 +1663,19 @@ private:
     std::set<std::uint64_t> _committed;
     std::set<std::uint64_t> _given_up;
     std::set<std::uint64_t> _ending;
+    // Hydration: chunks being fetched or proposed (true: the walker's),
+    // reads and zeros waiting, chunks to try again later or that the
+    // source could not supply this term, and the walker's cursor and
+    // token bucket.
+    std::map<std::uint64_t, bool> _fetching;
+    std::vector<HydrationWait> _hwaiting;
+    std::map<std::uint64_t, clock::time_point> _hretry;
+    std::set<std::uint64_t> _hfailed;
+    std::uint64_t _hterm{0};
+    std::uint64_t _walk_next{0};
+    double _walk_tokens{0};
+    clock::time_point _walk_at{};
+    HydrationStats _hstats;
 };
 
 }  // namespace kythira::khold

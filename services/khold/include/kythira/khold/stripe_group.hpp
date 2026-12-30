@@ -60,6 +60,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -1504,6 +1505,46 @@ public:
         return _store ? _store->unhydrated_chunks() : 0;
     }
 
+    // ── hydration on the leader (task 28c) ─────────────────────────────────
+
+    // Whether this replica's store tracks hydration (a sourced layout
+    // applied), and its chunk in blocks (0 when not).
+    [[nodiscard]] auto hydrating() const -> bool {
+        const std::lock_guard lock{_mu};
+        return _store && _store->hydrating();
+    }
+    [[nodiscard]] auto hydration_chunk_blocks() const -> std::uint64_t {
+        const std::lock_guard lock{_mu};
+        return _store && _store->hydrating() ? _store->hydration_chunk_blocks() : 0;
+    }
+    [[nodiscard]] auto hydrated(std::uint64_t chunk) const -> bool {
+        const std::lock_guard lock{_mu};
+        return !_store || _store->hydrated(chunk);
+    }
+    // BlockStore's wait rules for a column range (empty: nothing to wait
+    // for, including when the store cannot say: the read or zero then
+    // goes ahead and meets the store's own error).
+    [[nodiscard]] auto read_waits_for(std::uint64_t column_lba, std::uint64_t blocks) const
+        -> std::vector<std::uint64_t> {
+        const std::lock_guard lock{_mu};
+        if (!_store || !_store->hydrating()) {
+            return {};
+        }
+        return _store->read_waits_for(column_lba, blocks).value_or(std::vector<std::uint64_t>{});
+    }
+    [[nodiscard]] auto zero_waits_for(std::uint64_t column_lba, std::uint64_t blocks) const
+        -> std::vector<std::uint64_t> {
+        const std::lock_guard lock{_mu};
+        if (!_store || !_store->hydrating()) {
+            return {};
+        }
+        return _store->zero_waits_for(column_lba, blocks);
+    }
+    [[nodiscard]] auto next_unhydrated(std::uint64_t from) const -> std::optional<std::uint64_t> {
+        const std::lock_guard lock{_mu};
+        return _store ? _store->next_unhydrated(from) : std::nullopt;
+    }
+
 private:
     // begin_reconcile()'s commands for `r` (lock held): written runs as
     // reconcile commands with this leader's content, unwritten runs as
@@ -1727,13 +1768,33 @@ private:
             return;
         }
         _geometry = g;
+        // The first layout gives the chunk size: the source's chunk for a
+        // volume made from one (the codec bounds it by SU, and the
+        // snapshot geometry uses the same, SnapshotGeometry::of), else
+        // min(1 MiB, SU).
+        const auto chunk = l->source ? (std::uint64_t{1} << l->source->chunk_shift) / _block_size
+                                     : std::min(g->unit_blocks(), max_chunk_bytes / _block_size);
         if (_store && !_store->tracking()) {
-            // The first layout gives the chunk size; a member without a
-            // base yet counts every chunk changed (its first cut uploads
-            // all it holds; holes are skipped then). A failure fails the
-            // store, which the leader's checks see.
-            const auto chunk = std::min(g->unit_blocks(), max_chunk_bytes / _block_size);
+            // A member without a base yet counts every chunk changed (its
+            // first cut uploads all it holds; holes are skipped then). A
+            // failure fails the store, which the leader's checks see.
             (void)_store->enable_changes(chunk, true);
+        }
+        if (_store && l->source && !_store->hydrating()) {
+            // Task 28c: a sourced volume's replica starts with every chunk
+            // unhydrated. The leader proposes `hydrated` entries for the
+            // source's holes as it finds them; a replica added later
+            // starts the same way and re-fetches what its own log never
+            // marked (harmless: hydrate never overwrites a written block).
+            // Chunks wholly past the column (a store larger than its
+            // column) hold nothing to fetch and start hydrated.
+            const auto chunks = snapshot_format::chunk_count(
+                _store->capacity_blocks(), static_cast<std::uint8_t>(std::countr_zero(chunk)));
+            std::vector<std::uint8_t> start(snapshot_format::bitmap_bytes(chunks), 0);
+            for (auto c = (g->column_blocks() + chunk - 1) / chunk; c < chunks; ++c) {
+                snapshot_format::set_bit(start, c);
+            }
+            (void)_store->enable_hydration(chunk, start);
         }
         _layout = std::move(*l);
         _layout_frame.assign(frame.begin(), frame.end());
