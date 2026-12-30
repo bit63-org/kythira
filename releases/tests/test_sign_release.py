@@ -141,7 +141,9 @@ class EndToEndTest(Fixture):
         root = newc([("etc", 0o40755, b""), ("etc/kythira", 0o40755, b""),
                      ("etc/kythira/service-vm", 0o100644, b"khold\n")])
         vm = b"\x7fELF" + b"\x11" * 4000 + root + b"\x22" * 3000
-        files = {"discovery/discovery.efi": disc, "host/host.efi": host, "vm/service-vm.raw": vm}
+        ipxe = disc + b"\0" * 1024  # a PE of its own, as snponly.efi is
+        files = {"discovery/discovery.efi": disc, "host/host.efi": host, "vm/service-vm.raw": vm,
+                 "ipxe/snponly.efi": ipxe}
         for f, b in files.items():
             (self.build / f).parent.mkdir(parents=True, exist_ok=True)
             (self.build / f).write_bytes(b)
@@ -153,7 +155,9 @@ class EndToEndTest(Fixture):
             {"name": "kythira-host-khold", "kind": "kythira-host", "service": None,
              "file": "host/host.efi", "sha256": sha(host), "pcr": {"pcr11": "2" * 64}},
             {"name": "service-vm-khold", "kind": "service-vm", "service": "khold",
-             "file": "vm/service-vm.raw", "sha256": sha(vm), "pcr": {"pcr13-digest": "3" * 64}}])
+             "file": "vm/service-vm.raw", "sha256": sha(vm), "pcr": {"pcr13-digest": "3" * 64}},
+            {"name": "ipxe", "kind": "ipxe", "service": None,
+             "file": "ipxe/snponly.efi", "sha256": sha(ipxe), "pcr": {}}])
         self.keys = {"image_key": f"file:{self.image_key}", "db_key": f"file:{self.db_key}"}
 
     def test_signs_in_order_and_publishes(self):
@@ -168,7 +172,8 @@ class EndToEndTest(Fixture):
         self.assertEqual(host["role"], "khold")
         # Two image-key signatures per packed image, one db-key signature
         # per UKI: what the audit expects from CloudTrail.
-        self.assertEqual(entry["signing"]["calls"], {"image": 6, "db": 2})
+        # iPXE: one more db signature, and no pack, so no image-key ones.
+        self.assertEqual(entry["signing"]["calls"], {"image": 6, "db": 3})
         self.assertEqual(vm["service"], "khold")
         out = self.tmp / "out"
         for e in (disc, host):
@@ -177,6 +182,16 @@ class EndToEndTest(Fixture):
             p = subprocess.run(["sbverify", "--cert", str(cert),
                                 str(out / "images" / e["digest"] / "data")], capture_output=True)
             self.assertEqual(p.returncode, 0, p.stderr)
+        # iPXE is Secure Boot signed and sits outside images/.
+        (ipxe,) = entry["boot"]
+        self.assertEqual(ipxe["kind"], "ipxe")
+        signed_ipxe = out / "boot" / ipxe["digest"] / "snponly.efi"
+        self.assertEqual(sha(signed_ipxe.read_bytes()), ipxe["digest"])
+        self.assertNotEqual(ipxe["digest"], ipxe["unsigned_sha256"])
+        p = subprocess.run(["sbverify", "--cert", str(cert), str(signed_ipxe)],
+                           capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse((out / "images" / ipxe["digest"]).exists())
         # publish.py takes it as it is, signatures checked.
         store = self.tmp / "store"
         publish.verify_signatures(out, publish.load_release(out),

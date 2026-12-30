@@ -33,7 +33,8 @@ def sha(b):
 
 def make_release(root, number=1, fleet="test"):
     """A release directory with three images: discovery (also wipe), a
-    khold Kythira host image and an S3 service VM."""
+    khold Kythira host image and an S3 service VM; and metal's iPXE
+    binary, which is not packed."""
     root = pathlib.Path(root)
     images = []
     for i, (kind, extra) in enumerate([
@@ -53,8 +54,13 @@ def make_release(root, number=1, fleet="test"):
         images.append(img)
         if kind == "discovery":
             images.append({**img, "kind": "wipe"})
+    ipxe = f"signed snponly.efi of release {number}".encode() * 50
+    (root / "boot" / sha(ipxe)).mkdir(parents=True, exist_ok=True)
+    (root / "boot" / sha(ipxe) / "snponly.efi").write_bytes(ipxe)
+    boot = [{"kind": "ipxe", "name": "ipxe", "digest": sha(ipxe), "file": "snponly.efi",
+             "unsigned_sha256": "e" * 64}]
     entry = {"format": 1, "fleet": fleet, "number": number, "kythira": "1" * 40,
-             "antikythera": "2" * 40, "profile": "d" * 64, "images": images,
+             "antikythera": "2" * 40, "profile": "d" * 64, "images": images, "boot": boot,
              "approver": "crawlins", "run": "https://example.invalid/runs/1"}
     (root / "release.json").write_text(json.dumps(entry))
     return entry
@@ -96,9 +102,15 @@ class DirStoreTest(Base):
         self.assertEqual(out["number"], 1)
         self.assertEqual(len(out["releases"]), 4)
         disc = self.entry["images"][0]["digest"]
+        ipxe = self.entry["boot"][0]["digest"]
+        self.assertTrue((self.store_dir / "v1/boot" / ipxe / "snponly.efi").is_file())
+        at = [i for i, w in enumerate(wrote) if w.endswith(f"boot/{ipxe}/snponly.efi")]
+        self.assertEqual(len(at), 1)
+        self.assertLess(at[0], len(wrote) - 1)
         self.assertEqual(out["metal_settings"], {
             "KYTHIRA_METAL_DISCOVERY_IMAGE": f"{disc} images/v1/images/{disc}/data",
-            "KYTHIRA_METAL_WIPE_IMAGE": f"{disc} images/v1/images/{disc}/data"})
+            "KYTHIRA_METAL_WIPE_IMAGE": f"{disc} images/v1/images/{disc}/data",
+            "KYTHIRA_METAL_IPXE_BINARY": f"{ipxe} images/v1/boot/{ipxe}/snponly.efi"})
 
     def test_a_rerun_keeps_everything(self):
         self.run_publish()
@@ -191,6 +203,30 @@ class ReleaseDirTest(Base):
         self.entry = make_release(self.rel)
         self.edit(lambda e: e["images"].append("discovery"))
         self.refused("not an object")
+
+    def test_boot_binaries(self):
+        ipxe = self.entry["boot"][0]["digest"]
+        (self.rel / "boot" / ipxe / "snponly.efi").write_bytes(b"tampered")
+        self.refused("boot/.*snponly.efi is not its digest")
+        self.entry = make_release(self.rel)
+        (self.rel / "boot" / self.entry["boot"][0]["digest"] / "snponly.efi").unlink()
+        self.refused("snponly.efi missing")
+        self.entry = make_release(self.rel)
+        self.edit(lambda e: e["boot"][0].update(kind="grub"))
+        self.refused("boot 0: unknown kind")
+        self.entry = make_release(self.rel)
+        self.edit(lambda e: e["boot"][0].update(file="../../release.json"))
+        self.refused("ipxe is published as snponly.efi")
+        self.entry = make_release(self.rel)
+        self.edit(lambda e: e["boot"].append(dict(e["boot"][0])))
+        self.refused("ipxe listed twice")
+        self.entry = make_release(self.rel)
+        self.edit(lambda e: e.update(boot={"ipxe": 1}))
+        self.refused("boot is not a list")
+        # A release made before boot binaries were published has none.
+        self.entry = make_release(self.rel)
+        self.edit(lambda e: e.pop("boot"))
+        publish.load_release(self.rel)
 
 
 class S3StoreTest(Base):

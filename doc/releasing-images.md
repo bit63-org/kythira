@@ -53,16 +53,17 @@ These need Clark's own go, and each is a one-off:
      release; the diffoscope report is an artifact of the run;
    - **waits for Clark** at the `image-release-<fleet>` environment;
    - **signs** with `releases/sign_release.py`: Secure Boot signs each
-     UKI through KMS (`sb_sign.py`, checked with `sbverify`), packs every
-     image with `ak-image-pack`, then signs each descriptor and the
+     UKI and metal's iPXE binary through KMS (`sb_sign.py`, checked with
+     `sbverify`), packs every image but iPXE with `ak-image-pack`, then signs each descriptor and the
      release record with the image key through KMS (`kms_sign.py`). The
      keys never leave KMS;
    - **publishes** from the fleet's runner, which holds no keys, with
      `releases/publish.py`: the images to `v1/images/<digest>/`, the
+     signed iPXE binary to `v1/boot/<digest>/snponly.efi`, the
      ledger entry last and only once (`If-None-Match: *`), and each
      Kythira image to metal with `PutImage`. It prints the
-     `KYTHIRA_METAL_DISCOVERY_IMAGE` and `_WIPE_IMAGE` settings for the
-     boot nodes.
+     `KYTHIRA_METAL_DISCOVERY_IMAGE`, `_WIPE_IMAGE` and
+     `_IPXE_BINARY` settings for the boot nodes.
 3. Roll the channel forward in the controller; hosts take the release
    at their next boot or update.
 
