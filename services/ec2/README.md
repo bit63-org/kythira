@@ -138,6 +138,7 @@ the node settings every Kythira daemon takes (`KYTHIRA_NODE_ID`,
 | `EC2_SIGNER_PKCS11_URI` | the token holding the controller's Ed25519 keys, e.g. `pkcs11:token=ec2?module-path=/usr/lib/softhsm/libsofthsm2.so&pin-source=/run/ec2-pin`; a key's `Ref` is its label. Without it nothing is signed |
 | `EC2_STORAGE_CA_CERT`, `EC2_STORAGE_CA_KEY` | the storage CA that answers storage roles' certificate requests; without it none are answered |
 | `EC2_FLEET_INTERVAL_MS` | how often the server group's leader signs and answers (default 500) |
+| `EC2_PROFILE` | the cluster's EC2 profile switches, `switch = value` split by `;` (`ec2_profile.hpp`). The data layer takes `accept-direct-drives` and `accept-host-storage-vm` (default `off`) as the starting storage policy: whether it admits antikythera hosts that give tenant VMs whole drives, or run storage in a host VM. After that the admin call `SetStoragePolicy` changes them, audited (`DescribeStoragePolicy`). A build without `CONFIG_ANTIKYTHERA_DIRECT_DRIVES` / `CONFIG_ANTIKYTHERA_HOST_STORAGE_VM` refuses `on` |
 
 Every member serves the whole API. Writes go to the group's leader
 (forwarded when this member does not lead) and answer once this member's

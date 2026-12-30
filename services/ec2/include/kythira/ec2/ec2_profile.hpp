@@ -26,6 +26,19 @@
 ///                                                terminated instance
 ///   client-token-retention  aws        <seconds> how long a ClientToken
 ///                                                returns its first result
+///   accept-direct-drives    off        on        admit antikythera hosts that
+///                                                hand tenant VMs whole drives
+///   accept-host-storage-vm  off        on        admit antikythera hosts whose
+///                                                storage oar runs in a host VM
+///
+/// The two `accept-*` switches (antikythera cardless-host-option
+/// Requirement 7) are the region's, not an account's: an account line
+/// naming one is refused. They are the starting settings only. The data
+/// layer commits them as its storage policy once, and from then on the
+/// admin API's `SetStoragePolicy` changes them, audited. `aws` is off,
+/// since EC2 has no such hosts. A build without
+/// `ANTIKYTHERA_DIRECT_DRIVES` or `ANTIKYTHERA_HOST_STORAGE_VM` refuses
+/// `on` for the matching switch (`storage_switch_refusal` says why).
 ///
 /// The `aws` values, from the Service Quotas defaults for EC2 and EBS
 /// (read 2026-11-27): 5 vCPUs of on-demand standard instances (quota
@@ -42,6 +55,7 @@
 /// value it does not take is refused, so a typo fails at configuration
 /// instead of silently keeping EC2's behaviour.
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -54,6 +68,37 @@
 #include <vector>
 
 namespace kythira::ec2 {
+
+/// Whether this build supports antikythera hosts with direct-attached
+/// drives or a host storage VM (kythira Kconfig
+/// `ANTIKYTHERA_DIRECT_DRIVES` / `ANTIKYTHERA_HOST_STORAGE_VM`; the module's
+/// CMake always defines both macros, 0 or 1).
+#if defined(KYTHIRA_ANTIKYTHERA_DIRECT_DRIVES) && KYTHIRA_ANTIKYTHERA_DIRECT_DRIVES
+inline constexpr bool k_built_direct_drives = true;
+#else
+inline constexpr bool k_built_direct_drives = false;
+#endif
+#if defined(KYTHIRA_ANTIKYTHERA_HOST_STORAGE_VM) && KYTHIRA_ANTIKYTHERA_HOST_STORAGE_VM
+inline constexpr bool k_built_host_storage_vm = true;
+#else
+inline constexpr bool k_built_host_storage_vm = false;
+#endif
+
+/// Why this build refuses to accept a storage mode, naming the build
+/// option, or nullopt when it may. `direct_drives` picks the mode.
+[[nodiscard]] inline auto storage_build_refusal(bool direct_drives) -> std::optional<std::string> {
+    if (direct_drives && !k_built_direct_drives) {
+        return std::string(
+            "this kythira build has CONFIG_ANTIKYTHERA_DIRECT_DRIVES off, so it "
+            "cannot accept hosts with direct-attached drives");
+    }
+    if (!direct_drives && !k_built_host_storage_vm) {
+        return std::string(
+            "this kythira build has CONFIG_ANTIKYTHERA_HOST_STORAGE_VM off, so it "
+            "cannot accept hosts that run storage in a host VM");
+    }
+    return std::nullopt;
+}
 
 /// The `aws` values (see the file comment).
 inline constexpr std::uint64_t k_aws_vcpu_quota = 5;
@@ -73,6 +118,8 @@ struct ec2_profile {
     std::uint64_t _snapshot_quota = k_aws_snapshot_quota;
     std::chrono::seconds _terminated_retention = k_aws_terminated_retention;
     std::chrono::seconds _client_token_retention = k_aws_client_token_retention;
+    bool _accept_direct_drives = false;
+    bool _accept_host_storage_vm = false;
 
     friend auto operator==(const ec2_profile&, const ec2_profile&) -> bool = default;
 
@@ -105,6 +152,12 @@ struct ec2_profile {
         if (_client_token_retention != aws._client_token_retention) {
             out.emplace_back("client-token-retention");
         }
+        if (_accept_direct_drives != aws._accept_direct_drives) {
+            out.emplace_back("accept-direct-drives");
+        }
+        if (_accept_host_storage_vm != aws._accept_host_storage_vm) {
+            out.emplace_back("accept-host-storage-vm");
+        }
         return out;
     }
 
@@ -121,6 +174,14 @@ struct ec2_profile {
                 return true;
             }
             return false;
+        }
+        if (n == "accept-direct-drives" || n == "accept-host-storage-vm") {
+            if (storage_switch_refusal(n, v)) {
+                return false;
+            }
+            (n == "accept-direct-drives" ? _accept_direct_drives : _accept_host_storage_vm) =
+                v == "on";
+            return true;
         }
         const auto count = aws ? std::optional<std::uint64_t>{} : number(v);
         if (!aws && !count) {
@@ -147,6 +208,22 @@ struct ec2_profile {
             return false;
         }
         return true;
+    }
+
+    /// Why `set` refuses an `accept-*` switch's value, or nullopt when it
+    /// takes it (or `name` is another switch): a value other than `on`,
+    /// `off` or `aws`, or `on` in a build without the matching option.
+    [[nodiscard]] static auto storage_switch_refusal(std::string_view name, std::string_view value)
+        -> std::optional<std::string> {
+        const auto n = lower(name);
+        const auto v = lower(value);
+        if (n != "accept-direct-drives" && n != "accept-host-storage-vm") {
+            return std::nullopt;
+        }
+        if (v != "on" && v != "off" && v != "aws") {
+            return n + " takes on, off or aws";
+        }
+        return v == "on" ? storage_build_refusal(n == "accept-direct-drives") : std::nullopt;
     }
 
 private:
@@ -225,8 +302,15 @@ public:
             account.find_first_not_of("0123456789") != std::string_view::npos) {
             return false;
         }
+        const auto sw = name.substr(dot + 1);
+        // The storage acceptance switches are the region's alone.
+        if (sw.size() >= 7 && std::equal(sw.begin(), sw.begin() + 7, "accept-", [](char a, char b) {
+                return std::tolower(static_cast<unsigned char>(a)) == b;
+            })) {
+            return false;
+        }
         auto p = for_account(account);
-        if (!p.set(name.substr(dot + 1), value)) {
+        if (!p.set(sw, value)) {
             return false;
         }
         _accounts.insert_or_assign(std::string(account), p);

@@ -49,6 +49,17 @@
 /// - `RetireSigningKey` `{KeyId}`: only once every server not lost has
 ///   accepted a command the signing key signed (`retire_ready`).
 /// - `DescribeSigningKeys` `{}`.
+/// - `SetStoragePolicy` `{AcceptDirectDrives?, AcceptHostStorageVm?,
+///   Reason?}` (antikythera cardless-host-option Requirement 7): changes
+///   the storage acceptance settings, a setting left out keeping its
+///   value. Committed with the calling client's identity and the reason,
+///   which `DescribeStoragePolicy` lists. A build without the matching
+///   antikythera option refuses `true` (400 `NotBuilt`, naming it).
+/// - `DescribeStoragePolicy` `{}`: the settings, what this build can
+///   accept, and the audited changes.
+///
+/// `DescribeServers` shows each server's `Admission`: `admitted`,
+/// `pending`, `refused: <modes>` or `cordoned: <modes>`.
 ///
 /// The describes read this member's replica (eventually consistent, as
 /// EC2's describes are). UseSigningKey and RetireSigningKey decide on
@@ -60,6 +71,14 @@
 /// `KeyRetired`, `KeyInUse`, `KeyCannotSign`, `NotAcceptedEverywhere`, 503
 /// `Unavailable` (nothing was committed in time; every call is idempotent,
 /// so retry).
+///
+/// ### Storage policy
+///
+/// `settle_storage_policy` runs on the server group's leader with the
+/// fleet pass: until a policy is committed it commits the profile's
+/// `accept-*` switches (origin `profile`), and it turns off a setting this
+/// build cannot accept (origin `build`), so the replicated policy never
+/// accepts what the running build does not support.
 ///
 /// ### The fleet pass
 ///
@@ -75,6 +94,7 @@
 #include <kythira/ec2/ec2_ed25519.hpp>
 #include <kythira/ec2/ec2_enrollment.hpp>
 #include <kythira/ec2/ec2_fleet.hpp>
+#include <kythira/ec2/ec2_profile.hpp>
 #include <kythira/ec2/ec2_server_group.hpp>
 #include <kythira/ec2/ec2_signer.hpp>
 
@@ -88,6 +108,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <map>
@@ -96,6 +117,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -236,6 +258,32 @@ private:
     std::optional<pkcs11::session> _session;
 };
 
+// ---- the storage policy -------------------------------------------------------------
+
+/// The storage policy and its changes on this member's replica of `servers`.
+[[nodiscard]] inline auto storage_policy_of(const data_group& servers)
+    -> std::pair<storage_policy, std::deque<storage_policy_change>> {
+    std::pair<storage_policy, std::deque<storage_policy_change>> out;
+    servers.read([&](const data_state_machine& sm) {
+        out = {sm.servers().storage_policy_now(), sm.servers().storage_policy_changes()};
+    });
+    return out;
+}
+
+/// On the server group's leader: commits the starting policy or the
+/// build's limits when needed. True when nothing was left to commit.
+inline auto settle_storage_policy(data_group& servers, const ec2_profile& profile,
+                                  std::int64_t now_ms) -> bool {
+    const auto c = storage_policy_to_settle(
+        storage_policy_of(servers).first, profile._accept_direct_drives,
+        profile._accept_host_storage_vm, k_built_direct_drives, k_built_host_storage_vm, now_ms);
+    if (!c) {
+        return true;
+    }
+    const auto r = server_group_proposer(servers)(0, encode_command(*c));
+    return r.has_value();
+}
+
 // ---- the fleet pass ---------------------------------------------------------------
 
 struct fleet_pass_counts {
@@ -284,6 +332,7 @@ struct admin_context {
     data_group* _catalog = nullptr;
     signer* _signer = nullptr;  ///< checks a key before UseSigningKey; may be null
     std::function<std::int64_t()> _now_ms;
+    std::string _client{};  ///< the caller's identity (a URI SAN), for the audit
 };
 
 namespace admin_detail {
@@ -522,9 +571,92 @@ namespace json = boost::json;
                 {"UnsignedCommands", unsigned_commands},
                 {"Findings", rec._findings.size()},
                 {"PendingCertificates", rec._pending_certs.size()},
+                {"Admission", admission_of(rec)},
             });
         }
         return ok({{"Servers", std::move(list)}});
+    }
+
+    if (*op == "DescribeStoragePolicy" || *op == "SetStoragePolicy") {
+        const auto policy_json = [](const storage_policy& p) {
+            return json::object{{"AcceptDirectDrives", p._accept_direct_drives},
+                                {"AcceptHostStorageVm", p._accept_host_storage_vm},
+                                {"Set", p._set}};
+        };
+        if (*op == "SetStoragePolicy") {
+            // Decided on what every member committed, so a setting left
+            // out keeps the value the group holds, not a stale replica's.
+            if (!read_barrier(*ctx._servers)) {
+                return error(503, "Unavailable", "the server group did not commit in time; retry");
+            }
+            const auto now_policy = storage_policy_of(*ctx._servers).first;
+            set_storage_policy_command c{
+                ._accept_direct_drives = now_policy._accept_direct_drives,
+                ._accept_host_storage_vm = now_policy._accept_host_storage_vm,
+                ._now_ms = now,
+                ._origin = ctx._client.empty() ? std::string("admin") : ctx._client};
+            for (const auto& [name, field, direct] :
+                 {std::tuple{std::string_view("AcceptDirectDrives"), &c._accept_direct_drives,
+                             true},
+                  std::tuple{std::string_view("AcceptHostStorageVm"), &c._accept_host_storage_vm,
+                             false}}) {
+                const auto* v = o.if_contains(name);
+                if (v == nullptr) {
+                    continue;
+                }
+                if (!v->is_bool()) {
+                    return error(400, "InvalidRequest",
+                                 std::string(name) + " must be true or false");
+                }
+                if (v->as_bool()) {
+                    if (const auto why = storage_build_refusal(direct)) {
+                        return error(400, "NotBuilt", *why);
+                    }
+                }
+                *field = v->as_bool();
+            }
+            if (o.contains("Reason")) {
+                const auto reason = string_of(o, "Reason");
+                if (!reason || reason->size() > 1024) {
+                    return error(400, "InvalidRequest", "Reason must be text, at most 1024 bytes");
+                }
+                c._reason = *reason;
+            }
+            const auto r = propose(0, encode_command(c));
+            if (!r) {
+                return error(503, "Unavailable", "the server group did not commit in time; retry");
+            }
+            server_group_result res;
+            try {
+                res = decode_server_result(*r);
+            } catch (const ec2_codec_error&) {
+                return error(503, "Unavailable",
+                             "the server group answered nothing this build reads");
+            }
+            if (res._status != server_group_status::ok) {
+                return error(400, "InvalidRequest", "the server group refused the command");
+            }
+            auto out = policy_json({._accept_direct_drives = c._accept_direct_drives,
+                                    ._accept_host_storage_vm = c._accept_host_storage_vm,
+                                    ._set = true});
+            out["ServersRefusedOrCordoned"] = res._findings;
+            return ok(out);
+        }
+        const auto [policy, changes] = storage_policy_of(*ctx._servers);
+        json::array list;
+        for (const auto& ch : changes) {
+            list.push_back(json::object{{"Index", ch._index},
+                                        {"AtMs", ch._at_ms},
+                                        {"Origin", ch._origin},
+                                        {"Reason", ch._reason},
+                                        {"From", policy_json(ch._from)},
+                                        {"To", policy_json(ch._to)}});
+        }
+        auto out = policy_json(policy);
+        out["Buildable"] = json::object{{"DirectDrives", k_built_direct_drives},
+                                        {"HostStorageVm", k_built_host_storage_vm}};
+        out["Changes"] = std::move(list);
+        return ok(out);
     }
 
     if (*op == "DescribeSigningKeys") {

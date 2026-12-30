@@ -56,6 +56,11 @@
 ///                           certificate requests; without it none are
 ///   EC2_FLEET_INTERVAL_MS   how often the server group's leader signs and
 ///                           answers [500]
+///   EC2_PROFILE             the cluster's EC2 profile switches
+///                           (`switch = value`, split by `;`); the fleet
+///                           layer takes `accept-direct-drives` and
+///                           `accept-host-storage-vm` as the storage
+///                           policy's starting settings [both off]
 ///
 /// Built only under `KYTHIRA_EC2_FLEET` (every data group's parts must be
 /// the same on every member) with a future backend and the Beast transport.
@@ -68,6 +73,7 @@
 #include <kythira/ec2/ec2_link_listener.hpp>
 #include <kythira/ec2/ec2_listener.hpp>
 #include <kythira/ec2/ec2_node_options.hpp>
+#include <kythira/ec2/ec2_profile.hpp>
 #include <kythira/ec2/ec2_raft.hpp>
 #include <kythira/ec2/ec2_region.hpp>
 
@@ -219,6 +225,10 @@ struct data_settings {
     std::string storage_ca_cert;
     std::string storage_ca_key;
     std::chrono::milliseconds fleet_interval{500};
+    /// The cluster's EC2 profile (EC2_PROFILE, `switch = value` lines
+    /// split by `;` or newlines). The fleet layer reads only the storage
+    /// acceptance switches, which seed the data layer's storage policy.
+    e::ec2_profile profile{};
 };
 
 /// The settings from the node's variables and the module's, with
@@ -318,6 +328,26 @@ struct data_settings {
     }
     if (auto v = env("EC2_FLEET_INTERVAL_MS")) {
         s.fleet_interval = md::millis("EC2_FLEET_INTERVAL_MS", *v, 10);
+    }
+    if (auto v = env("EC2_PROFILE")) {
+        e::ec2_profiles profiles;
+        std::string_view rest = *v;
+        while (!rest.empty()) {
+            const auto end = rest.find_first_of(";\n");
+            const auto line = rest.substr(0, end);
+            rest = end == std::string_view::npos ? std::string_view() : rest.substr(end + 1);
+            if (!profiles.apply(line)) {
+                const auto eq = line.find('=');
+                const auto why = eq == std::string_view::npos
+                                     ? std::nullopt
+                                     : e::ec2_profile::storage_switch_refusal(line.substr(0, eq),
+                                                                              line.substr(eq + 1));
+                throw std::invalid_argument(
+                    "EC2_PROFILE: '" + std::string(line) +
+                    "': " + why.value_or("not a cluster switch and value this build takes"));
+            }
+        }
+        s.profile = profiles.cluster();
     }
     if (s.voters.size() > 1 && s.forward_secret.size() < 16) {
         throw std::invalid_argument(
@@ -620,6 +650,7 @@ private:
         while (_driving.load(std::memory_order_acquire)) {
             if (servers.leads()) {
                 try {
+                    (void)e::settle_storage_policy(servers, _settings.profile, now_ms());
                     const auto n =
                         e::run_fleet_pass(servers, catalog, _signer.get(), _storage_ca.get());
                     _signed += n._signed;
@@ -682,17 +713,31 @@ private:
             auto a = e::accept_helm_relay(req.body(), hc);
             return json_reply(static_cast<unsigned>(a._status), std::move(a._body), req.version());
         }
-        const e::admin_context ac{
-            ._servers = _groups.at(e::group_kind::server).get(),
-            ._catalog = _groups.at(e::group_kind::catalog).get(),
-            ._signer = _signer.get(),
-            ._now_ms = [] {
-                return std::chrono::duration_cast<std::chrono::milliseconds>(
-                           std::chrono::system_clock::now().time_since_epoch())
-                    .count();
-            }};
+        const e::admin_context ac{._servers = _groups.at(e::group_kind::server).get(),
+                                  ._catalog = _groups.at(e::group_kind::catalog).get(),
+                                  ._signer = _signer.get(),
+                                  ._now_ms = [] { return now_ms(); },
+                                  ._client = admin_identity(ctx)};
         auto a = e::serve_admin(ac, req.body());
         return json_reply(a._status, std::move(a._body), req.version());
+    }
+
+    [[nodiscard]] static auto now_ms() -> std::int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
+
+    /// The listed admin identity the caller's certificate carries, for the
+    /// storage policy's audit.
+    [[nodiscard]] auto admin_identity(const kythira::https::request_context& ctx) const
+        -> std::string {
+        for (const auto& uri : ctx.client_uri_sans) {
+            if (std::ranges::find(_settings.admin_clients, uri) != _settings.admin_clients.end()) {
+                return uri;
+            }
+        }
+        return {};
     }
 
     [[nodiscard]] static auto json_reply(unsigned status, std::string body, unsigned version)

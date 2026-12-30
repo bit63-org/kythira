@@ -361,3 +361,71 @@ BOOST_AUTO_TEST_CASE(a_signer_uri_needs_a_module_path) {
 }
 
 #endif
+
+// ---- the storage policy (antikythera cardless-host-option task 8) ---------
+
+BOOST_AUTO_TEST_CASE(the_storage_policy_is_set_and_audited_through_the_admin_api) {
+    groups g;
+    BOOST_TEST(g.admin(register_7()).first == 200U);
+    auto [dst, d] = g.admin({{"Op", "DescribeStoragePolicy"}});
+    BOOST_TEST(dst == 200U);
+    BOOST_TEST(!d.at("Set").as_bool());
+    BOOST_TEST(!d.at("AcceptDirectDrives").as_bool());
+    BOOST_TEST(!d.at("AcceptHostStorageVm").as_bool());
+    BOOST_TEST(d.at("Buildable").at("DirectDrives").as_bool() == ec2::k_built_direct_drives);
+
+    // The leader's first settle commits the profile's switches.
+    ec2::ec2_profile profile;
+    profile._accept_host_storage_vm = ec2::k_built_host_storage_vm;
+    BOOST_TEST(ec2::settle_storage_policy(g.servers, profile, 900));
+    BOOST_TEST(ec2::settle_storage_policy(g.servers, profile, 900));
+    auto policy = ec2::storage_policy_of(g.servers);
+    BOOST_TEST(policy.first._set);
+    BOOST_TEST(policy.first._accept_host_storage_vm == ec2::k_built_host_storage_vm);
+    BOOST_REQUIRE(policy.second.size() == 1U);
+    BOOST_TEST(policy.second[0]._origin == "profile");
+
+    // A setting left out keeps its value; the caller and reason are kept.
+    const ec2::admin_context ctx{._servers = &g.servers,
+                                 ._catalog = &g.catalog,
+                                 ._now_ms = [] { return std::int64_t{2000}; },
+                                 ._client = "spiffe://ops/alice"};
+    const auto set = [&](const json::object& o) {
+        const auto a = ec2::serve_admin(ctx, json::serialize(o));
+        BOOST_TEST_INFO(a._body);
+        return std::pair{a._status, json::parse(a._body).as_object()};
+    };
+    auto [sst, s] = set(
+        {{"Op", "SetStoragePolicy"}, {"AcceptDirectDrives", false}, {"Reason", "rack 4 review"}});
+    BOOST_TEST(sst == 200U);
+    BOOST_TEST(s.at("AcceptHostStorageVm").as_bool() == ec2::k_built_host_storage_vm);
+
+    auto [bst, b] = set({{"Op", "SetStoragePolicy"}, {"AcceptDirectDrives", true}});
+    if (ec2::k_built_direct_drives) {
+        BOOST_TEST(bst == 200U);
+    } else {
+        // Pinned off by the build, naming the option.
+        BOOST_TEST(bst == 400U);
+        BOOST_TEST(b.at("Error").as_string() == "NotBuilt");
+        BOOST_TEST(
+            std::string(b.at("Message").as_string()).find("CONFIG_ANTIKYTHERA_DIRECT_DRIVES") !=
+            std::string::npos);
+    }
+    BOOST_TEST(set({{"Op", "SetStoragePolicy"}, {"AcceptDirectDrives", "yes"}}).first == 400U);
+
+    auto [cst, c] = g.admin({{"Op", "DescribeStoragePolicy"}});
+    BOOST_TEST(cst == 200U);
+    const auto& changes = c.at("Changes").as_array();
+    BOOST_REQUIRE(!changes.empty());
+    BOOST_TEST(changes[0].at("Origin").as_string() == "profile");
+    if (ec2::k_built_direct_drives) {
+        BOOST_REQUIRE(changes.size() == 2U);
+        BOOST_TEST(changes[1].at("Origin").as_string() == "spiffe://ops/alice");
+        BOOST_TEST(changes[1].at("AtMs").to_number<std::int64_t>() == 2000);
+        BOOST_TEST(changes[1].at("To").at("AcceptDirectDrives").as_bool());
+    }
+
+    auto [dsst, ds] = g.admin({{"Op", "DescribeServers"}});
+    BOOST_TEST(dsst == 200U);
+    BOOST_TEST(ds.at("Servers").as_array()[0].at("Admission").as_string() == "pending");
+}
