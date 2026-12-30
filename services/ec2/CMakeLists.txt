@@ -29,6 +29,9 @@ target_compile_definitions(
 # EC2 may choose the host_storage card placement (top-level CMakeLists.txt).
 target_compile_definitions(
     kythira_ec2 INTERFACE KYTHIRA_ANTIKYTHERA_HOST_STORAGE_VM=$<BOOL:${KYTHIRA_ANTIKYTHERA_HOST_STORAGE_VM}>)
+# EC2 may use antikythera hosts' direct drives (top-level CMakeLists.txt).
+target_compile_definitions(
+    kythira_ec2 INTERFACE KYTHIRA_ANTIKYTHERA_DIRECT_DRIVES=$<BOOL:${KYTHIRA_ANTIKYTHERA_DIRECT_DRIVES}>)
 
 # KYTHIRA_EC2_FLEET (top-level CMakeLists.txt): the toolchain has
 # std::expected, so antikythera's link codecs compile. The headers that use

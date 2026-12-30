@@ -700,6 +700,25 @@ config ANTIKYTHERA_HOST_STORAGE_VM
 
 	  Matches antikythera's AK_HOST_STORAGE_VM. Off by default.
 
+# antikythera's .kiro/specs/cardless-host-option/ (Requirement 6.3). EC2 reads
+# it as the KYTHIRA_ANTIKYTHERA_DIRECT_DRIVES compile definition on its
+# target. It needs neither of the two options above.
+config ANTIKYTHERA_DIRECT_DRIVES
+	bool "Support antikythera hosts that give tenants whole drives"
+	default n
+	depends on EC2
+	help
+	  Lets EC2 use antikythera hosts' direct-attached drives (EC2's
+	  instance store, AK storage-vm-nvme Requirement 20): whole host
+	  NVMe drives passed to one tenant VM, with no encryption under the
+	  tenant's keys, no snapshots and no moves.
+
+	  With it off, EC2's accept_direct_drives setting stays false and
+	  cannot be set, so the data layer refuses every host whose
+	  hardware_identity offers direct drives.
+
+	  Matches antikythera's AK_DIRECT_DRIVES. Off by default.
+
 endmenu # Service Modules
 
 # (mainmenu close is implicit at EOF)

@@ -170,3 +170,6 @@ CONFIG_ANTIKYTHERA_CARDLESS_HOSTS=y
 # (antikythera's cardless-host-option Requirement 5.5). Off by default; on
 # here so every leg builds that code.
 CONFIG_ANTIKYTHERA_HOST_STORAGE_VM=y
+# EC2 may use antikythera hosts' direct-attached drives (cardless-host-option
+# Requirement 6.3). Off by default; on here so every leg builds that code.
+CONFIG_ANTIKYTHERA_DIRECT_DRIVES=y

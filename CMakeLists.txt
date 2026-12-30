@@ -1059,6 +1059,18 @@ else()
     message(STATUS "Antikythera host storage VMs: not supported (CONFIG_ANTIKYTHERA_HOST_STORAGE_VM=n)")
 endif()
 
+# antikythera's cardless-host-option spec (Requirement 6.3): EC2 may use an
+# antikythera host's direct-attached drives (instance store). Off unless
+# CONFIG_ANTIKYTHERA_DIRECT_DRIVES=y, which depends on EC2 only. EC2 puts
+# it on its target as KYTHIRA_ANTIKYTHERA_DIRECT_DRIVES=0|1, always defined.
+if(KYTHIRA_BUILD_EC2 AND KCONFIG_ANTIKYTHERA_DIRECT_DRIVES)
+    set(KYTHIRA_ANTIKYTHERA_DIRECT_DRIVES TRUE)
+    message(STATUS "Antikythera direct drives: supported (CONFIG_ANTIKYTHERA_DIRECT_DRIVES=y)")
+else()
+    set(KYTHIRA_ANTIKYTHERA_DIRECT_DRIVES FALSE)
+    message(STATUS "Antikythera direct drives: not supported (CONFIG_ANTIKYTHERA_DIRECT_DRIVES=n)")
+endif()
+
 # sqs-compatible-queues spec: the services/sqs/ module (an Amazon
 # SQS-compatible message queue service). Off unless CONFIG_SQS=y, like every
 # new module; needs OpenSSL (SigV4, MD5 digests, receipt-handle HMACs) and
