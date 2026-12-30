@@ -21,7 +21,7 @@
 //   d/<server>     draining (empty)
 //   l/<server>     declared lost (empty)
 //   c/<server>     cordoned (empty)
-//   m/<migration>  a MigrationRecord
+//   m/<migration>  a MigrationRecord, with the attachments it started with
 //
 // Values are little-endian with a leading format byte, decoded strictly
 // with ak::wire: every field in range, nothing left over, a key that
@@ -405,6 +405,13 @@ inline auto get_end(Fields& f) -> MirrorEnd {
     w.u8(m.attached ? 1 : 0);
     w.le64(m.capacity_blocks);
     w.le64(m.copied_blocks);
+    w.le16(static_cast<std::uint16_t>(m.attachments.size()));
+    for (const auto& a : m.attachments) {
+        w.le64(a.attachment_id);
+        w.le64(a.server_id);
+        w.le32(a.generation);
+        w.u8(static_cast<std::uint8_t>(a.mode));
+    }
     return out;
 }
 
@@ -428,6 +435,32 @@ inline auto get_end(Fields& f) -> MirrorEnd {
     m.capacity_blocks = f.u64();
     m.copied_blocks = f.u64();
     if (f.ok() && m.copied_blocks > m.capacity_blocks) {
+        f.fail(RecordError::bad_value);
+    }
+    // The attachments: at most a volume's, IDs ascending, each a valid one.
+    constexpr std::size_t attachment_bytes = 8 + 8 + 4 + 1;
+    const auto n = f.count16(attachment_bytes);
+    if (n > proto::max_volume_attachments) {
+        f.fail(RecordError::bad_value);
+    }
+    for (std::uint16_t i = 0; i < n && f.ok(); ++i) {
+        proto::VolumeAttachment a;
+        a.attachment_id = f.u64();
+        a.server_id = f.u64();
+        a.generation = f.u32();
+        const auto mode = f.u8();
+        if (mode != static_cast<std::uint8_t>(proto::AttachMode::rw) &&
+            mode != static_cast<std::uint8_t>(proto::AttachMode::ro)) {
+            f.fail(RecordError::bad_value);
+        }
+        a.mode = static_cast<proto::AttachMode>(mode);
+        if (a.attachment_id == 0 || a.server_id == 0 || a.generation == 0 ||
+            (!m.attachments.empty() && m.attachments.back().attachment_id >= a.attachment_id)) {
+            f.fail(RecordError::bad_value);
+        }
+        m.attachments.push_back(a);
+    }
+    if (f.ok() && m.attached != !m.attachments.empty()) {
         f.fail(RecordError::bad_value);
     }
     if (auto done = f.finish(); !done) {

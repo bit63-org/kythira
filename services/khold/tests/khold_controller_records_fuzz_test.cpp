@@ -53,7 +53,8 @@ struct Quiet final : kc::Transport {
 };
 
 // Records with every prefix: servers, volumes of both classes with an
-// attachment, a drained server, a deleted volume's erased lineage.
+// attachment, a drained server, a deleted volume's erased lineage, and a
+// migration from hold with its attachment.
 auto sample_records() -> kythira::record_map {
     kythira::record_view view;
     Quiet sink;
@@ -98,6 +99,22 @@ auto sample_records() -> kythira::record_map {
         now, [&](kc::Controller& c) { return c.attach(1, 77, 9, proto::AttachMode::rw, now); }));
     BOOST_REQUIRE((host.destroy(3) == kythira::block_volume_refusal::none));
     BOOST_REQUIRE(host.call(now, [&](kc::Controller& c) { return c.drain(4, now); }));
+    // A migration from hold, with the attachment it started with.
+    BOOST_REQUIRE(host.call(now, [&](kc::Controller& c) {
+        const kc::VolumeSpec target{
+            .volume_id = 5, .lineage_id = 1005, .capacity_blocks = gib / 4096};
+        return c.start_migration({.id = 1,
+                                  .source = {proto::MirrorBackend::hold, 60},
+                                  .target = {proto::MirrorBackend::khold, 5},
+                                  .target_volume = target,
+                                  .capacity_blocks = target.capacity_blocks,
+                                  .attachments = {{.attachment_id = 78,
+                                                   .server_id = 9,
+                                                   .generation = 3,
+                                                   .mode = proto::AttachMode::rw}}},
+                                 now);
+    }));
+    BOOST_REQUIRE(view._records.contains("m/0000000000000001"));
     return view._records;
 }
 
