@@ -188,12 +188,14 @@ struct fake_kms final : ec2::kms_client {
         }
         return bytes("W[" + std::string(key) + "|" + ctx_text(c) + "]");
     }
-    auto create_grant(std::string_view key, std::string_view account, const ec2::kms_context&)
-        -> ec2::kms_result<std::string> override {
+    auto create_grant(std::string_view key, const kythira::aws_auth::principal_context& caller,
+                      const ec2::kms_context&) -> ec2::kms_result<std::string> override {
         if (auto e = check<std::string>(key)) {
             return *e;
         }
-        if (account != "111122223333") {
+        // The grant is the caller's, never the account's root.
+        if (caller.account != "111122223333" || caller.arn.empty() ||
+            caller.type == kythira::aws_auth::principal_type::root) {
             return ec2::kms_failure::access_denied;
         }
         auto id = "grant-" + std::to_string(_grants.size() + 1);

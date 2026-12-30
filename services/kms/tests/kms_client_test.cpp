@@ -224,6 +224,27 @@ BOOST_AUTO_TEST_CASE(only_trusted_signers_may_forward) {
     BOOST_TEST(!rec.via.back().has_value());
 }
 
+BOOST_AUTO_TEST_CASE(a_service_signs_its_own_calls_without_the_forwarding_headers) {
+    fixture f;
+    const auto id = f.create();
+    recorder rec;
+    rec.install(f);
+    // call_as_self's request (the EC2 module's lineage keys): signed with
+    // the service's credentials and no principal or ViaService, so the KMS
+    // authorizes the service itself, any operation its policy allows.
+    const auto own =
+        endpoint("AKIDSVC").sign(sn::kms_request{.operation = "DescribeKey", .body = kid(id)},
+                                 k_now, "kms.us-east-1.amazonaws.com", false);
+    for (const auto& [name, value] : own.headers) {
+        BOOST_TEST(name != std::string(fwd::principal_header));
+        BOOST_TEST(name != std::string(fwd::via_service_header));
+    }
+    const auto r = fixture::answer(f.handle(as_received(own)));
+    BOOST_REQUIRE_MESSAGE(r.status == 200U, r.type() + ": " + r.message());
+    BOOST_TEST(rec.who.back() == k_service_arn);
+    BOOST_TEST(!rec.via.back().has_value());
+}
+
 BOOST_AUTO_TEST_CASE(the_https_endpoint_refuses_administration_before_dialling) {
     auto svc = endpoint("AKIDSVC");
     const auto res = svc.call(kinesis_caller(), service_request("CreateKey", "{}"));
