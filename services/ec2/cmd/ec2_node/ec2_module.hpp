@@ -4,11 +4,11 @@
 
 /// @file ec2_module.hpp
 /// @brief The EC2 module, number 11, on kythira_node's host: the data and
-///        fleet layers (`.kiro/specs/ec2-compatible-api/` tasks 12a-1 and
-///        12a-2, Requirements 5.1-5.7, 6.1-6.4, 15.6).
+///        fleet layers and the volume group (`.kiro/specs/ec2-compatible-api/`
+///        tasks 12a-1 to 12a-3b, Requirements 5.1-5.7, 6.1-6.4, 9.3-9.5, 15.6).
 ///
 /// `ec2_node` runs it when `KYTHIRA_NODE_ID` is set. The data groups
-/// (ec2_data_groups.hpp: catalog, account, network, server) are Raft groups on the
+/// (ec2_data_groups.hpp: catalog, account, network, server, volume) are Raft groups on the
 /// node's multi-raft host, voted by every member of `KYTHIRA_NODE_PEERS`
 /// (this node alone without it), their logs and snapshots under the data
 /// directory's raft/<group>/. The EC2 API is served on `EC2_LISTEN` by the
@@ -62,6 +62,25 @@
 ///                           `accept-host-storage-vm` as the storage
 ///                           policy's starting settings [both off]
 ///
+/// The volume group (task 12a-3b, ec2_volume_host.hpp): its leader runs
+/// antikythera's hold volume master; every other member sends the volume
+/// operations' backend calls there (ec2_volume_forward.hpp), signed as
+/// forwarded commands are. Until task 12a-3c nothing the master releases
+/// reaches a server, and no storage server registers, so a volume cannot
+/// be placed yet: CreateVolume answers InsufficientVolumeCapacity.
+///   EC2_KMS_ENDPOINT        host:port of a KMS listener; the volume
+///                           operations are served only with it (their
+///                           lineage keys, ec2_lineage_keys.hpp)
+///   EC2_KMS_SERVICE_ARN     EC2's principal ARN in its own service
+///                           account, the lineage keys' owner (required
+///                           with EC2_KMS_ENDPOINT)
+///   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN
+///                           that principal's credentials; the KMS must
+///                           trust it as a service (KYTHIRA_KMS_TRUSTED_SERVICES)
+///   EC2_KMS_REGION          the KMS's region [EC2_REGION]
+///   EC2_KMS_CA              the CA its certificate chains to [KYTHIRA_NODE_TLS_CA]
+///   EC2_VOLUME_INTERVAL_MS  how often the volume master ticks [100]
+///
 /// Built only under `KYTHIRA_EC2_FLEET` (every data group's parts must be
 /// the same on every member) with a future backend and the Beast transport.
 
@@ -70,15 +89,21 @@
 #include <kythira/ec2/ec2_fleet_layer.hpp>
 #include <kythira/ec2/ec2_forward.hpp>
 #include <kythira/ec2/ec2_helm_relay.hpp>
+#include <kythira/ec2/ec2_kms_client.hpp>
+#include <kythira/ec2/ec2_lineage_keys.hpp>
 #include <kythira/ec2/ec2_link_listener.hpp>
 #include <kythira/ec2/ec2_listener.hpp>
 #include <kythira/ec2/ec2_node_options.hpp>
 #include <kythira/ec2/ec2_profile.hpp>
 #include <kythira/ec2/ec2_raft.hpp>
 #include <kythira/ec2/ec2_region.hpp>
+#include <kythira/ec2/ec2_volume_forward.hpp>
+#include <kythira/ec2/ec2_volume_host.hpp>
+#include <kythira/ec2/ec2_volumes.hpp>
 
 #include <raft/beast_https_server.hpp>
 #include <raft/host_node_id.hpp>
+#include <raft/kms_https_client.hpp>
 #include <raft/kythira_node_host.hpp>
 #include <raft/mtls_https_client.hpp>
 #include <raft/multi_raft_impl.hpp>
@@ -229,6 +254,16 @@ struct data_settings {
     /// split by `;` or newlines). The fleet layer reads only the storage
     /// acceptance switches, which seed the data layer's storage policy.
     e::ec2_profile profile{};
+
+    // The volume operations (task 12a-3b).
+    std::string kms_endpoint;  ///< host:port of a KMS listener; unset: no volume operations
+    std::string kms_region;    ///< empty: EC2_REGION
+    std::string kms_ca;
+    std::string kms_service_arn;
+    std::string kms_access_key_id;
+    std::string kms_secret_access_key;
+    std::string kms_session_token;
+    std::chrono::milliseconds volume_interval{100};
 };
 
 /// The settings from the node's variables and the module's, with
@@ -349,6 +384,28 @@ struct data_settings {
         }
         s.profile = profiles.cluster();
     }
+    s.kms_endpoint = env("EC2_KMS_ENDPOINT").value_or("");
+    if (!s.kms_endpoint.empty()) {
+        s.kms_region = env("EC2_KMS_REGION").value_or("");
+        s.kms_ca = env("EC2_KMS_CA").value_or(node.tls_ca);
+        s.kms_service_arn = env("EC2_KMS_SERVICE_ARN").value_or("");
+        s.kms_access_key_id = env("AWS_ACCESS_KEY_ID").value_or("");
+        s.kms_secret_access_key = env("AWS_SECRET_ACCESS_KEY").value_or("");
+        s.kms_session_token = env("AWS_SESSION_TOKEN").value_or("");
+        if (!s.kms_service_arn.starts_with("arn:")) {
+            throw std::invalid_argument(
+                "EC2_KMS_SERVICE_ARN (EC2's own principal ARN in its service account, which "
+                "owns the volumes' lineage keys) is required with EC2_KMS_ENDPOINT");
+        }
+        if (s.kms_access_key_id.empty() || s.kms_secret_access_key.empty()) {
+            throw std::invalid_argument(
+                "EC2_KMS_ENDPOINT: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (EC2's own "
+                "credentials, a service the KMS trusts) are required");
+        }
+    }
+    if (auto v = env("EC2_VOLUME_INTERVAL_MS")) {
+        s.volume_interval = md::millis("EC2_VOLUME_INTERVAL_MS", *v, 10);
+    }
     if (s.voters.size() > 1 && s.forward_secret.size() < 16) {
         throw std::invalid_argument(
             "EC2_FORWARD_SECRET (at least 16 characters, the same on every member) is required "
@@ -403,6 +460,9 @@ public:
                     return "EC2_INSTANCE_TYPES_FILE: " + bad;
                 }
                 _types = std::move(*read);
+            }
+            if (_settings.kms_region.empty()) {
+                _settings.kms_region = _options._region;
             }
             if (!_settings.signer_uri.empty()) {
                 _signer = std::make_unique<e::pkcs11_ed25519_signer>(_settings.signer_uri);
@@ -470,6 +530,54 @@ public:
         auto& servers = *_groups.at(e::group_kind::server);
         _fleet_backend = std::make_unique<e::server_group_backend>(
             e::server_group_proposer(servers), e::server_group_reader(servers));
+
+        // The volume group: its leader holds the master, the others send
+        // the backend calls there.
+        auto& volume = *_groups.at(e::group_kind::volume);
+        _volume_records = std::make_unique<e::replicated_volume_record_store>(volume);
+        _volume_sink = std::make_unique<e::dropping_volume_sink>();
+        _volume_host = std::make_unique<e::volume_host>(
+            volume, *_volume_sink, [&volume] { return volume.leads(); },
+            // No lease grant leaves before task 12a-3c sends them, which
+            // also takes the Raft leader lease for it.
+            [] { return false; }, _options._volume_backends,
+            [] {
+                return std::chrono::duration_cast<e::ak_master::Time>(
+                    std::chrono::steady_clock::now().time_since_epoch());
+            });
+        _volume_remote = std::make_unique<e::forwarded_volume_backend>(
+            [this](const std::vector<std::byte>& call) { return forward_volume_call(call); });
+        _volume_backend = std::make_unique<e::leader_volume_backend>(
+            [&volume] { return volume.leads(); }, _volume_host->backend(), *_volume_remote);
+        if (!_settings.kms_endpoint.empty()) {
+            kythira::service_node::kms_https_config kc;
+            kc.endpoint = "https://" + _settings.kms_endpoint;
+            kc.region = _settings.kms_region;
+            kc.access_key_id = _settings.kms_access_key_id;
+            kc.secret_access_key = _settings.kms_secret_access_key;
+            kc.session_token = _settings.kms_session_token;
+            kc.tls.ca_path = _settings.kms_ca;
+            kc.tls.client_certificate = false;  // SigV4 authenticates
+            _kms = std::make_unique<kythira::service_node::kms_https_endpoint>(std::move(kc));
+            _kms_client = std::make_unique<e::kythira_kms_client>(
+                [this](std::string_view operation, std::string body) {
+                    return _kms->call_as_self(operation, std::move(body));
+                },
+                [this](std::string_view operation, std::string body,
+                       const kythira::aws_auth::principal_context& caller) {
+                    kythira::service_node::kms_request r;
+                    r.operation = std::string(operation);
+                    r.body = std::move(body);
+                    r.principal = caller;
+                    r.via_service = "ec2";
+                    return _kms->call(
+                        kythira::service_node::caller{
+                            .module = "ec2", .principal = caller.arn, .account = caller.account},
+                        r);
+                },
+                e::kythira_kms_client_config{._service_arn = _settings.kms_service_arn});
+            _lineage_keys = std::make_unique<e::lineage_keys>(*_volume_records, *_kms_client);
+        }
     }
 
     void start(sn::module_registry& /*registry*/) override {
@@ -502,12 +610,25 @@ public:
         const auto port = _options._listen_port == 0 ? _server->port() : _options._listen_port;
         const auto endpoint =
             _options._endpoint.empty() ? "localhost:" + std::to_string(port) : _options._endpoint;
+        auto stack = std::make_unique<e::ec2_region_stack>(
+            e::ec2_stores{*_network_store, *_key_pair_store, *_settings_store}, _options, _keys,
+            _types, endpoint, [] { return std::chrono::system_clock::now(); }, page_key());
+        if (_lineage_keys) {
+            _volumes = std::make_unique<e::volume_service>(
+                *_network_store, *_volume_records, *_volume_backend, *_lineage_keys,
+                e::region_config{
+                    ._name = _options._region, ._endpoint = {}, ._zones = _options._zones},
+                e::ec2_region_stack::make_sealer(page_key()),
+                [defaults = &stack->ebs_defaults()](const e::call_context& c) {
+                    return defaults->default_key(c);
+                });
+            _volumes->register_with(stack->front_end());
+        }
         {
             const std::scoped_lock lock(_stack_mutex);
-            _stack = std::make_unique<e::ec2_region_stack>(
-                e::ec2_stores{*_network_store, *_key_pair_store, *_settings_store}, _options, _keys,
-                _types, endpoint, [] { return std::chrono::system_clock::now(); }, page_key());
+            _stack = std::move(stack);
         }
+        _volume_loop = std::thread([this] { volume_loop(); });
         if (_options._listen_port != 0) {
             _server->start();
         }
@@ -541,6 +662,12 @@ public:
         }
         if (_fleet.joinable()) {
             _fleet.join();
+        }
+        if (_volume_loop.joinable()) {
+            _volume_loop.join();
+        }
+        if (_volume_host) {
+            _volume_host->stop();
         }
         // The groups stop before what reads them: stopping rejects every
         // proposal a handler may still wait on.
@@ -580,6 +707,19 @@ public:
         out.push_back(
             {"role_certificates_answered", static_cast<double>(_certificates.load()), {}});
         out.push_back({"helm_relay_calls", static_cast<double>(_relayed.load()), {}});
+        if (_volume_host) {
+            out.push_back({"volume_master_leading", _volume_host->leading() ? 1.0 : 0.0, {}});
+            out.push_back(
+                {"volume_master_takeovers", static_cast<double>(_volume_host->takeovers()), {}});
+            out.push_back({"volume_master_failed_takeovers",
+                           static_cast<double>(_volume_host->failed_takeovers()),
+                           {}});
+            out.push_back(
+                {"volume_master_dropped", static_cast<double>(_volume_sink->dropped()), {}});
+        }
+        out.push_back(
+            {"volume_calls_forwarded", static_cast<double>(_volume_calls_out.load()), {}});
+        out.push_back({"volume_calls_served", static_cast<double>(_volume_calls_in.load()), {}});
         return out;
     }
 
@@ -589,6 +729,10 @@ public:
     [[nodiscard]] auto group(e::group_kind k) -> group_type& { return *_groups.at(k); }
     [[nodiscard]] auto link_port() const -> std::uint16_t { return _link ? _link->port() : 0; }
     [[nodiscard]] auto admin_port() const -> std::uint16_t { return _admin ? _admin->port() : 0; }
+    /// The volume operations' backend on this member (the master here, or
+    /// the leader's through the forwarding path).
+    [[nodiscard]] auto volume_backend() -> e::volume_backend& { return *_volume_backend; }
+    [[nodiscard]] auto volume_host() -> e::volume_host& { return *_volume_host; }
 
 private:
     /// Every member derives the same page-token key from the shared secret,
@@ -780,11 +924,87 @@ private:
         return e::forward::decode_committed(answer->second);
     }
 
+    /// One backend call to the volume group's leader: its answer, or
+    /// nothing when no other member is known to lead or none answered.
+    [[nodiscard]] auto forward_volume_call(const std::vector<std::byte>& call)
+        -> std::optional<std::vector<std::byte>> {
+        auto& volume = *_groups.at(e::group_kind::volume);
+        const auto leader = volume.leader();
+        if (!leader || *leader == _settings.node_id || _settings.forward_secret.empty()) {
+            return std::nullopt;
+        }
+        const auto url = _settings.peer_urls.find(kythira::host_node_id_text(*leader));
+        if (url == _settings.peer_urls.end()) {
+            return std::nullopt;
+        }
+        std::string body(reinterpret_cast<const char*>(call.data()),  // NOLINT
+                         call.size());
+        const auto header = e::forward::sign(_settings.forward_secret, e::k_volume_call_path, body,
+                                             std::chrono::system_clock::now());
+        _volume_calls_out.fetch_add(1, std::memory_order_relaxed);
+        const auto answer =
+            _forward_client->request("POST", url->second, std::string(e::k_volume_call_path),
+                                     std::move(body), "application/octet-stream", "kythira-ec2",
+                                     {{std::string(e::forward::k_header), header}});
+        if (!answer || answer->first != 200U) {
+            return std::nullopt;
+        }
+        const auto* p = reinterpret_cast<const std::byte*>(answer->second.data());  // NOLINT
+        return std::vector<std::byte>(p, p + answer->second.size());
+    }
+
+    /// A backend call another member sent: served by the master here, or
+    /// refused (503) when this member does not lead the volume group.
+    [[nodiscard]] auto handle_volume_call(const kythira::https::request& req)
+        -> kythira::https::response {
+        if (req.method() != boost::beast::http::verb::post) {
+            return plain(405, "POST only\n", req.version());
+        }
+        const auto header = req[std::string(e::forward::k_header)];
+        if (!e::forward::verify(_settings.forward_secret, header, e::k_volume_call_path, req.body(),
+                                std::chrono::system_clock::now())) {
+            return plain(403, "bad forward signature\n", req.version());
+        }
+        if (!_groups.at(e::group_kind::volume)->leads()) {
+            return plain(503, "not the volume group's leader\n", req.version());
+        }
+        _volume_calls_in.fetch_add(1, std::memory_order_relaxed);
+        const auto& body = req.body();
+        const auto answer = e::serve_volume_call(
+            _volume_host->backend(),
+            std::span(reinterpret_cast<const std::byte*>(body.data()), body.size()));  // NOLINT
+        kythira::https::response out{boost::beast::http::status::ok, req.version()};
+        out.set(boost::beast::http::field::content_type, "application/octet-stream");
+        out.body().assign(reinterpret_cast<const char*>(answer.data()),  // NOLINT
+                          answer.size());
+        out.prepare_payload();
+        return out;
+    }
+
+    /// Follows the volume group's leadership and ticks its master.
+    auto volume_loop() -> void {
+        while (_driving.load(std::memory_order_acquire)) {
+            try {
+                _volume_host->step();
+            } catch (const std::exception& ex) {
+                std::cerr << "ec2: volume master step failed: " << ex.what() << std::endl;
+            }
+            const auto until = std::chrono::steady_clock::now() + _settings.volume_interval;
+            while (_driving.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < until) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+    }
+
     [[nodiscard]] auto handle(const kythira::https::request& req,
                               const kythira::https::request_context& ctx)
         -> kythira::https::response {
         if (req.target() == e::forward::k_propose_path) {
             return handle_forward(req);
+        }
+        if (req.target() == e::k_volume_call_path) {
+            return handle_volume_call(req);
         }
         e::ec2_region_stack* stack = nullptr;
         {
@@ -866,6 +1086,20 @@ private:
     std::atomic<std::uint64_t> _signed{0};
     std::atomic<std::uint64_t> _certificates{0};
     std::atomic<std::uint64_t> _relayed{0};
+
+    // The volume group (task 12a-3b).
+    std::unique_ptr<e::replicated_volume_record_store> _volume_records;
+    std::unique_ptr<e::dropping_volume_sink> _volume_sink;
+    std::unique_ptr<e::volume_host> _volume_host;
+    std::unique_ptr<e::forwarded_volume_backend> _volume_remote;
+    std::unique_ptr<e::leader_volume_backend> _volume_backend;
+    std::unique_ptr<kythira::service_node::kms_https_endpoint> _kms;
+    std::unique_ptr<e::kythira_kms_client> _kms_client;
+    std::unique_ptr<e::lineage_keys> _lineage_keys;
+    std::unique_ptr<e::volume_service> _volumes;
+    std::thread _volume_loop;
+    std::atomic<std::uint64_t> _volume_calls_out{0};
+    std::atomic<std::uint64_t> _volume_calls_in{0};
 };
 
 /// Compiled once, in ec2_module_kythira_node.cpp: main.cpp and

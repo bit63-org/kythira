@@ -575,6 +575,92 @@ BOOST_AUTO_TEST_CASE(refused_settings) {
     BOOST_TEST(refusal([](env_map& env) {
                    env["EC2_SIGNER_PKCS11_URI"] = "pkcs11:token=ec2";
                }).find("module-path") != std::string::npos);
+    // The volume operations' KMS.
+    BOOST_TEST(refusal([](env_map& env) {
+                   env["EC2_KMS_ENDPOINT"] = "kms.internal:4443";
+               }).find("EC2_KMS_SERVICE_ARN") != std::string::npos);
+    BOOST_TEST(refusal([](env_map& env) {
+                   env["EC2_KMS_ENDPOINT"] = "kms.internal:4443";
+                   env["EC2_KMS_SERVICE_ARN"] = "arn:aws:iam::999999999999:role/ec2";
+               }).find("AWS_ACCESS_KEY_ID") != std::string::npos);
+    BOOST_TEST(refusal([](env_map& env) {
+                   env["EC2_VOLUME_INTERVAL_MS"] = "1";
+               }).find("EC2_VOLUME_INTERVAL_MS") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(the_volume_master_runs_on_the_volume_groups_leader) {
+    cluster c(3);
+    c.settle();
+    const auto master_on = [&]() -> member* {
+        member* found = nullptr;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (std::chrono::steady_clock::now() < end) {
+            auto* l = c.leader_of(e::group_kind::volume);
+            if (l != nullptr && l->module().volume_host().leading()) {
+                found = l;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return found;
+    };
+    auto* leader = master_on();
+    BOOST_REQUIRE(leader != nullptr);
+    // Only the leader holds a master.
+    for (const auto& m : c.members) {
+        if (m.get() != leader) {
+            BOOST_TEST(!m->module().volume_host().leading());
+        }
+    }
+
+    // From a member that does not lead, a call reaches the leader's
+    // master: no storage server is registered, so nothing can be placed.
+    const e::volume_spec spec{._id = 0x77,
+                              ._lineage = 0x77,
+                              ._capacity_blocks = 1U << 21U,
+                              ._iops = 3000,
+                              ._mib_per_s = 125};
+    member* follower = nullptr;
+    for (auto& m : c.members) {
+        if (m.get() != leader) {
+            follower = m.get();
+            break;
+        }
+    }
+    BOOST_REQUIRE(follower != nullptr);
+    BOOST_TEST(
+        (follower->module().volume_backend().create(spec) == e::volume_refusal::no_placement));
+    BOOST_TEST((follower->module().volume_backend().destroy(0x77) == e::volume_refusal::unknown));
+    BOOST_TEST(!follower->module().volume_backend().condition(0x77).has_value());
+    BOOST_TEST((leader->module().volume_backend().create(spec) == e::volume_refusal::no_placement));
+    const auto metric = [](member& m, std::string_view name) {
+        for (const auto& x : m.module().metrics()) {
+            if (x.name == name) {
+                return x.value;
+            }
+        }
+        return -1.0;
+    };
+    BOOST_TEST(metric(*follower, "volume_calls_forwarded") >= 3.0);
+    BOOST_TEST(metric(*leader, "volume_calls_served") >= 3.0);
+
+    // Without EC2_KMS_ENDPOINT the volume operations are not served.
+    const auto [status, body] = call(follower->port(), "Action=DescribeVolumes");
+    BOOST_TEST(status == 400U);
+    BOOST_TEST(body.find("<Code>UnsupportedOperation</Code>") != std::string::npos);
+
+    // The leader stops: the next one rebuilds the master and answers.
+    leader->stop();
+    c.settle();
+    auto* next = master_on();
+    BOOST_REQUIRE(next != nullptr);
+    BOOST_TEST(next != leader);
+    for (auto& m : c.members) {
+        if (m->running() && m.get() != next) {
+            BOOST_TEST(
+                (m->module().volume_backend().create(spec) == e::volume_refusal::no_placement));
+        }
+    }
 }
 
 namespace {

@@ -54,6 +54,8 @@
 #include <kythira/ec2/ec2_network_group.hpp>
 #include <kythira/ec2/ec2_server_group.hpp>
 #include <kythira/ec2/ec2_signer.hpp>
+#include <kythira/ec2/ec2_volume_group.hpp>
+#include <kythira/ec2/ec2_volumes.hpp>
 #include <kythira/ec2/ec2_vpc_service.hpp>
 
 #include <array>
@@ -76,6 +78,7 @@ enum class group_kind : std::uint8_t {
     account = 2,
     network = 3,
     server = 4,
+    volume = 5,
 };
 
 /// The state machines a group may hold. Numbers are on the wire and in
@@ -87,6 +90,12 @@ enum class data_part : std::uint8_t {
     network = 4,
     server_group = 5,
     key_table = 6,
+    /// The volume-record group (ec2_volumes.hpp): volume records and
+    /// their lineages' keys.
+    volume_records = 7,
+    /// The volume master's (and khold's) committed records
+    /// (ec2_volume_group.hpp), one space per backend.
+    volume_master = 8,
 };
 
 inline constexpr unsigned k_group_kind_shift = 48;
@@ -101,7 +110,7 @@ inline constexpr std::uint64_t k_group_index_mask = (std::uint64_t{1} << k_group
 /// The kind of a local group ID; `none` for one the data layer never made.
 [[nodiscard]] constexpr auto kind_of_group(std::uint64_t local_group) -> group_kind {
     const auto k = local_group >> k_group_kind_shift;
-    return k >= 1 && k <= 4 ? static_cast<group_kind>(k) : group_kind::none;
+    return k >= 1 && k <= 5 ? static_cast<group_kind>(k) : group_kind::none;
 }
 
 [[nodiscard]] constexpr auto group_kind_name(group_kind k) -> std::string_view {
@@ -114,6 +123,8 @@ inline constexpr std::uint64_t k_group_index_mask = (std::uint64_t{1} << k_group
             return "network";
         case group_kind::server:
             return "server";
+        case group_kind::volume:
+            return "volume";
         case group_kind::none:
             break;
     }
@@ -121,8 +132,9 @@ inline constexpr std::uint64_t k_group_index_mask = (std::uint64_t{1} << k_group
 }
 
 /// The groups the data layer opens, in the order it opens them.
-inline constexpr std::array<group_kind, 4> k_data_group_kinds{
-    group_kind::catalog, group_kind::account, group_kind::network, group_kind::server};
+inline constexpr std::array<group_kind, 5> k_data_group_kinds{
+    group_kind::catalog, group_kind::account, group_kind::network, group_kind::server,
+    group_kind::volume};
 
 /// The parts each kind holds.
 [[nodiscard]] constexpr auto holds_part(group_kind k, data_part p) -> bool {
@@ -135,6 +147,8 @@ inline constexpr std::array<group_kind, 4> k_data_group_kinds{
             return p == data_part::network;
         case group_kind::server:
             return p == data_part::server_group;
+        case group_kind::volume:
+            return p == data_part::volume_records || p == data_part::volume_master;
         case group_kind::none:
             break;
     }
@@ -188,6 +202,10 @@ public:
                 return _servers.apply(inner, index);
             case data_part::key_table:
                 return _key_table.apply(inner, index);
+            case data_part::volume_records:
+                return _volume_records.apply(inner, index);
+            case data_part::volume_master:
+                return _volume_master.apply(inner, index);
         }
         return {};
     }
@@ -245,11 +263,18 @@ public:
     [[nodiscard]] auto network() const -> const network_state_machine& { return _network; }
     [[nodiscard]] auto servers() const -> const server_group_state_machine& { return _servers; }
     [[nodiscard]] auto key_table() const -> const key_table_state_machine& { return _key_table; }
+    [[nodiscard]] auto volume_records() const -> const volume_record_state_machine& {
+        return _volume_records;
+    }
+    [[nodiscard]] auto volume_master() const -> const volume_master_state_machine& {
+        return _volume_master;
+    }
 
 private:
-    [[nodiscard]] static constexpr auto all_parts() -> std::array<data_part, 6> {
-        return {data_part::catalog, data_part::settings,     data_part::key_pairs,
-                data_part::network, data_part::server_group, data_part::key_table};
+    [[nodiscard]] static constexpr auto all_parts() -> std::array<data_part, 8> {
+        return {data_part::catalog,        data_part::settings,     data_part::key_pairs,
+                data_part::network,        data_part::server_group, data_part::key_table,
+                data_part::volume_records, data_part::volume_master};
     }
 
     [[nodiscard]] auto part_state(data_part p) const -> std::vector<std::byte> {
@@ -266,6 +291,10 @@ private:
                 return _servers.get_state();
             case data_part::key_table:
                 return _key_table.get_state();
+            case data_part::volume_records:
+                return _volume_records.get_state();
+            case data_part::volume_master:
+                return _volume_master.get_state();
         }
         return {};
     }
@@ -291,6 +320,12 @@ private:
             case data_part::key_table:
                 _key_table.restore_from_snapshot(bytes, index);
                 return;
+            case data_part::volume_records:
+                _volume_records.restore_from_snapshot(bytes, index);
+                return;
+            case data_part::volume_master:
+                _volume_master.restore_from_snapshot(bytes, index);
+                return;
         }
         throw ec2_codec_error("ec2 codec: unknown part in a data group snapshot");
     }
@@ -303,6 +338,8 @@ private:
     network_state_machine _network;
     server_group_state_machine _servers;
     key_table_state_machine _key_table;
+    volume_record_state_machine _volume_records;
+    volume_master_state_machine _volume_master;
 };
 
 // ---- access ---------------------------------------------------------------------
@@ -452,5 +489,66 @@ public:
 private:
     data_group& _account;
 };
+
+/// The volume operations' record store over the volume group: volume
+/// records and lineages, the encodings `local_volume_record_store`
+/// applies (task 12a-3b).
+class replicated_volume_record_store final : public volume_record_store {
+public:
+    explicit replicated_volume_record_store(data_group& volume) : _volume(volume) {}
+
+    auto submit(const volume_record_command& c) -> std::optional<volume_record_status> override {
+        const auto r = submit_bytes(c);
+        if (!r) {
+            return std::nullopt;
+        }
+        return static_cast<volume_record_status>(*r);
+    }
+
+    auto submit_lineage(const lineage_command& c) -> std::optional<lineage_status> override {
+        const auto r =
+            std::visit([this](const auto& v) { return submit_bytes(volume_record_command{v}); }, c);
+        if (!r) {
+            return std::nullopt;
+        }
+        return static_cast<lineage_status>(*r);
+    }
+
+    auto read(const std::function<void(const volume_record_state_machine&)>& f) const
+        -> void override {
+        _volume.read([&](const data_state_machine& sm) { f(sm.volume_records()); });
+    }
+
+private:
+    auto submit_bytes(const volume_record_command& c) -> std::optional<std::uint8_t> {
+        const auto bytes =
+            _volume.propose(part_command(data_part::volume_records, encode_command(c)));
+        if (!bytes || bytes->empty()) {
+            return std::nullopt;
+        }
+        return std::to_integer<std::uint8_t>(bytes->front());
+    }
+
+    data_group& _volume;
+};
+
+/// What the volume master's (and khold's) hosts commit their batches with:
+/// the volume group's `volume_master` part, one record space per backend.
+[[nodiscard]] inline auto volume_records_commit(data_group& volume)
+    -> std::function<std::optional<std::vector<std::byte>>(std::vector<std::byte>)> {
+    return [&volume](std::vector<std::byte> command) {
+        return volume.propose(part_command(data_part::volume_master, command));
+    };
+}
+
+/// The committed records of `space` on this node's replica.
+[[nodiscard]] inline auto volume_records_read(const data_group& volume, volume_backend_space space)
+    -> std::function<std::optional<volume_master_view>()> {
+    return [&volume, space]() -> std::optional<volume_master_view> {
+        std::optional<volume_master_view> out;
+        volume.read([&](const data_state_machine& sm) { out = sm.volume_master().view(space); });
+        return out;
+    };
+}
 
 }  // namespace kythira::ec2
