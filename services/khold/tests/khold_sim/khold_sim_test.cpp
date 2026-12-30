@@ -42,6 +42,7 @@ BOOST_GLOBAL_FIXTURE(FollyInitFixture);
 
 using namespace khold_sim;
 using K = Fault::Kind;
+using S = proto::HoldV2Status;
 
 namespace {
 
@@ -602,6 +603,100 @@ BOOST_AUTO_TEST_CASE(controller_link_cut_leader_crash, *boost::unit_test::timeou
     BOOST_REQUIRE_EQUAL(out.layout_commits.size(), 1U);
     BOOST_CHECK_LT(out.layout_commits[0].second, 2500);
     BOOST_CHECK_GE(out.leaders.size(), 2U);
+}
+
+// Task 28c: a volume made from a snapshot. Every block reads as the
+// source's until a guest writes it; reads of chunks not yet in wait for
+// the leader to fetch them, and the walker fills in the rest.
+
+BOOST_AUTO_TEST_CASE(restore_under_load, *boost::unit_test::timeout(120)) {
+    auto p = quiet(first_named_seed + 34);
+    p.sourced = true;
+    p.write_ratio = 0.3;  // most of the volume stays the source's
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.ok_reads, 10U);
+    BOOST_CHECK_GT(out.source_fetches, 0U);
+    BOOST_CHECK_GT(out.hydrated_holes, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(restore_leader_lost_mid_fetch, *boost::unit_test::timeout(180)) {
+    for (const bool power_loss : {false, true}) {
+        auto p = quiet(first_named_seed + 35 + static_cast<std::uint64_t>(power_loss));
+        p.sourced = true;
+        p.source_delay = 150ms;  // fetches in flight when the leader goes
+        p.schedule = {at(100ms, {.kind = K::crash, .node = leader, .power_loss = power_loss}),
+                      at(700ms, {.kind = K::crash, .node = leader})};
+        World w{p};
+        const auto out = w.run();
+        BOOST_CHECK_GE(out.elections, 3U);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(restore_guest_writes_race_hydration, *boost::unit_test::timeout(120)) {
+    // Mostly writes and a slow source: guest writes land in chunks whose
+    // fetch is in flight, before and after its hydrate entries, and the
+    // guest's bytes must win either way.
+    auto p = quiet(first_named_seed + 37);
+    p.sourced = true;
+    p.write_ratio = 0.8;
+    p.source_delay = 100ms;
+    p.source_holes = {};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
+BOOST_AUTO_TEST_CASE(restore_zero_waits_for_hydration, *boost::unit_test::timeout(60)) {
+    // A zero of a chunk not yet in waits for it: otherwise the fetch that
+    // lands after would fill the zeroed (unwritten) blocks with the
+    // source's old content.
+    auto p = quiet(first_named_seed + 38);
+    p.sourced = true;
+    p.source_delay = 100ms;
+    World w{p};
+    w.start();
+    BOOST_REQUIRE(w.serve(proto::HoldV2Opcode::write_zeroes, 16, 4).status == S::ok);
+    const auto r = w.serve(proto::HoldV2Opcode::read, 16, 16);
+    BOOST_REQUIRE(r.status == S::ok);
+    BOOST_CHECK(std::ranges::all_of(std::span{r.data}.first(4 * bs),
+                                    [](std::byte b) { return b == std::byte{0}; }));
+    const auto rest = World::source_blocks(20, 12);
+    BOOST_CHECK(std::ranges::equal(std::span{r.data}.subspan(4 * bs), rest));
+}
+
+BOOST_AUTO_TEST_CASE(restore_under_another_key, *boost::unit_test::timeout(60)) {
+    // khold cannot re-encrypt: reads and zeros of chunks not yet in answer
+    // not_hydrated, and oar-blk's hydrate writes bring them in, a chunk
+    // counting once a committed one covers it whole.
+    auto p = quiet(first_named_seed + 39);
+    p.sourced = true;
+    p.source_flags = proto::source_flags::foreign_key;
+    World w{p};
+    w.start();
+    BOOST_CHECK(w.serve(proto::HoldV2Opcode::read, 0, 4).status == S::not_hydrated);
+    BOOST_CHECK(w.serve(proto::HoldV2Opcode::discard, 20, 2).status == S::not_hydrated);
+    BOOST_CHECK_EQUAL(w.cluster().members[0].group->unhydrated_chunks(), 4U);
+    // Chunk 0 whole, and half of chunk 1 (a part stays in one unit).
+    BOOST_REQUIRE(w.serve(proto::HoldV2Opcode::write, 0, 16, proto::hold_flags::hydrate,
+                          World::source_blocks(0, 16))
+                      .status == S::ok);
+    BOOST_REQUIRE(w.serve(proto::HoldV2Opcode::write, 16, 8, proto::hold_flags::hydrate,
+                          World::source_blocks(16, 8))
+                      .status == S::ok);
+    BOOST_REQUIRE(krg::wait_until([&] {
+        w.serve(proto::HoldV2Opcode::read, 0, 1);  // steps the world
+        return w.cluster().members[0].group->unhydrated_chunks() == 3U &&
+               w.cluster().members[1].group->unhydrated_chunks() == 3U;
+    }));
+    const auto r = w.serve(proto::HoldV2Opcode::read, 0, 16);
+    BOOST_REQUIRE(r.status == S::ok);
+    BOOST_CHECK(std::ranges::equal(r.data, World::source_blocks(0, 16)));
+    // Written blocks of an unhydrated chunk read; the rest do not.
+    BOOST_CHECK(w.serve(proto::HoldV2Opcode::read, 16, 8).status == S::ok);
+    BOOST_CHECK(w.serve(proto::HoldV2Opcode::read, 16, 9).status == S::not_hydrated);
+    // Nothing fetched: no source to fetch from.
+    BOOST_CHECK_EQUAL(w.hydration_fetches(), 0U);
 }
 
 BOOST_AUTO_TEST_CASE(random_seeds, *boost::unit_test::timeout(3600)) {

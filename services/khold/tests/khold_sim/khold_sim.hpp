@@ -57,6 +57,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -181,6 +182,12 @@ struct Op {
 // block that has no such order.
 class LinearizabilityChecker {
 public:
+    // What a block holds before any write: zeros (writer 0), or for a
+    // volume made from a source (task 28c) the source's own stamp.
+    explicit LinearizabilityChecker(std::function<std::uint64_t(std::uint64_t lba)> initial =
+                                        [](std::uint64_t) { return std::uint64_t{0}; })
+        : _initial{std::move(initial)} {}
+
     auto add(const Op& op) -> void { _ops.push_back(op); }
 
     [[nodiscard]] auto check() const -> std::optional<std::string> {
@@ -216,7 +223,7 @@ public:
                 return "block " + std::to_string(lba) + " has more than " +
                        std::to_string(max_ops_per_block) + " operations";
             }
-            if (!linearizable(events)) {
+            if (!linearizable(events, _initial(lba))) {
                 std::ostringstream why;
                 why << "block " << lba << " is not linearizable:";
                 const auto t0 = events.front().begin;
@@ -252,7 +259,7 @@ private:
         bool required{true};
     };
 
-    static auto linearizable(std::vector<Event>& events) -> bool {
+    static auto linearizable(std::vector<Event>& events, std::uint64_t initial) -> bool {
         std::ranges::sort(events, {}, &Event::begin);
         const auto n = events.size();
         std::uint64_t required = 0;
@@ -262,7 +269,7 @@ private:
             }
         }
         std::unordered_set<std::pair<std::uint64_t, std::uint64_t>, PairHash> seen;
-        return search(events, required, 0, 0, seen);
+        return search(events, required, 0, initial, seen);
     }
 
     struct PairHash {
@@ -307,6 +314,7 @@ private:
         return false;
     }
 
+    std::function<std::uint64_t(std::uint64_t)> _initial;
     std::vector<Op> _ops;
 };
 
@@ -385,7 +393,20 @@ struct Params {
     clock_type::duration helm_delay{0};
     // Scheduled faults, by offset from the workload's start.
     std::vector<std::pair<clock_type::duration, Fault>> schedule;
+    // A volume made from a snapshot (task 28c): every block starts as the
+    // source's stamp (writer `source_writer`) except in `source_holes`
+    // (column chunks of 16 blocks, all zeros); the leader fetches chunks
+    // `source_delay` after asking, and walks at `source_mib_per_s`.
+    bool sourced{false};
+    std::set<std::uint64_t> source_holes{2};
+    clock_type::duration source_delay{30ms};
+    std::uint32_t source_mib_per_s{1};
+    std::uint8_t source_flags{0};  // proto::source_flags
 };
+
+// The writer id the source's blocks carry (no op has it).
+inline constexpr std::uint64_t source_writer = std::uint64_t{1} << 62U;
+inline constexpr std::uint8_t source_chunk_shift = 16;  // 64 KiB: 16 blocks
 
 struct Outcome {
     std::size_t ops{0};
@@ -415,6 +436,11 @@ struct Outcome {
     // and the controller actions that waited for it.
     std::size_t ops_without_controller{0};
     std::size_t deferred_actions{0};
+    // Sourced runs: chunk fetches asked of the source, and the hydration
+    // stats the leaders reported at the end (summed).
+    std::size_t source_fetches{0};
+    std::uint64_t hydrated_holes{0};
+    std::uint64_t hydrated_fetched{0};
     // When (ms into the run) each layout epoch was first seen committed.
     std::vector<std::pair<std::uint64_t, std::int64_t>> layout_commits;
     // What members answered the dead compute server's late requests.
@@ -460,6 +486,17 @@ public:
           }) {
         _cluster.sim.set_multi_hop(false);
         _layout = khold_test::layout(layout_epoch, _p.blocks, bs, stripe_unit, 1);
+        if (_p.sourced) {
+            proto::LayoutSource src;
+            src.kind = proto::LayoutSourceKind::snapshot;
+            src.chunk_shift = source_chunk_shift;
+            src.store_id = 1;
+            src.hydrate_mib_per_s = _p.source_mib_per_s;
+            src.flags = _p.source_flags;
+            src.manifest_name[0] = std::byte{1};
+            _layout.source = src;
+            _layout.flags |= proto::layout_flags::sourced;
+        }
         _live.fill(true);
         _live[krg::spare_id - 1] = false;
         _initiator_link.fill(true);
@@ -538,6 +575,9 @@ public:
         heal_all();
         quiesce();
         final_reads();
+        if (_p.sourced) {
+            wait_hydrated();
+        }
         check();
         check_one_layout();
         _out.data = _data;
@@ -566,6 +606,50 @@ public:
     }
 
     [[nodiscard]] auto cluster() -> krg::cluster& { return _cluster; }
+
+    // Sim cases outside the guests' workload (task 28c: zeros and hydrate
+    // writes, which the guests never send): start() commits the layout,
+    // then serve() hands one part to whoever leads and steps the world
+    // until it answers.
+    auto start() -> void { commit_layout(); }
+    [[nodiscard]] auto hydration_fetches() const -> std::size_t { return _out.source_fetches; }
+    auto serve(proto::HoldV2Opcode opcode, std::uint64_t lba, std::uint32_t blocks,
+               std::uint16_t flags = 0, Bytes data = {}) -> kh::PartResult {
+        krg::node_t* l = nullptr;
+        BOOST_REQUIRE(krg::wait_until([&] {
+            step();
+            l = _cluster.leader();
+            return l != nullptr && _members[l->get_node_id() - 1].local != nullptr;
+        }));
+        kh::Part part;
+        part.header = header(opcode);
+        part.header.lba = lba;
+        part.header.blocks = blocks;
+        part.header.flags = flags;
+        part.header.group_id = khold_test::first_group_id;
+        if (opcode == proto::HoldV2Opcode::write) {
+            part.crcs = kh::block_crcs(data, bs);
+            part.data = std::move(data);
+        }
+        auto answer = std::make_shared<std::optional<kh::PartResult>>();
+        _members[l->get_node_id() - 1].local->serve(
+            std::move(part), [answer](kh::PartResult r) { *answer = std::move(r); });
+        BOOST_REQUIRE(krg::wait_until(
+            [&] {
+                step();
+                return answer->has_value();
+            },
+            5s));
+        return std::move(**answer);
+    }
+    // The source's blocks [lba, lba + blocks) of the volume.
+    [[nodiscard]] static auto source_blocks(std::uint64_t lba, std::uint32_t blocks) -> Bytes {
+        Bytes out(std::size_t{blocks} * bs);
+        for (std::uint32_t b = 0; b < blocks; ++b) {
+            stamp(std::span{out}.subspan(std::size_t{b} * bs, bs), source_writer, lba + b);
+        }
+        return out;
+    }
 
 private:
     // What runs on one member: its gateway function and its group, rebuilt
@@ -634,6 +718,59 @@ private:
 
     auto post(std::function<void()> fn) -> void { _inbox->post(std::move(fn)); }
 
+    // ── the source (task 28c) ─────────────────────────────────────────────
+
+    [[nodiscard]] static constexpr auto source_chunk_blocks() -> std::uint64_t {
+        return (std::uint64_t{1} << source_chunk_shift) / bs;
+    }
+    [[nodiscard]] auto source_hole(std::uint64_t volume_lba) const -> bool {
+        return _p.source_holes.contains(volume_lba / source_chunk_blocks());
+    }
+    // What a never-written block of the volume reads as.
+    [[nodiscard]] auto initial_writer(std::uint64_t volume_lba) const -> std::uint64_t {
+        return _p.sourced && !source_hole(volume_lba) ? source_writer : 0;
+    }
+
+    auto answer_source() -> void {
+        const auto now = clock_type::now();
+        while (!_source_due.empty() && std::get<0>(_source_due.front()) <= now) {
+            auto [_, chunk, done] = std::move(_source_due.front());
+            _source_due.pop_front();
+            const auto cb = source_chunk_blocks();
+            const auto first = chunk * cb;
+            kh::SourceData d;
+            if (first < _p.blocks && !source_hole(first)) {
+                const auto len = std::min(cb, _p.blocks - first);
+                d.data.resize(len * bs);
+                for (std::uint64_t b = 0; b < len; ++b) {
+                    stamp(std::span{d.data}.subspan(b * bs, bs), source_writer, first + b);
+                }
+            }
+            done(kh::SourceChunk{std::move(d)});
+        }
+    }
+
+    // Sourced runs end with every chunk of both data replicas hydrated
+    // (the walker finishes what the guests never read).
+    auto wait_hydrated() -> void {
+        const bool done = krg::wait_until(
+            [&] {
+                step();
+                return std::ranges::all_of(_data, [&](std::uint64_t id) {
+                    return group(id) != nullptr && group(id)->unhydrated_chunks() == 0;
+                });
+            },
+            10s);
+        BOOST_REQUIRE_MESSAGE(done, "seed " << _p.seed << ": hydration did not finish");
+        for (const auto& m : _members) {
+            if (m.local) {
+                const auto st = m.local->hydration_stats();
+                _out.hydrated_holes += st.holes;
+                _out.hydrated_fetched += st.fetched;
+            }
+        }
+    }
+
     auto run_inbox() -> void {
         std::deque<std::function<void()>> work;
         {
@@ -659,6 +796,7 @@ private:
     auto step() -> void {
         _cluster.tick();
         expire_read_errors();
+        answer_source();
         run_inbox();
         propose_layout();
         retire_removed();
@@ -757,6 +895,17 @@ private:
             }
         };
         o.unrepairable_after = 300ms;
+        if (_p.sourced) {
+            o.fetch_source = [this](const proto::VolumeLayout&, std::uint64_t, std::uint64_t chunk,
+                                    std::function<void(kh::SourceChunk)> done) {
+                // Runs on the driving thread; answered from step(), later.
+                _source_due.emplace_back(clock_type::now() + _p.source_delay, chunk,
+                                         std::move(done));
+                ++_out.source_fetches;
+            };
+            o.hydrate_wait = 1500ms;
+            o.hydrate_retry = 50ms;
+        }
         m.local = std::make_shared<kh::RaftLocalGroup<krg::node_t>>(
             *n, g, [inbox = _inbox](std::function<void()> fn) { inbox->post(std::move(fn)); },
             [this, id](kh::BlockRange r, const std::function<void(kh::PeerCopyResult)>& done) {
@@ -2044,7 +2193,7 @@ private:
     }
 
     auto check() -> void {
-        LinearizabilityChecker checker;
+        LinearizabilityChecker checker{[this](std::uint64_t lba) { return initial_writer(lba); }};
         for (const auto& [_, op] : _ops) {
             checker.add(op);
         }
@@ -2180,6 +2329,9 @@ private:
     }
 
     std::shared_ptr<Inbox> _inbox{std::make_shared<Inbox>()};
+    std::deque<
+        std::tuple<clock_type::time_point, std::uint64_t, std::function<void(kh::SourceChunk)>>>
+        _source_due;
     Params _p;
     std::mt19937_64 _rng;
     krg::cluster _cluster;
