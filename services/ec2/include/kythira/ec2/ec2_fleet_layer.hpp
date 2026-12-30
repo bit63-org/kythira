@@ -336,8 +336,9 @@ struct admin_context {
     signer* _signer = nullptr;  ///< checks a key before UseSigningKey; may be null
     std::function<std::int64_t()> _now_ms;
     std::string _client{};  ///< the caller's identity (a URI SAN), for the audit
-    /// Registers a storage server with the volume master, wherever it runs
-    /// (task 12a-3c); unset: AddStorageServer answers Unavailable.
+    /// Registers a storage server with its backend's controller (hold's
+    /// volume master or khold's controller), wherever it runs (tasks
+    /// 12a-3c, 12a-3d); unset: AddStorageServer answers Unavailable.
     storage_server_fn _add_storage_server;
 };
 
@@ -759,19 +760,33 @@ namespace json = boost::json;
             id);
     }
     if (*op == "AddStorageServer") {
-        // A registered server's hold role, for the volume master to place
-        // replicas on: its first storage address, the port its hold role
-        // listens on, the bytes it offers. Its rack is its failure domain.
+        // A registered server's storage role, for its backend's controller
+        // to place replicas on: its first storage address, the port its
+        // role listens on, the bytes it offers (hold only: a khold node's
+        // drives come with its capacity reports). Its rack is its failure
+        // domain. Backend: "hold" (the default) or "khold".
+        auto backend = volume_backend_kind::hold;
+        if (o.contains("Backend")) {
+            const auto name = string_of(o, "Backend");
+            if (name && *name == "khold") {
+                backend = volume_backend_kind::khold;
+            } else if (!name || *name != "hold") {
+                return error(400, "InvalidRequest", "Backend must be \"hold\" or \"khold\"");
+            }
+        }
+        const bool hold = backend == volume_backend_kind::hold;
         const auto server = unsigned_of(o, "Server", UINT64_MAX);
         const auto port = unsigned_of(o, "Port", UINT16_MAX);
-        const auto capacity = unsigned_of(o, "CapacityBytes", UINT64_MAX);
+        const auto capacity = o.contains("CapacityBytes") || hold
+                                  ? unsigned_of(o, "CapacityBytes", UINT64_MAX)
+                                  : std::optional<std::uint64_t>{0};
         const auto power = o.contains("Power") ? unsigned_of(o, "Power", UINT32_MAX)
                                                : std::optional<std::uint64_t>{0};
-        if (!server || *server == 0 || !port || *port == 0 || !capacity || *capacity == 0 ||
-            !power) {
+        if (!server || *server == 0 || !port || *port == 0 || !capacity ||
+            (hold && *capacity == 0) || !power) {
             return error(400, "InvalidRequest",
-                         "Server, Port and CapacityBytes must be positive integers (Power, if "
-                         "given, at most 2^32-1)");
+                         "Server, Port and (for hold) CapacityBytes must be positive integers "
+                         "(Power, if given, at most 2^32-1)");
         }
         std::optional<server_record> rec;
         ctx._servers->read([&](const data_state_machine& sm) {
@@ -793,19 +808,19 @@ namespace json = boost::json;
                          "the server was registered without an IPv6 storage address");
         }
         if (!ctx._add_storage_server) {
-            return error(503, "Unavailable", "no volume master on this node");
+            return error(503, "Unavailable", "no volume controller on this node");
         }
-        const auto a = ctx._add_storage_server(s);
+        const auto a = ctx._add_storage_server(s, backend);
         switch (a._outcome) {
             case storage_server_outcome::added:
                 return {._status = 200,
                         ._body = json::serialize(json::object{{"Server", *server}})};
             case storage_server_outcome::refused:
-                return error(409, "Refused", ak::hold::master::to_string(a._error));
+                return error(409, "Refused", a._reason);
             case storage_server_outcome::unavailable:
                 break;
         }
-        return error(503, "Unavailable", "no volume master answered; retry");
+        return error(503, "Unavailable", "no volume controller answered; retry");
     }
     return error(400, "InvalidRequest", "unknown Op " + *op);
 }

@@ -541,6 +541,27 @@ private:
     };
 }
 
+/// One backend's commit into its record space of the volume group, as
+/// core's record_commit (khold's hosted controller takes one): the batch
+/// proposed to the group's leader, its apply status, or nothing when the
+/// proposal failed or its answer does not decode.
+[[nodiscard]] inline auto space_records_commit(data_group& volume, volume_backend_space space)
+    -> kythira::record_commit {
+    return
+        [&volume, space](const kythira::record_batch& b) -> std::optional<kythira::record_status> {
+            const auto answer = volume.propose(
+                part_command(data_part::volume_master, encode_volume_group_batch(space, b)));
+            if (!answer) {
+                return std::nullopt;
+            }
+            try {
+                return volume_master_state_machine::decode_result(*answer);
+            } catch (const ec2_codec_error&) {
+                return std::nullopt;
+            }
+        };
+}
+
 /// The committed records of `space` on this node's replica.
 [[nodiscard]] inline auto volume_records_read(const data_group& volume, volume_backend_space space)
     -> std::function<std::optional<volume_master_view>()> {

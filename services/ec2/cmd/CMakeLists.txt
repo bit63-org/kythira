@@ -41,6 +41,16 @@ if(KYTHIRA_EC2_FLEET AND TARGET network_simulator AND TARGET kythira_host_node_i
         OpenSSL::SSL
         Threads::Threads
         ${CMAKE_DL_LIBS})       # the PKCS#11 signer dlopens its module
+    # khold's controller beside the hold volume master (task 12a-3d,
+    # ec2_node/ec2_khold.hpp, the module-adapter in boundary-allow.txt),
+    # where the khold module is built. kythira_khold is defined after this
+    # directory (services/khold/ is entered later); the name resolves at
+    # generation. Without it ec2_node refuses a khold volume class.
+    if(KYTHIRA_BUILD_KHOLD)
+        target_link_libraries(kythira_ec2_node_common INTERFACE kythira_khold)
+        target_compile_definitions(kythira_ec2_node_common INTERFACE KYTHIRA_EC2_KHOLD=1)
+        message(STATUS "ec2_node: khold's controller beside the hold volume master")
+    endif()
     # ec2_module<kythira_node_host>, compiled once for ec2_node and
     # ec2_module_test (ec2_module.hpp's extern template;
     # .kiro/specs/heavy-translation-unit-split/). Instantiating it in each

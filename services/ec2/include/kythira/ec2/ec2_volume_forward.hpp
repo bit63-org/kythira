@@ -31,6 +31,7 @@
 /// module's codec.
 
 #include <kythira/ec2/ec2_codec.hpp>
+#include <kythira/ec2/ec2_volume_classes.hpp>
 
 #include <raft/block_volume_backend.hpp>
 
@@ -41,6 +42,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -226,31 +228,39 @@ using volume_reports_fn = std::function<std::vector<volume_lease_grant>(
 /// What registering a storage server came to.
 enum class storage_server_outcome : std::uint8_t {
     added = 0,
-    unavailable = 1,  ///< no master answered: retry
-    refused = 2,      ///< the master refused it (`_error`)
+    unavailable = 1,  ///< no controller answered: retry
+    refused = 2,      ///< the backend's controller refused it (`_reason`)
 };
 struct storage_server_answer {
     storage_server_outcome _outcome = storage_server_outcome::unavailable;
-    ak::hold::master::Error _error = ak::hold::master::Error::bad_spec;
+    /// The refusal as the backend names it (hold's `Error`, khold's
+    /// `Error` or `InventoryError`): the two controllers' codes differ.
+    std::string _reason;
 };
+inline constexpr std::size_t k_max_storage_server_reason = 64;
 
-using storage_server_fn =
-    std::function<storage_server_answer(const ak::hold::master::StorageServer& server)>;
+/// One server's storage role, for the controller of `backend`: hold's
+/// volume master reads every field; khold's controller reads all but
+/// `capacity_bytes` (its servers' drives come with their capacity
+/// reports).
+using storage_server_fn = std::function<storage_server_answer(
+    const ak::hold::master::StorageServer& server, volume_backend_kind backend)>;
 
-[[nodiscard]] inline auto encode_add_storage_server(const ak::hold::master::StorageServer& s)
+[[nodiscard]] inline auto encode_add_storage_server(const ak::hold::master::StorageServer& s,
+                                                    volume_backend_kind backend)
     -> std::vector<std::byte> {
     codec::writer w;
     w.u8(k_volume_call_version).u8(static_cast<std::uint8_t>(volume_call::add_storage_server));
     w.u64(s.server_id).raw(s.endpoint).u16(s.port).u32(s.rack).u32(s.power).u64(s.capacity_bytes);
+    w.u8(static_cast<std::uint8_t>(backend));
     return w.take();
 }
 
 [[nodiscard]] inline auto encode_storage_server_answer(const storage_server_answer& a)
     -> std::vector<std::byte> {
     codec::writer w;
-    w.u8(k_volume_call_version)
-        .u8(static_cast<std::uint8_t>(a._outcome))
-        .u8(static_cast<std::uint8_t>(a._error));
+    w.u8(k_volume_call_version).u8(static_cast<std::uint8_t>(a._outcome));
+    w.str(a._reason.substr(0, k_max_storage_server_reason));
     return w.take();
 }
 
@@ -267,9 +277,11 @@ using storage_server_fn =
         storage_server_answer a;
         a._outcome = r.enumeration<storage_server_outcome>(
             static_cast<std::uint8_t>(storage_server_outcome::refused));
-        a._error = r.enumeration<ak::hold::master::Error>(
-            static_cast<std::uint8_t>(ak::hold::master::Error::not_empty));
+        a._reason = r.str();
         r.expect_end("storage server answer");
+        if (a._reason.size() > k_max_storage_server_reason) {
+            return {};
+        }
         return a;
     } catch (const ec2_codec_error&) {
         return {};
@@ -295,8 +307,10 @@ using storage_server_fn =
         s.rack = r.u32();
         s.power = r.u32();
         s.capacity_bytes = r.u64();
+        const auto backend = r.enumeration<volume_backend_kind>(
+            static_cast<std::uint8_t>(volume_backend_kind::khold));
         r.expect_end("storage server");
-        return encode_storage_server_answer(add(s));
+        return encode_storage_server_answer(add(s, backend));
     } catch (const ec2_codec_error&) {
         return std::nullopt;
     }

@@ -7,7 +7,9 @@
 // report and go on its link uncommitted, a fleet node passes only volume
 // reports on and only once they commit, storage servers register through
 // the admin call, and the forwarded messages' codecs refuse what does not
-// decode.
+// decode. Task 12a-3d: khold's layouts go out the same way, signed per
+// epoch, and khold's controller leads, ticks and reads reports beside the
+// master.
 
 #define BOOST_TEST_MODULE ec2_volume_link_test
 #include <boost/test/unit_test.hpp>
@@ -323,28 +325,36 @@ BOOST_AUTO_TEST_CASE(a_fleet_node_passes_on_committed_volume_reports_and_sends_t
 BOOST_AUTO_TEST_CASE(storage_servers_register_through_the_admin_call) {
     world w;
     std::optional<m::StorageServer> seen;
+    std::optional<ec2::volume_backend_kind> seen_backend;
     ec2::admin_context ctx{
         ._servers = &w.servers,
         ._catalog = &w.catalog,
         ._signer = nullptr,
         ._now_ms = [] { return std::int64_t{1}; },
         ._add_storage_server =
-            [&](const m::StorageServer& s) {
+            [&](const m::StorageServer& s, ec2::volume_backend_kind backend) {
                 seen = s;
+                // Through the forwarding codec, as a follower sends it.
                 return ec2::decode_storage_server_answer(ec2::serve_add_storage_server(
-                    [&](const m::StorageServer& x) {
+                    [&](const m::StorageServer& x, ec2::volume_backend_kind b) {
+                        seen_backend = b;
                         ec2::storage_server_answer a;
+                        if (b == ec2::volume_backend_kind::khold) {
+                            a._outcome = ec2::storage_server_outcome::refused;
+                            a._reason = "no volume class uses khold";
+                            return a;
+                        }
                         (void)w.host->with_master([&](ec2::volume_master& vm, m::Time now) {
                             const auto r = vm.add_server(x, now);
                             a._outcome = r ? ec2::storage_server_outcome::added
                                            : ec2::storage_server_outcome::refused;
                             if (!r) {
-                                a._error = r.error()._error;
+                                a._reason = m::to_string(r.error()._error);
                             }
                         });
                         return a;
                     },
-                    ec2::encode_add_storage_server(s)));
+                    ec2::encode_add_storage_server(s, backend)));
             }};
     const auto call = [&](const std::string& body) { return ec2::serve_admin(ctx, body); };
     auto a =
@@ -356,10 +366,23 @@ BOOST_AUTO_TEST_CASE(storage_servers_register_through_the_admin_call) {
     BOOST_TEST(seen->port == hold_port);
     BOOST_TEST(seen->capacity_bytes == 100 * gib);
     BOOST_TEST(std::to_integer<int>(seen->endpoint[15]) == 0x22);
-    // Again: the master refuses a duplicate.
+    BOOST_TEST((seen_backend == ec2::volume_backend_kind::hold));
+    // Again: the master refuses a duplicate, naming why.
     a = call(R"({"Op":"AddStorageServer","Server":22,"Port":7300,"CapacityBytes":1})");
     BOOST_TEST(a._status == 409U);
     BOOST_TEST(a._body.find("Refused") != std::string::npos);
+    BOOST_TEST(a._body.find(m::to_string(m::Error::duplicate_server)) != std::string::npos);
+    // khold: no CapacityBytes needed, the backend reaches the controller.
+    a = call(R"({"Op":"AddStorageServer","Server":23,"Port":7400,"Backend":"khold"})");
+    BOOST_TEST((seen_backend == ec2::volume_backend_kind::khold));
+    BOOST_TEST(seen->capacity_bytes == 0U);
+    BOOST_TEST(a._status == 409U);
+    BOOST_TEST(a._body.find("no volume class uses khold") != std::string::npos);
+    BOOST_TEST(
+        call(R"({"Op":"AddStorageServer","Server":23,"Port":7400,"Backend":"zfs"})")._status ==
+        400U);
+    BOOST_TEST(call(R"({"Op":"AddStorageServer","Server":23,"Port":7400,"Backend":1})")._status ==
+               400U);
     BOOST_TEST(
         call(R"({"Op":"AddStorageServer","Server":99,"Port":7300,"CapacityBytes":1})")._status ==
         404U);
@@ -371,6 +394,176 @@ BOOST_AUTO_TEST_CASE(storage_servers_register_through_the_admin_call) {
     BOOST_TEST(
         call(R"({"Op":"AddStorageServer","Server":23,"Port":7300,"CapacityBytes":1})")._status ==
         503U);
+}
+
+namespace {
+
+/// A khold layout for `server` (task 12a-3d), as khold's controller hands
+/// it to the transport: unsigned, its key id the controller's default.
+auto layout_for(std::uint64_t server, std::uint64_t volume, std::uint64_t epoch)
+    -> p::VolumeLayout {
+    p::VolumeLayout l;
+    l.key_id = 1;
+    l.server_id = server;
+    l.volume_id = volume;
+    l.epoch = epoch;
+    l.lineage_id = volume + 1000;
+    l.capacity_blocks = (8 * gib) / 4096;
+    l.qos = {.iops = 3000, .mib_per_s = 125, .burst_iops = 3000, .burst_mib = 125};
+    l.timings = {.member_deadline_ms = 1000, .election_min_ms = 1000, .resync_window_s = 900};
+    p::StripeGroup g{.group_id = 1, .members = {}};
+    for (const std::uint64_t s : {21U, 22U, 23U}) {
+        p::LayoutMember mem{.server_id = s,
+                            .endpoint = {},
+                            .port = 7400,
+                            .kind = s == 23U ? p::MemberKind::witness : p::MemberKind::data,
+                            .drive = 0};
+        BOOST_REQUIRE(inet_pton(AF_INET6, address(s).c_str(), mem.endpoint.data()) == 1);
+        g.members.push_back(mem);
+    }
+    l.groups.push_back(g);
+    return l;
+}
+
+/// A khold controller as volume_host drives it: what it was asked.
+struct fake_khold final : kythira::hosted_block_volume_backend {
+    bool lead = false;
+    bool refuse_takeover = false;
+    int takeovers = 0;
+    int step_downs = 0;
+    int ticks = 0;
+    std::vector<std::vector<std::byte>> reports;
+
+    auto take_leadership(time /*now*/) -> bool override {
+        ++takeovers;
+        lead = !refuse_takeover;
+        return lead;
+    }
+    auto step_down() -> void override {
+        ++step_downs;
+        lead = false;
+    }
+    [[nodiscard]] auto leading() const -> bool override { return lead; }
+    auto tick(time /*now*/) -> void override { ++ticks; }
+    auto on_report(std::span<const std::byte> bytes, time /*now*/) -> void override {
+        reports.emplace_back(bytes.begin(), bytes.end());
+    }
+    auto create(const kythira::block_volume_spec& /*s*/) -> kythira::block_volume_refusal override {
+        return lead ? kythira::block_volume_refusal::none
+                    : kythira::block_volume_refusal::unavailable;
+    }
+    auto destroy(std::uint64_t /*id*/) -> kythira::block_volume_refusal override {
+        return kythira::block_volume_refusal::unknown;
+    }
+    auto modify(const kythira::block_volume_spec& /*s*/) -> kythira::block_volume_refusal override {
+        return kythira::block_volume_refusal::unknown;
+    }
+    auto enable_io(std::uint64_t /*id*/) -> kythira::block_volume_refusal override {
+        return kythira::block_volume_refusal::unknown;
+    }
+    [[nodiscard]] auto condition(std::uint64_t /*id*/) const
+        -> std::optional<kythira::block_volume_condition> override {
+        return std::nullopt;
+    }
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(khold_layouts_reach_their_server_signed_per_epoch) {
+    world w;
+    w.sink->send_layout(layout_for(22, 0x41, 3));
+    BOOST_TEST(w.sink->failed() == 0U);
+    const auto frame = [&](std::uint64_t server) -> std::optional<ec2::outbox_frame> {
+        const auto rec = w.record(server);
+        const auto it = rec._frames.find(ec2::volume_layout_frame_key(0x41));
+        if (it == rec._frames.end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    };
+    BOOST_TEST(!frame(21).has_value());  // one frame per recipient
+    auto f = frame(22);
+    BOOST_REQUIRE(f.has_value());
+    BOOST_TEST(f->_type == static_cast<std::uint16_t>(p::RecordType::volume_layout));
+    BOOST_TEST(f->_version == 3U);
+    const auto pub = ec2::test::fixed<32>(ec2::test::rfc_test1_public);
+    const auto& bytes = f->_payload;
+    BOOST_TEST(
+        ec2::ed25519_verify(pub, p::volume_layout_signed_bytes(bytes), std::span(bytes).last(64)));
+    auto l = p::decode_volume_layout(bytes);
+    BOOST_REQUIRE(l.has_value());
+    // Signed under the catalog's controller key, not the controller's default.
+    BOOST_TEST(l->key_id == ec2::test::fleet::key1);
+    BOOST_TEST(l->server_id == 22U);
+
+    // A newer epoch replaces it; an older one is stale and leaves it.
+    w.sink->send_layout(layout_for(22, 0x41, 4));
+    BOOST_TEST(frame(22)->_version == 4U);
+    w.sink->send_layout(layout_for(22, 0x41, 2));
+    BOOST_TEST(frame(22)->_version == 4U);
+    BOOST_TEST(w.sink->failed() == 0U);
+
+    // A layout that does not encode, and an unregistered server, fail.
+    auto bad = layout_for(22, 0x42, 1);
+    bad.groups.clear();
+    w.sink->send_layout(bad);
+    BOOST_TEST(w.sink->failed() == 1U);
+    w.sink->send_layout(layout_for(99, 0x42, 1));
+    BOOST_TEST(w.sink->failed() == 2U);
+}
+
+BOOST_AUTO_TEST_CASE(khold_leads_ticks_and_reads_reports_with_the_master) {
+    world w;
+    fake_khold k;
+    bool leads = true;
+    ec2::volume_host host(
+        w.volume, *w.sink, [&] { return leads; }, [] { return true; },
+        ec2::volume_backend_classes{._general = ec2::volume_backend_kind::khold},
+        [&w] { return m::Time{w.ms}; }, m::Timing{}, m::Limits{}, &k);
+    host.step();
+    BOOST_TEST(host.leading());
+    BOOST_TEST(host.khold_leading());
+    BOOST_TEST(k.takeovers == 1);
+    BOOST_TEST(k.ticks == 1);
+    host.step();
+    BOOST_TEST(k.takeovers == 1);  // still leading: no second rebuild
+    BOOST_TEST(k.ticks == 2);
+
+    // gp3 is khold's class, io2 hold's.
+    BOOST_TEST((host.backend().create(spec(0x51)) == ec2::volume_refusal::none));
+    auto io2 = spec(0x52);
+    io2._provisioned = true;
+    BOOST_TEST((host.backend().create(io2) == ec2::volume_refusal::no_placement));
+
+    // Reports reach both; khold keeps the bytes of the reporting server.
+    p::Capacity cap;
+    cap.link_mbps = 25'000;
+    BOOST_TEST(host.on_reports(21, {ec2::test::fleet::report_bytes(21, 1, cap),
+                                    ec2::test::fleet::report_bytes(22, 2, cap)}));
+    BOOST_TEST(k.reports.size() == 1U);
+    BOOST_TEST(host.reports() == 1U);
+    BOOST_TEST(host.with_khold([](kythira::hosted_block_volume_backend::time) {}));
+
+    // A refused khold rebuild is retried without holding hold back.
+    leads = false;
+    host.step();
+    BOOST_TEST(!host.leading());
+    BOOST_TEST(!host.khold_leading());
+    BOOST_TEST(k.step_downs == 1);
+    BOOST_TEST(!host.with_khold([](kythira::hosted_block_volume_backend::time) {}));
+    leads = true;
+    k.refuse_takeover = true;
+    host.step();
+    BOOST_TEST(host.leading());
+    BOOST_TEST(!host.khold_leading());
+    BOOST_TEST(host.failed_khold_takeovers() == 1U);
+    BOOST_TEST((host.backend().create(spec(0x53)) == ec2::volume_refusal::unavailable));
+    k.refuse_takeover = false;
+    host.step();
+    BOOST_TEST(host.khold_leading());
+    BOOST_TEST(k.takeovers == 3);
+    host.stop();
+    BOOST_TEST(!host.khold_leading());
 }
 
 BOOST_AUTO_TEST_CASE(forwarded_messages_refuse_what_does_not_decode) {

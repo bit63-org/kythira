@@ -489,6 +489,10 @@ inline constexpr std::size_t k_frame_key_id_offset = 6;
 /// Offset of `key_id` in a `ReplicaConfig`, whose magic is eight bytes.
 inline constexpr std::size_t k_replica_config_key_id_offset = 0x0A;
 
+/// Offset of `key_id` in a khold `VolumeLayout`, whose magic is eight bytes
+/// too.
+inline constexpr std::size_t k_volume_layout_key_id_offset = 0x0A;
+
 /// Signs an encoded frame in place: the frame names `key` at
 /// `key_id_offset` (6 for every frame with a four-byte magic) and ends with
 /// a blank 64-byte signature over every byte before it.

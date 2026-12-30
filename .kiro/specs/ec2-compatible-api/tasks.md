@@ -521,8 +521,29 @@ is one PR unless noted.
       pruned after their outcome; a fleet node's planned drain does not
       yet repeat `reconnecting` to each new leader; volume key sealing
       is tested only through the lineage keys' fake KMS (task 11).
-    - 12a-3d. khold's hosted controller beside the master for the
-      classes `EC2_VOLUME_BACKENDS` gives khold, composed by ec2_node.
+    - [x] 12a-3d. khold's hosted controller beside the master for the
+      classes `EC2_VOLUME_BACKENDS` gives khold, composed by ec2_node
+      (`cmd/ec2_node/ec2_khold.hpp`, the module's one `module-adapter`
+      onto khold; a build without the khold module refuses a khold
+      class). It commits through core's `record_commit` into the volume
+      group's khold record space (`space_records_commit`), takes
+      leadership after the master's barrier, is ticked with it and reads
+      the volume reports the fleet nodes pass on (group status and
+      faults, capacity and attachment status now among them); a khold
+      rebuild that fails is retried next step without holding hold
+      back. Its layouts go out through the master's sink: signed with
+      the catalog's key (`key_id` at 0x0A) and stored as
+      `vol/<volume>/layout` frames at the epoch; its volume keys are
+      sealed as hold's are. khold nodes join with `AddStorageServer`
+      `Backend` `khold` (no `CapacityBytes`: drives arrive with their
+      capacity reports); refusals now carry the backend's own reason.
+      Three-member test: six khold nodes registered (half through a
+      follower), gp3 placed by khold from a follower while io2 stays on
+      hold, the next leader rebuilding khold's controller with the
+      volume. Left: khold's volume-deleted notices have no link record
+      yet and are counted (the node keeps the replica, which wastes
+      space but loses nothing); khold task 33's `HostLink` over the
+      hosted controller is not composed yet.
   - _Requirements: 5.1-5.7, 6.1-6.4, 9.3-9.5, 15.5, 15.6_
 
 - [ ] 13. Instances

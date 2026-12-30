@@ -10,8 +10,10 @@
 ///
 /// One per member. While the member leads the volume group, it holds
 /// antikythera's hold volume master (ec2_volume_master.hpp) over the
-/// group's hold record space and the router (ec2_volume_router.hpp) over
-/// it; `step` follows leadership and ticks the master. While the member
+/// group's hold record space, khold's controller over the khold space when
+/// ec2_node composed one (task 12a-3d), and the router
+/// (ec2_volume_router.hpp) over both; `step` follows leadership and ticks
+/// them. While the member
 /// does not lead, there is no master and every backend call answers
 /// `unavailable`: ec2_node sends the volume operations' calls to the
 /// leader instead (ec2_volume_forward.hpp).
@@ -87,12 +89,15 @@ public:
 
     /// `leads`: whether this member leads `volume` now. `lease_valid`:
     /// whether it still holds the group's leader lease, without which no
-    /// lease grant leaves (ec2_volume_master.hpp). No khold backend yet:
-    /// until task 12a-3d composes khold's controller, a class configured
-    /// for khold refuses every create (the router's rule).
+    /// lease grant leaves (ec2_volume_master.hpp). `khold`: khold's hosted
+    /// controller over the group's khold record space, which ec2_node
+    /// composes (task 12a-3d; the module cannot name khold's types), or
+    /// null when no class uses khold: a class configured for khold without
+    /// one refuses every create (the router's rule).
     volume_host(data_group& volume, volume_master_sink& sink, std::function<bool()> leads,
                 std::function<bool()> lease_valid, volume_backend_classes classes, clock now,
-                ak_master::Timing timing = {}, ak_master::Limits limits = {})
+                ak_master::Timing timing = {}, ak_master::Limits limits = {},
+                kythira::hosted_block_volume_backend* khold = nullptr)
         : _volume(volume),
           _leads(std::move(leads)),
           _now(std::move(now)),
@@ -100,7 +105,8 @@ public:
                   volume_records_read(volume, volume_backend_space::hold), std::move(lease_valid),
                   timing, limits),
           _hold(_master, _now),
-          _router(classes, _hold, nullptr),
+          _khold(khold),
+          _router(classes, _hold, khold),
           _backend(*this) {}
 
     volume_host(const volume_host&) = delete;
@@ -118,17 +124,34 @@ public:
                 _master.step_down();
                 ++_step_downs;
             }
+            if (_khold != nullptr && _khold->leading()) {
+                _khold->step_down();
+            }
             return;
         }
-        if (!_master.leading()) {
+        const bool hold_needed = !_master.leading();
+        const bool khold_needed = _khold != nullptr && !_khold->leading();
+        if (hold_needed || khold_needed) {
             // Everything earlier terms committed must have applied here.
-            if (!read_barrier(_volume) || !_master.take_leadership(_now())) {
+            if (!read_barrier(_volume)) {
                 ++_failed_takeovers;
                 return;
             }
-            ++_takeovers;
+            if (khold_needed && !_khold->take_leadership(_now())) {
+                ++_failed_khold_takeovers;  // tried again next step
+            }
+            if (hold_needed) {
+                if (!_master.take_leadership(_now())) {
+                    ++_failed_takeovers;
+                    return;
+                }
+                ++_takeovers;
+            }
         }
         (void)_master.tick(_now());
+        if (_khold != nullptr && _khold->leading()) {
+            _khold->tick(_now());
+        }
     }
 
     /// One server's reports, as its fleet node sent them: each one the
@@ -140,10 +163,15 @@ public:
         if (!_master.leading()) {
             return false;
         }
+        const bool khold = _khold != nullptr && _khold->leading();
         for (const auto& bytes : reports) {
             const auto r = ak::proto::decode_report(bytes);
             if (r && r->server_id == server) {
                 (void)_master.on_report(*r, _now());
+                if (khold) {
+                    // khold decodes again and keeps the kinds it reads.
+                    _khold->on_report(bytes, _now());
+                }
                 ++_reports;
             }
         }
@@ -161,6 +189,24 @@ public:
         return true;
     }
 
+    /// A call on khold's controller under the host's mutex, while it leads
+    /// here: false otherwise. `f` gets the leader's clock.
+    template<typename F> auto with_khold(const F& f) -> bool {
+        const std::scoped_lock lock(_mutex);
+        if (_khold == nullptr || !_khold->leading()) {
+            return false;
+        }
+        f(_now());
+        return true;
+    }
+    [[nodiscard]] auto khold_leading() const -> bool {
+        const std::scoped_lock lock(_mutex);
+        return _khold != nullptr && _khold->leading();
+    }
+    [[nodiscard]] auto failed_khold_takeovers() const -> std::uint64_t {
+        const std::scoped_lock lock(_mutex);
+        return _failed_khold_takeovers;
+    }
     [[nodiscard]] auto reports() const -> std::uint64_t {
         const std::scoped_lock lock(_mutex);
         return _reports;
@@ -170,6 +216,9 @@ public:
     auto stop() -> void {
         const std::scoped_lock lock(_mutex);
         _master.step_down();
+        if (_khold != nullptr) {
+            _khold->step_down();
+        }
     }
 
     /// The router as the volume operations reach it on this member: each
@@ -233,10 +282,12 @@ private:
     mutable std::mutex _mutex;
     volume_master _master;
     master_volume_backend _hold;
+    kythira::hosted_block_volume_backend* _khold;
     volume_backend_router _router;
     locked_backend _backend;
     std::uint64_t _takeovers = 0;
     std::uint64_t _failed_takeovers = 0;
+    std::uint64_t _failed_khold_takeovers = 0;
     std::uint64_t _step_downs = 0;
     std::uint64_t _reports = 0;
 };
