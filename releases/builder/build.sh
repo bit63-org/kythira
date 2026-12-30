@@ -147,7 +147,15 @@ ipxe_commit="$(sed -n 's/^IPXE_COMMIT=//p' "${kythira}/services/metal/images/ipx
 [[ "${ipxe_commit}" =~ ^[0-9a-f]{40}$ ]] || die "no IPXE_COMMIT in services/metal/images/ipxe/build.sh"
 log "ipxe ${ipxe_commit}"
 git init -q "${work}/ipxe"
-git -C "${work}/ipxe" fetch -q --depth 1 "${ipxe_repo}" "${ipxe_commit}"
+# By commit, so a retry can only fetch the same bytes: a dropped
+# connection (seen on bit63's runners) is not a reason to lose the
+# hour of building above.
+for attempt in 1 2 3 4; do
+    git -C "${work}/ipxe" fetch -q --depth 1 "${ipxe_repo}" "${ipxe_commit}" && break
+    [[ "${attempt}" -lt 4 ]] || die "could not fetch iPXE ${ipxe_commit} from ${ipxe_repo}"
+    log "ipxe fetch failed (attempt ${attempt}/4); retrying in $((attempt * 15)) s"
+    sleep $((attempt * 15))
+done
 git -C "${work}/ipxe" checkout -q --force FETCH_HEAD
 
 # 5. The images.
