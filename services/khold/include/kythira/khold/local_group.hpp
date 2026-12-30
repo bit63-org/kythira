@@ -41,6 +41,12 @@
 //     hands leadership to the other data member if it leads, and never
 //     campaigns again (`node::set_campaign_suppressed`) while it lives:
 //     it keeps voting and replicating its log (Requirement 9.3);
+//   - a data member being rebuilt from the leader (it installed the
+//     leader's snapshot or took `restored` entries, and their regions are
+//     still suspect) does not campaign either until it is rebuilt, or
+//     until the rebuild has stalled for `rebuild_takeover_after`: it holds
+//     the whole log long before it holds the blocks (design "Commit rule
+//     and lagging replicas");
 //   - fail-slow (Requirement 9.5, fail_slow.hpp): the leader times its own
 //     store syncs and its followers' data acknowledgements; a data
 //     follower judged slow is held lagging (node::hold_lagging) so writes
@@ -241,6 +247,14 @@ struct RaftLocalGroupOptions {
     // rest. Each group walks at its share, pace / G.
     std::uint32_t default_hydrate_mib_per_s{64};
     std::uint32_t fast_hydrate_mib_per_s{1000};
+    // A data member being rebuilt from the leader (StripeGroup::
+    // rebuilding_blocks) does not campaign: its copy is older than the
+    // group's, and the old leader, back after a crash, holds the only good
+    // one. It campaigns again once rebuilt, or once the rebuild has made
+    // no progress for this long (the other data member is gone for good:
+    // leading then, with what it cannot find recorded lost, is better
+    // than a group that never elects).
+    std::chrono::milliseconds rebuild_takeover_after{std::chrono::milliseconds{30000}};
 };
 
 // `Node` is a kythira::node whose state machine is StripeGroupStateMachine
@@ -456,6 +470,7 @@ public:
 
     auto tick() -> void override {
         check_store();
+        check_rebuilding();
         check_cut_hold();
         // Waiting reads first: an apply may have released them.
         auto waiting = std::move(_waiting);
@@ -1132,6 +1147,44 @@ private:
         _node.set_campaign_suppressed(true);
     }
 
+    // While this data member is being rebuilt from the leader it must not
+    // lead (see RaftLocalGroupOptions::rebuild_takeover_after): Raft's
+    // election restriction only compares logs, and a member that took the
+    // leader's snapshot, or restored entries, holds the whole log long
+    // before it holds the blocks. The node keeps voting and replicating
+    // meanwhile, and a TimeoutNow does not move leadership to it either.
+    auto check_rebuilding() -> void {
+        if (_group->is_witness() || _store_failed) {
+            return;
+        }
+        const auto now = clock::now();
+        const auto left = _group->rebuilding_blocks();
+        if (left == 0) {
+            _rebuild_left = 0;
+            _rebuild_gave_up = false;
+            set_rebuild_hold(false);
+            return;
+        }
+        if (_rebuild_left == 0 || left < _rebuild_left) {
+            _rebuild_progress_at = now;  // started, or a reconcile settled some
+        }
+        _rebuild_left = left;
+        if (now - _rebuild_progress_at >= _options.rebuild_takeover_after) {
+            // Given up until rebuilt: elected after that, this member
+            // reconciles its own copy and must not then hand over again.
+            _rebuild_gave_up = true;
+        }
+        set_rebuild_hold(!_rebuild_gave_up);
+    }
+
+    auto set_rebuild_hold(bool hold) -> void {
+        if (hold == _rebuild_hold || _suppressed) {
+            return;  // a failed store suppresses for good
+        }
+        _rebuild_hold = hold;
+        _node.set_campaign_suppressed(hold);
+    }
+
     // After an election, and whenever a member reports suspect ranges: the
     // leader reconciles them, copying its own suspect blocks from an
     // up-to-date data member. Until every block is settled, reads there
@@ -1635,6 +1688,11 @@ private:
     bool _member_reported{false};
     bool _store_failed{false};
     bool _suppressed{false};
+    // check_rebuilding(): campaigns held while this member is rebuilt.
+    bool _rebuild_hold{false};
+    bool _rebuild_gave_up{false};
+    std::uint64_t _rebuild_left{0};
+    clock::time_point _rebuild_progress_at{};
     clock::time_point _suppress_at{};
     std::shared_ptr<FailSlowDetector> _slow;
     std::uint64_t _slow_term{0};

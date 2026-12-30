@@ -170,6 +170,35 @@ BOOST_AUTO_TEST_CASE(follower_rebuilt_from_a_snapshot, *boost::unit_test::timeou
     BOOST_CHECK_GT(w.snapshot_index(2), krg::seed_index);
 }
 
+BOOST_AUTO_TEST_CASE(leader_crash_while_a_follower_is_rebuilt, *boost::unit_test::timeout(300)) {
+    // The khold Module's co-located container scenario (each node killed
+    // and started in turn) on main 12-29: the follower comes back, installs
+    // the leader's snapshot and holds the whole log at once, but its column
+    // is still being rebuilt when the leader stops a few milliseconds
+    // later. Elected then (the witness vouches for it, and its log is as
+    // long as anyone's), it would need the old leader's copy of what it
+    // missed, and once that leader is back its own unfinished writes
+    // there are truncated to suspect: blocks recorded lost, reads failing
+    // with io_error. A member being rebuilt holds its campaigns instead,
+    // so the group waits for the old leader, and loses nothing.
+    for (const int after : {3, 6, 9, 12}) {
+        BOOST_TEST_CONTEXT("leader stopped " << after << " ms after the follower started") {
+            auto p = quiet(first_named_seed + 40 + static_cast<std::uint64_t>(after));
+            p.workload = 1350ms;
+            p.snapshot_threshold = 40;
+            const auto back = 450ms;
+            p.schedule = {
+                at(150ms, {.kind = K::stop, .node = data_follower}),
+                at(back, {.kind = K::start, .node = last_hit}),
+                at(back + std::chrono::milliseconds{after}, {.kind = K::stop, .node = leader}),
+                at(600ms, {.kind = K::start, .node = last_hit})};
+            World w{p};
+            const auto out = w.run();
+            BOOST_CHECK_EQUAL(out.io_errors, 0U);
+        }
+    }
+}
+
 // Task 10: disk failures (design "Failure cases"; Requirements 9.3, 9.4).
 
 BOOST_AUTO_TEST_CASE(leader_eio_write, *boost::unit_test::timeout(120)) {
