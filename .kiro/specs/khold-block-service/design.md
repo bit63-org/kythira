@@ -223,6 +223,24 @@ the witness's commit index. Without it the witness refuses for good and,
 as it never campaigns, the group never elects again (found by the
 "controller, one server lost" container scenario).
 
+Holding the log is not holding the blocks, though. A data replica that
+comes back behind the leader's log catches up by installing the leader's
+snapshot or by region copy (`restored` entries): its log is whole at
+once, but the regions it missed stay suspect until the leader's
+reconcile rewrites them, and Raft's election restriction, which compares
+logs only, would let it win if the leader died meanwhile. Elected, it
+would need the old leader's copy of those regions, and when the old
+leader comes back its own unfinished writes there are truncated to
+suspect, so no copy could vouch for them. So a replica being rebuilt does
+not campaign (it keeps voting and replicating, and refuses TimeoutNow):
+the group waits for the old leader instead, which is hold's "no in-sync
+replica" case again. After `rebuild_takeover_after` (30 s) with no
+progress it campaigns anyway, recording lost what it cannot find, so that
+a peer lost for good does not stop the group forever. Which regions are
+being rebuilt is kept in memory; after its own restart a replica falls
+back to recover_suspect alone. (Found by the co-located container
+scenario, which kills and restarts each server in turn.)
+
 `majority` (Requirement 7.6) drops the second clause for classes that
 prefer tail latency over the extra copy; it is never the default.
 

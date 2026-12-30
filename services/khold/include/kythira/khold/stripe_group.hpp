@@ -748,6 +748,7 @@ public:
             // hold the leader's bytes after all.
             for (const auto& r : _installed->added) {
                 (void)_store->clear_suspect(r);
+                block_store_format::remove_range(_missed, r);
             }
             _pending.erase(_pending.begin(), _pending.upper_bound(_installed->index));
         }
@@ -865,7 +866,7 @@ public:
     }
 
     // A snapshot installed. Restarting from its own snapshot, a data
-    // replica's store already holds everything to the snapshot's index
+    // replica's store already holds every command the snapshot covers
     // (its apply mark says so, made durable by snapshot_state()), and
     // recover_suspect() handled what lies past it. From a leader's
     // snapshot, entries this member may never have seen are gone from the
@@ -934,7 +935,14 @@ public:
                 throw StripeGroupError("khold: bad group snapshot");
             }
         }
-        const bool own = _store && _store->apply_mark() >= index;
+        // Compared with the group commands the snapshot covers, not with
+        // its Raft index: entries the state machine never sees (lagging
+        // and in-sync markers, other configuration entries) can follow the
+        // last command, and a node restarting from its own snapshot taken
+        // just after one would otherwise mark its whole column suspect.
+        // Applied commands are committed ones, so a store whose mark
+        // reaches `applied` holds the same blocks as the snapshot's sender.
+        const bool own = _store && _store->apply_mark() >= *applied;
         const auto mine = _applied;
         _applied = std::max(index, *applied);
         _region_blocks = *grain;
@@ -991,6 +999,9 @@ public:
         }
         if (!suspect.empty() && !_store->add_suspect(suspect)) {
             throw StripeGroupError("khold: recording suspect ranges failed");
+        }
+        for (const auto& r : suspect) {
+            block_store_format::add_range(_missed, r, unbounded);
         }
         // The regions it missed changed since this member's last cut, as
         // far as it can tell: the next cut uploads them (a superset).
@@ -1180,6 +1191,49 @@ public:
     [[nodiscard]] auto suspect() const -> std::vector<BlockRange> {
         const std::lock_guard lock{_mu};
         return _store ? _store->suspect() : _witness_suspect;
+    }
+
+    // Blocks this data replica is still being rebuilt in: suspect ranges
+    // it took from a leader's snapshot (the regions written after its own
+    // applied index) or from `restored` entries (the leader's current
+    // content, which may hold bytes of later entries), and that no
+    // reconcile has settled yet. Its copy there is older than the group's,
+    // so it must not lead while any are left: elected, it would need a
+    // peer for them, and the old leader's copy of any block its own
+    // unfinished writes touched is truncated to suspect when it comes back
+    // (both suspect, so the block would be recorded lost). In memory: a
+    // restart forgets it, and recover_suspect() then decides alone.
+    [[nodiscard]] auto rebuilding_blocks() -> std::uint64_t {
+        const std::lock_guard lock{_mu};
+        if (!_store || _missed.empty()) {
+            return 0;
+        }
+        // What has settled since (reconcile applied, log kept past an
+        // install) is suspect no more.
+        // Both lists are sorted and disjoint: one merge pass, as this runs
+        // on every tick while a rebuild lasts.
+        const auto suspect = _store->suspect();
+        std::vector<BlockRange> still;
+        for (std::size_t i = 0, j = 0; i < suspect.size() && j < _missed.size();) {
+            const auto& a = suspect[i];
+            const auto& b = _missed[j];
+            const auto lba = std::max(a.lba, b.lba);
+            const auto end = std::min(a.end(), b.end());
+            if (lba < end) {
+                still.push_back({lba, end - lba});
+            }
+            if (a.end() < b.end()) {
+                ++i;
+            } else {
+                ++j;
+            }
+        }
+        _missed = std::move(still);
+        std::uint64_t n = 0;
+        for (const auto& r : _missed) {
+            n += r.blocks;
+        }
+        return n;
     }
 
     // Blocks this replica found bad (a read's EIO or CRC mismatch): suspect
@@ -1675,6 +1729,7 @@ private:
             if (!_store->add_suspect(r)) {
                 throw StripeGroupError("khold: recording suspect ranges failed");
             }
+            block_store_format::add_range(_missed, r[0], std::numeric_limits<std::size_t>::max());
         }
         std::expected<void, StoreError> r;
         switch (c.kind) {
@@ -1819,6 +1874,9 @@ private:
         std::vector<BlockRange> added;
     };
     std::optional<Installed> _installed;
+    // Suspect ranges this replica missed and is being rebuilt in from the
+    // leader (rebuilding_blocks()); in memory only.
+    std::vector<BlockRange> _missed;
     // Ranges of truncated entries and the truncation point: a reconcile
     // below it does not settle them (apply()). Dropped once applied past.
     std::vector<std::pair<BlockRange, std::uint64_t>> _settle_floor;
