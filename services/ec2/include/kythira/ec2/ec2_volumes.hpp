@@ -1121,7 +1121,7 @@ private:
         if (!c) {
             return "error";  // lost without being asked: an operator's matter
         }
-        if (c->_members == 0 || c->_reported < c->_members) {
+        if (c->_members == 0 || c->_reported < c->_members || c->_creating) {
             return "creating";
         }
         return c->_attachments == 0 ? "available" : "in-use";

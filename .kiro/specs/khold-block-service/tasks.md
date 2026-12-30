@@ -773,6 +773,20 @@ start at once). 30-31 close the spec.
     group is hydrated; volume `hydrated` state for the EC2 module;
     container scenario: snapshot, restore and clone under load, each
     read back against the snapshot
+  - Done, part 1: `VolumeSpec::source` (a completed snapshot of the
+    controller, under its own lineage or, foreign-keyed, another; or an
+    image manifest), the layout's `source` section at the default or fast
+    rate; `volume_health` adds up the leaders' `unhydrated_chunks` and
+    latches `hydrated` once every group's leader reports none; a fast
+    restore refuses `attach` (`hydrating`) and the EC2 module reports it
+    `creating` (`block_volume_condition::_creating`, `_hydrating`); until
+    hydrated, `create_snapshots`, `resize` and deleting the snapshot read
+    from are refused (`khold_controller_snapshot_test`)
+  - Left: clones (a `clone` cut through `CloneVolume`, the clone's layout
+    after the cut commits, each side sent the other's layout, the cut
+    ended once every clone group is hydrated); the container scenario;
+    snapshots of a volume still hydrating (EBS allows them: the upload
+    would have to fetch unhydrated chunks first)
   - _Requirements: 17.1, 17.2_
 
 - [ ] 29. Re-striping

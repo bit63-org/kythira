@@ -331,6 +331,30 @@ struct VolumeClass {
             .multi_attach_allowed = true};
 }
 
+// What a new volume starts from (task 28d; design "Phase 2: restore,
+// hydration and clones"). A snapshot is one of this controller's
+// completed snapshots: restored under its own lineage the volume's key
+// reads its chunks and the group leaders fetch them, under another one
+// the key is foreign and oar-blk hydrates. An image is a manifest the
+// caller names (always foreign-keyed). `fast` (Requirement 11.5) walks at
+// Options::fast_hydrate_mib_per_s and refuses attachments until every
+// group reports itself hydrated; `hydrate_mib_per_s` zero takes the
+// default rate.
+struct VolumeSource {
+    enum class Kind : std::uint8_t {
+        snapshot,
+        image
+    };
+    Kind kind{Kind::snapshot};
+    std::uint64_t snapshot_id{0};  // snapshot
+    std::uint32_t store_id{0};     // image
+    proto::ManifestName manifest_name{};
+    std::uint8_t chunk_shift{SnapshotGeometry::default_chunk_shift};
+    bool fast{false};
+    std::uint32_t hydrate_mib_per_s{0};
+    friend auto operator==(const VolumeSource&, const VolumeSource&) -> bool = default;
+};
+
 struct VolumeSpec {
     std::uint64_t volume_id{0};
     std::uint64_t lineage_id{0};
@@ -339,6 +363,7 @@ struct VolumeSpec {
     std::uint32_t stripe_unit{std::uint32_t{1} << 20U};
     VolumeClass volume_class{};
     bool multi_attach{false};
+    std::optional<VolumeSource> source;
 };
 
 // A migration to start: its ends and, for a khold target, the volume to
@@ -371,6 +396,10 @@ struct Options {
     std::uint32_t max_upload_attempts{8};
     Time snapshot_retry{1000};
     Time op_timeout{10'000};
+    // Restores (task 28d): the background walk's rate per volume, and a
+    // fast restore's.
+    std::uint32_t hydrate_mib_per_s{64};
+    std::uint32_t fast_hydrate_mib_per_s{1000};
 };
 
 // Why a replica is being replaced.
@@ -464,6 +493,7 @@ enum class Error : std::uint8_t {
     snapshotting,  // a snapshot of the volume is between its cut and its end
     duplicate_snapshot,
     unknown_snapshot,
+    hydrating,  // the volume (or one restored from the snapshot) is not hydrated yet
 };
 
 [[nodiscard]] constexpr auto to_string(Error e) noexcept -> const char* {
@@ -510,6 +540,8 @@ enum class Error : std::uint8_t {
             return "duplicate_snapshot";
         case Error::unknown_snapshot:
             return "unknown_snapshot";
+        case Error::hydrating:
+            return "hydrating";
     }
     return "unknown";
 }
@@ -607,7 +639,7 @@ public:
         if (m.target.backend == B::khold) {
             const auto& t = *m.target_volume;
             if (t.volume_id != m.target.volume_id || t.capacity_blocks != r.capacity_blocks ||
-                (block_size != 0 && t.block_size != block_size) ||
+                t.source.has_value() || (block_size != 0 && t.block_size != block_size) ||
                 (lineage != 0 && t.lineage_id != lineage)) {
                 return std::unexpected(Error::bad_spec);
             }
@@ -719,6 +751,10 @@ private:
         if (std::ranges::binary_search(_erased, spec.lineage_id)) {
             return std::unexpected(Error::erased_lineage);
         }
+        auto source = layout_source(spec);
+        if (!source) {
+            return std::unexpected(source.error());
+        }
         const VolumeRequest req{.capacity_bytes = spec.capacity_blocks * spec.block_size,
                                 .iops = spec.volume_class.iops,
                                 .mib_per_s = spec.volume_class.mib_per_s,
@@ -743,6 +779,10 @@ private:
         l.qos = {spec.volume_class.iops, spec.volume_class.mib_per_s, spec.volume_class.iops,
                  spec.volume_class.mib_per_s};
         l.timings = _options.timings;
+        if (*source) {
+            l.flags |= proto::layout_flags::sourced;
+            l.source = **source;
+        }
         if (adjust) {
             adjust(l);
         }
@@ -764,9 +804,64 @@ private:
         // committed.
         _inventory->reserve(*placed);
         _pending_new[spec.volume_id] = *placed;
+        if (d.layout->source) {
+            _pending_sources[spec.volume_id] = *d.layout->source;
+        }
         _last_placement_error.reset();
         propose(d, now);
         return {};
+    }
+
+    // The layout's source section for a restore, nothing for an empty
+    // volume. A snapshot must be completed, of the same block size, no
+    // larger than the volume (the column past it reads as zeros) and
+    // chunked no wider than the stripe unit; restored under another
+    // lineage its chunks are foreign-keyed, which a fast restore cannot
+    // be (the leaders would have nothing to walk with).
+    [[nodiscard]] auto layout_source(const VolumeSpec& spec) const
+        -> std::expected<std::optional<proto::LayoutSource>, Error> {
+        if (!spec.source) {
+            return std::optional<proto::LayoutSource>{};
+        }
+        const auto& src = *spec.source;
+        proto::LayoutSource s;
+        if (src.kind == VolumeSource::Kind::snapshot) {
+            const auto it = _snapshots.find(src.snapshot_id);
+            if (it == _snapshots.end() || _proposed_snapshots.contains(src.snapshot_id)) {
+                return std::unexpected(Error::unknown_snapshot);
+            }
+            const auto& r = it->second;
+            if (r.state != SnapshotState::completed) {
+                return std::unexpected(Error::bad_state);
+            }
+            if (r.geometry.block_size != spec.block_size ||
+                r.geometry.capacity_blocks > spec.capacity_blocks) {
+                return std::unexpected(Error::bad_spec);
+            }
+            s.kind = proto::LayoutSourceKind::snapshot;
+            s.chunk_shift = r.geometry.chunk_shift;
+            s.store_id = _options.snapshot_store;
+            s.manifest_name = r.name;
+            if (r.lineage_id != spec.lineage_id) {
+                s.flags |= proto::source_flags::foreign_key;
+            }
+        } else {
+            s.kind = proto::LayoutSourceKind::image;
+            s.chunk_shift = src.chunk_shift;
+            s.store_id = src.store_id;
+            s.manifest_name = src.manifest_name;
+            s.flags |= proto::source_flags::foreign_key;
+        }
+        if (src.fast) {
+            s.flags |= proto::source_flags::fast;
+        }
+        s.hydrate_mib_per_s = src.hydrate_mib_per_s != 0 ? src.hydrate_mib_per_s
+                              : src.fast                 ? _options.fast_hydrate_mib_per_s
+                                                         : _options.hydrate_mib_per_s;
+        if (!proto::detail::check_source(s, spec.stripe_unit)) {  // what the codec refuses
+            return std::unexpected(Error::bad_spec);
+        }
+        return std::optional<proto::LayoutSource>{s};
     }
 
 public:
@@ -785,6 +880,10 @@ public:
         }
         if (attachment_id == 0 || server == 0) {
             return std::unexpected(Error::bad_spec);
+        }
+        if (rec.layout.source && (rec.layout.source->flags & proto::source_flags::fast) != 0 &&
+            !hydrated(volume)) {
+            return std::unexpected(Error::hydrating);  // a fast restore attaches hydrated
         }
         if (std::ranges::find(atts, attachment_id, &proto::VolumeAttachment::attachment_id) !=
             atts.end()) {
@@ -846,6 +945,9 @@ public:
         }
         if (snapshotting(volume, false)) {
             return std::unexpected(Error::snapshotting);  // the cut's geometry must hold
+        }
+        if (!hydrated(volume)) {
+            return std::unexpected(Error::hydrating);  // the bitmap covers the old column
         }
         if (capacity_blocks < rec.layout.capacity_blocks) {
             return std::unexpected(Error::shrink);
@@ -1029,6 +1131,11 @@ public:
             if (!SnapshotGeometry::of((*v)->layout)) {
                 return std::unexpected(Error::bad_spec);
             }
+            if (!hydrated(spec.volume_id)) {
+                // An unhydrated chunk reads as zeros in a frozen view: the
+                // upload would store holes for the source's data.
+                return std::unexpected(Error::hydrating);
+            }
             SnapshotRecord r;
             r.id = spec.snapshot_id;
             r.volume_id = spec.volume_id;
@@ -1061,6 +1168,9 @@ public:
                 break;
             case SnapshotState::completed:
             case SnapshotState::failed: {
+                if (restoring_from(it->second)) {
+                    return std::unexpected(Error::hydrating);  // its chunks are still read
+                }
                 auto r = it->second;
                 r.state = SnapshotState::deleting;
                 d.snapshots.push_back(r);
@@ -1136,6 +1246,24 @@ public:
             return;
         }
         propose_snapshot(std::move(d), now);
+    }
+
+    // A volume not yet hydrated reads the snapshot's chunks.
+    [[nodiscard]] auto restoring_from(const SnapshotRecord& r) const -> bool {
+        if (r.state != SnapshotState::completed) {
+            return false;
+        }
+        const auto from = [&](const proto::LayoutSource& s) {
+            return s.kind == proto::LayoutSourceKind::snapshot &&
+                   s.store_id == _options.snapshot_store && s.manifest_name == r.name;
+        };
+        return std::ranges::any_of(_volumes,
+                                   [&](const auto& kv) {
+                                       const auto& s = kv.second.layout.source;
+                                       return s && from(*s) && !hydrated(kv.first);
+                                   }) ||
+               std::ranges::any_of(_pending_sources,
+                                   [&](const auto& kv) { return from(kv.second); });
     }
 
     [[nodiscard]] auto snapshot(std::uint64_t id) const -> const SnapshotRecord* {
@@ -1264,6 +1392,7 @@ public:
             if (const auto it = _pending_new.find(d.volume_id); it != _pending_new.end()) {
                 _inventory->release(it->second);
                 _pending_new.erase(it);
+                _pending_sources.erase(d.volume_id);
             }
         }
     }
@@ -1275,10 +1404,11 @@ public:
                 const std::pair key{e.group_id, report.server_id};
                 auto& applied = _applied[key];
                 applied = std::max(applied, e.epoch);
-                _status[key] = {e.epoch, e.state, e.lagging != 0, e.term};
+                _status[key] = {e.epoch, e.state, e.lagging != 0, e.term, e.unhydrated_chunks};
                 if (e.state == proto::GroupMemberState::store_failed) {
                     _failed.insert(key);
                 }
+                note_hydration(e.volume_id);
                 // The last group to commit the epoch lets everyone else
                 // have the layout now, not at the next tick.
                 if (const auto it = _volumes.find(e.volume_id); it != _volumes.end()) {
@@ -1439,6 +1569,14 @@ public:
         std::size_t led{0};               // groups with a member reporting leader at the epoch
         std::size_t min_in_sync_data{0};  // in-sync data replicas in the worst group
         std::size_t data_replicas{0};     // data replicas per group (the class)
+        // A restored volume (task 28d): its source, whether every group's
+        // leader has reported its column hydrated, and the chunks the
+        // leaders last reported unhydrated (groups with no leader report
+        // yet count none). A fast restore is `creating` until hydrated.
+        bool sourced{false};
+        bool hydrated{false};
+        bool creating{false};
+        std::uint64_t unhydrated_chunks{0};
     };
     [[nodiscard]] auto volume_health(std::uint64_t volume) const -> std::optional<VolumeHealth> {
         const auto* rec = this->volume(volume);
@@ -1467,7 +1605,27 @@ public:
             worst = worst ? std::min(*worst, in_sync) : in_sync;
         }
         h.min_in_sync_data = worst.value_or(0);
+        h.sourced = rec->layout.source.has_value();
+        h.hydrated = hydrated(volume);
+        h.creating = h.sourced && !h.hydrated &&
+                     (rec->layout.source->flags & proto::source_flags::fast) != 0;
+        for (const auto& g : rec->layout.groups) {
+            if (const auto it = _status.find({g.group_id, leader_of(g.group_id)});
+                it != _status.end()) {
+                h.unhydrated_chunks += it->second.unhydrated;
+            }
+        }
         return h;
+    }
+
+    // Every chunk of the volume holds its source's content (or the guest's
+    // writes): true for a volume with no source, and from the first time
+    // every group's leader reported none left, which later reports (a
+    // replacement that has its own copy to fetch) do not undo.
+    [[nodiscard]] auto hydrated(std::uint64_t volume) const -> bool {
+        const auto it = _volumes.find(volume);
+        return it != _volumes.end() &&
+               (!it->second.layout.source.has_value() || _hydrated.contains(volume));
     }
 
     // Rebuilds under way: replicas leaving for replacements not yet in sync.
@@ -1635,6 +1793,8 @@ public:
         }
         _volumes.clear();
         _pending_new.clear();
+        _pending_sources.clear();
+        _hydrated.clear();
         _pending_change.clear();
         _proposed.clear();
         _published.clear();
@@ -1691,8 +1851,27 @@ private:
         proto::GroupMemberState state{proto::GroupMemberState::follower};
         bool lagging{false};
         std::uint64_t term{0};
+        std::uint32_t unhydrated{0};  // column chunks still awaiting the source
     };
     using MemberKey = std::pair<std::uint64_t, std::uint64_t>;  // (group, server)
+
+    // A sourced volume is hydrated once each group's newest leader reports
+    // none left after applying a sourced layout (epoch 1 on: before it, a
+    // member has not turned hydration on and reports zero).
+    auto note_hydration(std::uint64_t volume) -> void {
+        const auto it = _volumes.find(volume);
+        if (it == _volumes.end() || !it->second.layout.source || _hydrated.contains(volume)) {
+            return;
+        }
+        for (const auto& g : it->second.layout.groups) {
+            const auto s = _status.find({g.group_id, leader_of(g.group_id)});
+            if (s == _status.end() || s->second.state != proto::GroupMemberState::leader ||
+                s->second.epoch == 0 || s->second.unhydrated != 0) {
+                return;
+            }
+        }
+        _hydrated.insert(volume);
+    }
 
     [[nodiscard]] auto server_decision(Decision::Kind kind, std::uint64_t server, Time now)
         -> std::expected<void, Error> {
@@ -2102,6 +2281,7 @@ private:
         auto it = _volumes.find(id);
         if (it == _volumes.end()) {
             _pending_new.erase(id);
+            _pending_sources.erase(id);
             it = _volumes.emplace(id, VolumeRecord{}).first;
             it->second.leaders = d.leaders;
         }
@@ -2158,6 +2338,7 @@ private:
         release_all(it->second);
         const auto lineage = it->second.layout.lineage_id;
         _volumes.erase(it);
+        _hydrated.erase(d.volume_id);
         _published.erase(d.volume_id);
         _outer_sent.erase(d.volume_id);
         _part_floors.erase(d.volume_id);  // its parts go with the lineage's next sweep
@@ -3262,7 +3443,9 @@ private:
     Options _options;
     std::map<std::uint64_t, VolumeRecord> _volumes;
     std::map<std::uint64_t, Placement> _pending_new;  // placed, first layout not committed
-    std::set<std::uint64_t> _proposed;                // volumes with a decision in flight
+    std::map<std::uint64_t, proto::LayoutSource> _pending_sources;  // of those, restores
+    std::set<std::uint64_t> _proposed;  // volumes with a decision in flight
+    std::set<std::uint64_t> _hydrated;  // sourced volumes seen hydrated
     std::vector<std::uint64_t> _erased;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> _applied;  // (group, server)
     std::map<std::uint64_t, Time> _published;

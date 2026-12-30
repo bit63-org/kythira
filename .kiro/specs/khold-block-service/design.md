@@ -729,7 +729,14 @@ state for the EC2 module (ec2-compatible-api task 13a).
 **Fast restore** (Requirement 11.5). A `fast` source keeps the volume
 `creating` in the controller, walked at the fast rate (default
 1,000 MiB/s per volume), until every group reports itself hydrated; only
-then can it be attached, so reads never wait.
+then can it be attached, so reads never wait. The controller keeps
+`hydrated` in memory, not in its log: it sets it the first time every
+group's leader reports no chunk left after applying a sourced layout,
+and a later report (a replacement leader fetching its own copy) does not
+clear it. A new controller leader learns it again from the next reports.
+Until a restored volume is hydrated the controller refuses to snapshot
+it (a frozen view reads unhydrated chunks as zeros), to grow it (the
+bitmap covers the old column) and to delete the snapshot it reads from.
 
 **Clones** (Requirement 11.6). A clone is a cut of kind `clone` on the
 source (prepare and commit as above, no upload) and a new volume of the
