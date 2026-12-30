@@ -153,9 +153,21 @@ BOOST_AUTO_TEST_CASE(in_process_calls_are_the_callers_through_the_service) {
     BOOST_TEST(res.status == 200, res.body);
     BOOST_TEST(rec.via.back().value_or("") == k_via);
 
-    // Administration is not taken through a service, whatever the caller
-    // could do on the listener.
-    for (const char* op : {"CreateKey", "ScheduleKeyDeletion", "PutKeyPolicy", "CreateGrant"}) {
+    // A grant for the service, created as the caller (EBS does this on a
+    // customer's key, `kms:ViaService` set).
+    res = client.call(
+        who, service_request("CreateGrant",
+                             R"({"KeyId":")" + id +
+                                 R"(","GranteePrincipal":"arn:aws:iam::111122223333:role/ec2",)"
+                                 R"("Operations":["Decrypt"]})"));
+    BOOST_TEST(res.status == 200, res.body);
+    BOOST_TEST(res.body.find("GrantId") != std::string::npos, res.body);
+    BOOST_TEST(rec.who.back() == end_caller().arn);
+    BOOST_TEST(rec.via.back().value_or("") == k_via);
+
+    // Other administration is not taken through a service, whatever the
+    // caller could do on the listener.
+    for (const char* op : {"CreateKey", "ScheduleKeyDeletion", "PutKeyPolicy", "RetireGrant"}) {
         res = client.call(who, service_request(op, kid(id)));
         BOOST_TEST(res.status == 400, op);
         BOOST_TEST(res.body.find("UnsupportedOperationException") != std::string::npos, op);
