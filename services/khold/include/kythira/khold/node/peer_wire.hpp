@@ -20,7 +20,13 @@
 //     leader refuses writes there while it reconciles;
 //   - suspect: a member tells the leader which of its ranges are suspect
 //     (an empty list says its column is clean), as RaftLocalGroup's
-//     report_member_suspect expects.
+//     report_member_suspect expects;
+//   - read_cut (task 28c): a clone's leader asks the source group's
+//     leader for one column chunk as an open cut froze it. Only the
+//     source's leader answers (anyone else says not_leader, naming the
+//     leader it knows), and only to a data member of a clone of the
+//     source volume; the answer is the chunk's blocks, or nothing when
+//     every one of them was unwritten at the cut.
 //
 // Frames are little endian: kind u8 | group u64 | the kind's body. Every
 // decoder returns nullopt on a short, long or unknown frame.
@@ -43,7 +49,8 @@ namespace kythira::khold::node {
 enum class PeerKind : std::uint8_t {
     probe = 1,
     copy = 2,
-    suspect = 3
+    suspect = 3,
+    read_cut = 4,
 };
 
 // A replica as a probe finds it.
@@ -96,7 +103,28 @@ struct SuspectReport {
     std::vector<BlockRange> ranges;
 };
 
-using PeerRequest = std::variant<ProbeRequest, CopyRequest, SuspectReport>;
+struct ReadCutRequest {
+    std::uint64_t group{0};  // the source group
+    std::uint64_t cut_id{0};
+    std::uint64_t chunk{0};  // column chunk, in the source's chunk size
+};
+enum class ReadCutStatus : std::uint8_t {
+    ok = 0,          // the chunk's blocks follow (none: all unwritten)
+    not_leader = 1,  // the leader this member knows follows (0: none)
+    not_ready = 2,   // no replica here, or not allowed: ask again later
+    gone = 3,        // the cut is not open here (ended, or never was)
+    corrupt = 4,     // a block of the frozen chunk reads bad here
+};
+struct ReadCutAnswer {
+    ReadCutStatus status{ReadCutStatus::not_ready};
+    std::uint64_t leader{0};
+    std::vector<std::byte> data;
+    friend auto operator==(const ReadCutAnswer&, const ReadCutAnswer&) -> bool = default;
+};
+// The largest answer: a 4 MiB chunk (chunk shift 22).
+inline constexpr std::size_t max_read_cut_bytes = std::size_t{4} << 20U;
+
+using PeerRequest = std::variant<ProbeRequest, CopyRequest, SuspectReport, ReadCutRequest>;
 
 // A suspect list longer than this is cut; the rest follows next time.
 inline constexpr std::size_t max_suspect_ranges = 4096;
@@ -114,6 +142,11 @@ inline constexpr std::size_t max_suspect_ranges = 4096;
         w.le64(c->range.blocks);
         w.le64(c->term);
         w.le64(c->index);
+    } else if (const auto* rc = std::get_if<ReadCutRequest>(&req)) {
+        w.u8(static_cast<std::uint8_t>(PeerKind::read_cut));
+        w.le64(rc->group);
+        w.le64(rc->cut_id);
+        w.le64(rc->chunk);
     } else {
         const auto& s = std::get<SuspectReport>(req);
         w.u8(static_cast<std::uint8_t>(PeerKind::suspect));
@@ -170,6 +203,15 @@ inline constexpr std::size_t max_suspect_ranges = 4096;
                 s.ranges.push_back({*lba, *blocks});
             }
             out = std::move(s);
+            break;
+        }
+        case PeerKind::read_cut: {
+            const auto cut = r.le64();
+            const auto chunk = r.le64();
+            if (!cut || !chunk || *cut == 0) {
+                return std::nullopt;
+            }
+            out = ReadCutRequest{*group, *cut, *chunk};
             break;
         }
         default:
@@ -242,6 +284,44 @@ inline constexpr std::size_t max_suspect_ranges = 4096;
         return std::nullopt;
     }
     a.command = std::move(*c);
+    return a;
+}
+
+[[nodiscard]] inline auto encode(const ReadCutAnswer& a) -> std::vector<std::byte> {
+    std::vector<std::byte> out;
+    ak::wire::Writer w{out};
+    w.u8(static_cast<std::uint8_t>(a.status));
+    w.le64(a.status == ReadCutStatus::not_leader ? a.leader : 0);
+    if (a.status == ReadCutStatus::ok) {
+        w.bytes(a.data);
+    }
+    return out;
+}
+
+// `block_size`: the blocks must be whole.
+[[nodiscard]] inline auto decode_read_cut_answer(std::span<const std::byte> bytes,
+                                                 std::uint32_t block_size)
+    -> std::optional<ReadCutAnswer> {
+    ak::wire::Reader r{bytes};
+    const auto status = r.u8();
+    const auto leader = r.le64();
+    if (!status || !leader || *status > static_cast<std::uint8_t>(ReadCutStatus::corrupt)) {
+        return std::nullopt;
+    }
+    ReadCutAnswer a;
+    a.status = static_cast<ReadCutStatus>(*status);
+    a.leader = *leader;
+    if (a.status != ReadCutStatus::not_leader && a.leader != 0) {
+        return std::nullopt;
+    }
+    if (a.status != ReadCutStatus::ok) {
+        return r.remaining() == 0 ? std::optional{a} : std::nullopt;
+    }
+    const auto rest = r.rest();
+    if (block_size == 0 || rest.size() % block_size != 0 || rest.size() > max_read_cut_bytes) {
+        return std::nullopt;
+    }
+    a.data.assign(rest.begin(), rest.end());
     return a;
 }
 

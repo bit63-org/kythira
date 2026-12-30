@@ -70,10 +70,10 @@ if(TARGET kythira_khold_ak_objstore)
         kythira_khold_ak_objstore)
 endif()
 # Task 28c, Requirements 17.1 and 17.2: a group's column content from a
-# snapshot or a version 1 image in an in-memory object store, each chunk
-# checked against its digest, runs of holes in one answer, and every
-# refusal (missing or misnamed manifest, another chunk size, content past
-# the volume, missing or corrupt chunks), through the node's workers.
+# snapshot in an in-memory object store, each chunk checked against its
+# digest, runs of holes in one answer, and every refusal (images, foreign
+# keys, missing or misnamed manifest, another chunk size, content past the
+# volume, missing or corrupt chunks), through the node's workers.
 if(TARGET kythira_khold_ak_objstore)
     kythira_khold_test(khold_hydration_source_test khold_hydration_source_test.cpp
         kythira_khold_ak_objstore)

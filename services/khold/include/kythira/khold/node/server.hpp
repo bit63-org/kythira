@@ -227,6 +227,8 @@ struct ServerStats {
     std::uint64_t create_failures{0};
     std::uint64_t peer_requests{0};
     std::uint64_t copies_served{0};
+    std::uint64_t cut_reads_served{0};  // read_cut answers with a chunk (task 28c)
+    std::uint64_t cut_reads_sent{0};
     std::uint64_t scrub_found{0};
     std::uint64_t sessions{0};
     std::uint64_t store_failed{0};
@@ -1331,6 +1333,19 @@ private:
             return false;
         }
         auto opts = _o.group;
+        // Clones hydrate from their source's leader over the peer channel
+        // (task 28c); snapshots and images through the configured fetch.
+        opts.fetch_source = [this, stores = _o.group.fetch_source](
+                                const proto::VolumeLayout& layout, std::uint64_t group_id,
+                                std::uint64_t chunk, std::function<void(SourceChunk)> done) {
+            if (layout.source && layout.source->kind == proto::LayoutSourceKind::volume_cut) {
+                fetch_clone(layout, group_id, chunk, std::move(done), 0);
+            } else if (stores) {
+                stores(layout, group_id, chunk, std::move(done));
+            } else {
+                done(std::unexpected(SourceError::unavailable));
+            }
+        };
         auto outer = opts.report;
         opts.report = [this, volume = l.volume_id, drive = me.drive,
                        outer = std::move(outer)](proto::GroupFault f) {
@@ -1549,6 +1564,9 @@ private:
         }
         if (const auto* p = std::get_if<ProbeRequest>(&*req)) {
             done(encode(probe(p->group, from)));
+        } else if (const auto* rc = std::get_if<ReadCutRequest>(&*req)) {
+            // A clone's members are not this group's: read_cut checks them.
+            done(encode(read_cut(*rc, from)));
         } else if (!allowed_peer(from)) {
             done({});
         } else if (auto* c = std::get_if<CopyRequest>(&*req)) {
@@ -1619,6 +1637,152 @@ private:
             w.done(encode(a));
             return true;
         });
+    }
+
+    // ── clones (task 28c) ───────────────────────────────────────────────────
+
+    // read_cut, served: only by the source group's leader, only to a data
+    // member of a layout that clones this group's volume (the controller
+    // gives each side the other's layout), one column chunk as cut
+    // `cut_id` froze it.
+    [[nodiscard]] auto read_cut(const ReadCutRequest& rc, std::uint64_t from) -> ReadCutAnswer {
+        ReadCutAnswer a;
+        const auto it = _hosted.find(rc.group);
+        if (it == _hosted.end() || it->second.kind != proto::MemberKind::data ||
+            !clone_member(from, it->second.volume)) {
+            return a;  // not_ready
+        }
+        const auto lead = it->second.local->leadership();
+        if (!lead.leading) {
+            a.status = ReadCutStatus::not_leader;
+            a.leader = lead.leader_server;
+            return a;
+        }
+        const auto& group = *it->second.group;
+        const auto layout = group.layout();
+        const auto geo = group.geometry();
+        const auto snap = layout ? SnapshotGeometry::of(*layout)
+                                 : std::expected<SnapshotGeometry, GeometryError>{
+                                       std::unexpected(GeometryError::bad_layout)};
+        if (!geo || !snap) {
+            return a;
+        }
+        const auto cb = snap->chunk_blocks();
+        a.status = ReadCutStatus::ok;
+        if (rc.chunk > geo->column_blocks() / cb || rc.chunk * cb >= geo->column_blocks()) {
+            return a;  // past the column: nothing
+        }
+        const auto lba = rc.chunk * cb;
+        const auto len = std::min(cb, geo->column_blocks() - lba);
+        std::vector<std::byte> data(len * group.block_size());
+        std::vector<std::uint32_t> crcs(len);
+        const auto read = it->second.group->read_frozen(rc.cut_id, lba, data, crcs);
+        if (!read) {
+            a.status = ReadCutStatus::gone;
+            return a;
+        }
+        if (!*read) {
+            a.status = ReadCutStatus::corrupt;
+            return a;
+        }
+        if (std::ranges::any_of(data, [](std::byte b) { return b != std::byte{0}; })) {
+            a.data = std::move(data);
+        }
+        bump(&ServerStats::cut_reads_served);
+        return a;
+    }
+
+    // `server` is a data member of a layout made from a cut of `volume`.
+    [[nodiscard]] auto clone_member(std::uint64_t server, std::uint64_t volume) const -> bool {
+        for (const auto& [_, l] : _layouts) {
+            const auto& src = l.first.source;
+            if (!src || src->kind != proto::LayoutSourceKind::volume_cut ||
+                src->source_volume != volume) {
+                continue;
+            }
+            for (const auto& g : l.first.groups) {
+                for (const auto& m : g.members) {
+                    if (m.server_id == server && m.kind == proto::MemberKind::data) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // The fetch for a clone's group: column chunk `chunk` of the same
+    // group index of the source volume, from the source group's leader
+    // (the one last seen leading, else each data member in turn, which
+    // names the leader it knows). Driving thread; `done` may run on any.
+    auto fetch_clone(const proto::VolumeLayout& layout, std::uint64_t group_id, std::uint64_t chunk,
+                     std::function<void(SourceChunk)> done, std::size_t attempt) -> void {
+        const auto& src = *layout.source;
+        const auto source = _layouts.find(src.source_volume);
+        const auto g = std::ranges::find(layout.groups, group_id, &proto::StripeGroup::group_id);
+        if (source == _layouts.end() || g == layout.groups.end() ||
+            source->second.first.groups.size() != layout.groups.size()) {
+            done(std::unexpected(SourceError::unavailable));  // its layout has not come yet
+            return;
+        }
+        const auto& sg =
+            source->second.first.groups[static_cast<std::size_t>(g - layout.groups.begin())];
+        std::vector<proto::LayoutMember> data;
+        for (const auto& m : sg.members) {
+            if (m.kind == proto::MemberKind::data) {
+                data.push_back(m);
+            }
+        }
+        if (data.empty() || attempt > data.size() + 1) {
+            done(std::unexpected(SourceError::unavailable));
+            return;
+        }
+        const proto::LayoutMember* to = &data[attempt % data.size()];
+        if (const auto known = _clone_leaders.find(sg.group_id); known != _clone_leaders.end()) {
+            const auto m = std::ranges::find(data, known->second, &proto::LayoutMember::server_id);
+            if (m != data.end()) {
+                to = &*m;
+            }
+        }
+        const auto block_size = layout.block_size;
+        const auto source_group = sg.group_id;
+        bump(&ServerStats::cut_reads_sent);
+        _o.peers->send(
+            *to, encode(PeerRequest{ReadCutRequest{source_group, src.cut_id, chunk}}),
+            [this, inbox = _inbox, layout, group_id, chunk, done = std::move(done), attempt,
+             block_size, source_group,
+             asked = to->server_id](std::optional<std::vector<std::byte>> bytes) mutable {
+                std::optional<ReadCutAnswer> a;
+                if (bytes) {
+                    a = decode_read_cut_answer(*bytes, block_size);
+                }
+                if (a && a->status == ReadCutStatus::ok) {
+                    done(SourceData{std::move(a->data), 1});
+                    return;
+                }
+                if (a && a->status == ReadCutStatus::gone) {
+                    done(std::unexpected(SourceError::failed));
+                    return;
+                }
+                if (a && a->status == ReadCutStatus::corrupt) {
+                    done(std::unexpected(SourceError::unavailable));  // its repair may mend it
+                    return;
+                }
+                // Not the leader, not ready, or no answer: ask again from
+                // the driving thread, where the next member is chosen.
+                const auto leader = a && a->status == ReadCutStatus::not_leader ? a->leader : 0;
+                // The inbox drops it once the server has stopped.
+                inbox->post([this, layout = std::move(layout), group_id, chunk,
+                             done = std::move(done), attempt, source_group, asked,
+                             leader]() mutable {
+                    if (leader != 0 && leader != asked) {
+                        _clone_leaders[source_group] = leader;
+                    } else {
+                        _clone_leaders.erase(source_group);
+                    }
+                    fetch_clone(layout, group_id, chunk, std::move(done), attempt + 1);
+                });
+            });
     }
 
     // Followers tell the leader what is suspect in their columns.
@@ -1753,6 +1917,8 @@ private:
 
     std::map<std::uint64_t, Layout> _layouts;  // newest per volume
     std::map<std::uint64_t, Hosted> _hosted;   // by group id
+    // Clones: the leader each source group was last seen with.
+    std::map<std::uint64_t, std::uint64_t> _clone_leaders;
     std::map<std::uint64_t, Creating> _creating;
     struct Forwarded {
         std::uint64_t volume{0};

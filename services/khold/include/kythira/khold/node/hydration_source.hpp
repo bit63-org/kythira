@@ -6,9 +6,11 @@
 // A sourced volume's column content from the object store
 // (.kiro/specs/khold-block-service/ task 28c; design "Phase 2: restore,
 // hydration and clones", "Fetch"). The leader of a group of a volume made
-// from a snapshot or an image under the volume's own key asks for one
-// column chunk at a time (RaftLocalGroupOptions::fetch_source); this is
-// what answers on a node.
+// from a snapshot under the volume's own key asks for one column chunk at
+// a time (RaftLocalGroupOptions::fetch_source); this is what answers on a
+// node. Images never come here: the layout codec has every image source
+// foreign-keyed, so oar-blk hydrates them, and a clone reads its source's
+// leader over the peer channel (Server::fetch_clone).
 //
 // ColumnSource::open streams the source's manifest once (antikythera's
 // stream_manifest: HEAD-bounded, ranged pieces, the name checked at the
@@ -18,14 +20,11 @@
 // finished and the manifest's SHA-256 matched its name: the digests it
 // was handed are not to be trusted before that.
 //
-// fetch() reads one chunk object (chunked manifests: lineage-<id>/chunks/
-// <digest>, a snapshot's or a version 2 image's) or one range of a
-// version 1 image's data object, and checks it against its digest before
-// anyone sees it. A digest of zeros is a hole: no fetch, and the answer
-// says how many holes follow, so the leader marks a long empty stretch
-// with one entry. Errors the store may get over (connection, a bad or
-// corrupt response, a timeout) answer `unavailable` once every attempt
-// failed; a missing object or refused credentials answer `failed`.
+// fetch() reads one chunk object (lineage-<id>/chunks/<digest>) and
+// checks it against its digest before anyone sees it. A digest of zeros is a hole: no fetch, and
+// the answer says how many holes follow, so the leader marks a long empty stretch with one entry.
+// Errors the store may get over (connection, a bad or corrupt response, a timeout) answer
+// `unavailable` once every attempt failed; a missing object or refused credentials answer `failed`.
 //
 // HydrationSources is the node's fetch_source: a small pool of worker
 // threads, the ColumnSource of each group opened on first use (one at a
@@ -78,7 +77,8 @@ public:
                                    const ColumnSourceOptions& o = {})
         -> std::expected<std::unique_ptr<ColumnSource>, SourceError> {
         namespace os = ak::objstore;
-        if (!layout.source || layout.source->kind == ak::proto::LayoutSourceKind::volume_cut) {
+        if (!layout.source || layout.source->kind != ak::proto::LayoutSourceKind::snapshot ||
+            (layout.source->flags & ak::proto::source_flags::foreign_key) != 0) {
             return std::unexpected(SourceError::failed);
         }
         const auto& src = *layout.source;
@@ -92,9 +92,7 @@ public:
         Digest name{};
         std::ranges::copy(src.manifest_name, name.begin());
         const auto hex = os::image_name_hex(name);
-        const auto key = src.kind == ak::proto::LayoutSourceKind::snapshot
-                             ? os::snapshot_manifest_key(prefix, layout.lineage_id, hex)
-                             : os::image_manifest_key(prefix, hex);
+        const auto key = os::snapshot_manifest_key(prefix, layout.lineage_id, hex);
         std::vector<Digest> digests(geometry->column_chunks(group));
         const auto volume_chunks = geometry->volume_chunks();
         bool past_end = false;
@@ -122,17 +120,14 @@ public:
         // The chunk is the geometry's (the controller wrote the source's
         // chunk shift into the layout); a smaller volume than its source
         // would lose content.
-        if (header->chunk_shift != geometry->chunk_shift || past_end ||
-            (!header->chunked && src.kind == ak::proto::LayoutSourceKind::snapshot)) {
+        if (header->chunk_shift != geometry->chunk_shift || past_end || !header->chunked) {
             return std::unexpected(SourceError::failed);
         }
         auto out = std::unique_ptr<ColumnSource>(new ColumnSource(store, o));
         out->_geometry = *geometry;
         out->_group = group;
         out->_digests = std::move(digests);
-        out->_chunked = header->chunked;
-        out->_data_key = header->chunked ? os::lineage_chunks_prefix(prefix, header->lineage_id)
-                                         : os::image_data_key(prefix, hex);
+        out->_chunks = os::lineage_chunks_prefix(prefix, header->lineage_id);
         return out;
     }
 
@@ -157,24 +152,14 @@ public:
         for (int i = 0; i < _o.attempts; ++i) {
             const auto deadline = os::ObjectStore::Clock::now() + _o.request_timeout;
             std::vector<std::byte> data;
-            if (_chunked) {
-                auto got = _store->get(
-                    os::chunk_key(_data_key, os::image_name_hex(_digests[chunk])), bytes, deadline);
-                if (!got) {
-                    last = got.error();
-                } else if (got->size() != bytes) {
-                    last = os::FetchError::bad_response;
-                } else {
-                    data = std::move(*got);
-                }
+            auto got = _store->get(os::chunk_key(_chunks, os::image_name_hex(_digests[chunk])),
+                                   bytes, deadline);
+            if (!got) {
+                last = got.error();
+            } else if (got->size() != bytes) {
+                last = os::FetchError::bad_response;
             } else {
-                data.resize(bytes);
-                auto got = _store->get_range(_data_key, volume_chunk * _geometry.chunk_bytes(),
-                                             data, deadline);
-                if (!got) {
-                    last = got.error();
-                    data.clear();
-                }
+                data = std::move(*got);
             }
             if (!data.empty()) {
                 const auto d = os::sha256_digest(data);
@@ -202,8 +187,7 @@ private:
     SnapshotGeometry _geometry{};
     std::uint16_t _group{0};
     std::vector<Digest> _digests;
-    bool _chunked{true};
-    std::string _data_key;
+    std::string _chunks;  // the source lineage's chunk prefix
 };
 
 class HydrationSources {
