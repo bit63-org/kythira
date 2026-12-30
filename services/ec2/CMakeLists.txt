@@ -26,6 +26,9 @@ target_compile_features(kythira_ec2 INTERFACE cxx_std_23)
 # CMakeLists.txt; ec2_helm_relay.hpp).
 target_compile_definitions(
     kythira_ec2 INTERFACE KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS=$<BOOL:${KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS}>)
+# EC2 may choose the host_storage card placement (top-level CMakeLists.txt).
+target_compile_definitions(
+    kythira_ec2 INTERFACE KYTHIRA_ANTIKYTHERA_HOST_STORAGE_VM=$<BOOL:${KYTHIRA_ANTIKYTHERA_HOST_STORAGE_VM}>)
 
 # KYTHIRA_EC2_FLEET (top-level CMakeLists.txt): the toolchain has
 # std::expected, so antikythera's link codecs compile. The headers that use

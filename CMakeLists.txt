@@ -1046,6 +1046,19 @@ else()
     message(STATUS "Cardless antikythera hosts: not supported (CONFIG_ANTIKYTHERA_CARDLESS_HOSTS=n)")
 endif()
 
+# antikythera's cardless-host-option spec (Requirement 5.5): EC2 may place
+# an antikythera BlueField-2 server's storage in a VM on its host. Off
+# unless CONFIG_ANTIKYTHERA_HOST_STORAGE_VM=y, which depends on EC2 and not
+# on ANTIKYTHERA_CARDLESS_HOSTS. EC2 puts it on its target as the compile
+# definition KYTHIRA_ANTIKYTHERA_HOST_STORAGE_VM=0|1, always defined.
+if(KYTHIRA_BUILD_EC2 AND KCONFIG_ANTIKYTHERA_HOST_STORAGE_VM)
+    set(KYTHIRA_ANTIKYTHERA_HOST_STORAGE_VM TRUE)
+    message(STATUS "Antikythera host storage VMs: supported (CONFIG_ANTIKYTHERA_HOST_STORAGE_VM=y)")
+else()
+    set(KYTHIRA_ANTIKYTHERA_HOST_STORAGE_VM FALSE)
+    message(STATUS "Antikythera host storage VMs: not supported (CONFIG_ANTIKYTHERA_HOST_STORAGE_VM=n)")
+endif()
+
 # sqs-compatible-queues spec: the services/sqs/ module (an Amazon
 # SQS-compatible message queue service). Off unless CONFIG_SQS=y, like every
 # new module; needs OpenSSL (SigV4, MD5 digests, receipt-handle HMACs) and
