@@ -97,6 +97,7 @@
 #include <kythira/ec2/ec2_profile.hpp>
 #include <kythira/ec2/ec2_server_group.hpp>
 #include <kythira/ec2/ec2_signer.hpp>
+#include <kythira/ec2/ec2_volume_forward.hpp>
 
 #include <raft/certificate_authority.hpp>
 #include <raft/pkcs11_module.hpp>
@@ -104,6 +105,8 @@
 #include <raft/pkcs11_uri.hpp>
 
 #include <boost/json.hpp>
+
+#include <arpa/inet.h>
 
 #include <array>
 #include <cstddef>
@@ -333,6 +336,9 @@ struct admin_context {
     signer* _signer = nullptr;  ///< checks a key before UseSigningKey; may be null
     std::function<std::int64_t()> _now_ms;
     std::string _client{};  ///< the caller's identity (a URI SAN), for the audit
+    /// Registers a storage server with the volume master, wherever it runs
+    /// (task 12a-3c); unset: AddStorageServer answers Unavailable.
+    storage_server_fn _add_storage_server;
 };
 
 namespace admin_detail {
@@ -751,6 +757,55 @@ namespace json = boost::json;
                 retire_signing_key_command{
                     ._key_id = id, ._servers_checked = static_cast<std::uint32_t>(servers.size())}),
             id);
+    }
+    if (*op == "AddStorageServer") {
+        // A registered server's hold role, for the volume master to place
+        // replicas on: its first storage address, the port its hold role
+        // listens on, the bytes it offers. Its rack is its failure domain.
+        const auto server = unsigned_of(o, "Server", UINT64_MAX);
+        const auto port = unsigned_of(o, "Port", UINT16_MAX);
+        const auto capacity = unsigned_of(o, "CapacityBytes", UINT64_MAX);
+        const auto power = o.contains("Power") ? unsigned_of(o, "Power", UINT32_MAX)
+                                               : std::optional<std::uint64_t>{0};
+        if (!server || *server == 0 || !port || *port == 0 || !capacity || *capacity == 0 ||
+            !power) {
+            return error(400, "InvalidRequest",
+                         "Server, Port and CapacityBytes must be positive integers (Power, if "
+                         "given, at most 2^32-1)");
+        }
+        std::optional<server_record> rec;
+        ctx._servers->read([&](const data_state_machine& sm) {
+            if (const auto* r = sm.servers().server(*server)) {
+                rec = *r;
+            }
+        });
+        if (!rec) {
+            return error(404, "UnknownServer", "no server with that id is registered");
+        }
+        ak::hold::master::StorageServer s{.server_id = *server,
+                                          .port = static_cast<std::uint16_t>(*port),
+                                          .rack = rec->_domain._rack,
+                                          .power = static_cast<std::uint32_t>(*power),
+                                          .capacity_bytes = *capacity};
+        if (rec->_storage_addresses.empty() ||
+            inet_pton(AF_INET6, rec->_storage_addresses.front().c_str(), s.endpoint.data()) != 1) {
+            return error(409, "NoStorageAddress",
+                         "the server was registered without an IPv6 storage address");
+        }
+        if (!ctx._add_storage_server) {
+            return error(503, "Unavailable", "no volume master on this node");
+        }
+        const auto a = ctx._add_storage_server(s);
+        switch (a._outcome) {
+            case storage_server_outcome::added:
+                return {._status = 200,
+                        ._body = json::serialize(json::object{{"Server", *server}})};
+            case storage_server_outcome::refused:
+                return error(409, "Refused", ak::hold::master::to_string(a._error));
+            case storage_server_outcome::unavailable:
+                break;
+        }
+        return error(503, "Unavailable", "no volume master answered; retry");
     }
     return error(400, "InvalidRequest", "unknown Op " + *op);
 }

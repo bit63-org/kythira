@@ -586,6 +586,10 @@ BOOST_AUTO_TEST_CASE(refused_settings) {
     BOOST_TEST(refusal([](env_map& env) {
                    env["EC2_VOLUME_INTERVAL_MS"] = "1";
                }).find("EC2_VOLUME_INTERVAL_MS") != std::string::npos);
+    // A heartbeat too slow to renew the groups' leader lease.
+    BOOST_TEST(refusal([](env_map& env) {
+                   env["KYTHIRA_HEARTBEAT_INTERVAL_MS"] = "100";
+               }).find("KYTHIRA_HEARTBEAT_INTERVAL_MS") != std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(the_volume_master_runs_on_the_volume_groups_leader) {

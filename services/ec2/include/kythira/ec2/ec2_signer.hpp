@@ -486,17 +486,22 @@ private:
 /// `TunnelPeers`, `ReplicaConfig`, ...), after magic and version.
 inline constexpr std::size_t k_frame_key_id_offset = 6;
 
-/// Signs an encoded frame in place: the frame names `key` at offset 6 and
-/// ends with a blank 64-byte signature over every byte before it.
+/// Offset of `key_id` in a `ReplicaConfig`, whose magic is eight bytes.
+inline constexpr std::size_t k_replica_config_key_id_offset = 0x0A;
+
+/// Signs an encoded frame in place: the frame names `key` at
+/// `key_id_offset` (6 for every frame with a four-byte magic) and ends with
+/// a blank 64-byte signature over every byte before it.
 [[nodiscard]] inline auto sign_frame(signer& s, const signing_key& key,
-                                     std::vector<std::byte> frame)
+                                     std::vector<std::byte> frame,
+                                     std::size_t key_id_offset = k_frame_key_id_offset)
     -> std::optional<std::vector<std::byte>> {
-    if (frame.size() < k_frame_key_id_offset + 2 + k_ed25519_signature_size) {
+    if (frame.size() < key_id_offset + 2 + k_ed25519_signature_size) {
         return std::nullopt;
     }
-    const auto named = static_cast<std::uint16_t>(
-        std::to_integer<unsigned>(frame[k_frame_key_id_offset]) |
-        (std::to_integer<unsigned>(frame[k_frame_key_id_offset + 1]) << 8U));
+    const auto named =
+        static_cast<std::uint16_t>(std::to_integer<unsigned>(frame[key_id_offset]) |
+                                   (std::to_integer<unsigned>(frame[key_id_offset + 1]) << 8U));
     if (named != key._key_id) {
         return std::nullopt;
     }

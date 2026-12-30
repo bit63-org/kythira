@@ -149,6 +149,11 @@ template<typename Types>
     rc.config._election_timeout_max = timing.election_timeout_max;
     rc.config._heartbeat_interval = timing.heartbeat_interval;
     rc.config._rpc_timeout = timing.rpc_timeout;
+    // The volume master grants hold leases only while its member holds the
+    // leader lease (task 12a-3c): a deposed leader that has not heard yet
+    // grants nothing, and the next one waits out every lease from its
+    // takeover.
+    rc.config._read_lease = true;
     return rc;
 }
 
@@ -237,6 +242,9 @@ public:
     }
 
     [[nodiscard]] auto leads() const -> bool { return _node.is_leader(); }
+    /// Leads and holds the leader lease now: a majority promised not to
+    /// elect anyone else for the rest of it.
+    [[nodiscard]] auto holds_lease() const -> bool { return _node.holds_read_lease(); }
     [[nodiscard]] auto leader() const -> std::optional<kythira::host_node_id> {
         return _node.is_leader() ? std::optional(_node.get_node_id()) : _node.known_leader();
     }
