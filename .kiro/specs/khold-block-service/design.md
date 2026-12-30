@@ -579,8 +579,12 @@ frames without the flag are unchanged, so existing vectors hold).
 `hydration` bitmap (one bit per column chunk, set = hydrated), created
 with every chunk that the source holds as a non-hole unhydrated and
 durable at sync. A hole in the source is hydrated from the start. A
-chunk becomes hydrated when a `hydrate` entry flagged `completes`
-covering the whole column chunk applies; the existing `hydrate` rule
+chunk becomes hydrated when a `hydrated` entry naming it applies, which
+the leader proposes after the chunk's `hydrate` entries (all-zero blocks
+need none). Marking happens at apply, never at append: an appended
+entry can still be truncated and its range reconciled from a leader
+that never had the source's blocks, and a bit set then would vouch for
+content that is gone; the existing `hydrate` rule
 (fill only blocks never written) means a guest write that raced the
 fetch always wins. Rules on the leader, before it appends:
 
@@ -595,8 +599,9 @@ fetch always wins. Rules on the leader, before it appends:
 **Fetch.** For `snapshot` and `image` sources under the same lineage key
 the leader fetches the chunk object itself (antikythera's `Fetcher`,
 digest checked), cuts out its column's blocks, drops all-zero blocks
-(they read as zeros anyway), and proposes the `hydrate(completes)`
-entry, which replicates to the other data members like any write. For a
+(they read as zeros anyway), and proposes the `hydrate` entries and
+then the chunk's `hydrated` entry, which replicate to the other data
+members like any write. For a
 `volume_cut` source (a clone) it reads the corresponding column of the
 source volume's frozen view from the source group's leader over the
 peer channel (`peer_wire.hpp`, a new `read_cut` request answered only by

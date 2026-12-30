@@ -100,6 +100,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1687,6 +1688,8 @@ private:
             if (h.kind != proto::MemberKind::witness) {
                 const auto bytes = h.group->written_blocks() * h.group->block_size();
                 e.allocated_bytes = bytes;
+                e.unhydrated_chunks = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                    h.group->unhydrated_chunks(), std::numeric_limits<std::uint32_t>::max()));
                 auto& c = drives[h.drive];
                 c.allocated_bytes += bytes;
                 if (const auto geo = h.group->geometry()) {
