@@ -177,6 +177,9 @@ struct Decision {
     std::optional<MigrationRecord> migration;
     std::uint64_t migration_id{0};
     bool migration_done{false};
+    // delete_volume of a migration's end that no longer serves, whose
+    // other end is on hold: the lineage lives on there, so its key stays.
+    bool keep_lineage{false};
     friend auto operator==(const Decision&, const Decision&) -> bool = default;
 };
 
@@ -1798,7 +1801,7 @@ private:
         _outer_sent.erase(d.volume_id);
         const bool last = std::ranges::none_of(
             _volumes, [&](const auto& kv) { return kv.second.layout.lineage_id == lineage; });
-        if (last && !std::ranges::binary_search(_erased, lineage)) {
+        if (last && !d.keep_lineage && !std::ranges::binary_search(_erased, lineage)) {
             Decision e;
             e.kind = Decision::Kind::erase_lineage;
             e.lineage_id = lineage;
@@ -1896,8 +1899,10 @@ private:
     // ---- migrations -----------------------------------------------------
 
     // delete_volume() without the migration check: a migration's own
-    // delete of the end that no longer serves.
-    [[nodiscard]] auto delete_now(std::uint64_t volume, Time now) -> std::expected<void, Error> {
+    // delete of the end that no longer serves (`keep_lineage` when the
+    // end that serves is on hold).
+    [[nodiscard]] auto delete_now(std::uint64_t volume, Time now, bool keep_lineage = false)
+        -> std::expected<void, Error> {
         auto v = settled(volume);
         if (!v) {
             return std::unexpected(v.error());
@@ -1909,6 +1914,7 @@ private:
         d.kind = Decision::Kind::delete_volume;
         d.volume_id = volume;
         d.lineage_id = (*v)->layout.lineage_id;
+        d.keep_lineage = keep_lineage;
         propose(d, now);
         return {};
     }
@@ -1949,9 +1955,14 @@ private:
             _transport->migration_changed(m, true);
             // The end that no longer serves goes (its attachments are
             // already gone from its layout).
-            const auto& gone = m.state == MigrationState::cut_over ? m.source : m.target;
+            // When the end that serves is on hold, the lineage's last khold
+            // volume going is not the lineage going: its key must stay.
+            const bool cut = m.state == MigrationState::cut_over;
+            const auto& gone = cut ? m.source : m.target;
+            const auto& serving = cut ? m.target : m.source;
             if (gone.backend == proto::MirrorBackend::khold) {
-                (void)delete_now(gone.volume_id, now);
+                (void)delete_now(gone.volume_id, now,
+                                 serving.backend == proto::MirrorBackend::hold);
             }
             return;
         }
