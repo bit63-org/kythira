@@ -946,6 +946,67 @@ BOOST_AUTO_TEST_CASE(hold_to_khold_waits_for_the_hold_end, *boost::unit_test::ti
     BOOST_CHECK_EQUAL(*gen, 4U);
 }
 
+// A migration's khold end that no longer serves goes, but when the end
+// that serves is on hold the lineage lives on there: deleting the
+// lineage's last khold volume must not erase it, or its key would be
+// destroyed under the hold volume (and the lineage closed to a migration
+// back). Both ways: khold to hold cut over, and hold to khold stopped.
+BOOST_AUTO_TEST_CASE(a_volume_moved_onto_hold_keeps_its_lineage, *boost::unit_test::timeout(30)) {
+    World w;
+    BOOST_REQUIRE(w.c.create_volume(spec(1), w.now).has_value());
+    step(w, {1});
+    const auto lineage = w.c.volume(1)->layout.lineage_id;
+    BOOST_REQUIRE(
+        w.c.start_migration({.id = mig, .source = khold_end(1), .target = hold_end(60)}, w.now)
+            .has_value());
+    w.c.hold_end_ready(mig, kc::MigrationState::prepare);
+    step(w, {1});
+    BOOST_REQUIRE(state_of(w) == kc::MigrationState::copy);  // detached: no mirror
+    w.c.hold_end_ready(mig, kc::MigrationState::copy);
+    step(w, {1});
+    BOOST_REQUIRE(w.c.copy_complete(mig, w.now).has_value());
+    step(w, {1});
+    BOOST_REQUIRE(state_of(w) == kc::MigrationState::cut_over);
+    w.c.hold_end_ready(mig, kc::MigrationState::cut_over);
+    step(w, {1});
+    step(w, {});
+    BOOST_CHECK(w.c.migration(mig) == nullptr);
+    BOOST_CHECK(w.c.volume(1) == nullptr);
+    BOOST_CHECK(w.t.destroyed.empty());
+    BOOST_CHECK(!w.c.lineage_erased(lineage));
+
+    // Back from hold, stopped midway: the khold target goes, hold serves.
+    const proto::VolumeAttachment att{10, 99, 3, proto::AttachMode::rw};
+    auto target = spec(2, lineage);
+    BOOST_REQUIRE(w.c.start_migration({.id = mig + 1,
+                                       .source = hold_end(60),
+                                       .target = khold_end(2),
+                                       .target_volume = target,
+                                       .capacity_blocks = target.capacity_blocks,
+                                       .attachments = {att}},
+                                      w.now)
+                      .has_value());
+    step(w, {2});
+    BOOST_REQUIRE(w.c.volume(2) != nullptr);
+    BOOST_REQUIRE(w.c.stop_migration(mig + 1).has_value());
+    w.c.hold_end_ready(mig + 1, kc::MigrationState::stop);
+    step(w, {2});
+    step(w, {});
+    BOOST_CHECK(w.c.migration(mig + 1) == nullptr);
+    BOOST_CHECK(w.c.volume(2) == nullptr);
+    BOOST_CHECK(w.t.destroyed.empty());
+    BOOST_CHECK(!w.c.lineage_erased(lineage));
+
+    // An ordinary delete of the lineage's last khold volume still erases
+    // it (khold to khold keeps it on the target, as before).
+    BOOST_REQUIRE(w.c.create_volume(spec(3, lineage), w.now).has_value());
+    step(w, {3});
+    BOOST_REQUIRE(w.c.delete_volume(3, w.now).has_value());
+    step(w, {});
+    BOOST_CHECK(w.c.lineage_erased(lineage));
+    BOOST_CHECK(w.t.destroyed == std::vector<std::uint64_t>{lineage});
+}
+
 // Task 32, Requirement 22.6: a host fault is the loss of the host's one
 // khold node, whatever its placement; an unknown host is refused.
 BOOST_AUTO_TEST_CASE(a_lost_host_loses_its_node, *boost::unit_test::timeout(30)) {
