@@ -11,16 +11,18 @@
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL https://github.com/bit63-org/antikythera.git
-    # main on 2026-12-29 with bit63-org/antikythera#371 and #372 (khold
-    # task 19: SourceKind::mirror, the hold volume master's mirror-target
-    # calls, and AttachmentState::mirroring, the report a migration's
-    # initiators send once they write to both ends). Earlier pins: ddf098c
+    # main on 2026-12-30 with bit63-org/antikythera#383 (khold task 20:
+    # the hold volume master's delete_migrated(), which removes a
+    # migration's hold end without erasing the lineage the khold end
+    # still serves). Earlier pins: fd0a56a (2026-12-29, #371 and #372,
+    # khold task 19: SourceKind::mirror, the hold volume master's
+    # mirror-target calls, and AttachmentState::mirroring), ddf098c
     # (2026-12-28, #364, #365 and #370: ObjectStore list/remove, S3
     # ListObjectsV2 and DELETE, the VolumeLayout source section, 2^24-chunk
     # manifests), 68b7afc (2026-12-28, #362, the service VM reports and
     # SERVICE_VM mailbox command), c3ff274 (2026-12-16, #224, the hold
     # volume master's export/restore interface).
-    REF fd0a56ac3815a2265cb266d9ecfedb44c28f3be1
+    REF 02350151b5b235269c3feafa51c45e2a47a63e53
     FETCH_REF main
 )
 

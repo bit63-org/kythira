@@ -1,6 +1,6 @@
 {
   "name": "antikythera-proto",
-  "version-date": "2026-12-29",
+  "version-date": "2026-12-30",
   "description": "Antikythera's header-only wire formats (src/proto/, the src/common/ wire and CRC32C helpers they use, helm's mailbox slot codec, the hold volume master's sources and the object store client's): hold wire versions 1 and 2, VolumeLayout, ReplicaConfig, reports and the signing test vectors. Consumed by kythira's khold module (.kiro/specs/khold-block-service/ Requirement 1.4) and EC2 module (.kiro/specs/ec2-compatible-api/ task 1), exported as antikythera::proto. Nothing is compiled by the port: the mailbox codec, volume master and object store client are installed as source for the consumer to build.",
   "homepage": "https://github.com/bit63-org/antikythera",
   "license": "Apache-2.0"
