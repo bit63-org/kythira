@@ -3301,10 +3301,13 @@ jobs:
       - name: Measure coverage
         id: coverage
         run: |
-          # Merge per-process profiles into a single profdata file.
-          mapfile -t PROFRAW < <(find build-coverage -name '*.profraw')
-          llvm-profdata-18 merge -sparse "${PROFRAW[@]}" \
-            -o build-coverage/merged.profdata
+          # Merge per-process profiles into a single profdata file. A
+          # profile left corrupt by a test that crashed (and then passed on
+          # retry) is left out with a warning, but only as many as the
+          # ctest log has crashed tests; see the script.
+          scripts/merge-coverage-profiles.py build-coverage \
+            --ctest-log ctest-coverage-out.txt \
+            --output build-coverage/merged.profdata
 
           # Collect instrumented test binaries (no extension = executable).
           mapfile -t BINS < <(find build-coverage/tests -maxdepth 1 \
@@ -4434,6 +4437,8 @@ jobs:
         run: python3 scripts/tests/test_pick_runner.py -v
       - name: Stale-run canceller passes its tests
         run: python3 scripts/tests/test_cancel_stale_runs.py -v
+      - name: Coverage profile merge passes its tests
+        run: python3 scripts/tests/test_merge_coverage_profiles.py -v
       - name: Every services/ module uses only Kythira's public surface
         run: python3 scripts/check_module_boundaries.py
       # .kiro/specs/shared-raft-instantiations/ Requirement 6.2: a test that
