@@ -12,6 +12,9 @@ It takes a signed release directory, as the sign stage leaves it:
     DIR/images/<digest>/manifest      ak-image-pack --host's four objects,
     DIR/images/<digest>/descriptor    descriptor and release signed by
     DIR/images/<digest>/release       ak-image-sign
+    DIR/boot/<digest>/<file>          a firmware-loaded binary (metal's
+                                      iPXE, snponly.efi), Secure Boot
+                                      signed and not packed
 
 and writes it to the fleet's boot store, then registers the images
 metal boots by role. It holds no signing key and needs none: it checks
@@ -23,7 +26,7 @@ Order, so that a reader never sees a release whose objects are missing
 and a failure part way leaves nothing that names it:
 
   1. per image: data, manifest, descriptor, release, under
-     v1/images/<digest>/;
+     v1/images/<digest>/; per boot binary, v1/boot/<digest>/<file>;
   2. the ledger entry, v1/releases/<number>, with If-None-Match: * so two
      releases racing for a number cannot both win;
   3. PutImage for each Kythira host image (role khold or s3_storage).
@@ -66,6 +69,8 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 KINDS = {"hull", "kythira-host", "discovery", "wipe", "card", "helm-guest", "storage-vm",
          "service-vm"}
 SERVICES = ("khold", "s3_storage")
+# Firmware-loaded binaries and the one file name each is published as.
+BOOT_KINDS = {"ipxe": "snponly.efi"}
 METAL_TARGET = "KythiraMetal_20261127."
 METAL_CONTENT_TYPE = "application/x-amz-json-1.1"
 
@@ -139,6 +144,26 @@ def load_release(root):
             want = img.get(f"{name}_sha256", "")
             if sha256((d / name).read_bytes()) != want:
                 raise PublishError(f"{where}: images/{digest}/{name} is not {name}_sha256")
+    boot = entry.get("boot", [])
+    if not isinstance(boot, list):
+        raise PublishError("release.json: boot is not a list")
+    kinds = set()
+    for i, b in enumerate(boot):
+        where = f"release.json: boot {i}"
+        if not isinstance(b, dict) or b.get("kind") not in BOOT_KINDS:
+            raise PublishError(f"{where}: unknown kind {b.get('kind') if isinstance(b, dict) else b!r}")
+        if b["kind"] in kinds:
+            raise PublishError(f"{where}: {b['kind']} listed twice")
+        kinds.add(b["kind"])
+        if b.get("file") != BOOT_KINDS[b["kind"]]:
+            raise PublishError(f"{where}: {b['kind']} is published as {BOOT_KINDS[b['kind']]}")
+        if not is_hex64(b.get("digest")):
+            raise PublishError(f"{where}: digest is not SHA-256 hex")
+        f = root / "boot" / b["digest"] / b["file"]
+        if not f.is_file():
+            raise PublishError(f"{where}: boot/{b['digest']}/{b['file']} missing")
+        if sha256(f.read_bytes()) != b["digest"]:
+            raise PublishError(f"{where}: boot/{b['digest']}/{b['file']} is not its digest")
     return entry
 
 
@@ -377,6 +402,9 @@ def publish(root, store, metal=None, store_bucket=None, store_prefix="", log=pri
         for name in OBJECTS:
             put_once(store, f"v1/images/{digest}/{name}",
                      (root / "images" / digest / name).read_bytes(), log)
+    for b in entry.get("boot", []):
+        put_once(store, f"v1/boot/{b['digest']}/{b['file']}",
+                 (root / "boot" / b["digest"] / b["file"]).read_bytes(), log)
     n = entry["number"]
     try:
         put_once(store, f"v1/releases/{n}", ledger, log)
@@ -400,6 +428,12 @@ def publish(root, store, metal=None, store_bucket=None, store_prefix="", log=pri
             key = f"v1/images/{img['digest']}/data"
             where = f"{store_bucket}/{store_prefix + '/' if store_prefix else ''}{key}"
             settings[f"KYTHIRA_METAL_{img['kind'].upper()}_IMAGE"] = f"{img['digest']} {where}"
+    for b in entry.get("boot", []):
+        # metal reads the iPXE binary from a local file
+        # (KYTHIRA_METAL_IPXE_BINARY): this says which object to fetch.
+        key = f"v1/boot/{b['digest']}/{b['file']}"
+        where = f"{store_bucket}/{store_prefix + '/' if store_prefix else ''}{key}"
+        settings[f"KYTHIRA_METAL_{b['kind'].upper()}_BINARY"] = f"{b['digest']} {where}"
     return {
         "fleet": entry["fleet"],
         "number": n,

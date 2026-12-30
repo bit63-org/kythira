@@ -12,6 +12,11 @@ In Requirement 4's order, per image:
      the fleet's db key (sb_sign.py, the key in KMS or a test file) and
      checked with sbverify against the profile's db certificate;
      service VM images are not booted by firmware and stay as built;
+     metal's iPXE binary (kind ipxe) is Secure Boot signed the same way
+     and is not packed: UEFI HTTP Boot loads it straight from the boot
+     node, which no helm or hull ever reads a descriptor for, so it goes
+     to DIR/boot/<SHA-256 of the signed file>/snponly.efi and the
+     release's "boot" list instead of images/;
   2. the result is packed with antikythera's ak-image-pack --host
      (kind, service, release number, channel, minimum firmware, key ID);
   3. the descriptor's and the release's signed bytes, which
@@ -20,8 +25,9 @@ In Requirement 4's order, per image:
      with antikythera's own decoders and verifier against the profile's
      image keys, the service marker included, before it writes.
 
-The output, DIR/release.json and DIR/images/<digest>/{data,manifest,
-descriptor,release}, is what publish.py publishes; nothing here writes
+The output, DIR/release.json, DIR/images/<digest>/{data,manifest,
+descriptor,release} and DIR/boot/<digest>/snponly.efi, is what
+publish.py publishes; nothing here writes
 outside DIR or holds a store credential.
 
 Discovery and wipe are one file. v1/images/<digest>/ holds one
@@ -47,6 +53,8 @@ import kms_sign  # noqa: E402
 import sb_sign  # noqa: E402
 
 UKI_KINDS = ("discovery", "wipe", "kythira-host")
+# Firmware loads these directly: Secure Boot signed, never packed.
+BOOT_KINDS = {"ipxe": "snponly.efi"}
 PACK_KINDS = ("discovery", "kythira-host", "service-vm")
 HOST_ROLES = {"kythira-host-khold": "khold", "kythira-host-s3": "s3_storage"}
 
@@ -81,7 +89,7 @@ def load_build(build_dir, profile):
         raise SignReleaseError("the build was made from another profile than this one")
     by_file = {}
     for img in m["images"]:
-        if img["kind"] not in UKI_KINDS + ("service-vm",):
+        if img["kind"] not in UKI_KINDS + ("service-vm",) + tuple(BOOT_KINDS):
             raise SignReleaseError(f"{img['name']}: kind {img['kind']} is not signed here")
         by_file.setdefault(img["file"], []).append(img)
     for file, imgs in by_file.items():
@@ -159,6 +167,7 @@ def sign_release(a, profile, log=print):
     if out.exists() and any(out.iterdir()):
         raise SignReleaseError(f"{out} is not empty")
     (out / "images").mkdir(parents=True, exist_ok=True)
+    boot = []
 
     signed_files = {}   # build file -> (signed path, digest, image dir)
     entries = []
@@ -175,6 +184,20 @@ def sign_release(a, profile, log=print):
         order = sorted(m["images"], key=lambda i: i["kind"] == "wipe")
         for img in order:
             name, kind, file = img["name"], img["kind"], img["file"]
+            if kind in BOOT_KINDS:
+                data = (build / file).read_bytes()
+                if sha256(data) != img["sha256"]:
+                    raise SignReleaseError(f"{name}: {file} is not the build's SHA-256")
+                log(f"{name}: Secure Boot signing")
+                data = secure_boot_sign(data, a.db_key, db_cert, epoch, a.sbverify, a.aws)
+                signing["calls"]["db"] += 1
+                digest = sha256(data)
+                dest = out / "boot" / digest
+                dest.mkdir(parents=True)
+                (dest / BOOT_KINDS[kind]).write_bytes(data)
+                boot.append({"kind": kind, "name": name, "digest": digest,
+                             "file": BOOT_KINDS[kind], "unsigned_sha256": img["sha256"]})
+                continue
             if kind == "wipe":
                 digest, image_dir = signed_files[file][1:]
             else:
@@ -223,7 +246,7 @@ def sign_release(a, profile, log=print):
     entry = {"format": 1, "fleet": profile["fleet"], "number": a.number,
              "channel": a.channel, "epoch": epoch, "kythira": a.kythira,
              "antikythera": a.antikythera, "profile": profile["digest"],
-             "toolchain": m.get("toolchain", {}), "images": entries,
+             "toolchain": m.get("toolchain", {}), "images": entries, "boot": boot,
              "signing": {**signing, "finished": now_utc(),
                          "image_key": a.image_key, "db_key": a.db_key},
              "approver": a.approver, "run": a.run}
