@@ -73,6 +73,12 @@ if(OpenSSL_FOUND AND Boost_FOUND)
     add_executable(khold_testctl khold_testctl/main.cpp)
     target_compile_features(khold_testctl PRIVATE cxx_std_23)
     target_link_libraries(khold_testctl PRIVATE kythira_khold OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    # Snapshots (task 27f): the S3 client the stand-in controller's host
+    # assembles manifests and sweeps lineages with.
+    if(TARGET kythira_khold_ak_objstore)
+        target_link_libraries(khold_testctl PRIVATE kythira_khold_ak_objstore)
+        target_compile_definitions(khold_testctl PRIVATE KYTHIRA_KHOLD_HAS_OBJSTORE=1)
+    endif()
     set_target_properties(khold_testctl PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     # Task 33: with the metal module in the build, `controller
     # --metal-listen` serves metal's host link and `metal` plays metal's

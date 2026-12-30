@@ -641,7 +641,7 @@ start at once). 30-31 close the spec.
     snapshots")
   - _Requirements: 17.1_
 
-- [ ] 27a. **(antikythera)** Object store listing and deletion
+- [x] 27a. **(antikythera)** Object store listing and deletion
   - `ObjectStore::list(prefix, after)` and `remove(key)`; S3
     ListObjectsV2 (response parsed strictly with ak::wire-style bounds, a
     fuzz target) and DELETE in `S3ObjectStore`; the loopback emulator
@@ -650,7 +650,7 @@ start at once). 30-31 close the spec.
     reserved word (0 for an unsourced volume)
   - _Requirements: 17.1_
 
-- [ ] 27b. Port bump and snapshot geometry
+- [x] 27b. Port bump and snapshot geometry
   - `antikythera-proto` port at 27a's merge; installs `src/objstore/`
     (manifest, `ObjectStore`, `Fetcher`, `ChunkCache`, S3 client, SigV4,
     HTTP response parser) as sources the khold module compiles
@@ -659,7 +659,7 @@ start at once). 30-31 close the spec.
     target
   - _Requirements: 17.1_
 
-- [ ] 27c. Block store: changed chunks and frozen views
+- [x] 27c. Block store: changed chunks and frozen views
   - `changes` bitmap set by applied writes, zeros and reconciles (not
     hydrates), synced with `data` and `meta`; per-cut side files that
     preserve a pending chunk before its first change; crash tests at
@@ -674,7 +674,7 @@ start at once). 30-31 close the spec.
     `cut_done`
   - _Requirements: 17.1_
 
-- [ ] 27e. Column upload
+- [x] 27e. Column upload
   - Leader reads the frozen view, hashes, `HEAD`/`PUT`s chunks, writes the
     part from the group's base, proposes `cut_done(ok)`;
     `snapshot_progress` reports; restart of an upload under a new leader
@@ -694,8 +694,17 @@ start at once). 30-31 close the spec.
     its records; nodes answer snapshot ops with a group bitmask, end an
     abort only once `cut_done(failed)` committed, and answer an upload of
     a cut a group already ended (`khold_controller_snapshot_test`)
-  - Part 2 (left): `khold_testctl` assembles and sweeps against an S3
-    store, the node's store configuration, the container scenario
+  - Part 2: nodes take signed ops from an op directory (`OpInbox`) and
+    upload to the stores in `KYTHIRA_KHOLD_SNAPSHOT_STORES`; the host's
+    side as a library (`controller/snapshot_host.hpp`: manifest assembly,
+    lineage sweep; `khold_snapshot_host_test`); `khold_testctl` runs it
+    against an S3 stand-in (`khold_testctl s3`), and `run.sh snapshot`
+    takes snapshots under load and checks each read back is one point in
+    time of the load's writes (`snapshot-check`), then deletes one
+  - Left: ak-khold must take `volume_op` from helm's sideband and write
+    it to the node's op directory (antikythera); the production host is
+    the EC2 module's volume group leader (with ec2-compatible-api task
+    13); 27d's sim case for leader loss during a prepare
   - _Requirements: 17.1_
 
 - [ ] 28. Restore, hydration and clones
@@ -706,7 +715,7 @@ start at once). 30-31 close the spec.
     hydration and clones")
   - _Requirements: 17.1, 17.2_
 
-- [ ] 28a. **(antikythera)** Layout source
+- [x] 28a. **(antikythera)** Layout source
   - `layout_flags::sourced` and the `source` section of `VolumeLayout`
     (kind, store, manifest name, chunk shift, rate, fast, source volume
     and cut); vectors; oar-blk's khold initiator ignores it; port bump
