@@ -145,6 +145,12 @@ struct MigrationRecord {
     // The copier's progress mark: blocks [0, copied_blocks) are on the
     // target (hydrated or written by the guest through the mirror).
     std::uint64_t copied_blocks{0};
+    // The volume's attachments at the start, by ID (fixed: attach and
+    // detach are refused while it migrates). Their servers hear every
+    // khold end's layout until the migration ends, including the one that
+    // drops them at cut-over or a stop, which is how an initiator learns
+    // that a mirror is over.
+    std::vector<proto::VolumeAttachment> attachments;
     friend auto operator==(const MigrationRecord&, const MigrationRecord&) -> bool = default;
 };
 
@@ -481,6 +487,8 @@ public:
             return std::unexpected(Error::bad_spec);
         }
         r.attached = !attachments.empty();
+        r.attachments = attachments;
+        std::ranges::sort(r.attachments, {}, &proto::VolumeAttachment::attachment_id);
         if (m.target.backend == B::khold) {
             const auto& t = *m.target_volume;
             if (t.volume_id != m.target.volume_id || t.capacity_blocks != r.capacity_blocks ||
@@ -1809,8 +1817,11 @@ private:
         }
     }
 
-    // Members by group order, then attachment servers; each once.
-    [[nodiscard]] static auto recipients(const VolumeRecord& rec) -> std::vector<std::uint64_t> {
+    // Members by group order, then gateways and attachment servers, then
+    // the servers of the attachments of a migration the volume is a khold
+    // end of (a layout that drops them at cut-over or a stop must still
+    // reach them); each once.
+    [[nodiscard]] auto recipients(const VolumeRecord& rec) const -> std::vector<std::uint64_t> {
         std::vector<std::uint64_t> out;
         auto add = [&](std::uint64_t s) {
             if (std::ranges::find(out, s) == out.end()) {
@@ -1827,6 +1838,13 @@ private:
         }
         for (const auto& a : rec.layout.attachments) {
             add(a.server_id);
+        }
+        for (const auto& [id, m] : _migrations) {
+            if (is_khold_end(m, rec.layout.volume_id)) {
+                for (const auto& a : m.attachments) {
+                    add(a.server_id);
+                }
+            }
         }
         return out;
     }
@@ -2061,20 +2079,6 @@ private:
         return true;
     }
 
-    // The attachments a migration's initiators mirror: its khold end's
-    // layout's (the target's holds the source's from prepare on).
-    [[nodiscard]] auto mirrored_attachments(const MigrationRecord& m) const
-        -> const std::vector<proto::VolumeAttachment>* {
-        for (const auto& end : {m.target, m.source}) {
-            if (end.backend != proto::MirrorBackend::khold) {
-                continue;
-            }
-            const auto it = _volumes.find(end.volume_id);
-            return it == _volumes.end() ? nullptr : &it->second.layout.attachments;
-        }
-        return nullptr;
-    }
-
     // An initiator says it writes to the migration's target as well: the
     // report names the target volume and comes from the attachment's
     // server, and the attachment and generation must be one it mirrors.
@@ -2083,9 +2087,7 @@ private:
             if (m.state != MigrationState::mirror || m.target.volume_id != a.volume_id) {
                 continue;
             }
-            const auto* atts = mirrored_attachments(m);
-            if (atts == nullptr ||
-                std::ranges::none_of(*atts, [&](const proto::VolumeAttachment& v) {
+            if (std::ranges::none_of(m.attachments, [&](const proto::VolumeAttachment& v) {
                     return v.attachment_id == a.attachment_id && v.generation == a.generation &&
                            v.server_id == server;
                 })) {
@@ -2097,12 +2099,8 @@ private:
 
     // Every attachment of the migration has reported mirroring.
     [[nodiscard]] auto initiators_mirror(const MigrationRecord& m) const -> bool {
-        const auto* atts = mirrored_attachments(m);
-        if (atts == nullptr) {
-            return false;
-        }
         const auto it = _mirroring.find(m.id);
-        return std::ranges::all_of(*atts, [&](const proto::VolumeAttachment& v) {
+        return std::ranges::all_of(m.attachments, [&](const proto::VolumeAttachment& v) {
             return it != _mirroring.end() && it->second.contains({v.attachment_id, v.generation});
         });
     }

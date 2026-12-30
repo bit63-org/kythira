@@ -1007,6 +1007,71 @@ BOOST_AUTO_TEST_CASE(a_volume_moved_onto_hold_keeps_its_lineage, *boost::unit_te
     BOOST_CHECK(w.t.destroyed == std::vector<std::uint64_t>{lineage});
 }
 
+// An initiator learns that a mirror is over from the khold end's layout
+// that drops its mirror flag (antikythera's NetworkConfigs::
+// mirror_outcome): a target's that drops the attachment says stop, a
+// source's that drops it says cut-over. With hold at the other end that
+// layout is the only word, so it must reach the attachment's server even
+// though it no longer lists the attachment; before, it went to members
+// alone and the guest kept writing to an end that fenced it.
+BOOST_AUTO_TEST_CASE(a_layout_that_drops_the_attachment_reaches_its_server,
+                     *boost::unit_test::timeout(30)) {
+    const auto dropped_for = [](const World& w, std::uint64_t volume) {
+        return std::ranges::any_of(w.t.layouts, [&](const proto::VolumeLayout& l) {
+            return l.server_id == 99 && l.volume_id == volume && l.attachments.empty() &&
+                   (l.flags &
+                    (proto::layout_flags::mirror_source | proto::layout_flags::mirror_target)) == 0;
+        });
+    };
+    {
+        // hold -> khold, stopped: the target's layout without it.
+        World w;
+        const proto::VolumeAttachment att{10, 99, 3, proto::AttachMode::rw};
+        auto target = spec(2);
+        BOOST_REQUIRE(w.c.start_migration({.id = mig,
+                                           .source = hold_end(50),
+                                           .target = khold_end(2),
+                                           .target_volume = target,
+                                           .capacity_blocks = target.capacity_blocks,
+                                           .attachments = {att}},
+                                          w.now)
+                          .has_value());
+        step(w, {2});
+        BOOST_CHECK(std::ranges::any_of(w.t.layouts, [](const proto::VolumeLayout& l) {
+            return l.server_id == 99 && l.volume_id == 2 && l.attachments.size() == 1;
+        }));
+        BOOST_REQUIRE(w.c.stop_migration(mig).has_value());
+        w.c.hold_end_ready(mig, kc::MigrationState::stop);
+        step(w, {2});
+        BOOST_CHECK(dropped_for(w, 2));
+    }
+    {
+        // khold -> hold, cut over: the source's layout without it.
+        World w;
+        BOOST_REQUIRE(w.c.create_volume(spec(1), w.now).has_value());
+        step(w, {1});
+        BOOST_REQUIRE(w.c.attach(1, 10, 99, proto::AttachMode::rw, w.now).has_value());
+        step(w, {1});
+        BOOST_REQUIRE(
+            w.c.start_migration({.id = mig, .source = khold_end(1), .target = hold_end(60)}, w.now)
+                .has_value());
+        w.c.hold_end_ready(mig, kc::MigrationState::prepare);
+        step(w, {1});
+        BOOST_REQUIRE(state_of(w) == kc::MigrationState::mirror);
+        w.c.hold_end_ready(mig, kc::MigrationState::mirror);
+        report_mirroring(w, 99, 10, 60, 1);
+        step(w, {1});
+        BOOST_REQUIRE(state_of(w) == kc::MigrationState::copy);
+        w.c.hold_end_ready(mig, kc::MigrationState::copy);
+        step(w, {1});
+        BOOST_REQUIRE(w.c.copy_complete(mig, w.now).has_value());
+        step(w, {1});
+        BOOST_REQUIRE(state_of(w) == kc::MigrationState::cut_over);
+        BOOST_CHECK(w.c.volume(1)->layout.attachments.empty());
+        BOOST_CHECK(dropped_for(w, 1));
+    }
+}
+
 // Task 32, Requirement 22.6: a host fault is the loss of the host's one
 // khold node, whatever its placement; an unknown host is refused.
 BOOST_AUTO_TEST_CASE(a_lost_host_loses_its_node, *boost::unit_test::timeout(30)) {
