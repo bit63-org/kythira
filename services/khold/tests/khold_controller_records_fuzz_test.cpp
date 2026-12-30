@@ -143,8 +143,8 @@ auto sample_records() -> kythira::record_map {
                               .geometry = {},
                               .parent = {},
                               .name = {}};
-    records.emplace("s/0000000000000032", kc::encode_snapshot(done));
-    records.emplace("s/0000000000000033", kc::encode_snapshot(queued));
+    records.emplace("s/0000000000000032", kc::encode_snapshot(done).value());
+    records.emplace("s/0000000000000033", kc::encode_snapshot(queued).value());
     records.emplace("n/0000000000000000", kc::encode_u64(6));
     records.emplace("f/0000000000000001", kc::encode_u64(5));
     records.emplace("o/00000000000003e9", std::vector<std::byte>{});

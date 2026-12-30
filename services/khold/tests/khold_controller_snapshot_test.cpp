@@ -10,12 +10,15 @@
 // through lineage sweeps that wait for uploads, lineage erasure only once
 // nothing of it is left, and a controller rebuilt mid-cut and mid-upload.
 // Restores (task 28d): the source in the first layout, fast restores
-// creating until hydrated, and what waits for hydration.
+// creating until hydrated, what waits for hydration, and clones: a clone
+// cut on the source, the clone's layout with the cut, each side's layout
+// to the other's members, and the cut ended once the clone is hydrated.
 
 #define BOOST_TEST_MODULE khold_controller_snapshot_test
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/khold/controller/controller.hpp>
+#include <kythira/khold/controller/controller_records.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -44,7 +47,8 @@ struct FakeTransport final : kc::Transport {
     std::vector<std::uint64_t> destroyed;
 
     auto propose(const kc::Decision& d) -> void override { proposed.push_back(d); }
-    auto send_layout(const proto::VolumeLayout&) -> void override {}
+    std::vector<proto::VolumeLayout> layouts;
+    auto send_layout(const proto::VolumeLayout& l) -> void override { layouts.push_back(l); }
     auto send_volume_deleted(std::uint64_t, std::uint64_t) -> void override {}
     auto send_volume_key(const kc::KeyGrant&) -> void override {}
     auto destroy_lineage_key(std::uint64_t l) -> void override { destroyed.push_back(l); }
@@ -838,4 +842,168 @@ BOOST_AUTO_TEST_CASE(a_lazy_restore_attaches_at_once, *boost::unit_test::timeout
     BOOST_CHECK(w.c.delete_snapshot(50, w.now).error() == Error::hydrating);  // volume 3
     w.commit_all();
     BOOST_CHECK(w.c.delete_snapshot(50, w.now).error() == Error::hydrating);
+}
+
+// Task 28d, Requirement 11.6: a clone is a `clone` cut on the source
+// (CloneVolume, then the snapshot commit), then the clone's first layout,
+// which names the cut and keeps the source's width, committed with the
+// record's move to cloning. Each side's data members get the other's
+// layout. The source cannot be grown or deleted while the clone
+// hydrates; once every clone group reports itself hydrated the cut is
+// aborted on the source and the record goes.
+BOOST_AUTO_TEST_CASE(a_clone_cuts_the_source_and_ends_the_cut_once_hydrated,
+                     *boost::unit_test::timeout(30)) {
+    World w;
+    const auto& src = w.volume(1, 100);
+    const auto blocks = src.layout.capacity_blocks;
+    const auto make = [&](std::uint64_t id, std::uint64_t lineage, std::uint64_t size) {
+        return w.c.create_volume(
+            {.volume_id = id,
+             .lineage_id = lineage,
+             .capacity_blocks = size,
+             .source = kc::VolumeSource{.kind = kc::VolumeSource::Kind::clone, .source_volume = 1}},
+            w.now);
+    };
+    BOOST_CHECK(make(2, 200, blocks).error() == Error::bad_spec);      // another lineage
+    BOOST_CHECK(make(2, 100, blocks * 2).error() == Error::bad_spec);  // another size
+    BOOST_REQUIRE(make(2, 100, blocks).has_value());
+    BOOST_CHECK(make(2, 100, blocks).error() == Error::duplicate_volume);
+    w.commit_all();
+    const auto rid = kc::clone_record_id(2);
+    BOOST_CHECK(w.state(rid) == SnapshotState::queued);
+    BOOST_CHECK(w.c.volume(2) == nullptr);
+    BOOST_CHECK(w.c.resize(1, blocks * 2, w.now).error() == Error::snapshotting);
+    BOOST_CHECK(w.c.delete_snapshot(rid, w.now).error() == Error::unknown_snapshot);
+
+    // The cut: CloneVolume prepares it on every source group's leader.
+    w.c.tick(w.now);
+    w.commit_all();
+    BOOST_CHECK(w.state(rid) == SnapshotState::cutting);
+    const auto cut = w.c.snapshot(rid)->cut_id;
+    const auto prepares = w.t.take(Kind::clone);
+    BOOST_REQUIRE(!prepares.empty());
+    BOOST_CHECK(w.t.take(Kind::snapshot_prepare).empty());
+    for (const auto& op : prepares) {
+        const auto& cl = std::get<proto::CloneVolume>(op.args);
+        BOOST_CHECK_EQUAL(cl.cut_id, cut);
+        BOOST_CHECK_EQUAL(cl.new_volume_id, 2U);
+        BOOST_CHECK_EQUAL(op.volume_id, 1U);
+        w.answer(op, w.led(1, op.server_id));
+    }
+    BOOST_REQUIRE_GT(w.answer_all(Kind::snapshot_commit), 0U);
+    BOOST_REQUIRE_EQUAL(w.t.proposed.size(), 1U);
+    w.commit_all();
+    BOOST_CHECK(w.state(rid) == SnapshotState::cloning);
+    BOOST_CHECK(w.t.take(Kind::snapshot_upload).empty());
+    const auto* clone = w.c.volume(2);
+    BOOST_REQUIRE(clone != nullptr);
+    BOOST_REQUIRE(clone->layout.source.has_value());
+    const auto& cs = *clone->layout.source;
+    BOOST_CHECK(cs.kind == proto::LayoutSourceKind::volume_cut);
+    BOOST_CHECK_EQUAL(cs.source_volume, 1U);
+    BOOST_CHECK_EQUAL(cs.cut_id, cut);
+    BOOST_CHECK_EQUAL(cs.hydrate_mib_per_s, 64U);
+    BOOST_CHECK_EQUAL(clone->layout.groups.size(), src.layout.groups.size());
+    BOOST_CHECK_EQUAL(clone->layout.stripe_unit, src.layout.stripe_unit);
+    BOOST_CHECK_EQUAL(clone->layout.lineage_id, 100U);
+    BOOST_CHECK(w.c.delete_volume(1, w.now).error() == Error::snapshotting);
+
+    // The record survives the controller's records.
+    const auto encoded = kc::encode_snapshot(*w.c.snapshot(rid));
+    BOOST_REQUIRE(encoded.has_value());
+    const auto decoded = kc::decode_snapshot(*encoded);
+    BOOST_REQUIRE(decoded.has_value());
+    BOOST_CHECK(*decoded == *w.c.snapshot(rid));
+
+    // Each side's data members that are not in the other get its layout.
+    w.t.layouts.clear();
+    w.c.tick(w.now);
+    const auto in = [](const proto::VolumeLayout& l, std::uint64_t server) {
+        return std::ranges::any_of(l.groups, [&](const auto& g) {
+            return std::ranges::find(g.members, server, &proto::LayoutMember::server_id) !=
+                   g.members.end();
+        });
+    };
+    const auto got = [&](std::uint64_t volume, std::uint64_t server) {
+        return std::ranges::any_of(w.t.layouts, [&](const proto::VolumeLayout& l) {
+            return l.volume_id == volume && l.server_id == server;
+        });
+    };
+    std::size_t crossed = 0;
+    for (const auto& [from, to] :
+         {std::pair{&src.layout, &clone->layout}, std::pair{&clone->layout, &src.layout}}) {
+        for (const auto& g : to->groups) {
+            for (const auto& m : g.members) {
+                if (m.kind == proto::MemberKind::data && !in(*from, m.server_id)) {
+                    BOOST_CHECK(got(from->volume_id, m.server_id));
+                    ++crossed;
+                }
+            }
+        }
+    }
+    BOOST_TEST_MESSAGE("cross layouts: " << crossed);
+    w.t.layouts.clear();
+    w.c.tick(w.now);
+    BOOST_CHECK(std::ranges::none_of(w.t.layouts, [&](const proto::VolumeLayout& l) {
+        return !in(l, l.server_id) && l.volume_id <= 2;  // once per epoch
+    }));
+
+    // Hydrated: the cut is aborted on the source and the record goes.
+    for (const auto& g : clone->layout.groups) {
+        w.leaders[g.group_id] = {g.members.back().server_id, 1};
+    }
+    w.report(2, 7);
+    w.c.tick(w.now);
+    BOOST_CHECK(w.t.proposed.empty());
+    w.report(2, 0);
+    w.c.tick(w.now);
+    w.commit_all();
+    BOOST_CHECK(w.state(rid) == SnapshotState::failing);
+    w.c.tick(w.now);
+    BOOST_REQUIRE_GT(w.answer_all(Kind::snapshot_abort), 0U);
+    w.commit_all();
+    BOOST_CHECK(w.state(rid) == SnapshotState::failed);
+    w.c.tick(w.now);
+    w.commit_all();
+    BOOST_CHECK(w.c.snapshot(rid) == nullptr);
+    BOOST_CHECK(w.c.volume(2) != nullptr);
+    BOOST_CHECK(w.c.resize(1, blocks * 2, w.now).has_value());
+}
+
+// A clone that is deleted before it is hydrated ends the cut too, and one
+// of a volume that is itself still hydrating is refused.
+BOOST_AUTO_TEST_CASE(a_deleted_clone_ends_its_cut, *boost::unit_test::timeout(30)) {
+    World w;
+    const auto& src = w.volume(1, 100);
+    const auto clone_of = [&](std::uint64_t id, std::uint64_t source) {
+        return w.c.create_volume({.volume_id = id,
+                                  .lineage_id = 100,
+                                  .capacity_blocks = src.layout.capacity_blocks,
+                                  .source = kc::VolumeSource{.kind = kc::VolumeSource::Kind::clone,
+                                                             .source_volume = source}},
+                                 w.now);
+    };
+    BOOST_REQUIRE(clone_of(2, 1).has_value());
+    w.commit_all();
+    w.c.tick(w.now);
+    w.commit_all();
+    BOOST_REQUIRE_GT(w.answer_all(Kind::clone), 0U);
+    BOOST_REQUIRE_GT(w.answer_all(Kind::snapshot_commit), 0U);
+    w.commit_all();
+    const auto rid = kc::clone_record_id(2);
+    BOOST_REQUIRE(w.state(rid) == SnapshotState::cloning);
+    BOOST_CHECK(clone_of(3, 2).error() == Error::hydrating);  // a clone of the clone
+
+    BOOST_REQUIRE(w.c.delete_volume(2, w.now).has_value());
+    w.commit_all();
+    BOOST_REQUIRE(w.c.volume(2) == nullptr);
+    w.c.tick(w.now);
+    w.commit_all();
+    BOOST_CHECK(w.state(rid) == SnapshotState::failing);
+    w.c.tick(w.now);
+    BOOST_REQUIRE_GT(w.answer_all(Kind::snapshot_abort), 0U);
+    w.commit_all();
+    w.c.tick(w.now);
+    w.commit_all();
+    BOOST_CHECK(w.c.snapshot(rid) == nullptr);
 }

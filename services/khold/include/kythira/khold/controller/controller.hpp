@@ -166,7 +166,29 @@ enum class SnapshotState : std::uint8_t {
     failed = 5,
     completed = 6,  // `name` is the manifest's
     deleting = 7,   // its manifest goes with the lineage's next sweep
+    // A clone's cut only (task 28d): the cut is committed and the clone
+    // exists, hydrating from it; once every clone group is hydrated (or
+    // the clone is deleted) it goes failing, so the cut is aborted
+    // everywhere, then failed, and the record goes.
+    cloning = 8,
 };
+
+// A clone's first layout, without its source section (the cut ID is not
+// known until the cut is taken), and its groups' preferred leaders.
+struct CloneTarget {
+    proto::VolumeLayout layout;
+    std::vector<std::uint64_t> leaders;
+    std::uint32_t hydrate_mib_per_s{0};
+    bool fast{false};
+    friend auto operator==(const CloneTarget&, const CloneTarget&) -> bool = default;
+};
+
+// A clone's cut record has this bit over the clone's volume ID as its ID,
+// which snapshots never use.
+inline constexpr std::uint64_t clone_record_bit = std::uint64_t{1} << 63U;
+[[nodiscard]] constexpr auto clone_record_id(std::uint64_t clone_volume) noexcept -> std::uint64_t {
+    return clone_record_bit | clone_volume;
+}
 
 // A snapshot as committed. The snapshots of a multi-volume CreateSnapshots
 // share `set_id` (the first one's ID) and one cut ID.
@@ -183,6 +205,9 @@ struct SnapshotRecord {
     SnapshotGeometry geometry;
     proto::ManifestName parent{};
     proto::ManifestName name{};  // completed and deleting: the manifest's SHA-256
+    // A clone's cut on `volume_id` (task 28d), never uploaded: ID
+    // clone_record_id(clone->layout.volume_id), set_id the same.
+    std::optional<CloneTarget> clone;
     friend auto operator==(const SnapshotRecord&, const SnapshotRecord&) -> bool = default;
 };
 
@@ -339,15 +364,21 @@ struct VolumeClass {
 // caller names (always foreign-keyed). `fast` (Requirement 11.5) walks at
 // Options::fast_hydrate_mib_per_s and refuses attachments until every
 // group reports itself hydrated; `hydrate_mib_per_s` zero takes the
-// default rate.
+// default rate. A clone (Requirement 11.6) is of a volume of this
+// controller, hydrated and not migrating, and keeps its lineage, size,
+// block size, stripe unit and width: column g hydrates from the source's
+// column g, read from a `clone` cut on the source that stays open until
+// every clone group is hydrated.
 struct VolumeSource {
     enum class Kind : std::uint8_t {
         snapshot,
-        image
+        image,
+        clone
     };
     Kind kind{Kind::snapshot};
-    std::uint64_t snapshot_id{0};  // snapshot
-    std::uint32_t store_id{0};     // image
+    std::uint64_t snapshot_id{0};    // snapshot
+    std::uint64_t source_volume{0};  // clone
+    std::uint32_t store_id{0};       // image
     proto::ManifestName manifest_name{};
     std::uint8_t chunk_shift{SnapshotGeometry::default_chunk_shift};
     bool fast{false};
@@ -755,11 +786,16 @@ private:
         if (!source) {
             return std::unexpected(source.error());
         }
-        const VolumeRequest req{.capacity_bytes = spec.capacity_blocks * spec.block_size,
-                                .iops = spec.volume_class.iops,
-                                .mib_per_s = spec.volume_class.mib_per_s,
-                                .data_replicas = spec.volume_class.data_replicas,
-                                .witnesses = spec.volume_class.witnesses};
+        const bool clone = *source && (*source)->kind == proto::LayoutSourceKind::volume_cut;
+        const VolumeRequest req{
+            .capacity_bytes = spec.capacity_blocks * spec.block_size,
+            .iops = spec.volume_class.iops,
+            .mib_per_s = spec.volume_class.mib_per_s,
+            .data_replicas = spec.volume_class.data_replicas,
+            .witnesses = spec.volume_class.witnesses,
+            .width = clone ? static_cast<std::uint16_t>(
+                                 _volumes.at((*source)->source_volume).layout.groups.size())
+                           : std::uint16_t{0}};
         auto placed = _inventory->place(req);
         if (!placed) {
             _last_placement_error = placed.error();
@@ -798,6 +834,30 @@ private:
             d.leaders.push_back(placed->groups[g].members.front().server_id);
         }
         l.server_id = l.groups.front().members.front().server_id;
+        if (clone) {
+            // The cut comes first: the clone's layout, which names it, is
+            // committed with the record's move to cloning (cut_committed).
+            const auto& src = **source;
+            l.flags &= static_cast<std::uint16_t>(~proto::layout_flags::sourced);
+            l.source.reset();
+            SnapshotRecord r;
+            r.id = clone_record_id(spec.volume_id);
+            r.volume_id = src.source_volume;
+            r.lineage_id = spec.lineage_id;
+            r.set_id = r.id;
+            r.clone = CloneTarget{.layout = std::move(l),
+                                  .leaders = d.leaders,
+                                  .hydrate_mib_per_s = src.hydrate_mib_per_s,
+                                  .fast = (src.flags & proto::source_flags::fast) != 0};
+            Decision c;
+            c.kind = Decision::Kind::snapshot;
+            c.snapshots.push_back(std::move(r));
+            _inventory->reserve(*placed);
+            _pending_new[spec.volume_id] = *placed;
+            _last_placement_error.reset();
+            propose_snapshot(std::move(c), now);
+            return {};
+        }
         d.layout = std::move(l);
         // Reserved now, so that the next placement sees it before this one
         // commits; a controller rebuilt from committed state reserves what
@@ -845,12 +905,35 @@ private:
             if (r.lineage_id != spec.lineage_id) {
                 s.flags |= proto::source_flags::foreign_key;
             }
-        } else {
+        } else if (src.kind == VolumeSource::Kind::image) {
             s.kind = proto::LayoutSourceKind::image;
             s.chunk_shift = src.chunk_shift;
             s.store_id = src.store_id;
             s.manifest_name = src.manifest_name;
             s.flags |= proto::source_flags::foreign_key;
+        } else {
+            const auto v = _volumes.find(src.source_volume);
+            if (v == _volumes.end() || _proposed.contains(src.source_volume)) {
+                return std::unexpected(v == _volumes.end() ? Error::unknown_volume
+                                                           : Error::pending);
+            }
+            const auto& l = v->second.layout;
+            if (migrating(src.source_volume)) {
+                return std::unexpected(Error::migrating);
+            }
+            if (!hydrated(src.source_volume)) {
+                return std::unexpected(Error::hydrating);  // its own source is not all there
+            }
+            const auto geometry = SnapshotGeometry::of(l);
+            if (!geometry || l.lineage_id != spec.lineage_id ||
+                l.capacity_blocks != spec.capacity_blocks || l.block_size != spec.block_size ||
+                l.stripe_unit != spec.stripe_unit) {
+                return std::unexpected(Error::bad_spec);
+            }
+            s.kind = proto::LayoutSourceKind::volume_cut;
+            s.chunk_shift = geometry->chunk_shift;
+            s.source_volume = src.source_volume;
+            s.cut_id = 1;  // checked as any cut; the real one is taken later
         }
         if (src.fast) {
             s.flags |= proto::source_flags::fast;
@@ -860,6 +943,9 @@ private:
                                                          : _options.hydrate_mib_per_s;
         if (!proto::detail::check_source(s, spec.stripe_unit)) {  // what the codec refuses
             return std::unexpected(Error::bad_spec);
+        }
+        if (s.kind == proto::LayoutSourceKind::volume_cut) {
+            s.cut_id = 0;
         }
         return std::optional<proto::LayoutSource>{s};
     }
@@ -948,6 +1034,9 @@ public:
         }
         if (!hydrated(volume)) {
             return std::unexpected(Error::hydrating);  // the bitmap covers the old column
+        }
+        if (cloned_from(volume)) {
+            return std::unexpected(Error::snapshotting);  // a clone keeps the source's size
         }
         if (capacity_blocks < rec.layout.capacity_blocks) {
             return std::unexpected(Error::shrink);
@@ -1112,7 +1201,8 @@ public:
         d.kind = Decision::Kind::snapshot;
         std::set<std::uint64_t> volumes;
         for (const auto& spec : specs) {
-            if (spec.snapshot_id == 0 || !volumes.insert(spec.volume_id).second) {
+            if (spec.snapshot_id == 0 || (spec.snapshot_id & clone_record_bit) != 0 ||
+                !volumes.insert(spec.volume_id).second) {
                 return std::unexpected(Error::bad_spec);
             }
             if (_snapshots.contains(spec.snapshot_id) ||
@@ -1152,6 +1242,9 @@ public:
     // cut is underway is refused (snapshotting), as is one being deleted
     // already (bad_state).
     [[nodiscard]] auto delete_snapshot(std::uint64_t id, Time now) -> std::expected<void, Error> {
+        if ((id & clone_record_bit) != 0) {
+            return std::unexpected(Error::unknown_snapshot);  // a clone's cut ends by itself
+        }
         const auto it = _snapshots.find(id);
         if (it == _snapshots.end()) {
             return std::unexpected(_proposed_snapshots.contains(id) ? Error::pending
@@ -1181,6 +1274,7 @@ public:
             case SnapshotState::cutting:
             case SnapshotState::uploading:
             case SnapshotState::failing:
+            case SnapshotState::cloning:
                 return std::unexpected(Error::snapshotting);
         }
         propose_snapshot(std::move(d), now);
@@ -1296,7 +1390,8 @@ public:
             const auto st = kv.second.state;
             return kv.second.volume_id == volume &&
                    (st == SnapshotState::cutting || st == SnapshotState::uploading ||
-                    st == SnapshotState::failing || (queued && st == SnapshotState::queued));
+                    st == SnapshotState::failing || st == SnapshotState::cloning ||
+                    (queued && st == SnapshotState::queued));
         });
     }
 
@@ -1475,6 +1570,7 @@ public:
         drive_migrations(now);
         drive_snapshots(now);
         for (auto& [id, rec] : _volumes) {
+            publish_watchers(rec);
             if (complete(rec, rec.layout.epoch)) {
                 publish_outer(rec);
                 continue;
@@ -1827,6 +1923,19 @@ public:
             refresh_accepts(id);
         }
         restore_snapshots(s);
+        for (const auto& [_, r] : _snapshots) {
+            const auto clone = r.clone ? r.clone->layout.volume_id : 0;
+            if (clone != 0 && !_volumes.contains(clone) &&
+                (r.state == SnapshotState::queued || r.state == SnapshotState::cutting)) {
+                VolumeRecord planned;
+                planned.layout = r.clone->layout;
+                planned.leaders = r.clone->leaders;
+                const auto p = placement_of(planned);
+                _inventory->reserve(p);
+                _pending_new[clone] = p;
+            }
+        }
+        _watch_sent.clear();
     }
 
     // A stripe group's ID: unique per volume and group index (G <= 64).
@@ -2341,6 +2450,7 @@ private:
         _hydrated.erase(d.volume_id);
         _published.erase(d.volume_id);
         _outer_sent.erase(d.volume_id);
+        std::erase_if(_watch_sent, [&](const auto& kv) { return kv.first.first == d.volume_id; });
         _part_floors.erase(d.volume_id);  // its parts go with the lineage's next sweep
         // The last volume of a lineage takes its key, unless the lineage's
         // snapshots (or what is left of them in the store) still need it,
@@ -2782,6 +2892,7 @@ private:
 
     auto apply_snapshot(const Decision& d, Time now) -> void {
         forget_proposal(d);
+        apply_layout(d, now);  // a clone's first layout, with its record's move to cloning
         std::set<std::uint64_t> lineages;
         std::set<std::uint64_t> fresh;  // cuts this controller took, now committed
         for (const auto& r : d.snapshots) {
@@ -2863,7 +2974,12 @@ private:
                 }
                 want[server] |= std::uint64_t{1} << g;
             }
-            const auto id = op_id_of(r.cut_id, set_index(r), kind, n(r));
+            // A clone's prepare is CloneVolume (task 28d): its outcome names
+            // that kind, so its op ID does too.
+            const auto op_kind = kind == proto::VolumeOpKind::snapshot_prepare && r.clone
+                                     ? proto::VolumeOpKind::clone
+                                     : kind;
+            const auto id = op_id_of(r.cut_id, set_index(r), op_kind, n(r));
             for (const auto& [server, mask] : want) {
                 asks.push_back({.server = server,
                                 .snapshot = r.id,
@@ -2893,6 +3009,12 @@ private:
         op.op_id = a.op_id;
         switch (kind) {
             case proto::VolumeOpKind::snapshot_prepare:
+                if (r.clone) {
+                    op.args = proto::CloneVolume{.cut_id = r.cut_id,
+                                                 .new_volume_id = r.clone->layout.volume_id,
+                                                 .new_replica_gen = 0};
+                    break;
+                }
                 op.args = proto::SnapshotPrepare{
                     .cut_id = r.cut_id,
                     .timeout_ms = static_cast<std::uint32_t>(
@@ -3044,6 +3166,10 @@ private:
         Decision d;
         d.kind = Decision::Kind::snapshot;
         for (auto r : records) {
+            if (r.clone) {
+                clone_cut_committed(std::move(r), now);  // alone in its set
+                continue;
+            }
             const auto v = _volumes.find(r.volume_id);
             auto geometry = v == _volumes.end()
                                 ? std::expected<SnapshotGeometry, GeometryError>{std::unexpected(
@@ -3065,6 +3191,136 @@ private:
         }
         if (!d.snapshots.empty()) {
             propose_snapshot(std::move(d), now);
+        }
+    }
+
+    // ---- clones (task 28d) ---------------------------------------------
+
+    // A clone of the volume is queued, cutting or hydrating from it.
+    [[nodiscard]] auto cloned_from(std::uint64_t volume) const -> bool {
+        return std::ranges::any_of(_snapshots, [&](const auto& kv) {
+            const auto st = kv.second.state;
+            return kv.second.clone && kv.second.volume_id == volume &&
+                   (st == SnapshotState::queued || st == SnapshotState::cutting ||
+                    st == SnapshotState::cloning);
+        });
+    }
+
+    // The clone's first layout, naming the committed cut.
+    [[nodiscard]] auto clone_layout(const SnapshotRecord& r) const
+        -> std::optional<proto::VolumeLayout> {
+        const auto v = _volumes.find(r.volume_id);
+        if (!r.clone || v == _volumes.end()) {
+            return std::nullopt;
+        }
+        const auto geometry = SnapshotGeometry::of(v->second.layout);
+        if (!geometry) {
+            return std::nullopt;
+        }
+        auto l = r.clone->layout;
+        proto::LayoutSource s;
+        s.kind = proto::LayoutSourceKind::volume_cut;
+        s.chunk_shift = geometry->chunk_shift;
+        s.flags = r.clone->fast ? proto::source_flags::fast : std::uint8_t{0};
+        s.hydrate_mib_per_s = r.clone->hydrate_mib_per_s;
+        s.source_volume = r.volume_id;
+        s.cut_id = r.cut_id;
+        l.flags |= proto::layout_flags::sourced;
+        l.source = s;
+        return l;
+    }
+
+    // The source's groups all committed the clone's cut: the record moves
+    // to cloning and the clone's first layout commits with it, in one
+    // decision, so a cloning record always has its clone (or had it, and
+    // it was deleted).
+    auto clone_cut_committed(SnapshotRecord r, Time now) -> void {
+        auto l = clone_layout(r);
+        Decision d;
+        d.kind = Decision::Kind::snapshot;
+        if (!l) {
+            r.state = SnapshotState::failing;  // cannot happen: the source waits for it
+        } else {
+            r.state = SnapshotState::cloning;
+            d.volume_id = l->volume_id;
+            d.lineage_id = l->lineage_id;
+            d.leaders = r.clone->leaders;
+            d.layout = std::move(*l);
+        }
+        d.snapshots.push_back(std::move(r));
+        propose_snapshot(std::move(d), now);
+    }
+
+    // Ends clones' cuts: once every clone group is hydrated, or the clone
+    // is gone, the cut is aborted on the source (failing), and a clone
+    // record that failed goes, giving back a clone it never made.
+    auto drive_clones(Time now) -> void {
+        Decision d;
+        d.kind = Decision::Kind::snapshot;
+        for (const auto& [id, r] : _snapshots) {
+            if (!r.clone || _proposed_snapshots.contains(id)) {
+                continue;
+            }
+            const auto clone = r.clone->layout.volume_id;
+            if (r.state == SnapshotState::cloning &&
+                (!_volumes.contains(clone) || hydrated(clone))) {
+                auto next = r;
+                next.state = SnapshotState::failing;
+                d.snapshots.push_back(std::move(next));
+            } else if (r.state == SnapshotState::failed) {
+                d.snapshots_removed.push_back(id);
+                if (const auto p = _pending_new.find(clone); p != _pending_new.end()) {
+                    _inventory->release(p->second);
+                    _pending_new.erase(p);
+                }
+            }
+        }
+        if (!d.snapshots.empty() || !d.snapshots_removed.empty()) {
+            propose_snapshot(std::move(d), now);
+        }
+    }
+
+    // Servers that need the volume's layout without being in it (task
+    // 28d): while a clone hydrates, each side's data members get the
+    // other's, so the clone's leaders know where to read the cut and the
+    // source's leaders know whom to answer.
+    [[nodiscard]] auto watchers(const VolumeRecord& rec) const -> std::vector<std::uint64_t> {
+        std::vector<std::uint64_t> out;
+        const auto data_members = [&](const proto::VolumeLayout& l) {
+            for (const auto& g : l.groups) {
+                for (const auto& m : g.members) {
+                    if (m.kind == proto::MemberKind::data && !is_member(rec, m.server_id) &&
+                        std::ranges::find(out, m.server_id) == out.end()) {
+                        out.push_back(m.server_id);
+                    }
+                }
+            }
+        };
+        const auto id = rec.layout.volume_id;
+        const auto& src = rec.layout.source;
+        if (src && src->kind == proto::LayoutSourceKind::volume_cut && !hydrated(id)) {
+            if (const auto s = _volumes.find(src->source_volume); s != _volumes.end()) {
+                data_members(s->second.layout);
+            }
+        }
+        for (const auto& [cid, c] : _volumes) {
+            const auto& cs = c.layout.source;
+            if (cs && cs->kind == proto::LayoutSourceKind::volume_cut && cs->source_volume == id &&
+                !hydrated(cid)) {
+                data_members(c.layout);
+            }
+        }
+        return out;
+    }
+
+    // Sends the volume's current layout to each watcher once per epoch.
+    auto publish_watchers(const VolumeRecord& rec) -> void {
+        for (const auto server : watchers(rec)) {
+            auto& sent = _watch_sent[{rec.layout.volume_id, server}];
+            if (sent < rec.layout.epoch) {
+                sent = rec.layout.epoch;
+                _transport->send_layout(layout_for(rec, server));
+            }
         }
     }
 
@@ -3104,7 +3360,8 @@ private:
         if (o.kind != kind) {
             return;
         }
-        const RoundKey key{cut, kind};
+        const RoundKey key{
+            cut, kind == proto::VolumeOpKind::clone ? proto::VolumeOpKind::snapshot_prepare : kind};
         const auto it = _rounds.find(key);
         if (it == _rounds.end()) {
             return;
@@ -3269,6 +3526,7 @@ private:
                 }
             }
         }
+        drive_clones(now);
         sweep(now);
     }
 
@@ -3446,6 +3704,8 @@ private:
     std::map<std::uint64_t, proto::LayoutSource> _pending_sources;  // of those, restores
     std::set<std::uint64_t> _proposed;  // volumes with a decision in flight
     std::set<std::uint64_t> _hydrated;  // sourced volumes seen hydrated
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t>
+        _watch_sent;  // (volume, watcher) -> epoch sent
     std::vector<std::uint64_t> _erased;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> _applied;  // (group, server)
     std::map<std::uint64_t, Time> _published;

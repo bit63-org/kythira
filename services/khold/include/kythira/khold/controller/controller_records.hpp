@@ -473,7 +473,8 @@ inline auto get_end(Fields& f) -> MirrorEnd {
     return m;
 }
 
-[[nodiscard]] inline auto encode_snapshot(const SnapshotRecord& r) -> std::vector<std::byte> {
+[[nodiscard]] inline auto encode_snapshot(const SnapshotRecord& r)
+    -> std::expected<std::vector<std::byte>, RecordError> {
     std::vector<std::byte> out;
     ak::wire::Writer w{out};
     w.u8(record_format);
@@ -491,6 +492,21 @@ inline auto get_end(Fields& f) -> MirrorEnd {
     w.u8(r.geometry.chunk_shift);
     w.bytes(std::span<const std::byte>{r.parent.data(), r.parent.size()});
     w.bytes(std::span<const std::byte>{r.name.data(), r.name.size()});
+    w.u8(r.clone ? 1 : 0);
+    if (r.clone) {
+        auto layout = proto::encode_volume_layout(r.clone->layout);
+        if (!layout) {
+            return std::unexpected(RecordError::unencodable);
+        }
+        w.le32(static_cast<std::uint32_t>(layout->size()));
+        w.bytes(*layout);
+        w.le16(static_cast<std::uint16_t>(r.clone->leaders.size()));
+        for (const auto l : r.clone->leaders) {
+            w.le64(l);
+        }
+        w.le32(r.clone->hydrate_mib_per_s);
+        w.u8(r.clone->fast ? 1 : 0);
+    }
     return out;
 }
 
@@ -518,17 +534,58 @@ inline auto get_end(Fields& f) -> MirrorEnd {
     r.geometry.chunk_shift = f.u8();
     const auto parent = f.span(r.parent.size());
     const auto name = f.span(r.name.size());
+    if (f.boolean()) {
+        const auto layout_size = f.u32();
+        const auto layout_bytes = f.span(layout_size);
+        if (!f.ok()) {
+            return std::unexpected(RecordError::truncated);
+        }
+        auto layout = proto::decode_volume_layout(layout_bytes);
+        if (!layout) {
+            return std::unexpected(RecordError::bad_layout);
+        }
+        CloneTarget c;
+        c.layout = std::move(*layout);
+        for (auto n = f.count16(8); n > 0 && f.ok(); --n) {
+            c.leaders.push_back(f.u64());
+        }
+        c.hydrate_mib_per_s = f.u32();
+        c.fast = f.boolean();
+        r.clone = std::move(c);
+    }
     if (auto done = f.finish(); !done) {
         return std::unexpected(done.error());
     }
     std::ranges::copy(parent, r.parent.begin());
     std::ranges::copy(name, r.name.begin());
     if (state < static_cast<std::uint8_t>(SnapshotState::queued) ||
-        state > static_cast<std::uint8_t>(SnapshotState::deleting)) {
+        state > static_cast<std::uint8_t>(SnapshotState::cloning)) {
         return std::unexpected(RecordError::bad_value);
     }
     r.state = static_cast<SnapshotState>(state);
     using S = SnapshotState;
+    // A clone's cut (task 28d): its ID is the clone's with the clone bit,
+    // its first layout unsourced (the source goes in when the cut
+    // commits), one leader per group, a non-zero rate, and only the
+    // states of a cut that is never uploaded. Snapshots are never cloning.
+    if (r.clone) {
+        const auto& c = *r.clone;
+        const auto st = r.state;
+        if (r.id != clone_record_id(c.layout.volume_id) || r.set_id != r.id ||
+            (r.id & ~clone_record_bit) == 0 || c.layout.source.has_value() ||
+            c.leaders.size() != c.layout.groups.size() || c.hydrate_mib_per_s == 0 ||
+            r.attempts != 0 || r.geometry != SnapshotGeometry{} ||
+            r.parent != proto::ManifestName{} || r.name != proto::ManifestName{} ||
+            (r.cut_id == 0) != (st == S::queued) ||
+            (st != S::queued && st != S::cutting && st != S::cloning && st != S::failing &&
+             st != S::failed)) {
+            return std::unexpected(RecordError::bad_value);
+        }
+        return r;
+    }
+    if (r.state == S::cloning || (r.id & clone_record_bit) != 0) {
+        return std::unexpected(RecordError::bad_value);
+    }
     const bool queued = r.state == S::queued;
     const bool before_upload = queued || r.state == S::cutting;
     const bool has_geometry = r.geometry != SnapshotGeometry{};
@@ -605,7 +662,11 @@ inline auto get_end(Fields& f) -> MirrorEnd {
         out.emplace(key('m', m.id), encode_migration(m));
     }
     for (const auto& r : s.controller.snapshots) {
-        out.emplace(key('s', r.id), encode_snapshot(r));
+        auto value = encode_snapshot(r);
+        if (!value) {
+            return std::unexpected(value.error());
+        }
+        out.emplace(key('s', r.id), std::move(*value));
     }
     if (s.controller.next_cut_id > 1) {
         out.emplace(key('n', 0), encode_u64(s.controller.next_cut_id));

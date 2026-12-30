@@ -128,6 +128,7 @@ struct VolumeRequest {
     std::uint32_t mib_per_s{0};  // likewise
     std::uint8_t data_replicas{2};
     std::uint8_t witnesses{1};
+    std::uint16_t width{0};  // non-zero: exactly this width (a clone keeps its source's)
 };
 
 struct MemberPlacement {
@@ -279,6 +280,12 @@ public:
         auto leaders = leader_candidates(req);
         if (leaders.empty()) {
             return std::unexpected(PlacementError::too_few_servers);
+        }
+        if (req.width != 0) {
+            if (req.width > _width.max_width) {
+                return std::unexpected(PlacementError::bad_request);
+            }
+            return place_width(req, req.width, leaders);
         }
         std::vector<double> mibs;
         std::vector<double> iops;
