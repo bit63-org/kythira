@@ -364,6 +364,25 @@ class CliTest(Base):
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(out.read_text())["number"], 1)
 
+    def test_next_number_walks_the_ledger(self):
+        store = publish.DirStore(self.store_dir)
+        self.assertEqual(publish.next_number(store), 1)
+        for n in range(1, 12):
+            store.put(f"v1/releases/{n}", b"{}")
+            self.assertEqual(publish.next_number(store), n + 1)
+
+    def test_cli_next_number(self):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(publish.main(["--next-number", "--store", f"dir:{self.store_dir}"]),
+                             0)
+        self.assertEqual(buf.getvalue(), "1\n")
+        self.assertEqual(publish.main([str(self.rel), "--next-number", "--store",
+                                       f"dir:{self.store_dir}"]), 1)
+        self.assertEqual(publish.main(["--store", f"dir:{self.store_dir}"]), 1)
+
     def test_cli_refusals(self):
         self.assertEqual(publish.main([str(self.rel), "--store", "ftp://x"]), 1)
         self.assertEqual(publish.main([str(self.rel), "--store", f"dir:{self.store_dir}",
