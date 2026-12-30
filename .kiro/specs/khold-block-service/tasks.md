@@ -593,12 +593,12 @@ start at once). 30-31 close the spec.
     and the volume group keeps a record space per backend (command and
     snapshot version 2; version 1 reads as hold's). Tests:
     `khold_hosted_controller_test`, `khold_controller_records_fuzz_test`,
-    `ec2_volume_router_test`. `ec2_node` hosts no volume group yet for
-    either backend: composing them there (the group's commit and read
-    for khold's space, the fleet's reports, a khold transport that signs
-    layouts and sends them on helm's link, `HostLink` over the hosted
-    controller for task 33) comes with ec2-compatible-api task 13, which
-    hosts the volume groups.
+    `ec2_volume_router_test`. ec2_node composes them (ec2-compatible-api
+    task 12a-3d, `cmd/ec2_node/ec2_khold.hpp`): the group's commit and
+    read for khold's space, the fleet's reports, a transport that signs
+    layouts into the recipients' outboxes for helm's link. Still left:
+    `HostLink` over the hosted controller for task 33, and a link record
+    for volume-deleted notices.
 
 - [ ] 22. **(antikythera)** Interop and harbor
   - CI: real `InitiatorCore` version 2 against a real `khold_node`

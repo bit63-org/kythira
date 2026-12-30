@@ -7,3 +7,10 @@
 #
 # file                                   allowed core *_impl.hpp       why
 cmd/ec2_node/ec2_module.hpp            multi_raft_impl.hpp           instantiates the data groups' multi-raft host
+
+# Another module's header a composition-root file may include as an adapter
+# (scripts/check_module_boundaries.py, `module-adapter`): ec2_node composes
+# khold's controller beside the hold volume master (task 12a-3d).
+#
+# file                                   module-adapter  header                                          why
+cmd/ec2_node/ec2_khold.hpp               module-adapter  kythira/khold/controller/hosted_controller.hpp  khold's controller on the volume group's leader, handed to volume_host as core's hosted_block_volume_backend

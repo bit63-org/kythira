@@ -399,6 +399,32 @@ BOOST_AUTO_TEST_CASE(the_volume_kind_holds_records_and_the_master) {
     BOOST_TEST(!none.submit(ec2::put_volume_command{._record = v}).has_value());
 }
 
+BOOST_AUTO_TEST_CASE(khold_commits_into_its_own_record_space) {
+    // Task 12a-3d: khold's hosted controller commits through core's
+    // record_commit into the group's khold space, which hold never sees.
+    ec2::local_data_group volume(ec2::group_kind::volume);
+    const auto commit = ec2::space_records_commit(volume, ec2::volume_backend_space::khold);
+    const auto khold = ec2::volume_records_read(volume, ec2::volume_backend_space::khold);
+    const auto hold = ec2::volume_records_read(volume, ec2::volume_backend_space::hold);
+    kythira::record_batch b{._base = 0, ._taken = 5, ._puts = {}, ._erases = {}};
+    b._puts.emplace_back("h/0000000000000001", std::vector<std::byte>{std::byte{1}});
+    BOOST_TEST((commit(b) == kythira::record_status::ok));
+    const auto view = khold();
+    BOOST_REQUIRE(view.has_value());
+    BOOST_TEST(view->_version == 1U);
+    BOOST_TEST(view->_records.contains("h/0000000000000001"));
+    BOOST_REQUIRE(hold().has_value());
+    BOOST_TEST(hold()->_records.empty());
+    // The same base again is stale; an erase of a missing key invalid.
+    BOOST_TEST((commit(b) == kythira::record_status::stale));
+    kythira::record_batch e{._base = 1, ._taken = 6, ._puts = {}, ._erases = {"h/missing"}};
+    BOOST_TEST((commit(e) == kythira::record_status::invalid));
+    // A group that cannot commit: no status.
+    flaky_group down(ec2::group_kind::volume);
+    down._down = true;
+    BOOST_TEST(!ec2::space_records_commit(down, ec2::volume_backend_space::khold)(b).has_value());
+}
+
 namespace {
 
 /// A backend that answers with what it was told to, and records calls.

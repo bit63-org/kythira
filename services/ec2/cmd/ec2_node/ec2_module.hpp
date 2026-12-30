@@ -70,6 +70,11 @@
 /// 12a-3c): configs and ops signed into their outboxes, volume keys
 /// sealed by KMS, lease grants answered to the primary's fleet node.
 /// Storage servers join the master with the admin call AddStorageServer.
+/// When EC2_VOLUME_BACKENDS gives a class to khold, khold's controller runs
+/// beside the master on the same leader over the group's khold record space
+/// (ec2_khold.hpp, task 12a-3d); its layouts go out as the master's configs
+/// do, and khold nodes join it with AddStorageServer Backend "khold". A
+/// build without the khold module refuses that setting.
 ///   EC2_KMS_ENDPOINT        host:port of a KMS listener; the volume
 ///                           operations are served only with it (their
 ///                           lineage keys, ec2_lineage_keys.hpp)
@@ -103,6 +108,10 @@
 #include <kythira/ec2/ec2_volume_host.hpp>
 #include <kythira/ec2/ec2_volume_link.hpp>
 #include <kythira/ec2/ec2_volumes.hpp>
+
+#if KYTHIRA_EC2_KHOLD
+#include "ec2_khold.hpp"
+#endif
 
 #include <raft/beast_https_server.hpp>
 #include <raft/host_node_id.hpp>
@@ -458,6 +467,12 @@ public:
                 return *refused;
             }
             _options = std::get<e::ec2_node_options>(parsed);
+#if !KYTHIRA_EC2_KHOLD
+            if (_options._volume_backends.uses(e::volume_backend_kind::khold)) {
+                return "EC2_VOLUME_BACKENDS names khold, but this ec2_node was built without "
+                       "the khold module (CONFIG_KHOLD)";
+            }
+#endif
             _settings = data_settings_from_env(env, _options._listen_port);
             _keys = kythira::aws_auth::parse_static_keys(
                 module_detail::read_file(_options._static_keys_file, "EC2_STATIC_KEYS_FILE"));
@@ -591,14 +606,25 @@ public:
             ._signing_key = [&catalog] { return e::signing_key_of(catalog); },
             ._records = _volume_records.get(),
             ._keys = _lineage_keys.get()});
+        const auto now = [] {
+            return std::chrono::duration_cast<e::ak_master::Time>(
+                std::chrono::steady_clock::now().time_since_epoch());
+        };
+        kythira::hosted_block_volume_backend* khold = nullptr;
+#if KYTHIRA_EC2_KHOLD
+        // khold's controller over the group's khold space (task 12a-3d),
+        // only when a class uses it: an idle controller would still rebuild
+        // on every takeover.
+        if (_options._volume_backends.uses(e::volume_backend_kind::khold)) {
+            _khold = std::make_unique<ec2_khold>(volume, *_volume_sink, now);
+            khold = &_khold->backend();
+        }
+#endif
         _volume_host = std::make_unique<e::volume_host>(
             volume, *_volume_sink, [&volume] { return volume.leads(); },
             // Grants only under the Raft leader lease (ec2_volume_master.hpp).
-            [&volume] { return volume.holds_lease(); }, _options._volume_backends,
-            [] {
-                return std::chrono::duration_cast<e::ak_master::Time>(
-                    std::chrono::steady_clock::now().time_since_epoch());
-            });
+            [&volume] { return volume.holds_lease(); }, _options._volume_backends, now,
+            e::ak_master::Timing{}, e::ak_master::Limits{}, khold);
         _volume_remote = std::make_unique<e::forwarded_volume_backend>(
             [this](const std::vector<std::byte>& call) { return forward_volume_call(call); });
         _volume_backend = std::make_unique<e::leader_volume_backend>(
@@ -751,6 +777,20 @@ public:
             out.push_back(
                 {"volume_reports_mastered", static_cast<double>(_volume_host->reports()), {}});
         }
+#if KYTHIRA_EC2_KHOLD
+        if (_khold) {
+            out.push_back(
+                {"khold_controller_leading", _volume_host->khold_leading() ? 1.0 : 0.0, {}});
+            out.push_back({"khold_controller_failed_takeovers",
+                           static_cast<double>(_volume_host->failed_khold_takeovers()),
+                           {}});
+            out.push_back(
+                {"khold_layouts_sent", static_cast<double>(_khold->transport().layouts()), {}});
+            out.push_back({"khold_volume_deleted_deferred",
+                           static_cast<double>(_khold->transport().deleted()),
+                           {}});
+        }
+#endif
         if (_link_backend) {
             out.push_back(
                 {"volume_reports_forwarded", static_cast<double>(_link_backend->forwarded()), {}});
@@ -775,6 +815,13 @@ public:
     /// the leader's through the forwarding path).
     [[nodiscard]] auto volume_backend() -> e::volume_backend& { return *_volume_backend; }
     [[nodiscard]] auto volume_host() -> e::volume_host& { return *_volume_host; }
+    /// AddStorageServer as the admin call makes it, without the admin
+    /// listener's certificates.
+    [[nodiscard]] auto register_storage_server(const e::ak_master::StorageServer& s,
+                                               e::volume_backend_kind backend)
+        -> e::storage_server_answer {
+        return add_storage_server(s, backend);
+    }
 
 private:
     /// Every member derives the same page-token key from the shared secret,
@@ -906,7 +953,9 @@ private:
             ._now_ms = [] { return now_ms(); },
             ._client = admin_identity(ctx),
             ._add_storage_server =
-                [this](const e::ak_master::StorageServer& s) { return add_storage_server(s); }};
+                [this](const e::ak_master::StorageServer& s, e::volume_backend_kind backend) {
+                    return add_storage_server(s, backend);
+                }};
         auto a = e::serve_admin(ac, req.body());
         return json_reply(a._status, std::move(a._body), req.version());
     }
@@ -991,31 +1040,45 @@ private:
             forward_volume_call(e::encode_volume_reports(server, reports)));
     }
 
-    [[nodiscard]] auto master_add_storage_server(const e::ak_master::StorageServer& s)
+    [[nodiscard]] auto master_add_storage_server(const e::ak_master::StorageServer& s,
+                                                 e::volume_backend_kind backend)
         -> e::storage_server_answer {
         e::storage_server_answer a;
-        const bool ran =
-            _volume_host->with_master([&](e::volume_master& m, e::ak_master::Time now) {
-                const auto r = m.add_server(s, now);
-                if (r) {
-                    a._outcome = e::storage_server_outcome::added;
-                } else if (r.error()._kind == e::volume_master_failure_kind::refused) {
-                    a._outcome = e::storage_server_outcome::refused;
-                    a._error = r.error()._error;
-                }
-            });
-        (void)ran;
+        if (backend == e::volume_backend_kind::khold) {
+#if KYTHIRA_EC2_KHOLD
+            if (_khold) {
+                (void)_volume_host->with_khold([&](kythira::hosted_block_volume_backend::time now) {
+                    a = _khold->add_server(s, now);
+                });
+                return a;
+            }
+#endif
+            a._outcome = e::storage_server_outcome::refused;
+            a._reason = "no volume class uses khold";
+            return a;
+        }
+        (void)_volume_host->with_master([&](e::volume_master& m, e::ak_master::Time now) {
+            const auto r = m.add_server(s, now);
+            if (r) {
+                a._outcome = e::storage_server_outcome::added;
+            } else if (r.error()._kind == e::volume_master_failure_kind::refused) {
+                a._outcome = e::storage_server_outcome::refused;
+                a._reason = e::ak_master::to_string(r.error()._error);
+            }
+        });
         return a;
     }
 
-    /// The admin call's AddStorageServer, to the master wherever it runs.
-    [[nodiscard]] auto add_storage_server(const e::ak_master::StorageServer& s)
+    /// The admin call's AddStorageServer, to the controller wherever it
+    /// runs.
+    [[nodiscard]] auto add_storage_server(const e::ak_master::StorageServer& s,
+                                          e::volume_backend_kind backend)
         -> e::storage_server_answer {
         if (_groups.at(e::group_kind::volume)->leads()) {
-            return master_add_storage_server(s);
+            return master_add_storage_server(s, backend);
         }
         return e::decode_storage_server_answer(
-            forward_volume_call(e::encode_add_storage_server(s)));
+            forward_volume_call(e::encode_add_storage_server(s, backend)));
     }
 
     /// One backend call to the volume group's leader: its answer, or
@@ -1079,8 +1142,9 @@ private:
                                     },
                                     call)
                               : e::serve_add_storage_server(
-                                    [this](const e::ak_master::StorageServer& s) {
-                                        return master_add_storage_server(s);
+                                    [this](const e::ak_master::StorageServer& s,
+                                           e::volume_backend_kind backend) {
+                                        return master_add_storage_server(s, backend);
                                     },
                                     call);
             if (!served) {
@@ -1209,6 +1273,9 @@ private:
     // The volume group (task 12a-3b).
     std::unique_ptr<e::replicated_volume_record_store> _volume_records;
     std::unique_ptr<e::link_volume_sink> _volume_sink;
+#if KYTHIRA_EC2_KHOLD
+    std::unique_ptr<ec2_khold> _khold;  // before the host, which points at it
+#endif
     std::unique_ptr<e::volume_host> _volume_host;
     std::unique_ptr<e::forwarded_volume_backend> _volume_remote;
     std::unique_ptr<e::leader_volume_backend> _volume_backend;

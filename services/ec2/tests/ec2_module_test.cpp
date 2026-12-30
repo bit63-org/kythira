@@ -590,6 +590,13 @@ BOOST_AUTO_TEST_CASE(refused_settings) {
     BOOST_TEST(refusal([](env_map& env) {
                    env["KYTHIRA_HEARTBEAT_INTERVAL_MS"] = "100";
                }).find("KYTHIRA_HEARTBEAT_INTERVAL_MS") != std::string::npos);
+    // A khold class needs khold's controller in the build (task 12a-3d).
+    const auto khold = refusal([](env_map& env) { env["EC2_VOLUME_BACKENDS"] = "general=khold"; });
+#if KYTHIRA_EC2_KHOLD
+    BOOST_TEST(khold.empty());
+#else
+    BOOST_TEST(khold.find("khold") != std::string::npos);
+#endif
 }
 
 BOOST_AUTO_TEST_CASE(the_volume_master_runs_on_the_volume_groups_leader) {
@@ -666,6 +673,118 @@ BOOST_AUTO_TEST_CASE(the_volume_master_runs_on_the_volume_groups_leader) {
         }
     }
 }
+
+#if KYTHIRA_EC2_KHOLD
+BOOST_AUTO_TEST_CASE(khold_runs_beside_the_volume_master) {
+    // gp3 (general) on khold, io2 (provisioned) on hold.
+    cluster c(3, [](std::size_t, env_map& env) { env["EC2_VOLUME_BACKENDS"] = "general=khold"; });
+    c.settle();
+    const auto metric = [](member& m, std::string_view name) {
+        for (const auto& x : m.module().metrics()) {
+            if (x.name == name) {
+                return x.value;
+            }
+        }
+        return -1.0;
+    };
+    const auto controllers_on = [&]() -> member* {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (std::chrono::steady_clock::now() < end) {
+            auto* l = c.leader_of(e::group_kind::volume);
+            if (l != nullptr && l->module().volume_host().leading() &&
+                l->module().volume_host().khold_leading()) {
+                return l;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return nullptr;
+    };
+    auto* leader = controllers_on();
+    BOOST_REQUIRE(leader != nullptr);
+    BOOST_TEST(metric(*leader, "khold_controller_leading") == 1.0);
+    member* follower = nullptr;
+    for (auto& m : c.members) {
+        if (m.get() != leader) {
+            BOOST_TEST(!m->module().volume_host().khold_leading());
+            BOOST_TEST(metric(*m, "khold_controller_leading") == 0.0);
+            follower = m.get();
+        }
+    }
+    BOOST_REQUIRE(follower != nullptr);
+
+    constexpr std::uint64_t gib = std::uint64_t{1} << 30U;
+    const auto storage = [](std::uint64_t id) {
+        e::ak_master::StorageServer s{.server_id = id,
+                                      .port = 7000,
+                                      .rack = static_cast<std::uint32_t>(id),
+                                      .power = 0,
+                                      .capacity_bytes = 0};
+        s.endpoint[0] = std::byte{0xfd};
+        s.endpoint[15] = static_cast<std::byte>(id);
+        return s;
+    };
+    // Six khold nodes register, half of them through a follower, which
+    // forwards to the leader's controller; each then reports its drive.
+    std::uint64_t seq = 0;
+    for (std::uint64_t id = 1; id <= 6; ++id) {
+        auto& via = id % 2 == 0 ? *follower : *leader;
+        const auto a =
+            via.module().register_storage_server(storage(id), e::volume_backend_kind::khold);
+        BOOST_TEST((a._outcome == e::storage_server_outcome::added),
+                   "server " << id << ": " << a._reason);
+        ak::proto::Report r;
+        r.server_id = id;
+        r.report_seq = ++seq;
+        ak::proto::Capacity cap;
+        cap.link_mbps = 25'000;
+        cap.drives.push_back({.drive = 0,
+                              .capacity_bytes = 4096 * gib,
+                              .read_iops = 400'000,
+                              .write_iops = 200'000});
+        r.body = cap;
+        const auto bytes = ak::proto::encode_report(r);
+        BOOST_REQUIRE(bytes.has_value());
+        BOOST_TEST(leader->module().volume_host().on_reports(id, {*bytes}));
+    }
+    // The hold master has no servers: io2 cannot be placed.
+    const e::volume_spec io2{._id = 0x78,
+                             ._lineage = 0x78,
+                             ._capacity_blocks = 1U << 21U,
+                             ._provisioned = true,
+                             ._iops = 3000,
+                             ._mib_per_s = 125};
+    BOOST_TEST(
+        (follower->module().volume_backend().create(io2) == e::volume_refusal::no_placement));
+    // A hold server registers with the hold master, not with khold.
+    auto hold9 = storage(9);
+    hold9.capacity_bytes = 1024 * gib;
+    BOOST_TEST(
+        (follower->module().register_storage_server(hold9, e::volume_backend_kind::hold)._outcome ==
+         e::storage_server_outcome::added));
+
+    // gp3 is placed by khold: its layouts go out through the link sink.
+    const e::volume_spec gp3{._id = 0x77,
+                             ._lineage = 0x1077,
+                             ._capacity_blocks = std::uint64_t{10} * (gib / 512),
+                             ._iops = 3000,
+                             ._mib_per_s = 125};
+    BOOST_TEST((follower->module().volume_backend().create(gp3) == e::volume_refusal::none));
+    BOOST_TEST(metric(*leader, "khold_layouts_sent") > 0.0);
+    const auto cond = follower->module().volume_backend().condition(0x77);
+    BOOST_REQUIRE(cond.has_value());
+    BOOST_TEST(cond->_capacity_blocks == gp3._capacity_blocks);
+
+    // The leader stops: the next one rebuilds khold's controller from the
+    // committed records, and knows the volume.
+    leader->stop();
+    c.settle();
+    auto* next = controllers_on();
+    BOOST_REQUIRE(next != nullptr);
+    BOOST_TEST(next != leader);
+    BOOST_TEST(next->module().volume_backend().condition(0x77).has_value());
+    BOOST_TEST((next->module().volume_backend().create(gp3) == e::volume_refusal::none));
+}
+#endif
 
 namespace {
 

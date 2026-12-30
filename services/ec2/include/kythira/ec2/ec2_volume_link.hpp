@@ -37,6 +37,13 @@
 /// (snapshots), which owns lineage lifetimes: keeping a key longer is the
 /// safe direction.
 ///
+/// khold's controller (task 12a-3d) shares the sink through ec2_node's
+/// adapter: its layouts go out like configs (`send_layout`, signed, under
+/// `vol/<volume>/layout` at the epoch) and its volume keys like hold's.
+/// Its volume-deleted notices have no link record yet and are counted
+/// (`defer`): the khold node keeps the replica until a later layout or an
+/// operator removes it, which wastes space but loses nothing.
+///
 /// ### In: `volume_link_backend`
 ///
 /// Wraps the fleet node's server-group backend: after a batch of reports
@@ -60,6 +67,7 @@
 #include "proto/replica_config.hpp"
 #include "proto/report.hpp"
 #include "proto/volume_key.hpp"
+#include "proto/volume_layout.hpp"
 #include "proto/volume_op.hpp"
 
 #include <algorithm>
@@ -90,7 +98,13 @@ namespace kythira::ec2 {
     return "vol/" + std::to_string(volume) + "/key/" + std::to_string(attachment);
 }
 
-/// Whether a report is one the volume master reads.
+[[nodiscard]] inline auto volume_layout_frame_key(std::uint64_t volume) -> std::string {
+    return "vol/" + std::to_string(volume) + "/layout";
+}
+
+/// Whether a report is one a volume controller reads: hold's volume master
+/// (replica status, faults, demotions, op outcomes, snapshot progress) or
+/// khold's controller (group status and faults, capacity, attachments).
 [[nodiscard]] inline auto is_volume_report(const ak::proto::Report& r) -> bool {
     using k = ak::proto::ReportKind;
     switch (ak::proto::report_kind(r.body)) {
@@ -99,6 +113,10 @@ namespace kythira::ec2 {
         case k::demotion_confirmed:
         case k::op_outcome:
         case k::snapshot_progress:
+        case k::attachment_status:
+        case k::group_status:
+        case k::capacity:
+        case k::group_fault:
             return true;
         default:
             return false;
@@ -184,6 +202,29 @@ public:
         store_unsigned(grant.server_id, volume_key_frame_key(grant.volume_id, grant.attachment_id),
                        ak::proto::RecordType::volume_key, grant.generation, std::move(*frame));
     }
+
+    /// A khold layout for `layout.server_id` (task 12a-3d): signed with the
+    /// same controller key and stored under `vol/<volume>/layout` at its
+    /// epoch, so a newer layout replaces the older on that server's link.
+    auto send_layout(const ak::proto::VolumeLayout& layout) -> void {
+        const auto key = signing();
+        if (!key) {
+            return;
+        }
+        auto l = layout;
+        l.key_id = key->_key_id;
+        auto frame = ak::proto::encode_volume_layout(l);
+        if (!frame) {
+            ++_failed;
+            return;
+        }
+        store(l.server_id, volume_layout_frame_key(l.volume_id),
+              ak::proto::RecordType::volume_layout, l.epoch, *key, std::move(*frame),
+              k_volume_layout_key_id_offset);
+    }
+    /// Something the sink has no path for yet, counted (khold's
+    /// volume-deleted notices: no link record carries them).
+    auto defer() -> void { ++_deferred; }
 
     /// The grants waiting for `server`, removed.
     [[nodiscard]] auto take_grants(std::uint64_t server) -> std::vector<volume_lease_grant> {
