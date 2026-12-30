@@ -16,10 +16,36 @@ name: Image release
 # keys generated for this run, then build-a (hosted) and build-b (bit63)
 # each build every image in the release builder, pinned by digest in
 # releases/builder.ref, and compare checks that the two hold the same
-# bytes, with diffoscope's report when they do not. The sign and publish
-# stages (tasks 7-8) add their jobs after it.
+# bytes, with diffoscope's report when they do not. On pull requests and
+# main, sign and publish then sign that build with the run's test keys,
+# boot it under Secure Boot and publish it into a Kythira S3 started in
+# the job.
+#
+# A fleet's release (tasks 7b and 8b, fleet half) is a manual dispatch
+# from main with the fleet and channel. fleet-inputs, in the environment
+# image-publish-<fleet>, takes the fleet's profile from that
+# environment's FLEET_PROFILE variable and the next release number from
+# the fleet's ledger; the two builds and the comparison run as for a pull
+# request; sign-fleet, in image-release-<fleet>, waits for Clark's
+# approval, then signs through KMS as the fleet's release role and boots
+# every UKI under the fleet's db certificate; publish-fleet, in
+# image-publish-<fleet> on the fleet's runner, publishes with the
+# fleet's store key and registers the Kythira host images with metal.
+# No job holds both a signing right and a store credential.
 
 on:
+  workflow_dispatch:
+    inputs:
+      fleet:
+        description: Fleet to release for (its profile is image-publish-<fleet>'s FLEET_PROFILE)
+        type: choice
+        options: [lab]
+        required: true
+      channel:
+        description: Rollout channel, one of the profile's channels
+        type: string
+        default: dev
+        required: true
   pull_request:
     paths:
       - 'releases/**'
@@ -40,12 +66,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: image-release-${{ github.event.pull_request.number || github.ref }}
+  group: image-release-${{ inputs.fleet || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   sign-tools:
     name: Sign stage tools
+    if: github.event_name != 'workflow_dispatch'
     # Hosted: a few minutes of Python and openssl, no build tree, and the
     # sign stage itself runs hosted (design "Sign").
     runs-on: ubuntu-24.04
@@ -123,6 +150,7 @@ jobs:
       - name: Resolve the test fleet's profile
         # The run's keys exist only here and in the sign job that uses
         # them (task 7b); the build jobs get the public profile alone.
+        if: github.event_name != 'workflow_dispatch'
         run: |
           mkdir -p "$RUNNER_TEMP/profile"
           python3 -I releases/fleet_profile.py make-run-keys "$RUNNER_TEMP/run-keys"
@@ -130,6 +158,7 @@ jobs:
             --run-keys "$RUNNER_TEMP/run-keys" --out "$RUNNER_TEMP/profile/profile.json"
           ! grep -q "PRIVATE KEY" "$RUNNER_TEMP/profile/profile.json"
       - name: Hand the profile to the build jobs
+        if: github.event_name != 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-profile
@@ -140,6 +169,7 @@ jobs:
       # sign nothing but this run's test images, which no fleet trusts,
       # and are gone with the artifact a day later (Requirement 10.2).
       - name: Hand the run's keys to the sign job
+        if: github.event_name != 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-run-keys
@@ -147,10 +177,79 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  fleet-inputs:
+    # A fleet release's profile and number (design "Resolve"). The
+    # environment image-publish-<fleet> (main only, no reviewers) holds
+    # the profile, public material only, and the store key that reads
+    # the ledger; this job signs nothing.
+    name: Resolve ${{ inputs.fleet }}'s profile and release number
+    needs: resolve
+    if: github.event_name == 'workflow_dispatch' && needs.resolve.outputs.builder != ''
+    runs-on: ${{ vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    timeout-minutes: 15
+    environment: image-publish-${{ inputs.fleet }}
+    outputs:
+      number: ${{ steps.number.outputs.number }}
+    env:
+      FLEET: ${{ inputs.fleet }}
+      CHANNEL: ${{ inputs.channel }}
+      FLEET_PROFILE: ${{ vars.FLEET_PROFILE }}
+      IMAGE_STORE: ${{ vars.IMAGE_STORE }}
+      IMAGE_STORE_ENDPOINT: ${{ vars.IMAGE_STORE_ENDPOINT }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Self-hosted baseline
+        uses: ./.github/actions/self-hosted-baseline
+      - name: Check the environment
+        run: |
+          [[ "${GITHUB_REF}" == refs/heads/main ]] ||
+            { echo "::error::a fleet release is made from main only" >&2; exit 1; }
+          for v in FLEET_PROFILE IMAGE_STORE; do
+            [[ -n "${!v}" ]] || { echo "::error::image-publish-${FLEET} lacks ${v}" >&2; exit 1; }
+          done
+      - name: Resolve the profile
+        run: |
+          mkdir -p "$RUNNER_TEMP/profile"
+          printf '%s\n' "${FLEET_PROFILE}" > "$RUNNER_TEMP/fleet.conf"
+          python3 -I releases/fleet_profile.py check "$RUNNER_TEMP/fleet.conf"
+          python3 -I releases/fleet_profile.py resolve "$RUNNER_TEMP/fleet.conf" \
+            --out "$RUNNER_TEMP/profile/profile.json"
+          got="$(jq -r .fleet "$RUNNER_TEMP/profile/profile.json")"
+          [[ "${got}" == "${FLEET}" ]] ||
+            { echo "::error::FLEET_PROFILE is fleet ${got}, not ${FLEET}" >&2; exit 1; }
+          jq -e --arg c "${CHANNEL}" '.channels | has($c)' "$RUNNER_TEMP/profile/profile.json" >/dev/null ||
+            { echo "::error::channel ${CHANNEL} is not one of the profile's" >&2; exit 1; }
+          echo "profile $(jq -r .digest "$RUNNER_TEMP/profile/profile.json")" >> "$GITHUB_STEP_SUMMARY"
+      - name: Take the next release number
+        id: number
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.IMAGE_STORE_WRITE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.IMAGE_STORE_WRITE_SECRET_ACCESS_KEY }}
+        run: |
+          n="$(python3 -I releases/publish.py --next-number --store "${IMAGE_STORE}" \
+            ${IMAGE_STORE_ENDPOINT:+--endpoint-url "$IMAGE_STORE_ENDPOINT"})"
+          [[ "${n}" =~ ^[0-9]+$ ]] || { echo "::error::no release number from the ledger" >&2; exit 1; }
+          echo "number=${n}" >> "$GITHUB_OUTPUT"
+          echo "release ${FLEET} ${n} (channel ${CHANNEL})" >> "$GITHUB_STEP_SUMMARY"
+      - name: Hand the profile to the build jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-profile
+          path: ${{ runner.temp }}/profile/profile.json
+          retention-days: 7
+          if-no-files-found: error
+
   build:
     name: Build the release (${{ matrix.pool }})
-    needs: resolve
-    if: needs.resolve.outputs.builder != ''
+    needs: [resolve, fleet-inputs]
+    # fleet-inputs runs only for a fleet's release; a pull request's
+    # build goes on without it.
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.builder != ''
+      && (github.event_name != 'workflow_dispatch' || needs.fleet-inputs.result == 'success')
     strategy:
       fail-fast: false
       matrix:
@@ -236,7 +335,9 @@ jobs:
   compare:
     name: Both builds are the same bytes
     needs: [resolve, build]
-    if: needs.resolve.outputs.builder != ''
+    # A skipped job skips everything after it unless the condition
+    # checks a status: fleet-inputs is skipped on every pull request.
+    if: "!cancelled() && needs.build.result == 'success'"
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -277,12 +378,11 @@ jobs:
   sign:
     # Task 7b, pull request half (Requirement 10.1): the sign stage of
     # Requirement 4 over the hosted build, with this run's test keys as
-    # file keys, then the boot checks of Requirement 6. The fleets' own
-    # sign job, in the image-release-<fleet> environment with KMS, comes
-    # once Clark has made the environment and the keys (task 3b).
+    # file keys, then the boot checks of Requirement 6. A fleet's release
+    # signs in sign-fleet instead.
     name: Sign with the run's test keys and boot the UKIs
     needs: [resolve, compare]
-    if: needs.resolve.outputs.builder != ''
+    if: "!cancelled() && needs.compare.result == 'success' && github.event_name != 'workflow_dispatch'"
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -376,12 +476,11 @@ jobs:
     # from the same build's s3_gateway_node, in the builder, so the
     # second run proves publish.py idempotent against the real store's
     # If-None-Match, and every signature is checked on the way. Metal's
-    # PutImage is left out: no metal node runs here. The fleets' publish
-    # job, in image-publish-<fleet> on the fleet's runner, comes with
-    # Clark's environment.
+    # PutImage is left out: no metal node runs here. A fleet's release
+    # publishes in publish-fleet instead.
     name: Publish into a local Kythira S3
     needs: [resolve, sign]
-    if: needs.resolve.outputs.builder != ''
+    if: "!cancelled() && needs.sign.result == 'success' && github.event_name != 'workflow_dispatch'"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -461,3 +560,211 @@ jobs:
       - name: Kythira S3's log
         if: always() && steps.signed.outcome == 'success'
         run: docker logs kythira-s3 2>&1 | tail -n 200 || true
+
+  sign-fleet:
+    # Task 7b, fleet half (Requirement 4): the hosted build signed with
+    # the fleet's KMS keys, as the fleet's release role, which only this
+    # environment's jobs may assume and only once Clark approves the run
+    # (Requirements 3.3-3.5). Then every UKI boots under Secure Boot with
+    # the fleet's own db certificate (Requirement 6) before anything is
+    # handed on.
+    name: Sign ${{ inputs.fleet }}'s release
+    needs: [resolve, fleet-inputs, compare]
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch'
+      && needs.fleet-inputs.result == 'success' && needs.compare.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: image-release-${{ inputs.fleet }}
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+    env:
+      FLEET: ${{ inputs.fleet }}
+      CHANNEL: ${{ inputs.channel }}
+      NUMBER: ${{ needs.fleet-inputs.outputs.number }}
+      IMAGE_KEY: ${{ vars.IMAGE_KEY }}
+      DB_KEY: ${{ vars.DB_KEY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the environment
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          for v in AWS_ROLE_ARN AWS_REGION IMAGE_KEY DB_KEY; do
+            [[ -n "${!v}" ]] || { echo "::error::image-release-${FLEET} lacks ${v}" >&2; exit 1; }
+          done
+          [[ "${IMAGE_KEY}" == kms:* && "${DB_KEY}" == kms:* ]] ||
+            { echo "::error::a fleet signs with KMS keys only (kms:...)" >&2; exit 1; }
+      - name: Fetch the hosted build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-build-hosted
+          path: ${{ runner.temp }}/build
+      - name: Fetch the profile
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-profile
+          path: ${{ runner.temp }}/profile
+      - name: Who approved
+        # The ledger records the person who approved this run at this
+        # environment, read from GitHub rather than typed by anyone.
+        id: approver
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          who="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/approvals" \
+            --jq "[.[] | select(.state == \"approved\") | select(any(.environments[]; .name == \"image-release-${FLEET}\")) | .user.login] | unique | join(\",\")")"
+          [[ -n "${who}" ]] || { echo "::error::no approval of image-release-${FLEET} found" >&2; exit 1; }
+          echo "login=${who}" >> "$GITHUB_OUTPUT"
+      - name: Install sbsigntool, QEMU, OVMF and swtpm
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          for attempt in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 900 sudo apt-get install -y --no-install-recommends \
+                 sbsigntool qemu-system-x86 ovmf swtpm swtpm-tools python3-virt-firmware; then
+              exit 0
+            fi
+            echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
+          exit 1
+      - name: Let the runner use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+      - name: Assume the release role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: image-release-${{ inputs.fleet }}-${{ github.run_id }}
+      - name: Sign
+        env:
+          APPROVER: ${{ steps.approver.outputs.login }}
+        run: |
+          chmod +x "$RUNNER_TEMP"/build/ak-bin/*
+          python3 -I releases/sign_release.py --build "$RUNNER_TEMP/build" \
+            --profile "$RUNNER_TEMP/profile/profile.json" \
+            --number "${NUMBER}" --channel "${CHANNEL}" \
+            --image-key "${IMAGE_KEY}" --db-key "${DB_KEY}" \
+            --ak-bin "$RUNNER_TEMP/build/ak-bin" --out "$RUNNER_TEMP/signed" \
+            --kythira "${GITHUB_SHA}" --antikythera "${{ needs.resolve.outputs.ak-ref }}" \
+            --approver "${APPROVER} (image-release-${FLEET})" \
+            --run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+      - name: Drop the role
+        # Nothing after this needs to sign: the boot checks run without it.
+        run: |
+          {
+            echo "AWS_ACCESS_KEY_ID="
+            echo "AWS_SECRET_ACCESS_KEY="
+            echo "AWS_SESSION_TOKEN="
+          } >> "$GITHUB_ENV"
+      - name: Boot every UKI under Secure Boot
+        run: |
+          jq -r '.["db-cert"]' "$RUNNER_TEMP/profile/profile.json" > "$RUNNER_TEMP/db.pem"
+          python3 -I releases/boot_check.py "$RUNNER_TEMP/signed" \
+            --db-cert "$RUNNER_TEMP/db.pem" --log "$RUNNER_TEMP/boot-logs"
+      - name: Summarise
+        run: |
+          {
+            echo "## ${FLEET} release ${NUMBER} (${CHANNEL}), signed"
+            echo
+            echo '```json'
+            jq '{number, channel, profile, approver, signing, images: [.images[] | {kind, name, digest, service, role}], boot}' \
+              "$RUNNER_TEMP/signed/release.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the boot consoles
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-boot-logs
+          path: ${{ runner.temp }}/boot-logs
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Hand the signed release on
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signed
+          path: ${{ runner.temp }}/signed
+          retention-days: 30
+          if-no-files-found: error
+
+  publish-fleet:
+    # Task 8b, fleet half (Requirements 7 and 8): the signed release into
+    # the fleet's store with the environment's store key, on the fleet's
+    # runner (the lab's store is a Kythira S3 on bit63's network), every
+    # signature checked first; then PutImage for each Kythira host image
+    # when the environment names metal. This job holds no signing right.
+    name: Publish ${{ inputs.fleet }}'s release
+    needs: [fleet-inputs, sign-fleet]
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch'
+      && needs.fleet-inputs.result == 'success' && needs.sign-fleet.result == 'success'
+    runs-on: ${{ vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    timeout-minutes: 30
+    environment: image-publish-${{ inputs.fleet }}
+    env:
+      FLEET: ${{ inputs.fleet }}
+      IMAGE_STORE: ${{ vars.IMAGE_STORE }}
+      IMAGE_STORE_ENDPOINT: ${{ vars.IMAGE_STORE_ENDPOINT }}
+      METAL_URL: ${{ vars.METAL_URL }}
+      METAL_REGION: ${{ vars.METAL_REGION }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Self-hosted baseline
+        uses: ./.github/actions/self-hosted-baseline
+      - name: Fetch the signed release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signed
+          path: ${{ runner.temp }}/signed
+      - name: Fetch the hosted build
+        # For ak-image-sign, which checks every signature again here.
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-build-hosted
+          path: ${{ runner.temp }}/build
+      - name: Fetch the profile
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-profile
+          path: ${{ runner.temp }}/profile
+      - name: Publish
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.IMAGE_STORE_WRITE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.IMAGE_STORE_WRITE_SECRET_ACCESS_KEY }}
+          METAL_ACCESS_KEY_ID: ${{ secrets.METAL_ACCESS_KEY_ID }}
+          METAL_SECRET_ACCESS_KEY: ${{ secrets.METAL_SECRET_ACCESS_KEY }}
+        run: |
+          chmod +x "$RUNNER_TEMP"/build/ak-bin/*
+          keys="$(jq -r '.["image-keys"]' "$RUNNER_TEMP/profile/profile.json")"
+          metal=()
+          if [[ -n "${METAL_URL}" ]]; then
+            metal=(--metal "${METAL_URL}" --metal-region "${METAL_REGION:-us-east-1}")
+          else
+            echo "::notice::image-publish-${FLEET} names no METAL_URL: published without PutImage"
+          fi
+          python3 -I releases/publish.py "$RUNNER_TEMP/signed" --store "${IMAGE_STORE}" \
+            ${IMAGE_STORE_ENDPOINT:+--endpoint-url "$IMAGE_STORE_ENDPOINT"} \
+            --ak-image-sign "$RUNNER_TEMP/build/ak-bin/ak-image-sign" --image-keys "${keys}" \
+            "${metal[@]}" --out "$RUNNER_TEMP/published.json"
+          {
+            echo "## ${FLEET} release published"
+            echo
+            echo '```json'
+            cat "$RUNNER_TEMP/published.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

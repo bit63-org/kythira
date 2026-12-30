@@ -21,19 +21,34 @@ These need Clark's own go, and each is a one-off:
 2. The GitHub environment `image-release-<fleet>`, with Clark as its only
    reviewer, holding the role's ARN. The sign job runs in it, so no
    release is signed until Clark approves that run.
-3. The fleet profile, `releases/fleets/<fleet>.conf`: the image keys'
-   public halves, the db certificate, the CAs, the cell boot name
-   (`boot-url https://boot.<cell>.<zone>/`) and the channels. The db
-   certificate comes from the `image-db-cert.yml` workflow, which runs
-   as the release role in `image-release-<fleet>` (only that role may
-   sign with the db key); its summary gives the audit record for
-   `releases/audit-extra/<fleet>.json`. Check it
-   with `python3 releases/fleet_profile.py check releases/fleets/<fleet>.conf`.
-4. The db certificate in every host's UEFI `db`. BF2 hosts get it from
+3. The fleet profile: the image keys' public halves, the controller
+   keys, the db certificate, the CAs, the cell boot name
+   (`boot-url https://boot.<cell>.<zone>/`) and the channels, in the
+   format of `releases/fleets/test.conf` with literal values. A real
+   fleet's profile is the `FLEET_PROFILE` variable of its
+   `image-publish-<fleet>` environment, not a file in this public
+   repository; the db certificate is also committed as
+   `releases/fleets/<fleet>-db.pem` for review. The db certificate
+   comes from the `image-db-cert.yml` workflow, which runs as the
+   release role in `image-release-<fleet>` (only that role may sign
+   with the db key); its summary gives the audit record for
+   `releases/audit-extra/<fleet>.json`. Check a profile with
+   `python3 releases/fleet_profile.py check FILE`.
+4. The GitHub environment `image-publish-<fleet>`, main only and with
+   no reviewer (the approval is at `image-release-<fleet>`), holding:
+   variables `FLEET_PROFILE`, `IMAGE_STORE` (`s3://BUCKET[/PREFIX]`),
+   `IMAGE_STORE_ENDPOINT` (the fleet's Kythira S3), and `METAL_URL`
+   and `METAL_REGION` once metal takes `PutImage`; secrets
+   `IMAGE_STORE_WRITE_ACCESS_KEY_ID` and
+   `IMAGE_STORE_WRITE_SECRET_ACCESS_KEY` (a store key that may read and
+   write the bucket and nothing else), and `METAL_ACCESS_KEY_ID` and
+   `METAL_SECRET_ACCESS_KEY` with `METAL_URL`. Its jobs run on bit63,
+   or on the repository variable `KYTHIRA_X64_RUNNER`.
+5. The db certificate in every host's UEFI `db`. BF2 hosts get it from
    server-provisioning's Redfish steps; metal's `khold` and `s3_storage`
    hosts have no such step yet, so it is enrolled by hand
    (metal-host-lifecycle open question 6).
-5. Each boot node's TLS certificate carries `DNS:boot.<cell>.<zone>`,
+6. Each boot node's TLS certificate carries `DNS:boot.<cell>.<zone>`,
    issued by the profile's `boot-ca`, and the cell's resolver points
    that name at the boot nodes.
 
@@ -43,20 +58,24 @@ These need Clark's own go, and each is a one-off:
    commit the release builds (the Metal Module workflow reads the same
    file). Change it by pull request like any other source.
 2. Dispatch **Image release** (`.github/workflows/image-release.yml`)
-   with the fleet and the channel. The workflow:
-   - **resolves** the profile and the next release number from the
-     ledger (`v1/releases/<N>` in the fleet's store);
+   from main with the fleet and the channel. The workflow:
+   - **resolves** the profile from `FLEET_PROFILE` and the next release
+     number from the ledger (`v1/releases/<N>` in the fleet's store,
+     `publish.py --next-number`), in `image-publish-<fleet>`;
    - **builds twice**, on a hosted runner and a bit63 runner, from the
      builder container pinned by digest, with `releases/build-images.sh`
      and antikythera's `release/build-images.sh`, then compares the two
      with `releases/compare_builds.py`. Any byte that differs stops the
      release; the diffoscope report is an artifact of the run;
-   - **waits for Clark** at the `image-release-<fleet>` environment;
-   - **signs** with `releases/sign_release.py`: Secure Boot signs each
+   - **waits for Clark** at the `image-release-<fleet>` environment:
+     open the run, **Review deployments**, tick `image-release-<fleet>`
+     and approve. The ledger records the approver as GitHub reports it;
+   - **signs**, as the fleet's release role, with `releases/sign_release.py`: Secure Boot signs each
      UKI and metal's iPXE binary through KMS (`sb_sign.py`, checked with
      `sbverify`), packs every image but iPXE with `ak-image-pack`, then signs each descriptor and the
      release record with the image key through KMS (`kms_sign.py`). The
-     keys never leave KMS;
+     keys never leave KMS. Then every UKI boots under Secure Boot with
+     the fleet's db certificate (`boot_check.py`);
    - **publishes** from the fleet's runner, which holds no keys, with
      `releases/publish.py`: the images to `v1/images/<digest>/`, the
      signed iPXE binary to `v1/boot/<digest>/snponly.efi`, the
@@ -93,9 +112,13 @@ pull requests, `sign` signs the hosted build with this run's test keys
 and boots every UKI under Secure Boot (`releases/boot_check.py`), and
 `publish` publishes the result twice into a Kythira S3 started in the
 job. `image-audit.yml` runs the audit weekly once a fleet's
-`image-audit-<fleet>` environment exists. Still to come, with Clark's
-environments and the real keys and roles (3b): the fleets' own sign and
-publish jobs.
+`image-audit-<fleet>` environment exists. A dispatch runs the fleet
+jobs instead (`fleet-inputs`, `sign-fleet`, `publish-fleet`); they need
+`image-publish-<fleet>`, which for the lab waits for the lab's S3 store
+and the lab profile's controller keys, CAs and boot name. Not yet in
+the workflow: the test fleet's GitHub release, booting the service VM
+kinds in the sign stage, and a metal node for `PutImage` in the pull
+request run.
 
 To try a release locally:
 

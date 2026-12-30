@@ -142,9 +142,17 @@ still need Clark's go to create.
     the db certificate enrolled it must come up locked down and print
     the predicted PCR 11, with another db certificate the firmware must
     refuse it. Checked locally on the task 2 build (discovery and the
-    khold host image pass both ways). Left: the fleets' sign job in
-    `image-release-<fleet>` with KMS (after 3b and Clark's
-    environment), and booting the service VM kinds from the release.
+    khold host image pass both ways). Written, fleet half: a dispatch
+    from main (fleet, channel) runs `fleet-inputs` in
+    `image-publish-<fleet>` (profile from its `FLEET_PROFILE`, next
+    number from the ledger through `publish.py --next-number`), the two
+    builds and the comparison, then `sign-fleet` in
+    `image-release-<fleet>`: KMS keys only, the release role assumed
+    after Clark's approval and dropped before the boot checks, the
+    approver read from the run's approvals API, every UKI booted with
+    the profile's db certificate. Not yet run: it needs
+    `image-publish-<fleet>`. Left: booting the service VM kinds from
+    the release.
 
 - [ ] 8. Publish: `releases/publish.py` (ordered, idempotent writes to
   `v1/images/<digest>/`, conditional ledger put) and metal `PutImage`
@@ -167,9 +175,13 @@ still need Clark's go to create.
     build's `s3_gateway_node` (co-located, in the builder) and publishes
     the signed release into it twice, checking every signature, so the
     second run proves the conditional ledger write idempotent against
-    the real store. Left: a metal node for `PutImage`, the fleets'
-    publish job in `image-publish-<fleet>`, and the test fleet's GitHub
-    release from main.
+    the real store. Written, fleet half: `publish-fleet` in
+    `image-publish-<fleet>` on bit63 publishes with the store key,
+    checks every signature against the profile's image keys, and calls
+    `PutImage` when the environment names `METAL_URL`; it holds no
+    signing right. Not yet run: the lab's environment waits for its S3
+    store. Left: a metal node for `PutImage` in the pull request run,
+    and the test fleet's GitHub release from main.
 
 - [ ] 9. Audit job: weekly CloudTrail `Sign` events per fleet key against
   the ledger; read-only role; fails on an unmatched signature.
