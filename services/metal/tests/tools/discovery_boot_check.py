@@ -164,10 +164,19 @@ class BootNode:
         self.httpd.shutdown()
 
 
+_HANDED_OUT = set()
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A free loopback port no earlier call returned: each pick closes its
+    socket, so the kernel may hand the same port to the next bind(0)."""
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port not in _HANDED_OUT:
+            _HANDED_OUT.add(port)
+            return port
 
 
 def boot(d, ipxe_dir, vars_fd, tpm_dir, seconds):

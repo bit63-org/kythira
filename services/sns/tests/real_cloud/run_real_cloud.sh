@@ -70,7 +70,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-free_port() { "$py" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+# Distinct ports for the whole run, below the ephemeral range: two bare
+# bind(0) picks can return the same port (see scripts/free-port.py).
+free_port() { "$py" "$here/../../../../scripts/free-port.py" "$out/ports"; }
 wait_port() {
   for _ in $(seq 1 100); do
     (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
