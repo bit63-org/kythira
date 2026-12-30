@@ -422,7 +422,17 @@ def main():
                 reported = True
             time.sleep(0.5)
         local_boot = f"https://127.0.0.1:{boot_port}"
-        provisioning = fetch(f"{local_boot}/v1/provisioning?mac={MAC}", ca)
+        # The boot surface answers from its last snapshot, taken once per
+        # pass (KYTHIRA_METAL_BOOT_REFRESH_MS, gated by the workflow
+        # interval), so for up to a pass after the admin API reads booting
+        # it still serves this MAC the discovery file. Fetch until the
+        # snapshot catches up; a file that is still wrong after that fails.
+        end = time.time() + 30
+        while True:
+            provisioning = fetch(f"{local_boot}/v1/provisioning?mac={MAC}", ca)
+            if not provisioning.startswith("kythira-metal-discovery ") or time.time() > end:
+                break
+            time.sleep(0.2)
         if f"service-vm s3_storage cpus 0-1 mem 1024M drives {DRIVE_SERIAL}" not in provisioning:
             return fail(f"the host's provisioning file has no S3 service VM:\n{provisioning}",
                         node=node)
