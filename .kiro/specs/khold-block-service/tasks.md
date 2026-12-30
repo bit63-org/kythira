@@ -773,11 +773,21 @@ start at once). 30-31 close the spec.
     `creating` (`block_volume_condition::_creating`, `_hydrating`); until
     hydrated, `create_snapshots`, `resize` and deleting the snapshot read
     from are refused (`khold_controller_snapshot_test`)
-  - Left: clones (a `clone` cut through `CloneVolume`, the clone's layout
-    after the cut commits, each side sent the other's layout, the cut
-    ended once every clone group is hydrated); the container scenario;
-    snapshots of a volume still hydrating (EBS allows them: the upload
-    would have to fetch unhydrated chunks first)
+  - Done, part 2: clones (`VolumeSource::Kind::clone`): the clone is
+    placed at the source's width and kept as a clone record
+    (`clone_record_id`, the clone's unsourced first layout) through the
+    snapshot cut machinery, prepared with `CloneVolume`; the clone's
+    layout, naming the cut, commits with the record's move to `cloning`;
+    each side's data members get the other's layout once per epoch while
+    the clone hydrates; the cut is aborted once every clone group is
+    hydrated or the clone is deleted, and the record goes; the source
+    cannot be grown or deleted meanwhile; records encode the clone
+    (`khold_controller_snapshot_test`)
+  - Left: the container scenario; snapshots of a volume still hydrating
+    (EBS allows them: the upload would have to fetch unhydrated chunks
+    first); a hydrated clone's layout keeps naming the ended cut, so a
+    replica added to it later cannot fetch (drop the source section once
+    hydrated, which the node must then accept)
   - _Requirements: 17.1, 17.2_
 
 - [ ] 29. Re-striping

@@ -729,6 +729,23 @@ Until a restored volume is hydrated the controller refuses to snapshot
 it (a frozen view reads unhydrated chunks as zeros), to grow it (the
 bitmap covers the old column) and to delete the snapshot it reads from.
 
+**Clones in the controller.** A clone is placed at its source's width
+(the placement takes a fixed width) and kept, until its cut commits, as
+a clone record among the snapshot records: its ID is the clone's volume
+ID with the top bit set (snapshot IDs never have it), and it carries
+the clone's first layout without the source section, whose cut ID is
+not known yet. The record goes through the snapshot cut rounds (queued,
+cutting; a failed prepare is retried with a new cut), with `CloneVolume`
+as the prepare. When the cut commits, the record's move to `cloning` and
+the clone's first layout, now naming the cut, commit in one decision, so
+a cloning record always has its clone or had one that was deleted. While
+the clone hydrates, each side's data members are sent the other's
+layout once per epoch. Once every clone group's leader reports itself
+hydrated, or the clone is deleted, the record goes `failing`, the cut is
+aborted on every source group (the snapshot abort), and the failed
+record is removed. Meanwhile the source cannot be grown (the clone keeps
+its size) or deleted.
+
 **Clones** (Requirement 11.6). A clone is a cut of kind `clone` on the
 source (prepare and commit as above, no upload) and a new volume of the
 same lineage with a `volume_cut` source. It is attachable at once: reads
