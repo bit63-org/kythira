@@ -571,7 +571,18 @@ struct cluster {
         rules.service = "dynamodb";
         rules.protocol = sv4::error_protocol::json;
         const auto parsed = sv4::parse(sv4::request{"POST", "/", "", headers, body}, rules, now);
-        BOOST_REQUIRE(parsed.has_value());
+        // No Boost.Test assertion here: workload and writer threads call
+        // this, and Boost.Test's checkpoint and context state is not
+        // thread-safe, so even a passing BOOST_REQUIRE racing the main
+        // thread's BOOST_TEST_INFO crashes the run. Nor an exception, which
+        // the callers would take for a lost answer. A request the fixture
+        // cannot parse is a fixture bug: say so and stop.
+        if (!parsed.has_value()) {
+            std::cerr << "dynamodb_cluster_fixture: could not parse its own signed " << op
+                      << " request\n"
+                      << std::flush;
+            std::abort();
+        }
         auto& auth = headers.back().second;
         auth.replace(auth.size() - 64, 64,
                      sv4::compute_signature(*parsed, sv4::derive_signing_key(k_secret, scope)));
