@@ -65,9 +65,11 @@
 /// The volume group (task 12a-3b, ec2_volume_host.hpp): its leader runs
 /// antikythera's hold volume master; every other member sends the volume
 /// operations' backend calls there (ec2_volume_forward.hpp), signed as
-/// forwarded commands are. Until task 12a-3c nothing the master releases
-/// reaches a server, and no storage server registers, so a volume cannot
-/// be placed yet: CreateVolume answers InsufficientVolumeCapacity.
+/// forwarded commands are. What the master releases reaches the servers
+/// through the server group and the link (ec2_volume_link.hpp, task
+/// 12a-3c): configs and ops signed into their outboxes, volume keys
+/// sealed by KMS, lease grants answered to the primary's fleet node.
+/// Storage servers join the master with the admin call AddStorageServer.
 ///   EC2_KMS_ENDPOINT        host:port of a KMS listener; the volume
 ///                           operations are served only with it (their
 ///                           lineage keys, ec2_lineage_keys.hpp)
@@ -99,6 +101,7 @@
 #include <kythira/ec2/ec2_region.hpp>
 #include <kythira/ec2/ec2_volume_forward.hpp>
 #include <kythira/ec2/ec2_volume_host.hpp>
+#include <kythira/ec2/ec2_volume_link.hpp>
 #include <kythira/ec2/ec2_volumes.hpp>
 
 #include <raft/beast_https_server.hpp>
@@ -406,6 +409,15 @@ struct data_settings {
     if (auto v = env("EC2_VOLUME_INTERVAL_MS")) {
         s.volume_interval = md::millis("EC2_VOLUME_INTERVAL_MS", *v, 10);
     }
+    // The groups hold leader leases (ec2_raft.hpp); a heartbeat that cannot
+    // renew one inside the shortest election timeout, less the clock drift
+    // bound (100 ms), would leave the volume master unable to grant.
+    if (s.timing.heartbeat_interval + std::chrono::milliseconds(100) >=
+        s.timing.election_timeout_min) {
+        throw std::invalid_argument(
+            "KYTHIRA_HEARTBEAT_INTERVAL_MS plus 100 ms of clock drift must stay below "
+            "KYTHIRA_ELECTION_TIMEOUT_MIN_MS: the groups' leader lease is renewed by heartbeats");
+    }
     if (s.voters.size() > 1 && s.forward_secret.size() < 16) {
         throw std::invalid_argument(
             "EC2_FORWARD_SECRET (at least 16 characters, the same on every member) is required "
@@ -530,25 +542,18 @@ public:
         auto& servers = *_groups.at(e::group_kind::server);
         _fleet_backend = std::make_unique<e::server_group_backend>(
             e::server_group_proposer(servers), e::server_group_reader(servers));
+        // The link side's backend: volume reports on to the volume group's
+        // leader, its lease grants back onto the link (task 12a-3c).
+        _link_backend = std::make_unique<e::volume_link_backend>(
+            *_fleet_backend,
+            [this](std::uint64_t server, const std::vector<std::vector<std::byte>>& reports) {
+                return send_volume_reports(server, reports);
+            });
 
         // The volume group: its leader holds the master, the others send
         // the backend calls there.
         auto& volume = *_groups.at(e::group_kind::volume);
         _volume_records = std::make_unique<e::replicated_volume_record_store>(volume);
-        _volume_sink = std::make_unique<e::dropping_volume_sink>();
-        _volume_host = std::make_unique<e::volume_host>(
-            volume, *_volume_sink, [&volume] { return volume.leads(); },
-            // No lease grant leaves before task 12a-3c sends them, which
-            // also takes the Raft leader lease for it.
-            [] { return false; }, _options._volume_backends,
-            [] {
-                return std::chrono::duration_cast<e::ak_master::Time>(
-                    std::chrono::steady_clock::now().time_since_epoch());
-            });
-        _volume_remote = std::make_unique<e::forwarded_volume_backend>(
-            [this](const std::vector<std::byte>& call) { return forward_volume_call(call); });
-        _volume_backend = std::make_unique<e::leader_volume_backend>(
-            [&volume] { return volume.leads(); }, _volume_host->backend(), *_volume_remote);
         if (!_settings.kms_endpoint.empty()) {
             kythira::service_node::kms_https_config kc;
             kc.endpoint = "https://" + _settings.kms_endpoint;
@@ -578,6 +583,26 @@ public:
                 e::kythira_kms_client_config{._service_arn = _settings.kms_service_arn});
             _lineage_keys = std::make_unique<e::lineage_keys>(*_volume_records, *_kms_client);
         }
+        auto& catalog = *_groups.at(e::group_kind::catalog);
+        _volume_sink = std::make_unique<e::link_volume_sink>(e::link_volume_sink_config{
+            ._propose = e::server_group_proposer(servers),
+            ._read = e::server_group_reader(servers),
+            ._signer = _signer.get(),
+            ._signing_key = [&catalog] { return e::signing_key_of(catalog); },
+            ._records = _volume_records.get(),
+            ._keys = _lineage_keys.get()});
+        _volume_host = std::make_unique<e::volume_host>(
+            volume, *_volume_sink, [&volume] { return volume.leads(); },
+            // Grants only under the Raft leader lease (ec2_volume_master.hpp).
+            [&volume] { return volume.holds_lease(); }, _options._volume_backends,
+            [] {
+                return std::chrono::duration_cast<e::ak_master::Time>(
+                    std::chrono::steady_clock::now().time_since_epoch());
+            });
+        _volume_remote = std::make_unique<e::forwarded_volume_backend>(
+            [this](const std::vector<std::byte>& call) { return forward_volume_call(call); });
+        _volume_backend = std::make_unique<e::leader_volume_backend>(
+            [&volume] { return volume.leads(); }, _volume_host->backend(), *_volume_remote);
     }
 
     void start(sn::module_registry& /*registry*/) override {
@@ -715,7 +740,24 @@ public:
                            static_cast<double>(_volume_host->failed_takeovers()),
                            {}});
             out.push_back(
-                {"volume_master_dropped", static_cast<double>(_volume_sink->dropped()), {}});
+                {"volume_frames_stored", static_cast<double>(_volume_sink->stored()), {}});
+            out.push_back(
+                {"volume_frames_failed", static_cast<double>(_volume_sink->failed()), {}});
+            out.push_back(
+                {"volume_leases_granted", static_cast<double>(_volume_sink->granted()), {}});
+            out.push_back({"volume_lineage_work_deferred",
+                           static_cast<double>(_volume_sink->deferred()),
+                           {}});
+            out.push_back(
+                {"volume_reports_mastered", static_cast<double>(_volume_host->reports()), {}});
+        }
+        if (_link_backend) {
+            out.push_back(
+                {"volume_reports_forwarded", static_cast<double>(_link_backend->forwarded()), {}});
+            out.push_back({"volume_reports_unanswered",
+                           static_cast<double>(_link_backend->unanswered()),
+                           {}});
+            out.push_back({"lease_grants_sent", static_cast<double>(_link_backend->granted()), {}});
         }
         out.push_back(
             {"volume_calls_forwarded", static_cast<double>(_volume_calls_out.load()), {}});
@@ -762,7 +804,7 @@ private:
             lc._cert_pem = module_detail::read_file(_settings.link_cert, "EC2_LINK_CERT");
             lc._key_pem = module_detail::read_file(_settings.link_key, "EC2_LINK_KEY");
             lc._client_ca_pem = module_detail::read_file(_settings.link_ca, "EC2_LINK_CA");
-            _link = std::make_unique<e::link_listener>(std::move(lc), *_fleet_backend, now_ms);
+            _link = std::make_unique<e::link_listener>(std::move(lc), *_link_backend, now_ms);
             _link->start();
         }
         if (_settings.admin_port) {
@@ -857,11 +899,14 @@ private:
             auto a = e::accept_helm_relay(req.body(), hc);
             return json_reply(static_cast<unsigned>(a._status), std::move(a._body), req.version());
         }
-        const e::admin_context ac{._servers = _groups.at(e::group_kind::server).get(),
-                                  ._catalog = _groups.at(e::group_kind::catalog).get(),
-                                  ._signer = _signer.get(),
-                                  ._now_ms = [] { return now_ms(); },
-                                  ._client = admin_identity(ctx)};
+        const e::admin_context ac{
+            ._servers = _groups.at(e::group_kind::server).get(),
+            ._catalog = _groups.at(e::group_kind::catalog).get(),
+            ._signer = _signer.get(),
+            ._now_ms = [] { return now_ms(); },
+            ._client = admin_identity(ctx),
+            ._add_storage_server =
+                [this](const e::ak_master::StorageServer& s) { return add_storage_server(s); }};
         auto a = e::serve_admin(ac, req.body());
         return json_reply(a._status, std::move(a._body), req.version());
     }
@@ -924,6 +969,55 @@ private:
         return e::forward::decode_committed(answer->second);
     }
 
+    /// One server's volume reports, on this member's master: the lease
+    /// grants waiting for that server.
+    [[nodiscard]] auto master_reports(std::uint64_t server,
+                                      const std::vector<std::vector<std::byte>>& reports)
+        -> std::vector<e::volume_lease_grant> {
+        if (!_volume_host->on_reports(server, reports)) {
+            return {};
+        }
+        return _volume_sink->take_grants(server);
+    }
+
+    /// A fleet node's volume reports, to the master wherever it runs.
+    [[nodiscard]] auto send_volume_reports(std::uint64_t server,
+                                           const std::vector<std::vector<std::byte>>& reports)
+        -> std::optional<std::vector<e::volume_lease_grant>> {
+        if (_groups.at(e::group_kind::volume)->leads()) {
+            return master_reports(server, reports);
+        }
+        return e::decode_lease_grants(
+            forward_volume_call(e::encode_volume_reports(server, reports)));
+    }
+
+    [[nodiscard]] auto master_add_storage_server(const e::ak_master::StorageServer& s)
+        -> e::storage_server_answer {
+        e::storage_server_answer a;
+        const bool ran =
+            _volume_host->with_master([&](e::volume_master& m, e::ak_master::Time now) {
+                const auto r = m.add_server(s, now);
+                if (r) {
+                    a._outcome = e::storage_server_outcome::added;
+                } else if (r.error()._kind == e::volume_master_failure_kind::refused) {
+                    a._outcome = e::storage_server_outcome::refused;
+                    a._error = r.error()._error;
+                }
+            });
+        (void)ran;
+        return a;
+    }
+
+    /// The admin call's AddStorageServer, to the master wherever it runs.
+    [[nodiscard]] auto add_storage_server(const e::ak_master::StorageServer& s)
+        -> e::storage_server_answer {
+        if (_groups.at(e::group_kind::volume)->leads()) {
+            return master_add_storage_server(s);
+        }
+        return e::decode_storage_server_answer(
+            forward_volume_call(e::encode_add_storage_server(s)));
+    }
+
     /// One backend call to the volume group's leader: its answer, or
     /// nothing when no other member is known to lead or none answered.
     [[nodiscard]] auto forward_volume_call(const std::vector<std::byte>& call)
@@ -970,9 +1064,30 @@ private:
         }
         _volume_calls_in.fetch_add(1, std::memory_order_relaxed);
         const auto& body = req.body();
-        const auto answer = e::serve_volume_call(
-            _volume_host->backend(),
-            std::span(reinterpret_cast<const std::byte*>(body.data()), body.size()));  // NOLINT
+        const auto call =
+            std::span(reinterpret_cast<const std::byte*>(body.data()), body.size());  // NOLINT
+        std::vector<std::byte> answer;
+        const auto kind = e::volume_message_kind(call);
+        if (!kind) {
+            answer = e::serve_volume_call(_volume_host->backend(), call);
+        } else {
+            auto served = *kind == e::volume_call::reports
+                              ? e::serve_volume_reports(
+                                    [this](std::uint64_t server,
+                                           const std::vector<std::vector<std::byte>>& reports) {
+                                        return master_reports(server, reports);
+                                    },
+                                    call)
+                              : e::serve_add_storage_server(
+                                    [this](const e::ak_master::StorageServer& s) {
+                                        return master_add_storage_server(s);
+                                    },
+                                    call);
+            if (!served) {
+                return plain(400, "bad volume message\n", req.version());
+            }
+            answer = std::move(*served);
+        }
         kythira::https::response out{boost::beast::http::status::ok, req.version()};
         out.set(boost::beast::http::field::content_type, "application/octet-stream");
         out.body().assign(reinterpret_cast<const char*>(answer.data()),  // NOLINT
@@ -986,6 +1101,9 @@ private:
         while (_driving.load(std::memory_order_acquire)) {
             try {
                 _volume_host->step();
+                if (!_groups.at(e::group_kind::volume)->leads()) {
+                    _volume_sink->clear_grants();
+                }
             } catch (const std::exception& ex) {
                 std::cerr << "ec2: volume master step failed: " << ex.what() << std::endl;
             }
@@ -1080,6 +1198,7 @@ private:
     std::unique_ptr<e::signer> _signer;
     std::unique_ptr<raft::testing::certificate_authority> _storage_ca;
     std::unique_ptr<e::server_group_backend> _fleet_backend;
+    std::unique_ptr<e::volume_link_backend> _link_backend;
     std::unique_ptr<e::link_listener> _link;
     std::unique_ptr<kythira::https::server> _admin;
     std::thread _fleet;
@@ -1089,7 +1208,7 @@ private:
 
     // The volume group (task 12a-3b).
     std::unique_ptr<e::replicated_volume_record_store> _volume_records;
-    std::unique_ptr<e::dropping_volume_sink> _volume_sink;
+    std::unique_ptr<e::link_volume_sink> _volume_sink;
     std::unique_ptr<e::volume_host> _volume_host;
     std::unique_ptr<e::forwarded_volume_backend> _volume_remote;
     std::unique_ptr<e::leader_volume_backend> _volume_backend;

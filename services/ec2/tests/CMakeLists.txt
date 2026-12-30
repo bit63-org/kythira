@@ -206,6 +206,13 @@ if(KYTHIRA_EC2_FLEET)
     kythira_ec2_test(ec2_data_groups_test ec2_data_groups_test.cpp)
     target_link_libraries(ec2_data_groups_test PRIVATE kythira_ec2_fleet)
 
+    # Task 12a-3c: the volume master's link side. Configs and ops reach the
+    # members' outboxes signed, lease grants wait for the primary's report
+    # and go on its link uncommitted, a fleet node passes on only committed
+    # volume reports, storage servers register through the admin call.
+    kythira_ec2_test(ec2_volume_link_test ec2_volume_link_test.cpp)
+    target_link_libraries(ec2_volume_link_test PRIVATE kythira_ec2_fleet)
+
     # Task 12a-2a: the fleet layer over the data groups (admin calls, key
     # rotation checks, the leader's fleet pass) and the PKCS#11 Ed25519
     # signer, on a SoftHSM2 token where one is installed.

@@ -476,18 +476,30 @@ is one PR unless noted.
       leader (`ec2_volume_forward.hpp`, HMAC as proposals forward).
       The volume operations are served only with `EC2_KMS_ENDPOINT`
       and `EC2_KMS_SERVICE_ARN` (the client of 12a-3a over
-      `kms_https_endpoint`, EC2's own credentials from `AWS_*`). Until
-      12a-3c the master's outputs are counted and dropped, no lease
-      grant leaves (`lease_valid` false; 12a-3c takes the Raft leader
-      lease for it) and no storage server registers, so a create
-      answers `InsufficientVolumeCapacity`. Three-member test: the
-      master only on the leader, calls from a follower answered there,
-      a new master after the leader stops.
-    - 12a-3c. The sink's link side: configs and ops signed and sent
-      through the server group's outbox, `lease_grant` records, volume
-      keys sealed by KMS to the attaching helm; replica reports and
-      lease requests from the fleet layer to the volume group's
-      leader; a fleet drain repeating `reconnecting` to each new leader.
+      `kms_https_endpoint`, EC2's own credentials from `AWS_*`).
+      Three-member test: the master only on the leader, calls from a
+      follower answered there, a new master after the leader stops.
+    - [x] 12a-3c. The sink's link side (`ec2_volume_link.hpp`).
+      `ReplicaConfig` and `VolumeOp` signed with the catalog's signing
+      key and stored as frames of the recipient's server record
+      (`vol/<volume>/config` at the epoch, `vol/<volume>/op/<op>`);
+      volume keys sealed by KMS to the attaching helm's transport key
+      (`vol/<volume>/key/<attachment>` at the generation). Lease grants
+      are never committed (design "Leases"): the fleet node holding a
+      server's link passes that server's committed volume reports to
+      the volume group's leader (`reports` on the volume forward path)
+      and puts the grants it answers on the link ahead of the outbox.
+      Grants only under the Raft leader lease (`read_lease` now on for
+      the module's groups; a heartbeat that cannot renew it is
+      refused). Storage servers join the master with the admin call
+      `AddStorageServer` (its first storage address, `Port`,
+      `CapacityBytes`, the rack as failure domain): antikythera's
+      reports carry no hold capacity or port to learn them from.
+      Left: lineage sweeps and key destruction are counted and kept for
+      task 12, which owns lineage lifetimes; op frames are not yet
+      pruned after their outcome; a fleet node's planned drain does not
+      yet repeat `reconnecting` to each new leader; volume key sealing
+      is tested only through the lineage keys' fake KMS (task 11).
     - 12a-3d. khold's hosted controller beside the master for the
       classes `EC2_VOLUME_BACKENDS` gives khold, composed by ec2_node.
   - _Requirements: 5.1-5.7, 6.1-6.4, 9.3-9.5, 15.5, 15.6_

@@ -31,10 +31,9 @@
 /// mutex. Calls are short (one commit each) and the volume group is one
 /// Raft group, whose commits are serial anyway.
 ///
-/// What the master releases goes to the sink: until task 12a-3c gives
-/// ec2_node the link side (configs and ops signed and sent through the
-/// server group, lease grants, volume keys), ec2_node's sink counts and
-/// drops them.
+/// What the master releases goes to the sink: ec2_node's is the link side
+/// (ec2_volume_link.hpp, task 12a-3c); `dropping_volume_sink` is for tests
+/// that need none.
 ///
 /// Built only under `KYTHIRA_EC2_FLEET`.
 
@@ -44,6 +43,8 @@
 #include <kythira/ec2/ec2_volume_master.hpp>
 #include <kythira/ec2/ec2_volume_router.hpp>
 
+#include "proto/report.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -52,12 +53,11 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace kythira::ec2 {
 
-/// The sink until task 12a-3c: counts what the master releases and drops
-/// it. No storage server can register before then, so a master that
-/// places nothing releases nothing.
+/// A sink that counts what the master releases and drops it.
 class dropping_volume_sink final : public volume_master_sink {
 public:
     auto send_config(const ak::proto::ReplicaConfig& /*config*/) -> void override { ++_dropped; }
@@ -129,6 +129,41 @@ public:
             ++_takeovers;
         }
         (void)_master.tick(_now());
+    }
+
+    /// One server's reports, as its fleet node sent them: each one the
+    /// master reads goes to it. False when there is no master here (the
+    /// fleet node's next batch reaches the next leader).
+    auto on_reports(std::uint64_t server, const std::vector<std::vector<std::byte>>& reports)
+        -> bool {
+        const std::scoped_lock lock(_mutex);
+        if (!_master.leading()) {
+            return false;
+        }
+        for (const auto& bytes : reports) {
+            const auto r = ak::proto::decode_report(bytes);
+            if (r && r->server_id == server) {
+                (void)_master.on_report(*r, _now());
+                ++_reports;
+            }
+        }
+        return true;
+    }
+
+    /// A call on the master under the host's mutex, while there is one
+    /// (registering storage servers, planned reconnects): false otherwise.
+    template<typename F> auto with_master(const F& f) -> bool {
+        const std::scoped_lock lock(_mutex);
+        if (!_master.leading()) {
+            return false;
+        }
+        f(_master, _now());
+        return true;
+    }
+
+    [[nodiscard]] auto reports() const -> std::uint64_t {
+        const std::scoped_lock lock(_mutex);
+        return _reports;
     }
 
     /// Drops the master (the member stops).
@@ -203,6 +238,7 @@ private:
     std::uint64_t _takeovers = 0;
     std::uint64_t _failed_takeovers = 0;
     std::uint64_t _step_downs = 0;
+    std::uint64_t _reports = 0;
 };
 
 /// The volume operations' backend on any member: this member's host when

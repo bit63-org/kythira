@@ -34,6 +34,8 @@
 
 #include <raft/block_volume_backend.hpp>
 
+#include "hold/master/master.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -53,8 +55,17 @@ enum class volume_call : std::uint8_t {
     modify = 3,
     enable_io = 4,
     condition = 5,
+    /// Not a backend call: a fleet node's batch of one server's volume
+    /// reports for the master (task 12a-3c); answered with the lease
+    /// grants waiting for that server.
+    reports = 6,
+    /// Not a backend call: registers a storage server with the master
+    /// (the admin call AddStorageServer, task 12a-3c).
+    add_storage_server = 7,
 };
-inline constexpr std::uint8_t k_max_volume_call = 5;
+inline constexpr std::uint8_t k_max_volume_call = 7;
+/// At most this many reports or grants in one message.
+inline constexpr std::size_t k_max_volume_reports = 4096;
 inline constexpr std::uint8_t k_max_volume_refusal =
     static_cast<std::uint8_t>(block_volume_refusal::other);
 
@@ -121,6 +132,190 @@ inline auto get_condition(codec::reader& r) -> block_volume_condition {
     return w.take();
 }
 
+/// One server's lease grant as the master decided it.
+struct volume_lease_grant {
+    std::uint64_t _server = 0;
+    std::uint64_t _volume = 0;
+    std::uint64_t _epoch = 0;
+    friend auto operator==(const volume_lease_grant&, const volume_lease_grant&) -> bool = default;
+};
+
+/// Runs one server's reports on the leader's master and answers the
+/// grants waiting for it.
+using volume_reports_fn = std::function<std::vector<volume_lease_grant>(
+    std::uint64_t server, const std::vector<std::vector<std::byte>>& reports)>;
+
+[[nodiscard]] inline auto encode_volume_reports(std::uint64_t server,
+                                                const std::vector<std::vector<std::byte>>& reports)
+    -> std::vector<std::byte> {
+    codec::writer w;
+    w.u8(k_volume_call_version).u8(static_cast<std::uint8_t>(volume_call::reports)).u64(server);
+    w.u32(static_cast<std::uint32_t>(reports.size()));
+    for (const auto& r : reports) {
+        w.bytes(r);
+    }
+    return w.take();
+}
+
+[[nodiscard]] inline auto encode_lease_grants(const std::vector<volume_lease_grant>& grants)
+    -> std::vector<std::byte> {
+    codec::writer w;
+    w.u8(k_volume_call_version).u32(static_cast<std::uint32_t>(grants.size()));
+    for (const auto& g : grants) {
+        w.u64(g._server).u64(g._volume).u64(g._epoch);
+    }
+    return w.take();
+}
+
+/// The grants an answer to `reports` carries; nothing for no answer or
+/// one that does not decode (the primary asks again within its lease).
+[[nodiscard]] inline auto decode_lease_grants(const std::optional<std::vector<std::byte>>& answer)
+    -> std::optional<std::vector<volume_lease_grant>> {
+    if (!answer) {
+        return std::nullopt;
+    }
+    try {
+        codec::reader r(*answer);
+        if (r.u8() != k_volume_call_version) {
+            return std::nullopt;
+        }
+        const auto n = r.count(24);
+        if (n > k_max_volume_reports) {
+            return std::nullopt;
+        }
+        std::vector<volume_lease_grant> out(n);
+        for (auto& g : out) {
+            g._server = r.u64();
+            g._volume = r.u64();
+            g._epoch = r.u64();
+        }
+        r.expect_end("lease grants");
+        return out;
+    } catch (const ec2_codec_error&) {
+        return std::nullopt;
+    }
+}
+
+/// The leader's side of a `reports` message: nothing when `call` is not
+/// one or does not decode.
+[[nodiscard]] inline auto serve_volume_reports(const volume_reports_fn& on_reports,
+                                               std::span<const std::byte> call)
+    -> std::optional<std::vector<std::byte>> {
+    try {
+        codec::reader r(call);
+        if (r.u8() != k_volume_call_version ||
+            r.enumeration<volume_call>(k_max_volume_call) != volume_call::reports) {
+            return std::nullopt;
+        }
+        const auto server = r.u64();
+        const auto n = r.count(4);
+        if (server == 0 || n > k_max_volume_reports) {
+            return std::nullopt;
+        }
+        std::vector<std::vector<std::byte>> reports(n);
+        for (auto& rep : reports) {
+            rep = r.bytes();
+        }
+        r.expect_end("volume reports");
+        return encode_lease_grants(on_reports(server, reports));
+    } catch (const ec2_codec_error&) {
+        return std::nullopt;
+    }
+}
+
+/// What registering a storage server came to.
+enum class storage_server_outcome : std::uint8_t {
+    added = 0,
+    unavailable = 1,  ///< no master answered: retry
+    refused = 2,      ///< the master refused it (`_error`)
+};
+struct storage_server_answer {
+    storage_server_outcome _outcome = storage_server_outcome::unavailable;
+    ak::hold::master::Error _error = ak::hold::master::Error::bad_spec;
+};
+
+using storage_server_fn =
+    std::function<storage_server_answer(const ak::hold::master::StorageServer& server)>;
+
+[[nodiscard]] inline auto encode_add_storage_server(const ak::hold::master::StorageServer& s)
+    -> std::vector<std::byte> {
+    codec::writer w;
+    w.u8(k_volume_call_version).u8(static_cast<std::uint8_t>(volume_call::add_storage_server));
+    w.u64(s.server_id).raw(s.endpoint).u16(s.port).u32(s.rack).u32(s.power).u64(s.capacity_bytes);
+    return w.take();
+}
+
+[[nodiscard]] inline auto encode_storage_server_answer(const storage_server_answer& a)
+    -> std::vector<std::byte> {
+    codec::writer w;
+    w.u8(k_volume_call_version)
+        .u8(static_cast<std::uint8_t>(a._outcome))
+        .u8(static_cast<std::uint8_t>(a._error));
+    return w.take();
+}
+
+[[nodiscard]] inline auto decode_storage_server_answer(
+    const std::optional<std::vector<std::byte>>& answer) -> storage_server_answer {
+    if (!answer) {
+        return {};
+    }
+    try {
+        codec::reader r(*answer);
+        if (r.u8() != k_volume_call_version) {
+            return {};
+        }
+        storage_server_answer a;
+        a._outcome = r.enumeration<storage_server_outcome>(
+            static_cast<std::uint8_t>(storage_server_outcome::refused));
+        a._error = r.enumeration<ak::hold::master::Error>(
+            static_cast<std::uint8_t>(ak::hold::master::Error::not_empty));
+        r.expect_end("storage server answer");
+        return a;
+    } catch (const ec2_codec_error&) {
+        return {};
+    }
+}
+
+/// The leader's side of `add_storage_server`: nothing when `call` is not
+/// one or does not decode.
+[[nodiscard]] inline auto serve_add_storage_server(const storage_server_fn& add,
+                                                   std::span<const std::byte> call)
+    -> std::optional<std::vector<std::byte>> {
+    try {
+        codec::reader r(call);
+        if (r.u8() != k_volume_call_version ||
+            r.enumeration<volume_call>(k_max_volume_call) != volume_call::add_storage_server) {
+            return std::nullopt;
+        }
+        ak::hold::master::StorageServer s;
+        s.server_id = r.u64();
+        const auto ep = r.take(s.endpoint.size());
+        std::ranges::copy(ep, s.endpoint.begin());
+        s.port = r.u16();
+        s.rack = r.u32();
+        s.power = r.u32();
+        s.capacity_bytes = r.u64();
+        r.expect_end("storage server");
+        return encode_storage_server_answer(add(s));
+    } catch (const ec2_codec_error&) {
+        return std::nullopt;
+    }
+}
+
+/// The non-backend message a call is, if any.
+[[nodiscard]] inline auto volume_message_kind(std::span<const std::byte> call)
+    -> std::optional<volume_call> {
+    if (call.size() < 2 || std::to_integer<std::uint8_t>(call[0]) != k_volume_call_version) {
+        return std::nullopt;
+    }
+    const auto op = std::to_integer<std::uint8_t>(call[1]);
+    if (op == static_cast<std::uint8_t>(volume_call::reports) ||
+        op == static_cast<std::uint8_t>(volume_call::add_storage_server)) {
+        return static_cast<volume_call>(op);
+    }
+    return std::nullopt;
+}
+
 /// The leader's side: runs one encoded call on `backend` and answers it.
 /// A call that does not decode answers `other`, so a mismatched build is
 /// refused rather than misread.
@@ -149,6 +344,9 @@ inline auto get_condition(codec::reader& r) -> block_volume_condition {
                 return d::refusal_answer(op == volume_call::destroy ? backend.destroy(id)
                                                                     : backend.enable_io(id));
             }
+            case volume_call::reports:
+            case volume_call::add_storage_server:
+                break;  // not backend calls: serve_volume_reports, serve_add_storage_server
             case volume_call::condition: {
                 const auto id = r.u64();
                 r.expect_end("volume call");
