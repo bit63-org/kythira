@@ -290,6 +290,14 @@ I approved.
    `hosted_tpm` or `hosted_software` host. Without a requirement,
    `hosted_tpm` hosts are eligible for `vm_host` work and
    `hosted_software` hosts only where the operator allowed it per host.
+10. An `antikythera` host's helm runs from an image its whole fleet
+    shares, so it knows no server ID before it enrolls (antikythera
+    server-provisioning Requirement 2.5). A TPM enrollment that names
+    host ID 0 SHALL be taken as the one `antikythera` host registered
+    with the endorsement key it presents, and the challenge SHALL name
+    that host, which the finish then names. A begin for an endorsement
+    key no `antikythera` host is registered with SHALL be refused as
+    `unknown_host`, and a Kythira host SHALL never be found this way.
 
 ### Requirement 7: Checks before service
 

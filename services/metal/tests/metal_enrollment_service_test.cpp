@@ -996,7 +996,99 @@ BOOST_AUTO_TEST_CASE(a_kvm_hosts_key_custody_decides_how_it_enrolls_and_its_trus
     BOOST_TEST((h.trust_level == m::trust::tpm));
     BOOST_TEST(m::service_view(h, nullptr).eligible(true));
 }
+
+// antikythera server-provisioning Requirement 2.5: a helm booted from its
+// fleet's shared image begins with host ID 0. The data layer finds the one
+// antikythera host registered with that EK, tells helm its ID in the
+// challenge, and the finish under that ID issues the certificate naming it.
+// A Kythira host is never found this way, and an EK no antikythera host
+// is registered with is unknown. (Two hosts with one EK cannot be
+// registered at all.)
+BOOST_AUTO_TEST_CASE(an_antikythera_host_that_names_no_id_is_found_by_its_ek) {
+    {
+        // A Kythira host with the EK is not looked up: its role image
+        // names it.
+        world k;
+        const auto id = k.add_host();
+        k.boot_role_image(id);
+        const auto a = k.begin(0);
+        BOOST_TEST(a.status == 404U, a.body);
+        BOOST_TEST(has(error_of(a), "unknown_host"), error_of(a));
+        BOOST_TEST(k.host(id).state == booting);
+    }
+    world w;
+    w.tpm.extend(m::extra_files_pcr, bytes_of("helm guest image"));
+    const auto image = w.put(m::put_image_command{.name = "hull-1",
+                                                  .role = m::host_role::vm_host,
+                                                  .kind = m::host_kind::antikythera,
+                                                  .s3_bucket = "images",
+                                                  .s3_key = "hull-1.efi",
+                                                  .digest = m::bytes(32, 8),
+                                                  .pcr11 = w.tpm.pcr(m::image_pcr),
+                                                  .pcr13 = w.tpm.pcr(m::extra_files_pcr)})
+                           .id;
+    auto kvm_host = [&](m::bytes ek_hash, std::string mac) {
+        m::register_host_command c;
+        c.cls = m::host_class::diskless;
+        c.role = m::host_role::vm_host;
+        c.kind = m::host_kind::antikythera;
+        c.identity = {.ek_hash = std::move(ek_hash), .macs = {mac}, .serial = "SN-" + mac};
+        c.power.driver = m::power_driver::simulated;
+        c.image_id = image;
+        c.boot_node = "bn-1";
+        c.custody = m::key_custody::tpm;
+        return w.put(c).id;
+    };
+
+    // Nobody is registered with this EK yet.
+    auto a = w.begin(0);
+    BOOST_TEST(a.status == 404U, a.body);
+    BOOST_TEST(has(error_of(a), "unknown_host"), error_of(a));
+
+    (void)kvm_host(m::bytes(32, 0x44), "02:00:00:00:22:02");
+    const auto id = kvm_host(m::ek_hash(w.tpm.ek_public()), "02:00:00:00:22:01");
+    w.boot_role_image(id);
+    const auto challenge = w.begin(0);
+    BOOST_TEST_REQUIRE(challenge.status == 200U, challenge.body);
+    auto c = m::decode_challenge(challenge.body);
+    BOOST_TEST_REQUIRE(c.ok(), c.error());
+    BOOST_TEST(c.value().host_id == id);
+    BOOST_TEST(w.host(id).state == enrolling);
+
+    a = m::accept_enroll_finish(w.registry, w.issuer, w.finish_body(id, challenge), "bn-1",
+                                ++w.now);
+    BOOST_TEST_REQUIRE(a.status == 200U, a.body);
+    const auto pem =
+        std::string(boost::json::parse(a.body).as_object().at("certificate").as_string());
+    BOOST_TEST(has(pem, "BEGIN CERTIFICATE"));
+    BOOST_TEST(w.host(id).state == checking);
+    BOOST_TEST(w.host(id).certificate_serial == world::serial_in(a.body));
+
+    // A begin that names its host gets no ID back: it knows it.
+    const auto named = w.begin(id);
+    BOOST_TEST_REQUIRE(named.status == 200U, named.body);
+    BOOST_TEST(!has(named.body, "host_id"));
+}
 #endif  // KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
+
+// The challenge's host_id is optional and positive.
+BOOST_AUTO_TEST_CASE(a_challenge_carries_a_found_host_id_only_when_positive) {
+    m::tpm_challenge c{.id_object = bytes_of("id"),
+                       .encrypted_secret = bytes_of("secret"),
+                       .nonce = m::bytes(32, 3),
+                       .pcrs = {0, 11},
+                       .host_id = 9};
+    auto d = m::decode_challenge(m::encode_challenge(c, std::chrono::seconds{600}));
+    BOOST_TEST_REQUIRE(d.ok(), d.error());
+    BOOST_TEST(d.value().host_id == 9U);
+    c.host_id = 0;
+    const auto body = m::encode_challenge(c, std::chrono::seconds{600});
+    BOOST_TEST(!has(body, "host_id"));
+    BOOST_TEST(m::decode_challenge(body).value().host_id == 0U);
+    auto zero = boost::json::parse(body).as_object();
+    zero["host_id"] = 0;
+    BOOST_TEST(!m::decode_challenge(boost::json::serialize(zero)).ok());
+}
 
 // Task 21b: a host the operator opened a window for enrolls with only a
 // CSR from one of its MACs, the window is used up, and the certificate's

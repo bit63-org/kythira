@@ -22,6 +22,12 @@
 /// {"id_object": "<TPM2B_ID_OBJECT>", "encrypted_secret": "<TPM2B_ENCRYPTED_SECRET>",
 ///  "nonce": "<32 bytes>", "pcrs": [0, 2, 7, 11, 15], "expires_in": 600}
 /// ```
+/// A begin with `"host_id": 0` asks the data layer which host this is: an
+/// antikythera helm booted from a fleet's shared image knows no server ID
+/// until it enrolls (antikythera server-provisioning Requirement 2.5). The
+/// data layer finds the one registered antikythera host whose EK hash is
+/// the EK's, and its challenge then carries `"host_id": N`, which the
+/// finish names; the certificate names N as every certificate does.
 /// `POST /v1/enroll/renew/begin` (mTLS) takes `{"host_id": 7}` and answers
 /// the same object without `id_object` and `encrypted_secret`.
 ///
@@ -349,6 +355,9 @@ struct renew_begin_request {
     }
     o["pcrs"] = std::move(pcrs);
     o["expires_in"] = expires_in.count();
+    if (c.host_id != 0) {
+        o["host_id"] = c.host_id;
+    }
     return boost::json::serialize(o);
 }
 
@@ -365,6 +374,12 @@ struct renew_begin_request {
     c.encrypted_secret = f.b64("encrypted_secret", false);
     c.nonce = f.b64("nonce");
     (void)f.u64("expires_in");
+    if (f.has("host_id")) {
+        c.host_id = f.u64("host_id");
+        if (c.host_id == 0) {
+            f.fault("host_id", "must be positive");
+        }
+    }
     if (const auto* pcrs = f.array("pcrs")) {
         for (const auto& v : *pcrs) {
             if (!v.is_int64() || v.as_int64() < 0 || v.as_int64() > max_pcr) {

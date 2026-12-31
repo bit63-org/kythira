@@ -613,6 +613,10 @@ struct tpm_challenge {
     bytes encrypted_secret;  ///< `TPM2B_ENCRYPTED_SECRET`; empty for a renewal.
     bytes nonce;
     std::vector<unsigned> pcrs;  ///< SHA-256 bank selection to quote.
+    /// The host a begin that named none was found to be, by its EK
+    /// (antikythera helm on a shared release image, which learns its
+    /// server ID here); 0 when the begin named its host.
+    std::uint64_t host_id = 0;
 };
 
 /// What the data layer commits between begin and finish.

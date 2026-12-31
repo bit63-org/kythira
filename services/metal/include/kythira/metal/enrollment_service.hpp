@@ -411,6 +411,48 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
     });
 }
 
+/// The host a begin that named none is (antikythera server-provisioning
+/// Requirement 2.5): the one antikythera host whose registered EK hash is
+/// `ek_public`'s. Only antikythera hosts are looked up, because only helm
+/// runs from an image a whole fleet shares; a Kythira host's role image is
+/// served to that host and names it. No match is `unknown_host`. The
+/// registry already refuses to register one EK twice; should two records
+/// ever share one, the begin is refused rather than guessed between. That
+/// the caller holds the EK is what credential activation then proves,
+/// exactly as for a begin that named its host. Sets `host_id` and returns
+/// nothing when found, else the refusal (no `std::expected`: clang 18 with
+/// libstdc++ lacks it).
+inline auto antikythera_host_by_ek(registry_access& registry, tpm2::byte_view ek_public,
+                                   std::uint64_t& host_id) -> std::optional<enrollment_answer> {
+    auto ek = tpm2::parse_public(ek_public);
+    if (!ek) {
+        return refuse(403, "attestation_failed", "endorsement key: " + ek.error());
+    }
+    const auto hash = ek_hash(*ek);
+    std::vector<std::uint64_t> found;
+    if (!registry.read([&](const registry_state_machine<>& sm) {
+            for (const auto& [id, h] : sm.hosts()) {
+                if (h.kind == host_kind::antikythera && h.identity.ek_hash.size() == hash.size() &&
+                    equal_ct(h.identity.ek_hash, hash)) {
+                    found.push_back(id);
+                }
+            }
+        })) {
+        return unavailable();
+    }
+    if (found.empty()) {
+        return refuse(404, "unknown_host",
+                      "no antikythera host is registered with this endorsement key");
+    }
+    if (found.size() > 1) {
+        return refuse(409, "not_allowed",
+                      std::to_string(found.size()) +
+                          " hosts are registered with this endorsement key; name the host");
+    }
+    host_id = found.front();
+    return std::nullopt;
+}
+
 #if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 /// A service VM's host and, when it may enroll now, its policy (task 7c).
 struct service_view {
@@ -631,8 +673,17 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
         return detail::service_vm_refusal();
 #endif
     }
+    // A begin naming no host (antikythera server-provisioning Requirement
+    // 2.5): the host is the one whose registered EK this is.
+    std::uint64_t host_id = req->host_id;
+    const bool found_by_ek = host_id == 0;
+    if (found_by_ek) {
+        if (auto refused = detail::antikythera_host_by_ek(registry, req->ek_public, host_id)) {
+            return *std::move(refused);
+        }
+    }
     std::optional<detail::enrollment_view> v;
-    if (!detail::read_view(registry, req->host_id, v)) {
+    if (!detail::read_view(registry, host_id, v)) {
         return detail::unavailable();
     }
     if (!v) {
@@ -644,13 +695,13 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
     if (auto refused = detail::cardless_refusal(v->host)) {
         return *refused;
     }
-    const auto actor = detail::actor_for(req->host_id, boot_node);
+    const auto actor = detail::actor_for(host_id, boot_node);
     if (v->host.state == host_state::booting) {
         // The role image is up and enrolling: the host's own move.
         const auto r =
             registry.propose({.now_ms = now_ms,
                               .actor = actor,
-                              .op = transition_command{.host_id = req->host_id,
+                              .op = transition_command{.host_id = host_id,
                                                        .from = host_state::booting,
                                                        .to = host_state::enrolling,
                                                        .expected_version = v->host.version,
@@ -659,7 +710,7 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
             return detail::unavailable();
         }
         v.reset();
-        if (!detail::read_view(registry, req->host_id, v) || !v) {
+        if (!detail::read_view(registry, host_id, v) || !v) {
             return detail::unavailable();
         }
     }
@@ -712,6 +763,9 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
     }
     if (!r->ok()) {
         return detail::refuse(409, "not_allowed", r->detail);
+    }
+    if (found_by_ek) {
+        challenge.host_id = v->host.host_id;
     }
     return {.status = 200,
             .body = encode_challenge(

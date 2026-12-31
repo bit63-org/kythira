@@ -874,3 +874,25 @@ Clark 2026-12-08). The merged registry already allows a storage
     `eligible`; and the custody from helm's hardware identity (report
     kind 3) once the helm driver (task 16) carries it
   - _Requirements: 6.7, 6.8, 6.9_
+
+- [x] 22. Enrollment finds an antikythera host by its endorsement key
+  - `POST /v1/enroll/begin` with `"host_id": 0` (and no `service`) looks
+    up the one `antikythera` host whose registered EK hash is the
+    presented EK's (`detail::antikythera_host_by_ek`), and the challenge
+    then carries `"host_id": N` (`tpm_challenge::host_id`, optional and
+    positive in the JSON). Everything after the lookup is the named
+    begin's: boot node, custody, state and policy checks, then the
+    credential challenge, which proves the caller holds the EK. No match
+    is `unknown_host` (404); Kythira hosts are never looked up, because
+    their role image is served to one host and names it. The registry
+    already refuses one EK on two hosts; the lookup refuses that too
+    rather than pick one
+  - Not covered: a window enrollment (`/v1/enroll/window`) still names
+    its host. Finding a window host by MAC needs a CSR that names no
+    host and is the antikythera helm window client's step (helm-kvm-guests
+    task 7b); a card's helm enrolls through the TPM path with its
+    software endorsement key today
+  - antikythera side: helm begins with ID 0 when its helm.conf names no
+    `server-id` and keeps the ID it learns in its sealed enrollment
+    record (antikythera server-provisioning task 8)
+  - _Requirements: 6.10_
