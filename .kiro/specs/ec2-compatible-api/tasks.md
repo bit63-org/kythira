@@ -430,6 +430,21 @@ is one PR unless noted.
     backend's clone: same lineage, size and zone, read from a cut of the
     source while it keeps serving; the type may change within the
     source's class, and another size, class or key is refused.
+  - Part done (December 31, 2026): images (`ec2_images.hpp`), in a group
+    of their own: `RegisterImage`, `DescribeImages`, `DeregisterImage`,
+    `ModifyImageAttribute`, `DescribeImageAttribute` and
+    `ResetImageAttribute`. A root is a completed snapshot of the
+    caller's, or an `ImageLocation` (`bucket/key`) naming an image
+    manifest in the operator's image store, read through an
+    `image_manifests` reader the node supplies (none: refused). Names
+    are unique per account among registered images; launch permissions
+    are per account or public (`UserGroup` `all`), in both request
+    forms; a registered image holds its snapshots against
+    `DeleteSnapshot` (`InvalidSnapshot.InUse`); a deregistered image
+    leaves every describe at once and its record is purged an hour later.
+    `DeleteAssociatedSnapshots`, kernels, ramdisks, paravirtual and
+    `i386` images are refused. Still open: the production manifest
+    reader over S3 and `ec2_node` hosting the image group.
 
 - [ ] 12a. The data and fleet layers in `ec2_node`
   - Added December 28, 2026. Tasks 5-11 built the state machines, the
