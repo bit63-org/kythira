@@ -1551,6 +1551,8 @@ private:
         auto digest = api_detail::unhex(c.in.string("Digest"));
         auto pcr11 = api_detail::unhex(c.in.string("Pcr11"));
         const auto pcr13_hex = c.in.string("Pcr13", false);
+        const auto descriptor_hex = c.in.string("Descriptor", false);
+        const auto profile_hex = c.in.string("ProfileSha256", false);
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);
         }
@@ -1578,6 +1580,20 @@ private:
             }
             op.pcr13 = std::move(*pcr13);
         }
+        if (!descriptor_hex.empty()) {
+            auto descriptor = api_detail::unhex(descriptor_hex);
+            if (!descriptor) {
+                return invalid("Descriptor is antikythera's signed HostImage in hex");
+            }
+            op.descriptor = std::move(*descriptor);
+        }
+        if (!profile_hex.empty()) {
+            auto profile = api_detail::unhex(profile_hex);
+            if (!profile || profile->size() != 32) {
+                return invalid("ProfileSha256 is a SHA-256 in hex");
+            }
+            op.profile_sha256 = std::move(*profile);
+        }
         return commit(c, std::move(op), "", [](const registry_result& r) {
             return boost::json::object{{"ImageId", r.id}, {"Existing", r.existing}};
         });
@@ -1601,6 +1617,12 @@ private:
                                           {"CreatedAt", api_detail::seconds(i.created_ms)}};
                     if (!i.pcr13.empty()) {
                         o["Pcr13"] = api_detail::hex(i.pcr13);
+                    }
+                    if (!i.descriptor.empty()) {
+                        o["Descriptor"] = api_detail::hex(i.descriptor);
+                    }
+                    if (!i.profile_sha256.empty()) {
+                        o["ProfileSha256"] = api_detail::hex(i.profile_sha256);
                     }
                     out.push_back(std::move(o));
                 }

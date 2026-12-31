@@ -747,6 +747,45 @@ BOOST_AUTO_TEST_CASE(a_vm_host_image_records_its_pcr13) {
     BOOST_TEST(found);
 }
 
+// Task 16c-3: a vm_host image names antikythera's signed hull descriptor
+// and the model profile its hosts boot with, which DescribeImages shows.
+BOOST_AUTO_TEST_CASE(a_vm_host_image_names_its_hull_descriptor_and_profile) {
+    fixture f;
+    // 'AKHI', version 1, image key 9, kind hull, the digest at 0x20.
+    std::string descriptor =
+        "414b4849"
+        "0100"
+        "0900" +
+        std::string(32, '0') + "01" + std::string(14, '0') + std::string(64, 'd') +
+        std::string(128, '5');
+    BOOST_TEST_REQUIRE(descriptor.size() == 256U);
+    json::object hull{{"Name", "hull-41-r640"},         {"Role", "vm_host"},
+                      {"S3Bucket", "images"},           {"S3Key", "hull/41.efi"},
+                      {"Digest", std::string(64, 'd')}, {"Pcr11", std::string(64, 'e')},
+                      {"Descriptor", descriptor},       {"ProfileSha256", std::string(64, 'c')}};
+    auto r = f.send("PutImage", hull);
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto id = r.body.at("ImageId").to_number<std::uint64_t>();
+    auto bad = hull;
+    bad["Name"] = "bad";
+    bad["ProfileSha256"] = "abcd";
+    BOOST_TEST(f.send("PutImage", bad).status == 400);
+    bad["ProfileSha256"] = std::string(64, 'c');
+    bad["Descriptor"] = "zz";
+    BOOST_TEST(f.send("PutImage", bad).status == 400);
+    bad["Descriptor"] = descriptor;
+    bad["Digest"] = std::string(64, 'a');  // the descriptor names another image
+    BOOST_TEST(f.send("PutImage", bad).status == 400);
+    r = f.send("DescribeImages", {});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto& images = r.body.at("Images").as_array();
+    BOOST_TEST_REQUIRE(images.size() == 1U);
+    const auto& o = images[0].as_object();
+    BOOST_TEST(o.at("ImageId").to_number<std::uint64_t>() == id);
+    BOOST_TEST(o.at("Descriptor").as_string() == descriptor);
+    BOOST_TEST(o.at("ProfileSha256").as_string() == std::string(64, 'c'));
+}
+
 #if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
 // Task 21: an antikythera host's key custody, what its enrollment proved
 // and the operator's hosted_software flag, through the API.

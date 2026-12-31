@@ -259,6 +259,17 @@ using tpm2::failed;
     return std::move(v.get_object());
 }
 
+[[nodiscard]] inline auto hex(const bytes& b) -> std::string {
+    static constexpr std::string_view digits = "0123456789abcdef";
+    std::string out;
+    out.reserve(b.size() * 2);
+    for (const auto x : b) {
+        out.push_back(digits[x >> 4U]);
+        out.push_back(digits[x & 0xFU]);
+    }
+    return out;
+}
+
 [[nodiscard]] inline auto parse_service(std::string_view s) -> std::optional<service_kind> {
     if (s == "khold") {
         return service_kind::khold;
@@ -306,6 +317,24 @@ using tpm2::failed;
     const auto* changed = o->if_contains("Changed");
     if (!version || *version == 0 || changed == nullptr || !changed->is_bool()) {
         return d::failed("the helm relay's policy answer needs Version and a bool Changed");
+    }
+    return *version;
+}
+
+/// Decodes the relay's answer to `ServiceVmLayout` (`name` Generation) or
+/// `BootImage` (`name` Version): the version it holds.
+[[nodiscard]] inline auto decode_helm_versioned_answer(std::string_view body, std::string_view name)
+    -> tpm2::decoded<std::uint64_t> {
+    namespace d = helm_detail;
+    auto o = d::parse_object(body);
+    if (!o) {
+        return d::failed(o.error());
+    }
+    const auto version = d::u64_at(*o, name);
+    const auto* changed = o->if_contains("Changed");
+    if (!version || *version == 0 || changed == nullptr || !changed->is_bool()) {
+        return d::failed("the helm relay's answer needs " + std::string(name) +
+                         " and a bool Changed");
     }
     return *version;
 }
@@ -490,6 +519,34 @@ public:
         return decode_helm_policy_answer(*r);
     }
 
+    /// Gives the server's helm the `service-vm` lines of its next boot
+    /// (link record 36); the answer is the generation the relay holds.
+    [[nodiscard]] auto service_vm_layout(std::uint64_t server, const std::string& lines)
+        -> tpm2::decoded<std::uint64_t> {
+        boost::json::object o;
+        o["Op"] = "ServiceVmLayout";
+        o["Server"] = server;
+        o["Layout"] = lines;
+        return versioned(o, "Generation");
+    }
+
+    /// Assigns the server's helm the hull image `descriptor` names, booted
+    /// with the model profile `profile_sha256` (none: a baked config), as
+    /// link record 25; the answer is the assignment version the relay holds.
+    [[nodiscard]] auto boot_image(std::uint64_t server, const bytes& descriptor,
+                                  const bytes& profile_sha256) -> tpm2::decoded<std::uint64_t> {
+        boost::json::object o;
+        o["Op"] = "BootImage";
+        o["Server"] = server;
+        o["Descriptor"] = helm_detail::hex(descriptor);
+        if (profile_sha256.empty()) {
+            o["ProfileSha256"] = nullptr;
+        } else {
+            o["ProfileSha256"] = helm_detail::hex(profile_sha256);
+        }
+        return versioned(o, "Version");
+    }
+
     [[nodiscard]] auto status(std::uint64_t server, const std::string& origin_prefix)
         -> tpm2::decoded<helm_status> {
         boost::json::object o;
@@ -504,6 +561,15 @@ public:
     }
 
 private:
+    auto versioned(const boost::json::object& o, std::string_view name)
+        -> tpm2::decoded<std::uint64_t> {
+        auto r = call(o);
+        if (!r) {
+            return tpm2::failed(r.error());
+        }
+        return decode_helm_versioned_answer(*r, name);
+    }
+
     auto order(const boost::json::object& o) -> tpm2::decoded<helm_order> {
         auto r = call(o);
         if (!r) {
@@ -839,6 +905,129 @@ private:
     std::string _actor;
     std::int64_t _interval;
     std::map<std::uint64_t, std::int64_t> _asked;
+};
+
+/// What metal wants an antikythera host's helm to hold (task 16c-3): the
+/// `service-vm` lines of a `vm_host`'s next boot, and the hull image (and
+/// model profile) of the image record the host boots, when that record
+/// carries antikythera's descriptor.
+struct helm_records {
+    std::optional<std::string> layout;
+    bytes descriptor;
+    bytes profile_sha256;
+
+    friend auto operator==(const helm_records&, const helm_records&) -> bool = default;
+};
+
+/// The records `h`'s helm should hold, read from `sm`.
+[[nodiscard]] inline auto helm_records_for(const registry_state_machine<>& sm, const host_record& h)
+    -> helm_records {
+    helm_records r;
+    if (h.role == host_role::vm_host) {
+        // The running layout: a staged one or a role change's is applied
+        // when the host enters `booting` (task 19), after the drain and
+        // the sanitize, so helm gets it only for the boot that carries it.
+        r.layout = render_service_vm_lines(h.layout);
+    }
+    if (const auto* image = h.image_id == 0 ? nullptr : sm.image(h.image_id);
+        image != nullptr && !image->descriptor.empty()) {
+        r.descriptor = image->descriptor;
+        r.profile_sha256 = image->profile_sha256;
+    }
+    return r;
+}
+
+/// Sends each antikythera host's helm the records it boots from (task
+/// 16c-3; antikythera hull-host-agent Requirement 12.5 and
+/// host-model-profiles Requirement 5), on the registry leader, through the
+/// EC2 module's relay: the `service_vm_layout` record of a `vm_host`
+/// (cardless or card, helm writes its lines into the next boot's frame)
+/// and the `boot_image` assignment of the hull image the host's image
+/// record describes, version 2 when that record names a model profile.
+///
+/// The relay stores a new generation or assignment only when what it is
+/// given changed, so a call costs one round trip. A host is sent its
+/// records whenever they differ from what the relay last confirmed, and
+/// again every `refresh_ms` (the EC2 module may have lost its copy), and a
+/// failed call is tried again after `retry_ms`. The leader runs it after
+/// the workflow engine and before the boot agent in each pass, so a host
+/// that entered `booting` with a new layout has it stored, and sent ahead
+/// of the boot's power order on helm's link, before that order is
+/// recorded. A host the EC2 module does not know yet is tried again.
+class helm_records_agent {
+public:
+    helm_records_agent(registry_access& registry, helm_relay& relay,
+                       std::int64_t refresh_ms = 600'000, std::int64_t retry_ms = 5'000)
+        : _registry(registry), _relay(relay), _refresh(refresh_ms), _retry(retry_ms) {}
+
+    /// One pass at `now_ms`; the number of hosts whose records the relay
+    /// now holds as wanted after a call.
+    auto tick(std::int64_t now_ms) -> std::size_t {
+        std::vector<std::pair<std::uint64_t, helm_records>> wanted;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [id, h] : sm.hosts()) {
+                    if (h.kind == host_kind::antikythera && h.state != host_state::retired) {
+                        wanted.emplace_back(id, helm_records_for(sm, h));
+                    }
+                }
+            })) {
+            return 0;
+        }
+        std::size_t sent = 0;
+        std::map<std::uint64_t, sent_state> kept;
+        for (auto& [id, want] : wanted) {
+            auto st = _sent.contains(id) ? _sent.at(id) : sent_state{};
+            const bool fresh = st.confirmed && st.records == want && now_ms - st.at_ms < _refresh;
+            const bool waiting =
+                !st.confirmed && st.at_ms != 0 && now_ms - st.at_ms < _retry && st.records == want;
+            if (!fresh && !waiting) {
+                st = {.records = want, .at_ms = now_ms, .confirmed = send(id, want)};
+                if (st.confirmed) {
+                    ++sent;
+                }
+            }
+            kept.emplace(id, std::move(st));
+        }
+        _sent = std::move(kept);
+        return sent;
+    }
+
+    /// Why the last call for `host_id` failed, if it did.
+    [[nodiscard]] auto last_error(std::uint64_t host_id) const -> std::string {
+        const auto it = _errors.find(host_id);
+        return it == _errors.end() ? std::string{} : it->second;
+    }
+
+private:
+    struct sent_state {
+        helm_records records;
+        std::int64_t at_ms = 0;
+        bool confirmed = false;
+    };
+
+    auto send(std::uint64_t id, const helm_records& want) -> bool {
+        _errors.erase(id);
+        if (want.layout) {
+            if (auto r = _relay.service_vm_layout(id, *want.layout); !r) {
+                _errors[id] = r.error();
+                return false;
+            }
+        }
+        if (!want.descriptor.empty()) {
+            if (auto r = _relay.boot_image(id, want.descriptor, want.profile_sha256); !r) {
+                _errors[id] = r.error();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    registry_access& _registry;
+    helm_relay& _relay;
+    std::int64_t _refresh;
+    std::int64_t _retry;
+    std::map<std::uint64_t, sent_state> _sent;
+    std::map<std::uint64_t, std::string> _errors;
 };
 
 }  // namespace kythira::metal
