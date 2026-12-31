@@ -1,0 +1,1 @@
+- **Trailing whitespace removed** from all 402 source files.

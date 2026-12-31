@@ -372,7 +372,7 @@ endif()
 # Sanitizer support. This project's own AddressSanitizer runs during the
 # Boost.Beast and Proxygen transport specs' development
 # (`.kiro/specs/boost-beast-http-transport/`/`.kiro/specs/proxygen-http-transport/`
-# design.md/tasks.md, `doc/CHANGELOG.md`'s July 28, 2026 entry) were all
+# design.md/tasks.md, the July 28, 2026 entry in `doc/changelog/`) were all
 # ad hoc (`g++-13 -std=c++23 -fsanitize=address`, run and discarded, never
 # a registered build configuration) — both specs' tasks.md flagged a
 # registered, repeatable sanitizer build as their own last open follow-up.

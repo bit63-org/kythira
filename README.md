@@ -854,7 +854,7 @@ JSON, and shows the media type the transports emit.
 
 ### Test Status
 
-See [doc/RAFT_TESTS_FINAL_STATUS.md](https://github.com/bit63-org/kythira/blob/main/doc/RAFT_TESTS_FINAL_STATUS.md) for comprehensive test analysis, [doc/TODO.md](https://github.com/bit63-org/kythira/blob/main/doc/TODO.md) for full task-by-task project status, and [doc/CHANGELOG.md](https://github.com/bit63-org/kythira/blob/main/doc/CHANGELOG.md) for a dated history of what changed and why.
+See [doc/RAFT_TESTS_FINAL_STATUS.md](https://github.com/bit63-org/kythira/blob/main/doc/RAFT_TESTS_FINAL_STATUS.md) for comprehensive test analysis, [doc/TODO.md](https://github.com/bit63-org/kythira/blob/main/doc/TODO.md) for full task-by-task project status, and [doc/changelog/](https://github.com/bit63-org/kythira/tree/main/doc/changelog) (one file per entry; `scripts/changelog.py render` prints them as one changelog) for a dated history of what changed and why.
 
 **Summary**:
 - **Total Tests**: 393 (registered in CTest)
@@ -1783,7 +1783,7 @@ The implementation has been tested with multiple transport layers:
   [`docker/alibaba_quorum_manager/README.md`](https://github.com/bit63-org/kythira/blob/main/docker/alibaba_quorum_manager/README.md).
 
 See [`doc/TODO.md`](https://github.com/bit63-org/kythira/blob/main/doc/TODO.md) for the full task-by-task status, or
-[`doc/CHANGELOG.md`](https://github.com/bit63-org/kythira/blob/main/doc/CHANGELOG.md) for a dated history of what changed and why.
+[`doc/changelog/`](https://github.com/bit63-org/kythira/tree/main/doc/changelog) for a dated history of what changed and why.
 
 ### What's In Progress
 
