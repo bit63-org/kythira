@@ -181,6 +181,23 @@ struct operation_handler {
     std::function<aws_ec2::result<std::string>(call_context&, const aws_ec2::params&)> _execute;
 };
 
+/// A call the regional front end routes to a cell, or a cell runs for it
+/// (fleet-cells task 2, ec2_cell_routing.hpp): the authenticated principal
+/// and what authorization reads from the HTTP request, carried so the cell
+/// authorizes exactly as the front end would have.
+struct routed_call {
+    std::string _operation;
+    aws_ec2::params _params;
+    aws_auth::principal_context _principal;
+    std::string _request_id;
+    std::string _source_ip;
+    std::string _user_agent;
+    bool _secure = true;
+};
+
+/// Routes a call elsewhere: its answer, or nullopt to run it here.
+using call_router = std::function<std::optional<aws_ec2::result<std::string>>(const routed_call&)>;
+
 /// Admission control (throttling): nullopt admits the request.
 using admission_check = std::function<std::optional<aws_ec2::error>(
     std::string_view operation, const aws_auth::principal_context& who, const aws_ec2::params& p)>;
@@ -296,6 +313,36 @@ public:
     /// Sets the admission (throttling) check, run after authentication.
     void set_admission(admission_check check) { _admit = std::move(check); }
 
+    /// Sets the router that sends cell-scoped calls to their cells
+    /// (fleet-cells task 2), run after admission. An operation it routes
+    /// needs no handler here.
+    void set_router(call_router router) { _route = std::move(router); }
+
+    /// Runs a call another front end authenticated and routed here: steps
+    /// 5-8 (validation, authorization with the carried principal and
+    /// request facts, `DryRun`, the work). Only an internal, authenticated
+    /// caller may reach this (the cell's mutual-TLS listener).
+    [[nodiscard]] auto handle_routed(const routed_call& call) -> aws_ec2::result<std::string> {
+        const auto* op = front_end_detail::find_model_operation(call._operation);
+        if (op == nullptr) {
+            return aws_ec2::make_error(
+                aws_ec2::codes::invalid_action,
+                "The action " + call._operation + " is not valid for this web service.");
+        }
+        const auto h = _handlers.find(op->_name);
+        if (h == _handlers.end()) {
+            return aws_ec2::make_error(
+                aws_ec2::codes::unsupported_operation,
+                "The operation " + std::string(op->_name) + " is not supported by this endpoint.");
+        }
+        call_context ctx;
+        if (auto bad = start(ctx, *op, call._request_id, call._principal, call._params)) {
+            return *bad;
+        }
+        const request_origin from{call._source_ip, call._user_agent, call._secure};
+        return run(ctx, from, h->second, call._params);
+    }
+
     [[nodiscard]] auto handle(const front_end_request& req) -> front_end_response {
         const auto id = front_end_detail::new_request_id();
         if (req._body.size() > _config._max_body) {
@@ -343,60 +390,114 @@ public:
                           id);
         }
         const auto h = _handlers.find(op->_name);
-        if (h == _handlers.end()) {
-            return refuse(aws_ec2::make_error(aws_ec2::codes::unsupported_operation,
-                                              "The operation " + std::string(op->_name) +
-                                                  " is not supported by this endpoint."),
-                          id);
+        if (h == _handlers.end() && !_route) {
+            return refuse(unsupported(*op), id);
         }
         if (_admit) {
             if (auto refused = _admit(op->_name, *who, in)) {
                 return refuse(*refused, id);
             }
         }
+        const request_origin from{req._source_ip,
+                                  std::string(front_end_detail::header_value(req, "user-agent")),
+                                  req._secure};
+        if (_route) {
+            routed_call call{._operation = std::string(op->_name),
+                             ._params = in,
+                             ._principal = *who,
+                             ._request_id = id,
+                             ._source_ip = from._source_ip,
+                             ._user_agent = from._user_agent,
+                             ._secure = from._secure};
+            std::optional<aws_ec2::result<std::string>> routed;
+            try {
+                routed = _route(call);
+            } catch (const std::exception&) {
+                return refuse(internal_error(), id);
+            }
+            if (routed) {
+                if (!*routed) {
+                    return refuse(routed->err(), id);
+                }
+                return answer(200, aws_ec2::response_xml(op->_name, id, **routed), id);
+            }
+            if (h == _handlers.end()) {
+                return refuse(unsupported(*op), id);
+            }
+        }
 
         call_context ctx;
-        ctx._operation = op->_name;
-        ctx._request_id = id;
-        ctx._principal = *who;
-        ctx._region = _config._region;
-        ctx._partition = _config._partition;
-        const auto* acts = find_operation_actions(op->_name);
-        ctx._read_only = acts != nullptr && !acts->_writes;
-        if (op->_dry_run) {
-            const auto dry = in.boolean("DryRun");
-            if (!dry) {
-                return refuse(dry.err(), id);
-            }
-            ctx._dry_run = dry->value_or(false);
+        if (auto bad = start(ctx, *op, id, *who, in)) {
+            return refuse(*bad, id);
         }
-
-        try {
-            auto plan = h->second._prepare(ctx, in);
-            if (!plan) {
-                return refuse(plan.err(), id);
-            }
-            if (auto denied = authorize(ctx, req, *plan)) {
-                return refuse(*denied, id);
-            }
-            if (ctx._dry_run) {
-                return refuse(aws_ec2::dry_run_success(), id);
-            }
-            auto out = h->second._execute(ctx, in);
-            if (!out) {
-                return refuse(out.err(), id);
-            }
-            return answer(200, aws_ec2::response_xml(op->_name, id, *out), id);
-        } catch (const std::exception&) {
-            return refuse(internal_error(), id);
+        auto out = run(ctx, from, h->second, in);
+        if (!out) {
+            return refuse(out.err(), id);
         }
+        return answer(200, aws_ec2::response_xml(op->_name, id, *out), id);
     }
 
 private:
+    /// What authorization reads from the HTTP request.
+    struct request_origin {
+        std::string _source_ip;
+        std::string _user_agent;
+        bool _secure = true;
+    };
+
     front_end_config _config;
     Authorizer& _authorizer;
     std::map<std::string, operation_handler, std::less<>> _handlers;
     admission_check _admit;
+    call_router _route;
+
+    [[nodiscard]] static auto unsupported(const model::operation_info& op) -> aws_ec2::error {
+        return aws_ec2::make_error(
+            aws_ec2::codes::unsupported_operation,
+            "The operation " + std::string(op._name) + " is not supported by this endpoint.");
+    }
+
+    // The call's context, and its DryRun flag; an error to answer otherwise.
+    [[nodiscard]] auto start(call_context& ctx, const model::operation_info& op, std::string id,
+                             const aws_auth::principal_context& who, const aws_ec2::params& in)
+        -> std::optional<aws_ec2::error> {
+        ctx._operation = op._name;
+        ctx._request_id = std::move(id);
+        ctx._principal = who;
+        ctx._region = _config._region;
+        ctx._partition = _config._partition;
+        const auto* acts = find_operation_actions(op._name);
+        ctx._read_only = acts != nullptr && !acts->_writes;
+        if (op._dry_run) {
+            const auto dry = in.boolean("DryRun");
+            if (!dry) {
+                return dry.err();
+            }
+            ctx._dry_run = dry->value_or(false);
+        }
+        return std::nullopt;
+    }
+
+    // Steps 5-8.
+    [[nodiscard]] auto run(call_context& ctx, const request_origin& from,
+                           const operation_handler& h, const aws_ec2::params& in)
+        -> aws_ec2::result<std::string> {
+        try {
+            auto plan = h._prepare(ctx, in);
+            if (!plan) {
+                return plan.err();
+            }
+            if (auto denied = authorize(ctx, from, *plan)) {
+                return *denied;
+            }
+            if (ctx._dry_run) {
+                return aws_ec2::dry_run_success();
+            }
+            return h._execute(ctx, in);
+        } catch (const std::exception&) {
+            return internal_error();
+        }
+    }
 
     [[nodiscard]] static auto internal_error() -> aws_ec2::error {
         return aws_ec2::make_error(aws_ec2::codes::internal_error,
@@ -431,7 +532,7 @@ private:
 
     // Step 6. Completes the plan with every action the operation checks,
     // then runs each check.
-    [[nodiscard]] auto authorize(const call_context& ctx, const front_end_request& req,
+    [[nodiscard]] auto authorize(const call_context& ctx, const request_origin& req,
                                  authz_plan plan) -> std::optional<aws_ec2::error> {
         const auto* acts = find_operation_actions(ctx._operation);
         const std::string own(ctx._operation);
@@ -487,7 +588,7 @@ private:
         return std::nullopt;
     }
 
-    [[nodiscard]] auto check(const call_context& ctx, const front_end_request& req,
+    [[nodiscard]] auto check(const call_context& ctx, const request_origin& req,
                              const authz_check& c) -> std::optional<aws_ec2::error> {
         aws_auth::authz_request r;
         r.action = "ec2:" + c._action;
@@ -517,10 +618,10 @@ private:
         return decide(ctx, req, std::move(r));
     }
 
-    [[nodiscard]] auto decide(const call_context& ctx, const front_end_request& req,
+    [[nodiscard]] auto decide(const call_context& ctx, const request_origin& req,
                               aws_auth::authz_request r) -> std::optional<aws_ec2::error> {
         r.source_ip = req._source_ip;
-        r.user_agent = std::string(front_end_detail::header_value(req, "user-agent"));
+        r.user_agent = req._user_agent;
         r.region = _config._region;
         r.secure_transport = req._secure;
         r.want_encoded_message = true;

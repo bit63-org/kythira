@@ -19,12 +19,36 @@ for live update; 16-17 for lifecycle; 18 closes.
   identity, cell-scoped group kinds, the one-cell default (`cell_id` 0)
   with regional and cell roles in the same processes; no behaviour change
   for existing deployments. _Requirements: 1.1, 1.2, 1.5_
+  - Library half in `services/ec2/include/kythira/ec2/ec2_cells.hpp`
+    (tests `ec2_cells_test`, registered in `services/ec2/cells/`): role
+    sets, group scope (catalog, account, network regional; server,
+    volume per cell), the cell in bits 24-47 of a cell group's index so
+    cell 0's group IDs are unchanged, and `manages_server`. Server
+    records already carry `cell` in their failure domain, and
+    antikythera's provisioning frame v2 already carries `cell_id`.
+  - Left for the wiring PR (after the data layer PRs move
+    `ec2_module.hpp`): `KYTHIRA_EC2_ROLES` and `EC2_CELL_ID` in ec2_node
+    (draft kept with the PR), hosting only the placement's groups,
+    `RegisterServer` refusing another cell's server.
 
 - [ ] 2. Regional layer split: regional and cell role sets for the EC2
   module (independent-layers style, `KYTHIRA_EC2_ROLES`), ID blocks
   granted to cells, the `id_range → cell` map, front-end routing by ID and
   parallel describe fan-out; cells keep running with the regional layer
   down. _Requirements: 2.1-2.4_
+  - Library half: the cell directory (`cell_directory_state_machine`,
+    regional; an ID in no granted range is cell 0's, so IDs from before
+    cells route unchanged), `cell_id_supply` (a cell's cached blocks,
+    taken while the regional layer is down), and
+    `ec2_cell_routing.hpp`'s `cell_dispatcher` behind the front end's
+    new `set_router` / `handle_routed`: by-ID split and merge, describe
+    fan-out in parallel, paging cell by cell with sealed tokens, tags
+    split between cells and the region, `InvalidVolume.ZoneMismatch`
+    for a cross-cell attach, `Unavailable` for a down cell. Snapshots
+    and images stay regional (any cell restores or launches from them).
+  - Left for the wiring PR: the directory as a part of the catalog
+    group, the cells' internal listener for routed calls (mutual TLS,
+    like the forward path), and the regional-down test in ec2_node.
 
 - [ ] 3. **(antikythera)** `CellKeyCertificate` and `CellKeyRevocations`
   codecs with vectors and fuzz targets; hull's key table with root and
