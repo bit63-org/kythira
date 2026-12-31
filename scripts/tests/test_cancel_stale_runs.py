@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from cancel_stale_runs import find_stale  # noqa: E402
+from cancel_stale_runs import find_stale, run_has_started  # noqa: E402
 
 CI = 1
 MOD = 2
@@ -96,6 +96,46 @@ class FindStale(unittest.TestCase):
         mod = run("push", "main", "11111111", "T1", wf=MOD, status="in_progress")
         mod_new = run("push", "main", "22222222", "T2", wf=MOD, status="queued")
         self.assertEqual(find_stale([old, new, mod, mod_new], [], "main", KEEP), [])
+
+    def test_queued_main_run_with_a_started_job_is_never_cancelled(self):
+        # 2026-12-31: run 53031264744 reported "queued" (its hosted jobs
+        # done, its bit63 jobs waiting) after 1 h 39 min of building, and
+        # was cancelled as superseded. A run counts as started by its jobs.
+        building = run("push", "main", "11111111", "T1", status="queued")
+        waiting = run("push", "main", "22222222", "T2", status="queued")
+        newest = run("push", "main", "33333333", "T3", status="pending")
+        asked = []
+
+        def started(r):
+            asked.append(r["id"])
+            return r["id"] == building["id"]
+
+        got = kinds(find_stale([building, waiting, newest], [], "main", KEEP, started=started))
+        self.assertEqual(got, {waiting["id"]: "superseded"})
+        self.assertNotIn(newest["id"], asked)  # nothing supersedes it
+
+    def test_started_check_is_not_asked_of_pr_or_other_branch_runs(self):
+        old = run("push", "release", "11111111", "T1", status="queued")
+        new = run("push", "release", "22222222", "T2", status="pending")
+        p = run("pull_request", "a", "aaaaaaaa", "T1")
+        got = kinds(find_stale([old, new, p], [pr(1, "a", "bbbbbbbb")], "main", KEEP,
+                               started=lambda r: self.fail(f"asked about {r['id']}")))
+        self.assertEqual(got, {old["id"]: "superseded", p["id"]: "superseded"})
+
+    def test_run_has_started(self):
+        ran = {"status": "completed", "conclusion": "success", "started_at": "T",
+               "steps": [{"name": "x"}]}
+        skipped = {"status": "completed", "conclusion": "skipped", "started_at": "T",
+                   "steps": []}
+        cancelled_unstarted = {"status": "completed", "conclusion": "cancelled",
+                               "started_at": "T", "steps": []}
+        queued = {"status": "queued", "conclusion": None, "started_at": "T", "steps": []}
+        running = {"status": "in_progress", "conclusion": None, "started_at": "T",
+                   "steps": []}
+        self.assertFalse(run_has_started([]))
+        self.assertFalse(run_has_started([skipped, cancelled_unstarted, queued]))
+        self.assertTrue(run_has_started([skipped, queued, ran]))
+        self.assertTrue(run_has_started([queued, running]))
 
     def test_superseded_main_run_that_has_not_started_is_cancelled_per_workflow(self):
         running = run("push", "main", "11111111", "T1", status="in_progress")
