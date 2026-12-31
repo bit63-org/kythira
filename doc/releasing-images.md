@@ -37,7 +37,9 @@ These need Clark's own go, and each is a one-off:
 4. The GitHub environment `image-publish-<fleet>`, main only and with
    no reviewer (the approval is at `image-release-<fleet>`), holding:
    variables `FLEET_PROFILE`, `IMAGE_STORE` (`s3://BUCKET[/PREFIX]`),
-   `IMAGE_STORE_ENDPOINT` (the fleet's Kythira S3), and `METAL_URL`
+   `IMAGE_STORE_ENDPOINT` (the fleet's Kythira S3), `IMAGE_STORE_CA`
+   (the PEM of the CA the store's certificate chains to, when that is
+   the fleet's own rather than a public one), and `METAL_URL`
    and `METAL_REGION` once metal takes `PutImage`; secrets
    `IMAGE_STORE_WRITE_ACCESS_KEY_ID` and
    `IMAGE_STORE_WRITE_SECRET_ACCESS_KEY` (a store key that may read and

@@ -255,6 +255,23 @@ class S3StoreTest(Base):
         self.assertEqual(len(ledger_put), 1)
         self.assertEqual(ledger_put[0][ledger_put[0].index("--if-none-match") + 1], "*")
 
+    def test_a_ca_bundle_reaches_every_call(self):
+        # A fleet's store answers with its own CA's certificate (the lab's
+        # Kythira S3), so every call must carry the bundle.
+        store = publish.open_store("s3://boot-store/cell-1", "https://s3.test:9000",
+                                   str(self.tmp / "store-ca.pem"))
+        store.aws = FAKE_AWS
+        publish.publish(self.rel, store, None, "boot-store", "cell-1", self.log)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertTrue(calls)
+        self.assertTrue(all(c[c.index("--ca-bundle") + 1] == str(self.tmp / "store-ca.pem")
+                            for c in calls))
+
+    def test_no_ca_bundle_unless_given(self):
+        publish.publish(self.rel, self.store, None, "boot-store", "cell-1", self.log)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertFalse(any("--ca-bundle" in c for c in calls))
+
     def test_a_failed_put_stops_and_a_rerun_finishes(self):
         img = self.entry["images"][1]
         os.environ["FAKE_S3_FAIL_PUT"] = f"cell-1/v1/images/{img['digest']}/descriptor"
