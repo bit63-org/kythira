@@ -242,17 +242,28 @@ public:
             return;
         }
         const auto conn = ++next_conn;
+        // `done` runs exactly once (the Forward contract). A refused HELLO
+        // is the part's answer: the part frame behind it is then answered
+        // `bad_request` by a session that never opened, and that second
+        // answer used to reach `done` too.
         struct State {
             bool hello_done{false};
+            bool answered{false};
             kh::ForwardDone done;
+            auto finish(kh::ForwardResult r) -> void {
+                if (!answered) {
+                    answered = true;
+                    done(std::move(r));
+                }
+            }
         };
-        auto st = std::make_shared<State>(State{false, std::move(done)});
+        auto st = std::make_shared<State>(State{false, false, std::move(done)});
         target->session_open(conn, self, [st, target, conn](std::vector<std::byte> bytes) {
             const auto f = proto::decode_hold_v2_frame(bytes);
             if (!st->hello_done) {
                 st->hello_done = true;
                 if (!f || f->header.status != proto::HoldV2Status::ok) {
-                    st->done(std::unexpected(std::string("hello refused")));
+                    st->finish(std::unexpected(std::string("hello refused")));
                     target->session_close(conn);
                 }
                 return;
@@ -274,16 +285,19 @@ public:
                     }
                 }
             }
-            st->done(f ? kh::ForwardResult{std::move(a)}
-                       : kh::ForwardResult{std::unexpected(std::string("bad frame"))});
+            st->finish(f ? kh::ForwardResult{std::move(a)}
+                         : kh::ForwardResult{std::unexpected(std::string("bad frame"))});
             target->session_close(conn);
         });
+        // A frame the target refuses (no session, or one that closed) gets
+        // no answer: it fails the part, as a dropped connection would.
+        const auto refused = [st] { st->finish(std::unexpected(std::string("frame refused"))); };
         proto::HoldV2Frame hello;
         hello.header.opcode = proto::HoldV2Opcode::hello;
         hello.header.volume_id = l.volume_id;
         hello.header.epoch = l.epoch;
         hello.payload = proto::HoldV2Hello{proto::HoldV2Role::gateway};
-        target->session_frame(conn, *proto::encode_hold_v2_frame(hello), [] {});
+        target->session_frame(conn, *proto::encode_hold_v2_frame(hello), refused);
         proto::HoldV2Frame f;
         f.header = part.header;
         std::vector<std::byte> crcs;
@@ -295,7 +309,7 @@ public:
         if (part.header.opcode == proto::HoldV2Opcode::write) {
             f.payload = proto::BlockData{.block_size = bs, .crcs = crcs, .data = part.data};
         }
-        target->session_frame(conn, *proto::encode_hold_v2_frame(f), [] {});
+        target->session_frame(conn, *proto::encode_hold_v2_frame(f), refused);
     }
     std::atomic<std::uint64_t> next_conn{1000};
 

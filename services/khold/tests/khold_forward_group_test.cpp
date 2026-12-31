@@ -35,6 +35,8 @@ constexpr std::uint32_t bs = 4096;
 struct Rig {
     std::vector<std::function<kh::ForwardResult()>> script;
     std::size_t tries{0};
+    bool answer_twice{false};  // a broken link: every try answered twice
+    std::size_t results{0};
     std::optional<kh::PartResult> result;
     std::shared_ptr<kh::ForwardGroup> group;
 
@@ -47,8 +49,15 @@ struct Rig {
             [this](const proto::LayoutMember&, const proto::VolumeLayout&, const kh::Part&,
                    kh::ForwardDone done) {
                 const auto i = tries++;
-                done(i < script.size() ? script[i]()
-                                       : kh::ForwardResult{std::unexpected(std::string("down"))});
+                auto next = [&] {
+                    return i < script.size()
+                               ? script[i]()
+                               : kh::ForwardResult{std::unexpected(std::string("down"))};
+                };
+                done(next());
+                if (answer_twice) {
+                    done(next());
+                }
             },
             [](std::function<void()> fn) { fn(); }, std::make_shared<kh::RouteCache>(),
             std::make_shared<kh::ForwardStats>(), o);
@@ -62,7 +71,10 @@ struct Rig {
             p.data.assign(bs, std::byte{1});
             p.crcs = {0};
         }
-        group->serve(std::move(p), [this](kh::PartResult r) { result = std::move(r); });
+        group->serve(std::move(p), [this](kh::PartResult r) {
+            ++results;
+            result = std::move(r);
+        });
         for (int i = 0; i < 20 && !result; ++i) {
             group->tick();
         }
@@ -98,4 +110,23 @@ BOOST_AUTO_TEST_CASE(a_read_that_lost_an_answer_gives_up_not_leader) {
     Rig r;
     r.script = {lost, lost, lost};
     BOOST_CHECK(r.run(proto::HoldV2Opcode::read) == proto::HoldV2Status::not_leader);
+}
+
+// A link that runs `done` twice for one try (against the Forward
+// contract) once had the second answer handled too: a refused try
+// retried while the stray answer completed the part, so the part was
+// answered twice and the gateway's in-flight count wrapped.
+BOOST_AUTO_TEST_CASE(a_second_answer_for_one_try_is_ignored) {
+    Rig r;
+    r.answer_twice = true;
+    r.script = {lost, [] {
+                    kh::ForwardAnswer a;
+                    a.header.status = proto::HoldV2Status::ok;
+                    return kh::ForwardResult{a};
+                }};
+    BOOST_CHECK(r.run(proto::HoldV2Opcode::write) == proto::HoldV2Status::ok);
+    for (int i = 0; i < 5; ++i) {
+        r.group->tick();
+    }
+    BOOST_TEST(r.results == 1U);
 }

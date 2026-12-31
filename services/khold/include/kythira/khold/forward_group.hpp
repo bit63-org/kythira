@@ -36,6 +36,7 @@
 #include "kythira/khold/local_group.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -213,9 +214,16 @@ private:
         }
         ++job->tries;
         job->to = to->server_id;
+        // `done` runs exactly once by the Forward contract; a link that
+        // broke it would run a second answer through answered(), learn a
+        // route from it and complete the part twice. Only the first counts.
         _forward(
             *to, _layout, job->part,
-            [weak = weak_from_this(), post = _post, job](ForwardResult r) mutable {
+            [weak = weak_from_this(), post = _post, job,
+             once = std::make_shared<std::atomic<bool>>(false)](ForwardResult r) mutable {
+                if (once->exchange(true)) {
+                    return;
+                }
                 post([weak, job, r = std::move(r)]() mutable {
                     if (auto self = weak.lock()) {
                         self->answered(job, std::move(r));
