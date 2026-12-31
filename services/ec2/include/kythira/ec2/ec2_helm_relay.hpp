@@ -87,16 +87,20 @@
 #include <kythira/ec2/ec2_signer.hpp>
 
 #include "helm/mailbox.hpp"
+#include "proto/boot_image.hpp"
+#include "proto/host_image.hpp"
 #include "proto/host_lifecycle.hpp"
 #include "proto/link.hpp"
 #include "proto/power_policy.hpp"
 #include "proto/report.hpp"
 #include "proto/service_vm.hpp"
+#include "proto/service_vm_layout.hpp"
 
 #include <boost/json.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <optional>
 #include <string>
@@ -135,6 +139,51 @@ inline constexpr std::string_view k_power_policy_frame = "power_policy";
         return std::nullopt;
     }
     return *p;
+}
+
+/// The outbox frame key of a server's service VM layout (link record 36).
+inline constexpr std::string_view k_service_vm_layout_frame = "service_vm_layout";
+/// The outbox frame keys of a server's boot image assignments (link record
+/// 25): one per image kind (and service, for a service VM image), since
+/// helm keeps the host's hull apart from a card, helm guest, storage VM or
+/// service VM image.
+inline constexpr std::string_view k_boot_image_frame_prefix = "boot_image/";
+
+[[nodiscard]] inline auto boot_image_frame_key(const ak::proto::HostImage& image) -> std::string {
+    auto key =
+        std::string(k_boot_image_frame_prefix) + std::to_string(static_cast<unsigned>(image.kind));
+    if (image.kind == ak::proto::HostImageKind::service_vm) {
+        key += "/" + std::to_string(static_cast<unsigned>(image.service));
+    }
+    return key;
+}
+
+/// The service VM layout stored for `rec`'s helm, if any.
+[[nodiscard]] inline auto stored_service_vm_layout(const server_record& rec)
+    -> std::optional<ak::proto::ServiceVmLayout> {
+    const auto it = rec._frames.find(std::string(k_service_vm_layout_frame));
+    if (it == rec._frames.end()) {
+        return std::nullopt;
+    }
+    auto l = ak::proto::decode_service_vm_layout(it->second._payload);
+    if (!l) {
+        return std::nullopt;
+    }
+    return *l;
+}
+
+/// The boot image assignment stored under `key` for `rec`'s helm, if any.
+[[nodiscard]] inline auto stored_boot_image(const server_record& rec, const std::string& key)
+    -> std::optional<ak::proto::BootImage> {
+    const auto it = rec._frames.find(key);
+    if (it == rec._frames.end()) {
+        return std::nullopt;
+    }
+    auto b = ak::proto::decode_boot_image(it->second._payload);
+    if (!b) {
+        return std::nullopt;
+    }
+    return *b;
 }
 
 /// What the relay runs on: the server group's leader.
@@ -582,6 +631,218 @@ template<std::size_t N> [[nodiscard]] auto text(const std::array<char, N>& a) ->
     }
 }
 
+/// `s` as bytes: lowercase or uppercase hex, two digits a byte.
+[[nodiscard]] inline auto unhex(std::string_view s) -> std::optional<std::vector<std::byte>> {
+    if (s.size() % 2 != 0) {
+        return std::nullopt;
+    }
+    const auto digit = [](char c) -> int {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
+        }
+        if (c >= 'A' && c <= 'F') {
+            return c - 'A' + 10;
+        }
+        return -1;
+    };
+    std::vector<std::byte> out;
+    out.reserve(s.size() / 2);
+    for (std::size_t i = 0; i < s.size(); i += 2) {
+        const auto hi = digit(s[i]);
+        const auto lo = digit(s[i + 1]);
+        if (hi < 0 || lo < 0) {
+            return std::nullopt;
+        }
+        out.push_back(
+            static_cast<std::byte>((static_cast<unsigned>(hi) << 4U) | static_cast<unsigned>(lo)));
+    }
+    return out;
+}
+
+/// The answer to `ServiceVmLayout` and `BootImage`: the version the
+/// relay holds and whether this call stored it.
+[[nodiscard]] inline auto versioned_answer(std::string_view name, std::uint64_t version,
+                                           bool changed) -> helm_relay_response {
+    boost::json::object o;
+    o[name] = version;
+    o["Changed"] = changed;
+    return {._body = boost::json::serialize(o)};
+}
+
+/// Signs `frame` (whose key id is already the signing key's) and commits
+/// it to `server`'s outbox under `key` at `version`: an answer on
+/// failure, nothing on success.
+[[nodiscard]] inline auto store_signed_frame(const helm_relay_context& ctx, std::uint64_t server,
+                                             const signing_key& key, std::string_view frame_key,
+                                             ak::proto::RecordType type, std::uint64_t version,
+                                             std::vector<std::byte> frame, std::string_view what)
+    -> std::optional<helm_relay_response> {
+    auto signed_frame = sign_frame(*ctx._signer, key, std::move(frame));
+    if (!signed_frame) {
+        return error(503, "Unavailable",
+                     "the signer failed: the " + std::string(what) + " was not stored");
+    }
+    const auto r = ctx._propose(
+        server, encode_command(store_frame_command{._server_id = server,
+                                                   ._key = std::string(frame_key),
+                                                   ._type = static_cast<std::uint16_t>(type),
+                                                   ._version = version,
+                                                   ._key_id = key._key_id,
+                                                   ._payload = std::move(*signed_frame)}));
+    if (!r) {
+        return error(503, "Unavailable", "the " + std::string(what) + " was not committed; retry");
+    }
+    switch (decode_server_result(*r)._status) {
+        case server_group_status::ok:
+            return std::nullopt;
+        case server_group_status::unknown_server:
+            return error(404, "UnknownServer", "no server with that id is registered");
+        case server_group_status::stale:
+            return error(503, "Unavailable",
+                         "the " + std::string(what) + " changed meanwhile; retry");
+        default:
+            return error(400, "InvalidRequest",
+                         "the server group refused the " + std::string(what));
+    }
+}
+
+/// The server's record for a stored-frame op, or the answer refusing it.
+[[nodiscard]] inline auto frame_target(const helm_relay_context& ctx, std::uint64_t server)
+    -> std::expected<server_record, helm_relay_response> {
+    auto rec = ctx._read(server);
+    if (!rec) {
+        return std::unexpected(error(404, "UnknownServer", "no server with that id is registered"));
+    }
+    if (rec->_status == server_status::lost) {
+        return std::unexpected(
+            error(409, "ServerLost", "the server was declared lost; reinstate it first"));
+    }
+    return std::move(*rec);
+}
+
+[[nodiscard]] inline auto service_vm_layout(const helm_relay_context& ctx,
+                                            const boost::json::object& o) -> helm_relay_response {
+    namespace p = ak::proto;
+    const auto server = server_at(o);
+    auto layout = string_at(o, "Layout");
+    if (!server || !layout) {
+        return error(400, "InvalidRequest", "ServiceVmLayout needs Server and a string Layout");
+    }
+    p::ServiceVmLayout want{
+        .key_id = 1, .server_id = *server, .generation = 1, .layout = std::move(*layout)};
+    // helm's rules, checked with a stand-in key and generation first.
+    if (auto f = p::encode_service_vm_layout(want); !f) {
+        return error(400, "InvalidRequest",
+                     std::string("the layout breaks helm's rules: ") + p::to_string(f.error()));
+    }
+    auto rec = frame_target(ctx, *server);
+    if (!rec) {
+        return std::move(rec.error());
+    }
+    const auto stored = stored_service_vm_layout(*rec);
+    if (stored && stored->layout == want.layout) {
+        return versioned_answer("Generation", stored->generation, false);
+    }
+    const auto key = ctx._signer != nullptr && ctx._signing_key ? ctx._signing_key()
+                                                                : std::optional<signing_key>{};
+    if (!key) {
+        return error(503, "Unavailable", "no signing key: the layout was not stored");
+    }
+    want.key_id = key->_key_id;
+    want.generation = stored ? stored->generation + 1 : 1;
+    auto frame = p::encode_service_vm_layout(want);
+    if (!frame) {
+        return error(400, "InvalidRequest",
+                     std::string("the layout breaks helm's rules: ") + p::to_string(frame.error()));
+    }
+    if (auto e = store_signed_frame(ctx, *server, *key, k_service_vm_layout_frame,
+                                    p::RecordType::service_vm_layout, want.generation,
+                                    std::move(*frame), "layout")) {
+        return std::move(*e);
+    }
+    return versioned_answer("Generation", want.generation, true);
+}
+
+[[nodiscard]] inline auto boot_image(const helm_relay_context& ctx, const boost::json::object& o)
+    -> helm_relay_response {
+    namespace p = ak::proto;
+    const auto server = server_at(o);
+    const auto descriptor_hex = string_at(o, "Descriptor");
+    const auto* profile_v = o.if_contains("ProfileSha256");
+    if (!server || !descriptor_hex ||
+        (profile_v != nullptr && !profile_v->is_string() && !profile_v->is_null())) {
+        return error(400, "InvalidRequest",
+                     "BootImage needs Server, a hex Descriptor and a hex or null ProfileSha256");
+    }
+    const auto descriptor = unhex(*descriptor_hex);
+    if (!descriptor) {
+        return error(400, "InvalidRequest", "Descriptor is not hex");
+    }
+    auto image = p::decode_host_image(*descriptor);
+    if (!image) {
+        return error(400, "InvalidRequest",
+                     std::string("Descriptor is not a HostImage: ") + p::to_string(image.error()));
+    }
+    p::BootImage want{.key_id = 1, .server_id = *server, .assignment_version = 1, .image = *image};
+    if (profile_v != nullptr && profile_v->is_string()) {
+        const auto profile = unhex(profile_v->get_string());
+        if (!profile || profile->size() != p::ImageDigest{}.size()) {
+            return error(400, "InvalidRequest", "ProfileSha256 is 32 bytes of hex");
+        }
+        p::ImageDigest d{};
+        std::ranges::copy(*profile, d.begin());
+        want.profile_sha256 = d;
+    }
+    if (auto f = p::encode_boot_image(want); !f) {
+        return error(400, "InvalidRequest",
+                     std::string("the assignment breaks helm's rules: ") + p::to_string(f.error()));
+    }
+    auto rec = frame_target(ctx, *server);
+    if (!rec) {
+        return std::move(rec.error());
+    }
+    const auto frame_key = boot_image_frame_key(*image);
+    const auto stored = stored_boot_image(*rec, frame_key);
+    if (stored && stored->image == want.image && stored->profile_sha256 == want.profile_sha256) {
+        return versioned_answer("Version", stored->assignment_version, false);
+    }
+    const auto key = ctx._signer != nullptr && ctx._signing_key ? ctx._signing_key()
+                                                                : std::optional<signing_key>{};
+    if (!key) {
+        return error(503, "Unavailable", "no signing key: the assignment was not stored");
+    }
+    want.key_id = key->_key_id;
+    want.assignment_version = stored ? stored->assignment_version + 1 : 1;
+    auto frame = p::encode_boot_image(want);
+    if (!frame) {
+        return error(
+            400, "InvalidRequest",
+            std::string("the assignment breaks helm's rules: ") + p::to_string(frame.error()));
+    }
+    if (auto e = store_signed_frame(ctx, *server, *key, frame_key, p::RecordType::boot_image,
+                                    want.assignment_version, std::move(*frame), "assignment")) {
+        return std::move(*e);
+    }
+    return versioned_answer("Version", want.assignment_version, true);
+}
+
+[[nodiscard]] inline auto boot_image_json(const ak::proto::BootImage& b) -> boost::json::object {
+    boost::json::object o;
+    o["Version"] = b.assignment_version;
+    o["Kind"] = static_cast<std::uint8_t>(b.image.kind);
+    o["ImageVersion"] = b.image.image_version;
+    o["Digest"] = hex(b.image.digest);
+    if (b.profile_sha256) {
+        o["ProfileSha256"] = hex(*b.profile_sha256);
+    } else {
+        o["ProfileSha256"] = nullptr;
+    }
+    return o;
+}
+
 [[nodiscard]] inline auto status(const helm_relay_context& ctx, const boost::json::object& o)
     -> helm_relay_response {
     const auto server = server_at(o);
@@ -661,6 +922,24 @@ template<std::size_t N> [[nodiscard]] auto text(const std::array<char, N>& a) ->
     } else {
         out["PowerPolicy"] = nullptr;
     }
+    if (const auto layout = stored_service_vm_layout(*rec)) {
+        boost::json::object j;
+        j["Generation"] = layout->generation;
+        j["Layout"] = layout->layout;
+        out["ServiceVmLayout"] = std::move(j);
+    } else {
+        out["ServiceVmLayout"] = nullptr;
+    }
+    boost::json::array images;
+    for (const auto& [key, f] : rec->_frames) {
+        if (!key.starts_with(k_boot_image_frame_prefix)) {
+            continue;
+        }
+        if (auto b = ak::proto::decode_boot_image(f._payload)) {
+            images.push_back(boot_image_json(*b));
+        }
+    }
+    out["BootImages"] = std::move(images);
     return {._body = boost::json::serialize(out)};
 }
 
@@ -693,10 +972,18 @@ template<std::size_t N> [[nodiscard]] auto text(const std::array<char, N>& a) ->
     if (*op == "PowerPolicy") {
         return d::power_policy(ctx, o);
     }
+    if (*op == "ServiceVmLayout") {
+        return d::service_vm_layout(ctx, o);
+    }
+    if (*op == "BootImage") {
+        return d::boot_image(ctx, o);
+    }
     if (*op == "Status") {
         return d::status(ctx, o);
     }
-    return d::error(400, "InvalidRequest", "Op is one of Power, ServiceVm, PowerPolicy, Status");
+    return d::error(400, "InvalidRequest",
+                    "Op is one of Power, ServiceVm, PowerPolicy, ServiceVmLayout, BootImage, "
+                    "Status");
 }
 
 }  // namespace kythira::ec2
