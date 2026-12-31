@@ -1868,4 +1868,391 @@ commands:
     path: A
     status: shipped
     task: 30
+  - name: ZADD
+    id: 215
+    group: sortedset
+    since: 1.2.0
+    arity: -4
+    flags: [write, denyoom, fast]
+    acl: [write, sortedset, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 37
+  - name: ZINCRBY
+    id: 216
+    group: sortedset
+    since: 1.2.0
+    arity: 4
+    flags: [write, denyoom, fast]
+    acl: [write, sortedset, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 37
+  - name: ZREM
+    id: 217
+    group: sortedset
+    since: 1.2.0
+    arity: -3
+    flags: [write, fast]
+    acl: [write, sortedset, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 37
+  - name: ZCARD
+    id: 218
+    group: sortedset
+    since: 1.2.0
+    arity: 2
+    flags: [readonly, fast]
+    acl: [read, sortedset, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+  - name: ZCOUNT
+    id: 219
+    group: sortedset
+    since: 2.0.0
+    arity: 4
+    flags: [readonly, fast]
+    acl: [read, sortedset, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+  - name: ZLEXCOUNT
+    id: 220
+    group: sortedset
+    since: 2.8.9
+    arity: 4
+    flags: [readonly, fast]
+    acl: [read, sortedset, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+  - name: ZSCORE
+    id: 221
+    group: sortedset
+    since: 1.2.0
+    arity: 3
+    flags: [readonly, fast]
+    acl: [read, sortedset, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+  - name: ZMSCORE
+    id: 222
+    group: sortedset
+    since: 6.2.0
+    arity: -3
+    flags: [readonly, fast]
+    acl: [read, sortedset, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+  - name: ZRANK
+    id: 223
+    group: sortedset
+    since: 2.0.0
+    arity: -3
+    flags: [readonly, fast]
+    acl: [read, sortedset, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+  - name: ZREVRANK
+    id: 224
+    group: sortedset
+    since: 2.0.0
+    arity: -3
+    flags: [readonly, fast]
+    acl: [read, sortedset, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+  - name: ZRANGE
+    id: 225
+    group: sortedset
+    since: 1.2.0
+    arity: -4
+    flags: [readonly]
+    acl: [read, sortedset, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+  - name: ZRANGEBYSCORE
+    id: 226
+    group: sortedset
+    since: 1.0.5
+    arity: -4
+    flags: [readonly]
+    acl: [read, sortedset, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+  - name: ZREVRANGEBYSCORE
+    id: 227
+    group: sortedset
+    since: 2.2.0
+    arity: -4
+    flags: [readonly]
+    acl: [read, sortedset, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+  - name: ZRANGEBYLEX
+    id: 228
+    group: sortedset
+    since: 2.8.9
+    arity: -4
+    flags: [readonly]
+    acl: [read, sortedset, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+  - name: ZREVRANGEBYLEX
+    id: 229
+    group: sortedset
+    since: 2.8.9
+    arity: -4
+    flags: [readonly]
+    acl: [read, sortedset, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+  - name: ZREVRANGE
+    id: 230
+    group: sortedset
+    since: 1.2.0
+    arity: -4
+    flags: [readonly]
+    acl: [read, sortedset, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+  - name: ZREMRANGEBYRANK
+    id: 231
+    group: sortedset
+    since: 2.0.0
+    arity: 4
+    flags: [write]
+    acl: [write, sortedset, slow]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 37
+  - name: ZREMRANGEBYSCORE
+    id: 232
+    group: sortedset
+    since: 1.2.0
+    arity: 4
+    flags: [write]
+    acl: [write, sortedset, slow]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 37
+  - name: ZREMRANGEBYLEX
+    id: 233
+    group: sortedset
+    since: 2.8.9
+    arity: 4
+    flags: [write]
+    acl: [write, sortedset, slow]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 37
+  - name: ZPOPMIN
+    id: 234
+    group: sortedset
+    since: 5.0.0
+    arity: -2
+    flags: [write, fast]
+    acl: [write, sortedset, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 37
+  - name: ZPOPMAX
+    id: 235
+    group: sortedset
+    since: 5.0.0
+    arity: -2
+    flags: [write, fast]
+    acl: [write, sortedset, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 37
+  - name: ZRANDMEMBER
+    id: 236
+    group: sortedset
+    since: 6.2.0
+    arity: -2
+    flags: [readonly]
+    acl: [read, sortedset, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 37
+    tips: [nondeterministic_output]
+  - name: ZRANGESTORE
+    id: 237
+    group: sortedset
+    since: 6.2.0
+    arity: -5
+    flags: [write, denyoom]
+    acl: [write, sortedset, slow]
+    keys: [1, 2, 1]
+    path: M
+    status: planned
+    task: 37
+  - name: ZMPOP
+    id: 238
+    group: sortedset
+    since: 7.0.0
+    arity: -4
+    flags: [write, movablekeys]
+    acl: [write, sortedset, slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 37
+  - name: ZSCAN
+    id: 239
+    group: sortedset
+    since: 2.8.0
+    arity: -3
+    flags: [readonly]
+    acl: [read, sortedset, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 37
+    tips: [nondeterministic_output]
+  - name: ZINTER
+    id: 240
+    group: sortedset
+    since: 6.2.0
+    arity: -3
+    flags: [readonly, movablekeys]
+    acl: [read, sortedset, slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 37
+  - name: ZUNION
+    id: 241
+    group: sortedset
+    since: 6.2.0
+    arity: -3
+    flags: [readonly, movablekeys]
+    acl: [read, sortedset, slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 37
+  - name: ZDIFF
+    id: 242
+    group: sortedset
+    since: 6.2.0
+    arity: -3
+    flags: [readonly, movablekeys]
+    acl: [read, sortedset, slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 37
+  - name: ZINTERSTORE
+    id: 243
+    group: sortedset
+    since: 2.0.0
+    arity: -4
+    flags: [write, denyoom, movablekeys]
+    acl: [write, sortedset, slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 37
+  - name: ZUNIONSTORE
+    id: 244
+    group: sortedset
+    since: 2.0.0
+    arity: -4
+    flags: [write, denyoom, movablekeys]
+    acl: [write, sortedset, slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 37
+  - name: ZDIFFSTORE
+    id: 245
+    group: sortedset
+    since: 6.2.0
+    arity: -4
+    flags: [write, denyoom, movablekeys]
+    acl: [write, sortedset, slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 37
+  - name: ZINTERCARD
+    id: 246
+    group: sortedset
+    since: 7.0.0
+    arity: -3
+    flags: [readonly, movablekeys]
+    acl: [read, sortedset, slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 37
+  - name: BZPOPMIN
+    id: 247
+    group: sortedset
+    since: 5.0.0
+    arity: -3
+    flags: [write, blocking, fast]
+    acl: [write, sortedset, fast, blocking]
+    keys: [1, -2, 1]
+    path: W
+    status: planned
+    task: 37
+  - name: BZPOPMAX
+    id: 248
+    group: sortedset
+    since: 5.0.0
+    arity: -3
+    flags: [write, blocking, fast]
+    acl: [write, sortedset, fast, blocking]
+    keys: [1, -2, 1]
+    path: W
+    status: planned
+    task: 37
+  - name: BZMPOP
+    id: 249
+    group: sortedset
+    since: 7.0.0
+    arity: -5
+    flags: [write, blocking, movablekeys]
+    acl: [write, sortedset, slow, blocking]
+    keys: [0, 0, 0]
+    path: W
+    status: planned
+    task: 37
 retired: []

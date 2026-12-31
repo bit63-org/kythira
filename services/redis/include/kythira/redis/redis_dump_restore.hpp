@@ -25,6 +25,7 @@
 /// (Requirement 44.3), so a restored key starts fresh on its leader.
 
 #include <kythira/redis/redis_rdb.hpp>
+#include <kythira/redis/redis_zset_exec.hpp>
 #include <kythira/redis/redis_value.hpp>
 
 #include <algorithm>
@@ -168,6 +169,20 @@ struct redis_restore_value {
                 out._elements.push_back(std::move(f._value));
             }
             return out;
+        case rdb_value_kind::zset: {
+            std::ranges::sort(v._scored, [](const rdb_zset_member& a, const rdb_zset_member& b) {
+                return redis_zset_less(a._score, a._member, b._score, b._member);
+            });
+            out._type = "zset";
+            out._count = v._scored.size();
+            out._elements.reserve(2 * v._scored.size());
+            for (auto& m : v._scored) {
+                out._bytes += m._member.size() + sizeof(double) + k_redis_element_overhead;
+                out._elements.push_back(std::move(m._member));
+                out._elements.push_back(redis_zset_detail::score_arg(m._score));
+            }
+            return out;
+        }
     }
     return std::string("ERR Bad data format");
 }
@@ -239,6 +254,15 @@ template<typename Entry>
                 }
             }
             return rdb_value::make_list(std::move(elements));
+        }
+        case redis_value_type::zset: {
+            std::vector<rdb_zset_member> members;
+            if constexpr (requires { e._zset; }) {
+                members.reserve(e._zset->size());
+                e._zset->for_each(
+                    [&](const redis_zset_entry& z) { members.push_back({z._member, z._score}); });
+            }
+            return rdb_value::make_zset(std::move(members));
         }
     }
     return rdb_value::make_string(std::string(string_bytes));

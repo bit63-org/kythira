@@ -44,6 +44,7 @@
 
 #include <kythira/redis/redis_load_exec.hpp>
 #include <kythira/redis/redis_rdb.hpp>
+#include <kythira/redis/redis_zset_exec.hpp>
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_value.hpp>
 
@@ -265,6 +266,21 @@ public:
                     item._elements.push_back(std::move(f._value));
                 }
                 break;
+            case rdb_value_kind::zset: {
+                std::ranges::sort(
+                    value._scored, [](const rdb_zset_member& a, const rdb_zset_member& b) {
+                        return redis_zset_less(a._score, a._member, b._score, b._member);
+                    });
+                item._type = "zset";
+                count = value._scored.size();
+                item._elements.reserve(2 * value._scored.size());
+                for (auto& m : value._scored) {
+                    bytes += m._member.size() + sizeof(double) + k_redis_element_overhead;
+                    item._elements.push_back(std::move(m._member));
+                    item._elements.push_back(redis_zset_detail::score_arg(m._score));
+                }
+                break;
+            }
         }
         if (auto why = over_limit(item._type, count, bytes)) {
             refuse(db, item._key, redis_refusal::too_large, *why);
@@ -461,6 +477,8 @@ private:
                 } else {
                     refuse(db, item._key, redis_refusal::exists, r._text);
                 }
+            } else if (r._text == k_redis_load_zset_level_error) {
+                refuse(db, item._key, redis_refusal::unsupported, r._text);
             } else if (r._text.rfind("ERR value conflict", 0) == 0) {
                 refuse(db, item._key, redis_refusal::immutable, r._text);
             } else {

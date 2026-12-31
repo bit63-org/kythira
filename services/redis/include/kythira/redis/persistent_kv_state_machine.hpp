@@ -99,6 +99,8 @@
 #include <raft/types.hpp>
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -279,7 +281,7 @@ struct collection_header {
         }
         const auto type = static_cast<std::uint8_t>(in[8]);
         if (type < static_cast<std::uint8_t>(redis_value_type::hash) ||
-            type > static_cast<std::uint8_t>(redis_value_type::list)) {
+            type > static_cast<std::uint8_t>(redis_value_type::zset)) {
             throw persistent_storage_error(
                 "persistent_kv_state_machine: collection header names an unknown type " +
                 std::to_string(type));
@@ -317,6 +319,19 @@ public:
             case redis_value_type::list:
                 _members.emplace_back(value);
                 break;
+            case redis_value_type::zset: {
+                if (value.size() != 8) {
+                    throw persistent_storage_error(
+                        "persistent_kv_state_machine: malformed sorted set row");
+                }
+                const auto score = std::bit_cast<double>(get_u64(value, 0));
+                if (std::isnan(score)) {
+                    throw persistent_storage_error(
+                        "persistent_kv_state_machine: a NaN sorted set score");
+                }
+                _scored.push_back({score, std::string(tail)});
+                break;
+            }
             case redis_value_type::string:
                 break;
         }
@@ -341,6 +356,18 @@ public:
                 e->_list =
                     std::make_shared<redis_list>(redis_list::from_elements(std::move(_members)));
                 break;
+            case redis_value_type::zset: {
+                // Rows come in member order, which also refuses a member
+                // twice; the set wants (score, member) order.
+                n = _scored.size();
+                std::ranges::sort(
+                    _scored, [](const redis_zset_entry& a, const redis_zset_entry& b) {
+                        return redis_zset_less(a._score, a._member, b._score, b._member);
+                    });
+                e->_zset =
+                    std::make_shared<redis_zset>(redis_zset::from_sorted(std::move(_scored)));
+                break;
+            }
             case redis_value_type::string:
                 break;
         }
@@ -357,6 +384,7 @@ private:
     collection_header _h;
     std::vector<std::pair<std::string, std::string>> _pairs;
     std::vector<std::string> _members;
+    std::vector<redis_zset_entry> _scored;
 };
 
 /// The per-group meta record.
@@ -1201,6 +1229,9 @@ private:
                 head = write_list(rk, base.entry ? base.entry->_list.get() : nullptr, base.head,
                                   *next->_list);
                 break;
+            case redis_value_type::zset:
+                write_zset(rk, base.entry ? base.entry->_zset.get() : nullptr, *next->_zset);
+                break;
         }
         if (next_type != redis_value_type::string) {
             persistent_kv_detail::collection_header h{next->_expire_at_ms, next_type,
@@ -1250,6 +1281,8 @@ private:
                 return e._set ? e._set->size() : 0;
             case redis_value_type::list:
                 return e._list ? e._list->size() : 0;
+            case redis_value_type::zset:
+                return e._zset ? e._zset->size() : 0;
             case redis_value_type::string:
                 break;
         }
@@ -1319,6 +1352,27 @@ private:
             entries_of(old), entries_of(&next),
             [&](const std::string& member) {
                 _batch->put(column_family::data, prefix + member, std::string{});
+            },
+            [&](std::string_view member) {
+                _batch->erase(column_family::data, prefix + std::string(member));
+            });
+    }
+
+    /// A sorted set's rows: one per member, keyed by the member like a
+    /// hash's fields, holding the score's bits (8 bytes, big-endian). A
+    /// score change rewrites one row.
+    auto write_zset(const std::string& rk, const redis_zset* old, const redis_zset& next) -> void {
+        if (old == &next) {
+            return;
+        }
+        using pair = redis_zset::member_index::entry;
+        const auto prefix = rk + std::string(persistent_kv_detail::k_member_suffix);
+        diff_sorted<pair>(
+            entries_of(old != nullptr ? &old->by_member() : nullptr), entries_of(&next.by_member()),
+            [&](const pair& e) {
+                std::string bits;
+                persistent_kv_detail::put_u64(bits, std::bit_cast<std::uint64_t>(e.second));
+                _batch->put(column_family::data, prefix + e.first, bits);
             },
             [&](std::string_view member) {
                 _batch->erase(column_family::data, prefix + std::string(member));

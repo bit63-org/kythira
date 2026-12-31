@@ -18,6 +18,8 @@
 
 #include <kythira/redis/redis_rdb.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -343,6 +345,51 @@ BOOST_AUTO_TEST_CASE(lists_split_into_8k_listpack_nodes_and_plain_nodes) {
     BOOST_TEST((rdb_decode_value(redis72, enc._type, enc._payload) == v));
 }
 
+BOOST_AUTO_TEST_CASE(sorted_sets_pick_listpack_or_zset_2_by_size) {
+    const auto z = [](std::vector<rdb_zset_member> m) {
+        return rdb_value::make_zset(std::move(m));
+    };
+    const auto small = z({{"one", 1},
+                          {"two", 2.5},
+                          {"three", -3},
+                          {"top", std::numeric_limits<double>::infinity()}});
+    const auto enc = rdb_encode_value(small, redis72);
+    BOOST_TEST((enc._type == rdb_type::zset_listpack));
+    // Redis 7.4's DUMP of `ZADD z 1 one 2.5 two -3 three inf top`, byte for
+    // byte: lowest score first, integral scores as listpack integers.
+    BOOST_TEST((enc._payload ==
+                bytes({0x2c, 0x2c, 0x00, 0x00, 0x00, 0x08, 0x00, 0x85, 0x74, 0x68, 0x72, 0x65,
+                       0x65, 0x06, 0xdf, 0xfd, 0x02, 0x83, 0x6f, 0x6e, 0x65, 0x04, 0x01, 0x01,
+                       0x83, 0x74, 0x77, 0x6f, 0x04, 0x83, 0x32, 0x2e, 0x35, 0x04, 0x83, 0x74,
+                       0x6f, 0x70, 0x04, 0x83, 0x69, 0x6e, 0x66, 0x04, 0xff})));
+    const auto back = round_trip(small, redis72);
+    BOOST_TEST((back._kind == rdb_value_kind::zset));
+    BOOST_TEST(back._scored.size() == 4U);
+
+    std::vector<rdb_zset_member> many;
+    for (int i = 0; i < 200; ++i) {
+        many.push_back({"zm" + std::to_string(i), i * 1.25});
+    }
+    many.push_back({"negzero", -0.0});
+    const auto big = rdb_encode_value(z(many), redis74);
+    BOOST_TEST((big._type == rdb_type::zset_2));
+    const auto big_back = rdb_decode_value(redis74, big._type, big._payload);
+    BOOST_TEST(big_back._scored.size() == many.size());
+    // ZSET_2 carries the bits, so -0 survives.
+    const auto nz =
+        std::ranges::find(big_back._scored, std::string("negzero"), &rdb_zset_member::_member);
+    BOOST_REQUIRE(nz != big_back._scored.end());
+    BOOST_TEST(std::signbit(nz->_score));
+    BOOST_TEST(rdb_encode_value(z({{std::string(65, 'x'), 1}}), valkey9)._type == rdb_type::zset_2);
+
+    expect_error(rdb_error_kind::corrupt, [&] { (void)rdb_encode_value(z({}), redis72); });
+    expect_error(rdb_error_kind::corrupt,
+                 [&] { (void)rdb_encode_value(z({{"a", 1}, {"a", 2}}), redis72); });
+    expect_error(rdb_error_kind::corrupt, [&] {
+        (void)rdb_encode_value(z({{"a", std::numeric_limits<double>::quiet_NaN()}}), redis72);
+    });
+}
+
 BOOST_AUTO_TEST_CASE(strings_use_integer_and_lzf_forms) {
     BOOST_TEST(rdb_encode_value(rdb_value::make_string("-7"), redis72)._payload ==
                bytes({0xc0, 0xf9}));
@@ -378,8 +425,7 @@ BOOST_AUTO_TEST_CASE(duplicates_empties_and_trailing_bytes_are_refused) {
 }
 
 BOOST_AUTO_TEST_CASE(types_kythira_does_not_hold_are_refused_by_name) {
-    for (const std::uint8_t t : {rdb_type::zset, rdb_type::zset_2, rdb_type::zset_listpack,
-                                 rdb_type::stream_listpacks_3, rdb_type::module_2}) {
+    for (const std::uint8_t t : {rdb_type::stream_listpacks_3, rdb_type::module_2}) {
         try {
             (void)rdb_decode_value(redis72, t, "");
             BOOST_ERROR("decoded type " << int{t});

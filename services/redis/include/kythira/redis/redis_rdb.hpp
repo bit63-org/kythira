@@ -32,6 +32,10 @@
 /// | 14   | quicklist of ziplists                       | 3.2 to 6.2      |
 /// | 16   | listpack hash                               | 7.0 and later   |
 /// | 18   | quicklist 2 (listpack and plain nodes)      | 7.0 and later   |
+/// | 3    | sorted set, scores as text                  | before 3.0      |
+/// | 5    | sorted set, binary scores (`ZSET_2`)        | every version   |
+/// | 12   | ziplist sorted set                          | before 7.0      |
+/// | 17   | listpack sorted set                         | 7.0 and later   |
 /// | 20   | listpack set                                | 7.2 and later   |
 /// | 22   | Valkey hash with field expiry (`HASH_2`)    | Valkey 9.0      |
 /// | 24   | Redis hash with field expiry, table form    | Redis 7.4-8.4   |
@@ -44,7 +48,7 @@
 /// member or field twice is refused. Nothing is sized from a count in the
 /// input, so a corrupt count runs out of bytes instead of memory.
 ///
-/// Sorted sets (3, 5, 12, 17), streams (15, 19, 21), module values (6, 7)
+/// Streams (15, 19, 21), module values (6, 7)
 /// and the pre-release field-expiry hashes of the Redis 7.4 release
 /// candidates (22 and 23 in `REDIS0012`) are refused as `unsupported_type`
 /// with the type's name: Kythira does not hold them yet, and a caller (an
@@ -68,7 +72,12 @@
 /// - hashes as a listpack when there are at most 512 fields and every field
 ///   and value is at most 64 bytes, otherwise as a plain hash; with field
 ///   expirations, as Redis 7.4+'s types 25/24 or Valkey 9's type 22, and
-///   refused (`unsupported_type`) for formats that have no such type.
+///   refused (`unsupported_type`) for formats that have no such type;
+/// - sorted sets as a listpack when there are at most 128 members of at
+///   most 64 bytes (`zset-max-listpack-*`), scores written as Redis 7.2's
+///   `zzlInsertAt` writes them (an integral score within +-2^62 as an
+///   integer, otherwise its `d2string` text), else as `ZSET_2` with the
+///   highest score first, as `rdbSaveObject` walks the skiplist (task 37).
 ///
 /// The thresholds only choose an encoding: every server converts a value
 /// past its own configured limits on load, so a value encoded for one
@@ -90,17 +99,22 @@
 /// answers unless the caller asks for another.
 
 #include <kythira/redis/redis_rdb_crc64.hpp>
+#include <kythira/redis/redis_double_text.hpp>
 #include <kythira/redis/redis_rdb_file.hpp>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
+#include <cmath>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <limits>
 #include <optional>
 #include <set>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -119,6 +133,7 @@ enum class rdb_value_kind : std::uint8_t {
     list,
     set,
     hash,
+    zset,
 };
 
 [[nodiscard]] constexpr auto to_string(rdb_value_kind k) noexcept -> std::string_view {
@@ -131,6 +146,8 @@ enum class rdb_value_kind : std::uint8_t {
             return "set";
         case rdb_value_kind::hash:
             return "hash";
+        case rdb_value_kind::zset:
+            return "zset";
     }
     return "unknown";
 }
@@ -144,14 +161,24 @@ struct rdb_hash_field {
     friend auto operator==(const rdb_hash_field&, const rdb_hash_field&) -> bool = default;
 };
 
+/// One sorted-set member and its score (never NaN).
+struct rdb_zset_member {
+    std::string _member;
+    double _score = 0;
+    friend auto operator==(const rdb_zset_member&, const rdb_zset_member&) -> bool = default;
+};
+
 /// A decoded value. Only the member for `_kind` is used: `_string` for a
 /// string, `_elements` for a list (in order) or a set (in the order the
-/// server wrote, which carries no meaning), `_fields` for a hash (likewise).
+/// server wrote, which carries no meaning), `_fields` for a hash (likewise),
+/// `_scored` for a sorted set (in (score, member) order, whatever order the
+/// server wrote).
 struct rdb_value {
     rdb_value_kind _kind = rdb_value_kind::string;
     std::string _string;
     std::vector<std::string> _elements;
     std::vector<rdb_hash_field> _fields;
+    std::vector<rdb_zset_member> _scored;
 
     [[nodiscard]] static auto make_string(std::string s) -> rdb_value {
         rdb_value v;
@@ -174,6 +201,12 @@ struct rdb_value {
         rdb_value v;
         v._kind = rdb_value_kind::hash;
         v._fields = std::move(fields);
+        return v;
+    }
+    [[nodiscard]] static auto make_zset(std::vector<rdb_zset_member> members) -> rdb_value {
+        rdb_value v;
+        v._kind = rdb_value_kind::zset;
+        v._scored = std::move(members);
         return v;
     }
 
@@ -686,6 +719,44 @@ inline void refuse_duplicate_fields(const std::vector<rdb_hash_field>& fields) {
     }
 }
 
+inline void refuse_duplicate_scored(const std::vector<rdb_zset_member>& members) {
+    std::vector<std::string_view> names;
+    names.reserve(members.size());
+    for (const auto& m : members) {
+        names.emplace_back(m._member);
+    }
+    std::ranges::sort(names);
+    if (std::ranges::adjacent_find(names) != names.end()) {
+        corrupt("duplicate sorted set member");
+    }
+}
+
+/// A score Redis wrote as text (a listpack or ziplist entry, or type 3):
+/// all of it a `strtod` number, never NaN.
+[[nodiscard]] inline auto text_score(std::string_view text) -> double {
+    const std::string s(text);
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (s.empty() || end != s.c_str() + s.size() || std::isnan(v)) {
+        corrupt("sorted set score is not a number");
+    }
+    return v;
+}
+
+/// Alternating member and score entries (a listpack or ziplist zset).
+[[nodiscard]] inline auto pairs_to_scored(std::vector<std::string> flat)
+    -> std::vector<rdb_zset_member> {
+    if (flat.size() % 2 != 0) {
+        corrupt("sorted set blob with an odd number of entries");
+    }
+    std::vector<rdb_zset_member> out;
+    out.reserve(flat.size() / 2);
+    for (std::size_t i = 0; i < flat.size(); i += 2) {
+        out.push_back({std::move(flat[i]), text_score(flat[i + 1])});
+    }
+    return out;
+}
+
 [[nodiscard]] inline auto pairs_to_fields(std::vector<std::string> flat)
     -> std::vector<rdb_hash_field> {
     if (flat.size() % 2 != 0) {
@@ -784,6 +855,46 @@ struct rdb_value_limits {
             v = rdb_value::make_hash(std::move(fields));
             break;
         }
+        case zset:
+        case zset_2: {
+            std::vector<rdb_zset_member> members;
+            for (auto n = read_count(c, payload.size(), 2); n > 0; --n) {
+                rdb_zset_member m;
+                m._member = read_string(c, max);
+                if (type == zset_2) {
+                    m._score = std::bit_cast<double>(c.le(8));
+                    if (std::isnan(m._score)) {
+                        corrupt("sorted set score is NaN");
+                    }
+                } else {
+                    // rdbLoadDoubleValue: a length byte, 253-255 for NaN
+                    // and the infinities.
+                    const auto len = c.byte();
+                    if (len == 253) {
+                        corrupt("sorted set score is NaN");
+                    }
+                    if (len == 254 || len == 255) {
+                        m._score = len == 254 ? std::numeric_limits<double>::infinity()
+                                              : -std::numeric_limits<double>::infinity();
+                    } else {
+                        std::string text;
+                        for (unsigned i = 0; i < len; ++i) {
+                            text.push_back(static_cast<char>(c.byte()));
+                        }
+                        m._score = text_score(text);
+                    }
+                }
+                members.push_back(std::move(m));
+            }
+            v = rdb_value::make_zset(std::move(members));
+            break;
+        }
+        case zset_ziplist:
+            v = rdb_value::make_zset(pairs_to_scored(ziplist_entries(read_string(c, max))));
+            break;
+        case zset_listpack:
+            v = rdb_value::make_zset(pairs_to_scored(listpack_entries(read_string(c, max))));
+            break;
         case hash_zipmap:
             v = rdb_value::make_hash(zipmap_fields(read_string(c, max)));
             break;
@@ -896,8 +1007,7 @@ struct rdb_value_limits {
             fields.push_back(std::move(fld));
         }
         v = rdb_value::make_hash(std::move(fields));
-    } else if (type == zset || type == zset_2 || type == zset_ziplist || type == zset_listpack ||
-               type == stream_listpacks || type == stream_listpacks_2 ||
+    } else if (type == stream_listpacks || type == stream_listpacks_2 ||
                type == stream_listpacks_3 || type == module_2 || type == module_pre_ga ||
                (!valkey &&
                 (type == redis_hash_metadata_pre_ga || type == redis_hash_listpack_ex_pre_ga))) {
@@ -914,6 +1024,19 @@ struct rdb_value_limits {
     }
     if (v._kind == rdb_value_kind::list && v._elements.empty()) {
         corrupt("empty list");
+    }
+    if (v._kind == rdb_value_kind::zset) {
+        if (v._scored.empty()) {
+            corrupt("empty sorted set");
+        }
+        refuse_duplicate_scored(v._scored);
+        // Redis writes ZSET_2 highest score first and a listpack lowest
+        // first, and a damaged blob may hold any order: the decoded value
+        // is always in (score, member) order, the order the encoder
+        // writes, so a value survives an encode and decode unchanged.
+        std::ranges::sort(v._scored, [](const rdb_zset_member& a, const rdb_zset_member& b) {
+            return a._score != b._score ? a._score < b._score : a._member < b._member;
+        });
     }
     return v;
 }
@@ -932,6 +1055,8 @@ struct rdb_encode_options {
     std::size_t _set_max_listpack_value = 64;
     std::size_t _hash_max_listpack_entries = 512;
     std::size_t _hash_max_listpack_value = 64;
+    std::size_t _zset_max_listpack_entries = 128;
+    std::size_t _zset_max_listpack_value = 64;
     /// LZF-compress strings and blobs longer than 20 bytes when it pays
     /// (`rdbcompression yes`).
     bool _compress = true;
@@ -1122,6 +1247,46 @@ struct rdb_encode_options {
             for (const auto& f : fs) {
                 put(f._field);
                 put(f._value);
+            }
+            return out;
+        }
+        case rdb_value_kind::zset: {
+            if (value._scored.empty()) {
+                corrupt("empty sorted set");
+            }
+            refuse_duplicate_scored(value._scored);
+            std::vector<const rdb_zset_member*> order;
+            order.reserve(value._scored.size());
+            for (const auto& m : value._scored) {
+                if (std::isnan(m._score)) {
+                    corrupt("sorted set score is NaN");
+                }
+                order.push_back(&m);
+            }
+            std::ranges::sort(order, [](const rdb_zset_member* a, const rdb_zset_member* b) {
+                return a->_score != b->_score ? a->_score < b->_score : a->_member < b->_member;
+            });
+            const bool small = order.size() <= opt._zset_max_listpack_entries &&
+                               std::ranges::all_of(order, [&](const rdb_zset_member* m) {
+                                   return m->_member.size() <= opt._zset_max_listpack_value;
+                               });
+            if (small) {
+                listpack_builder lp;
+                for (const auto* m : order) {
+                    lp.append(m->_member);
+                    // zzlInsertAt: an integral score within +-2^62 is an
+                    // integer entry (so -0 is 0), any other its d2string.
+                    lp.append(m->_score == 0 ? std::string("0") : redis_double_text(m->_score));
+                }
+                out._type = rdb_type::zset_listpack;
+                put(std::move(lp).finish());
+                return out;
+            }
+            out._type = rdb_type::zset_2;
+            rdb_detail::put_length(out._payload, order.size());
+            for (const auto* m : std::ranges::reverse_view(order)) {
+                put(m->_member);
+                rdb_detail::put_le(out._payload, std::bit_cast<std::uint64_t>(m->_score), 8);
             }
             return out;
         }

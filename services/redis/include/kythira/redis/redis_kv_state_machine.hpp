@@ -44,6 +44,7 @@
 #include <kythira/redis/redis_string_exec.hpp>
 #include <kythira/redis/redis_string_read.hpp>
 #include <kythira/redis/redis_value.hpp>
+#include <kythira/redis/redis_zset_exec.hpp>
 #include <raft/shard_types.hpp>
 #include <raft/splittable_state_machine.hpp>
 #include <raft/txn_state_machine.hpp>
@@ -51,6 +52,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -86,6 +89,8 @@ struct redis_kv_value_entry {
     std::shared_ptr<const redis_set> _set;
     /// The list when `_type` is `list` (task 9).
     std::shared_ptr<const redis_list> _list;
+    /// The sorted set when `_type` is `zset` (task 37).
+    std::shared_ptr<const redis_zset> _zset;
 };
 
 /// The bytes an entry counts for size accounting (key excluded).
@@ -97,6 +102,8 @@ struct redis_kv_value_entry {
             return e._set ? e._set->bytes() : 0;
         case redis_value_type::list:
             return e._list ? e._list->bytes() : 0;
+        case redis_value_type::zset:
+            return e._zset ? e._zset->bytes() : 0;
         default:
             return e._value.size();
     }
@@ -173,6 +180,17 @@ template<typename Chunk, typename Bytes>
                 same_type && newer->_list ? &newer->_list->chunks() : nullptr,
                 [](const auto& e) { return e.size(); });
         }
+        case redis_value_type::zset: {
+            if (!older._zset || (same_type && newer->_zset == older._zset)) {
+                return 0;
+            }
+            // The member index is rebuilt per version and never shared, so
+            // it is counted with the chunks it indexes.
+            return redis_kv_detail::unshared_chunk_bytes(
+                older._zset->chunks(),
+                same_type && newer->_zset ? &newer->_zset->chunks() : nullptr,
+                [](const auto& e) { return e._member.size() + sizeof(double); });
+        }
         default:
             return older._value.size();
     }
@@ -182,7 +200,9 @@ namespace redis_kv_detail {
 
 /// A collection's body, as snapshots and transactional reads carry it:
 /// `u32 BE n`, then each element as `u32 BE len, bytes` in the collection's
-/// order (a hash's field, then its value). The type byte is the caller's.
+/// order (a hash's field, then its value; a sorted set's member, then its
+/// score's bits as `u64 BE`, in (score, member) order). The type byte is
+/// the caller's.
 inline auto put_collection_body(std::vector<std::byte>& out, const redis_kv_value_entry& e)
     -> void {
     const auto put_text = [&](const std::string& text) {
@@ -206,6 +226,13 @@ inline auto put_collection_body(std::vector<std::byte>& out, const redis_kv_valu
             e._list->visit(0, e._list->size() - 1, [&](std::size_t, const std::string& v) {
                 put_text(v);
                 return true;
+            });
+            break;
+        case redis_value_type::zset:
+            put_u32(out, static_cast<std::uint32_t>(e._zset->size()));
+            e._zset->for_each([&](const redis_zset_entry& z) {
+                put_text(z._member);
+                put_u64(out, std::bit_cast<std::uint64_t>(z._score));
             });
             break;
         default:
@@ -269,6 +296,33 @@ inline auto read_collection_body(reader& in, std::uint8_t tag, redis_kv_value_en
             e._type = redis_value_type::list;
             e._list =
                 std::make_shared<const redis_list>(redis_list::from_elements(std::move(elements)));
+            return;
+        }
+        case redis_value_type::zset: {
+            const auto n = in.u32();
+            std::vector<redis_zset_entry> entries;
+            entries.reserve(std::min<std::size_t>(n, in.remaining() / 12));
+            for (std::uint32_t j = 0; j < n; ++j) {
+                auto m = in.string(in.u32());
+                const auto score = std::bit_cast<double>(in.u64());
+                if (std::isnan(score)) {
+                    throw redis_kv_codec_error("a NaN score in a state blob");
+                }
+                if (!entries.empty() &&
+                    !redis_zset_less(entries.back()._score, entries.back()._member, score, m)) {
+                    throw redis_kv_codec_error("sorted set out of order in a state blob");
+                }
+                entries.push_back({score, std::move(m)});
+            }
+            if (entries.empty()) {
+                throw redis_kv_codec_error("an empty sorted set in a state blob");
+            }
+            auto z = redis_zset::from_sorted(std::move(entries));
+            if (z.size() != n) {
+                throw redis_kv_codec_error("a sorted set member twice in a state blob");
+            }
+            e._type = redis_value_type::zset;
+            e._zset = std::make_shared<const redis_zset>(std::move(z));
             return;
         }
         default:

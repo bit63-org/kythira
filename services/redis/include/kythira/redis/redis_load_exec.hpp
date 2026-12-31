@@ -38,11 +38,13 @@
 /// same applier against the transaction's view).
 
 #include <kythira/redis/redis_command_ids.hpp>
+#include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_install_exec.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_string_exec.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -72,6 +74,45 @@ struct redis_load_item {
 
 inline constexpr std::string_view k_redis_load_busykey = "BUSYKEY Target key name already exists.";
 inline constexpr std::string_view k_redis_load_expired = "EXPIRED";
+/// The answer a writer gives a sorted set whose group is below
+/// `k_redis_zset_level`; key writers count it as `unsupported`.
+inline constexpr std::string_view k_redis_load_zset_level_error =
+    "ERR sorted sets need format level 8 (KYTHIRA.FORMAT UPGRADE 8)";
+
+/// Sends `items` as one `KYTHIRA.LOAD` batch through `send`, unless the
+/// target group's format `level` is known and below `k_redis_zset_level`
+/// and the batch carries sorted sets. A group's apply refuses such a
+/// batch whole (it cannot hold the record), so one sorted set would fail
+/// every key beside it; here each sorted set is answered
+/// `k_redis_load_zset_level_error` and only the rest is sent. `items`
+/// stays as it was: the caller reads it again to match the replies.
+template<typename Send>
+auto redis_load_write_at_level(std::optional<std::uint16_t> level,
+                               const std::vector<redis_load_item>& items, Send&& send)
+    -> std::vector<redis_reply> {
+    const auto is_zset = [](const redis_load_item& it) { return it._type == "zset"; };
+    if (!level || *level >= k_redis_zset_level || std::ranges::none_of(items, is_zset)) {
+        return std::forward<Send>(send)(items);
+    }
+    std::vector<redis_load_item> rest;
+    std::vector<std::size_t> where;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (!is_zset(items[i])) {
+            where.push_back(i);
+            rest.push_back(items[i]);
+        }
+    }
+    std::vector<redis_reply> out(items.size(),
+                                 redis_reply::error(std::string(k_redis_load_zset_level_error)));
+    if (rest.empty()) {
+        return out;
+    }
+    auto got = std::forward<Send>(send)(rest);
+    for (std::size_t j = 0; j < where.size(); ++j) {
+        out[where[j]] = j < got.size() ? std::move(got[j]) : redis_reply::error("ERR no reply");
+    }
+    return out;
+}
 
 /// The `KYTHIRA.LOAD` arguments for `items`.
 [[nodiscard]] inline auto make_redis_load_args(redis_load_mode mode,

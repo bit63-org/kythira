@@ -67,6 +67,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -677,6 +678,12 @@ private:
                 case redis_value_type::list:
                     put_chunks(out, e._list->chunks(), [&out](const auto& m) { put_text(out, m); });
                     return;
+                case redis_value_type::zset:
+                    put_chunks(out, e._zset->chunks(), [&out](const redis_zset_entry& z) {
+                        put_text(out, z._member);
+                        redis_kv_detail::put_u64(out, std::bit_cast<std::uint64_t>(z._score));
+                    });
+                    return;
                 default:
                     throw redis_kv_codec_error("a string written as a collection");
             }
@@ -754,6 +761,20 @@ private:
                     e._list = std::make_shared<const redis_list>(std::move(*list));
                     return;
                 }
+                case redis_value_type::zset: {
+                    auto zset = redis_zset::from_chunks(read_chunks<redis_zset::chunk>(in, [&in] {
+                        auto m = in.string(in.u32());
+                        const auto score = std::bit_cast<double>(in.u64());
+                        return redis_zset_entry{score, std::move(m)};
+                    }));
+                    if (!zset) {
+                        throw redis_kv_codec_error(
+                            "a bad sorted set in a redis kv mvcc state blob");
+                    }
+                    e._type = redis_value_type::zset;
+                    e._zset = std::make_shared<const redis_zset>(std::move(*zset));
+                    return;
+                }
                 default:
                     throw redis_kv_codec_error("unknown value type " + std::to_string(tag) +
                                                " in a redis kv mvcc state blob");
@@ -763,6 +784,7 @@ private:
     private:
         using hash_chunk = std::shared_ptr<const redis_hash::chunk>;
         using text_chunk = std::shared_ptr<const std::vector<std::string>>;
+        using zset_chunk = std::shared_ptr<const redis_zset::chunk>;
         static_assert(std::is_same_v<redis_set::chunk, std::vector<std::string>> &&
                       std::is_same_v<redis_list::chunk, std::vector<std::string>>);
 
@@ -770,6 +792,7 @@ private:
         auto read_chunks(redis_kv_detail::reader& in, Read&& read_one)
             -> std::vector<std::shared_ptr<const Chunk>> {
             constexpr bool is_hash = std::is_same_v<Chunk, redis_hash::chunk>;
+            constexpr bool is_zset = std::is_same_v<Chunk, redis_zset::chunk>;
             const auto n = in.u32();
             // Each chunk takes at least its four-byte reference.
             if (n > in.remaining() / 4) {
@@ -789,6 +812,11 @@ private:
                             throw redis_kv_codec_error("a chunk reference of another kind");
                         }
                         out.push_back(std::get<hash_chunk>(slot));
+                    } else if constexpr (is_zset) {
+                        if (!std::holds_alternative<zset_chunk>(slot)) {
+                            throw redis_kv_codec_error("a chunk reference of another kind");
+                        }
+                        out.push_back(std::get<zset_chunk>(slot));
                     } else {
                         if (!std::holds_alternative<text_chunk>(slot)) {
                             throw redis_kv_codec_error("a chunk reference of another kind");
@@ -813,7 +841,7 @@ private:
             return out;
         }
 
-        std::vector<std::variant<hash_chunk, text_chunk>> _table;
+        std::vector<std::variant<hash_chunk, text_chunk, zset_chunk>> _table;
     };
 
     static constexpr std::array<std::byte, 4> k_state_marker{std::byte{'K'}, std::byte{'M'},

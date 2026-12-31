@@ -484,6 +484,51 @@ namespace detail {
             }
             break;
         }
+
+        // ---- sorted sets (z)
+        case c::zadd: {
+            // `key max-bytes max-count flags ...`; with INCR the reply is the
+            // score (nil when nothing changed). Without CH the reply counts
+            // only additions, so a ZADD that only changed scores raises no
+            // event here, where Redis raises `zadd`.
+            std::uint64_t flags = 0;
+            if (args.size() > 3) {
+                for (const char ch : args[3]) {
+                    flags =
+                        ch >= '0' && ch <= '9' ? flags * 10 + static_cast<unsigned>(ch - '0') : 0;
+                }
+            }
+            const bool incr = (flags & 32U) != 0;
+            if (incr ? !detail::is_nil(reply) : detail::positive(reply)) {
+                add(zset, incr ? "zincr" : "zadd", key);
+            }
+            break;
+        }
+        case c::zincrby:
+            add(zset, "zincr", key);
+            break;
+        case c::zrem:
+            if (detail::positive(reply)) {
+                add(zset, "zrem", key);
+            }
+            break;
+        case c::zpopmin:
+        case c::zpopmax:
+            if (reply._kind == redis_reply_kind::array && !reply._elements.empty()) {
+                add(zset, id == c::zpopmin ? "zpopmin" : "zpopmax", key);
+            }
+            break;
+        case c::zremrangebyrank:
+        case c::zremrangebyscore:
+        case c::zremrangebylex:
+            if (detail::positive(reply)) {
+                add(zset,
+                    id == c::zremrangebyrank    ? "zremrangebyrank"
+                    : id == c::zremrangebyscore ? "zremrangebyscore"
+                                                : "zremrangebylex",
+                    key);
+            }
+            break;
         default:
             break;
     }
@@ -508,8 +553,17 @@ namespace detail {
         case c::lrem:
         case c::hdel:
         case c::srem:
+        case c::zrem:
+        case c::zremrangebyrank:
+        case c::zremrangebyscore:
+        case c::zremrangebylex:
             return detail::positive(reply) ? std::vector<std::string>{args[0]}
                                            : std::vector<std::string>{};
+        case c::zpopmin:
+        case c::zpopmax:
+            return reply._kind == redis_reply_kind::array && !reply._elements.empty()
+                       ? std::vector<std::string>{args[0]}
+                       : std::vector<std::string>{};
         case c::ltrim:
             return {args[0]};
         case c::lmove:

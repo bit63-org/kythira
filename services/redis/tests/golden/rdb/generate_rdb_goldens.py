@@ -355,6 +355,9 @@ def describe(r, key):
             ttls = r.call("HPEXPIRETIME", key, "FIELDS", len(names), *names)
             fields = [(f, v, t) for (f, v), t in zip(fields, ttls)]
         body = fields
+    elif kind == "zset":
+        # In score order with each score as the server prints it.
+        body = r.call("ZRANGE", key, 0, -1, "WITHSCORES")
     else:
         raise RuntimeError(f"unexpected type {kind} for {key!r}")
     return kind, enc, body

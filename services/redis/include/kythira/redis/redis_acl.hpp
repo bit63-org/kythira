@@ -407,8 +407,8 @@ enum class acl_decision : std::uint8_t {
 }
 
 /// The `redis_acl_category` bit of a category name (without the `@`).
-/// Redis categories with no command in this build yet (`sortedset`,
-/// `geo`, ...) are accepted and match nothing; `all` is every bit.
+/// Redis categories with no command in this build yet (`geo`,
+/// `stream`, ...) are accepted and match nothing; `all` is every bit.
 [[nodiscard]] inline auto parse_redis_acl_category(std::string_view name)
     -> std::optional<std::uint32_t> {
     namespace c = redis_acl_category;
@@ -432,7 +432,7 @@ enum class acl_decision : std::uint8_t {
         {"connection", c::connection},
         {"transaction", c::transaction},
         {"all", 0xFFFFFFFFU},
-        {"sortedset", 0},
+        {"sortedset", c::sortedset},
         {"bitmap", 0},
         {"hyperloglog", 0},
         {"geo", 0},

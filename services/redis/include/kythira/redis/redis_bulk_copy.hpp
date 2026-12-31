@@ -44,6 +44,7 @@
 /// temporary name (`redis_copy_temp_key`) renamed into place when the
 /// target refuses `RESTORE`; the final pass is always a second walk.
 
+#include <kythira/redis/redis_double_text.hpp>
 #include <kythira/redis/redis_key_writer.hpp>
 #include <kythira/redis/redis_psync.hpp>
 #include <kythira/redis/redis_reply.hpp>
@@ -603,6 +604,18 @@ struct redis_redirect {
                 c.insert(c.end(), value._elements.begin() + static_cast<std::ptrdiff_t>(i),
                          value._elements.begin() + static_cast<std::ptrdiff_t>(std::min(
                                                        value._elements.size(), i + chunk)));
+                out.push_back(std::move(c));
+            }
+            break;
+        case rdb_value_kind::zset:
+            for (std::size_t i = 0; i < value._scored.size(); i += chunk) {
+                std::vector<std::string> c{"ZADD", name};
+                for (std::size_t j = i; j < std::min(value._scored.size(), i + chunk); ++j) {
+                    // Redis reads back exactly the double its d2string text
+                    // names.
+                    c.push_back(redis_double_text(value._scored[j]._score));
+                    c.push_back(value._scored[j]._member);
+                }
                 out.push_back(std::move(c));
             }
             break;

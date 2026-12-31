@@ -435,6 +435,11 @@ auto describe(const sm_type::entry_handle& h) -> std::string {
                 return true;
             });
             break;
+        case redis_value_type::zset:
+            h->_zset->for_each([&](const redis_zset_entry& z) {
+                out += z._member + "=" + redis_double_text(z._score) + ",";
+            });
+            break;
     }
     return out;
 }

@@ -23,6 +23,7 @@
 /// size accounting stays incremental (Requirement 9.6).
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -40,6 +41,8 @@ enum class redis_value_type : std::uint8_t {
     hash = 1,
     set = 2,
     list = 3,
+    /// A sorted set (task 37, Requirement 38).
+    zset = 4,
 };
 
 [[nodiscard]] inline auto redis_value_type_name(redis_value_type t) -> std::string_view {
@@ -52,6 +55,8 @@ enum class redis_value_type : std::uint8_t {
             return "set";
         case redis_value_type::list:
             return "list";
+        case redis_value_type::zset:
+            return "zset";
     }
     return "none";
 }
@@ -104,6 +109,17 @@ template<> struct element_traits<std::pair<std::string, std::string>> {
     [[nodiscard]] static auto bytes(const std::pair<std::string, std::string>& e) noexcept
         -> std::size_t {
         return e.first.size() + e.second.size();
+    }
+};
+
+template<> struct element_traits<std::pair<std::string, double>> {
+    [[nodiscard]] static auto key(const std::pair<std::string, double>& e) noexcept
+        -> std::string_view {
+        return e.first;
+    }
+    [[nodiscard]] static auto bytes(const std::pair<std::string, double>& e) noexcept
+        -> std::size_t {
+        return e.first.size() + sizeof(double);
     }
 };
 
@@ -401,6 +417,335 @@ public:
         }
         return out;
     }
+};
+
+/// One sorted-set element: a member and its score.
+struct redis_zset_entry {
+    double _score = 0;
+    std::string _member;
+
+    friend auto operator==(const redis_zset_entry&, const redis_zset_entry&) -> bool = default;
+};
+
+/// Redis's sorted-set order: by score, then by member's bytes (Requirement
+/// 38.1). Scores are never NaN, and -0 compares equal to 0, as in Redis.
+[[nodiscard]] inline auto redis_zset_less(double a_score, std::string_view a_member, double b_score,
+                                          std::string_view b_member) noexcept -> bool {
+    if (a_score != b_score) {
+        return a_score < b_score;
+    }
+    return a_member < b_member;
+}
+
+/// A sorted set (task 37, design Component 17, Requirement 38.1): elements
+/// in (score, member) order, chunked and copy-on-write as the other
+/// collections are, plus an index from member to score, so that `ZSCORE`
+/// and the lookup every write starts with cost O(log n). Ranks walk the
+/// chunk sizes (n / 128 steps), not the elements.
+///
+/// The index is a second chunked collection keyed by member; both share
+/// nothing with each other, so a member's bytes are held twice. Size
+/// accounting counts them once (member bytes + 8 score bytes + the element
+/// overhead), as Redis's own figure for a skiplist zset counts its dict
+/// and skiplist as one.
+class redis_zset {
+public:
+    using entry = redis_zset_entry;
+    using chunk = std::vector<entry>;
+
+    [[nodiscard]] auto size() const noexcept -> std::size_t { return _count; }
+    [[nodiscard]] auto bytes() const noexcept -> std::size_t { return _bytes; }
+    [[nodiscard]] auto empty() const noexcept -> bool { return _count == 0; }
+    /// The (score, member)-ordered chunks: what snapshots write and share.
+    [[nodiscard]] auto chunks() const noexcept -> const std::vector<std::shared_ptr<const chunk>>& {
+        return _chunks;
+    }
+
+    /// The score of `member`, if it is in the set.
+    [[nodiscard]] auto score(std::string_view member) const -> std::optional<double> {
+        const auto* e = _index.find_entry(member);
+        return e != nullptr ? std::optional(e->second) : std::nullopt;
+    }
+
+    /// The element at rank `n` (`n < size()`), lowest score first.
+    [[nodiscard]] auto at(std::size_t n) const -> const entry& {
+        const auto [c, off] = locate(n);
+        return (*_chunks[c])[off];
+    }
+
+    /// The rank of the first element for which `before(entry)` is false;
+    /// `before` must be true for a prefix of the order and false after it.
+    template<typename Before> [[nodiscard]] auto partition(Before&& before) const -> std::size_t {
+        std::size_t rank = 0;
+        for (const auto& c : _chunks) {
+            if (before(c->back())) {
+                rank += c->size();
+                continue;
+            }
+            return rank +
+                   static_cast<std::size_t>(std::ranges::partition_point(*c, before) - c->begin());
+        }
+        return rank;
+    }
+
+    /// The rank of `member` (scored `score`), lowest first.
+    [[nodiscard]] auto rank_of(double score, std::string_view member) const -> std::size_t {
+        return partition(
+            [&](const entry& e) { return redis_zset_less(e._score, e._member, score, member); });
+    }
+
+    /// Calls `f(rank, entry)` for ranks `first..last` inclusive in order,
+    /// while it returns true.
+    template<typename F> auto visit(std::size_t first, std::size_t last, F&& f) const -> void {
+        if (first > last || first >= _count) {
+            return;
+        }
+        auto [c, off] = locate(first);
+        for (std::size_t i = first; i <= last && i < _count; ++i) {
+            if (!f(i, (*_chunks[c])[off])) {
+                return;
+            }
+            if (++off == _chunks[c]->size()) {
+                ++c;
+                off = 0;
+            }
+        }
+    }
+
+    /// Calls `f(rank, entry)` for ranks `last` down to `first` inclusive,
+    /// while it returns true.
+    template<typename F>
+    auto visit_backwards(std::size_t last, std::size_t first, F&& f) const -> void {
+        if (first > last || _count == 0) {
+            return;
+        }
+        last = std::min(last, _count - 1);
+        auto [c, off] = locate(last);
+        for (std::size_t i = last + 1; i-- > first;) {
+            if (!f(i, (*_chunks[c])[off])) {
+                return;
+            }
+            if (off == 0) {
+                if (c == 0) {
+                    return;
+                }
+                --c;
+                off = _chunks[c]->size();
+            }
+            --off;
+        }
+    }
+
+    /// Calls `f(entry)` for every element in order.
+    template<typename F> auto for_each(F&& f) const -> void {
+        for (const auto& c : _chunks) {
+            for (const auto& e : *c) {
+                f(e);
+            }
+        }
+    }
+
+    /// The member index: (member, score) pairs in byte order of the member
+    /// (the engine store's element rows).
+    using member_index = redis_sorted_chunks<std::pair<std::string, double>>;
+    [[nodiscard]] auto by_member() const noexcept -> const member_index& { return _index; }
+
+    /// Sets `member`'s score in place, copying only the chunks it touches;
+    /// `added` says whether the member is new. `score` is not NaN.
+    auto put(std::string member, double score, bool& added) -> void {
+        added = true;
+        if (const auto old = this->score(member)) {
+            added = false;
+            // An equal score (0 and -0 included) changes nothing, as in
+            // Redis's zsetAdd.
+            if (*old == score) {
+                return;
+            }
+            erase_ordered(*old, member);
+        }
+        bool fresh = false;
+        _index.set(member, score, fresh);
+        insert_ordered(entry{score, std::move(member)});
+    }
+
+    /// Removes `member`; false when it was not there.
+    auto erase(std::string_view member) -> bool {
+        const auto old = score(member);
+        if (!old) {
+            return false;
+        }
+        erase_ordered(*old, member);
+        bool gone = false;
+        _index.unset(member, gone);
+        return true;
+    }
+
+    /// This set with `member` scored `score`.
+    [[nodiscard]] auto with(std::string member, double score, bool& added) const -> redis_zset {
+        redis_zset out = *this;
+        out.put(std::move(member), score, added);
+        return out;
+    }
+
+    /// Builds a set from elements in strictly increasing (score, member)
+    /// order with distinct members (a snapshot's).
+    [[nodiscard]] static auto from_sorted(std::vector<entry> entries) -> redis_zset {
+        redis_zset out;
+        std::vector<std::pair<std::string, double>> index;
+        index.reserve(entries.size());
+        for (const auto& e : entries) {
+            index.emplace_back(e._member, e._score);
+        }
+        std::ranges::sort(index, {}, &std::pair<std::string, double>::first);
+        out._index = index_type::from_sorted(std::move(index));
+        for (std::size_t i = 0; i < entries.size(); i += k_redis_chunk_entries) {
+            const auto end = std::min(entries.size(), i + k_redis_chunk_entries);
+            auto ch = std::make_shared<chunk>();
+            for (std::size_t j = i; j < end; ++j) {
+                out.account(entries[j], true);
+                ch->push_back(std::move(entries[j]));
+            }
+            out._chunks.push_back(std::move(ch));
+        }
+        return out;
+    }
+
+    /// Builds a set over published chunks, shared with the other versions
+    /// of the same key (a multi-version snapshot); empty unless every chunk
+    /// holds 1 to `k_redis_chunk_entries` elements, the order rises
+    /// strictly across all of them, no score is NaN and no member repeats.
+    [[nodiscard]] static auto from_chunks(std::vector<std::shared_ptr<const chunk>> chunks)
+        -> std::optional<redis_zset> {
+        redis_zset out;
+        std::vector<std::pair<std::string, double>> index;
+        const entry* last = nullptr;
+        for (const auto& c : chunks) {
+            if (!c || c->empty() || c->size() > k_redis_chunk_entries) {
+                return std::nullopt;
+            }
+            for (const auto& e : *c) {
+                if (std::isnan(e._score) ||
+                    (last != nullptr &&
+                     !redis_zset_less(last->_score, last->_member, e._score, e._member))) {
+                    return std::nullopt;
+                }
+                last = &e;
+                out.account(e, true);
+                index.emplace_back(e._member, e._score);
+            }
+        }
+        std::ranges::sort(index, {}, &std::pair<std::string, double>::first);
+        if (std::ranges::adjacent_find(index, {}, &std::pair<std::string, double>::first) !=
+            index.end()) {
+            return std::nullopt;
+        }
+        out._index = index_type::from_sorted(std::move(index));
+        out._chunks = std::move(chunks);
+        return out;
+    }
+
+private:
+    /// member -> score, in byte order of the member.
+    class index_type : public member_index {
+    public:
+        auto set(std::string member, double score, bool& added) -> void {
+            put(entry{std::move(member), score}, added);
+        }
+        auto unset(std::string_view member, bool& removed) -> void { remove(member, removed); }
+        [[nodiscard]] static auto from_sorted(std::vector<entry> entries) -> index_type {
+            index_type out;
+            out.fill_sorted(std::move(entries));
+            return out;
+        }
+    };
+
+    [[nodiscard]] auto locate(std::size_t n) const -> std::pair<std::size_t, std::size_t> {
+        if (n < _count / 2) {
+            for (std::size_t c = 0; c < _chunks.size(); ++c) {
+                if (n < _chunks[c]->size()) {
+                    return {c, n};
+                }
+                n -= _chunks[c]->size();
+            }
+        } else {
+            std::size_t from_end = _count - n;
+            for (auto c = _chunks.size(); c-- > 0;) {
+                if (from_end <= _chunks[c]->size()) {
+                    return {c, _chunks[c]->size() - from_end};
+                }
+                from_end -= _chunks[c]->size();
+            }
+        }
+        return {_chunks.size() - 1, _chunks.back()->size() - 1};
+    }
+
+    /// The chunk that holds or would hold (score, member): the last whose
+    /// first element is at or below it (the first chunk for anything below
+    /// all).
+    [[nodiscard]] auto chunk_for(double score, std::string_view member) const -> std::size_t {
+        const auto it = std::upper_bound(
+            _chunks.begin(), _chunks.end(), 0, [&](int, const std::shared_ptr<const chunk>& c) {
+                return redis_zset_less(score, member, c->front()._score, c->front()._member);
+            });
+        return it == _chunks.begin() ? 0 : static_cast<std::size_t>(it - _chunks.begin()) - 1;
+    }
+
+    auto account(const entry& e, bool add) noexcept -> void {
+        const auto b = e._member.size() + sizeof(double) + k_redis_element_overhead;
+        if (add) {
+            ++_count;
+            _bytes += b;
+        } else {
+            --_count;
+            _bytes -= b;
+        }
+    }
+
+    auto insert_ordered(entry e) -> void {
+        account(e, true);
+        if (_chunks.empty()) {
+            _chunks.push_back(std::make_shared<const chunk>(chunk{std::move(e)}));
+            return;
+        }
+        const auto c = chunk_for(e._score, e._member);
+        auto ch = std::make_shared<chunk>(*_chunks[c]);
+        const auto it = std::lower_bound(ch->begin(), ch->end(), 0, [&](const entry& x, int) {
+            return redis_zset_less(x._score, x._member, e._score, e._member);
+        });
+        ch->insert(it, std::move(e));
+        if (ch->size() > k_redis_chunk_entries) {
+            const auto half = static_cast<std::ptrdiff_t>(ch->size() / 2);
+            auto upper = std::make_shared<chunk>(std::make_move_iterator(ch->begin() + half),
+                                                 std::make_move_iterator(ch->end()));
+            ch->erase(ch->begin() + half, ch->end());
+            _chunks[c] = std::move(ch);
+            _chunks.insert(_chunks.begin() + static_cast<std::ptrdiff_t>(c) + 1, std::move(upper));
+            return;
+        }
+        _chunks[c] = std::move(ch);
+    }
+
+    auto erase_ordered(double score, std::string_view member) -> void {
+        const auto c = chunk_for(score, member);
+        const auto& old = *_chunks[c];
+        const auto pos = std::lower_bound(old.begin(), old.end(), 0, [&](const entry& x, int) {
+            return redis_zset_less(x._score, x._member, score, member);
+        });
+        auto ch = std::make_shared<chunk>(old);
+        auto it = ch->begin() + (pos - old.begin());
+        account(*it, false);
+        ch->erase(it);
+        if (ch->empty()) {
+            _chunks.erase(_chunks.begin() + static_cast<std::ptrdiff_t>(c));
+            return;
+        }
+        _chunks[c] = std::move(ch);
+    }
+
+    std::vector<std::shared_ptr<const chunk>> _chunks;
+    index_type _index;
+    std::size_t _count = 0;
+    std::size_t _bytes = 0;
 };
 
 /// A list, in list order, chunked: a vector of shared chunks of at most

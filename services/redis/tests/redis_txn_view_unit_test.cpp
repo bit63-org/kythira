@@ -177,7 +177,7 @@ BOOST_AUTO_TEST_CASE(install_replaces_the_value_and_honours_its_deadline) {
              {"m", "set", "0", "b", "a"},             // members out of order
              {"m", "set", "0", "a", "a"},             // a duplicate member
              {"m", "string", "0", "a", "b"},          // two strings
-             {"m", "zset", "0", "a"},                 // no such type
+             {"m", "bitmap", "0", "a"},               // no such type
              {"m", "list", "01", "a"},                // not a canonical number
              {"m", "list", "0"}}) {                   // too short
         BOOST_CHECK(install(bad).is_error());
