@@ -301,7 +301,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `DeprovisionIpamByoasn` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeprovisionIpamPoolCidr` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeprovisionPublicIpv4PoolCidr` | none (out of scope) | Public IPv4 pools have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DeregisterImage` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `DeregisterImage` | task 13 | Built (`ec2_images.hpp`, the image group; roots are snapshots or `ImageLocation` manifests); answered as unsupported until `ec2_node` hosts the image and volume groups, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `DeregisterInstanceEventNotificationAttributes` | none (out of scope) | Scheduled events have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeregisterTransitGatewayMulticastGroupMembers` | task 13 (refusal) | Transit gateways have no antikythera backing (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `DeregisterTransitGatewayMulticastGroupSources` | task 13 (refusal) | Transit gateways have no antikythera backing (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
@@ -359,11 +359,11 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeIamInstanceProfileAssociations` | none (out of scope) | Instance profiles arrive with instance metadata (task 14) as RunInstances' IamInstanceProfile; association calls are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeIdFormat` | none (out of scope) | EC2's long-ID opt-in is over; Kythira IDs always have the long form. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeIdentityIdFormat` | none (out of scope) | EC2's long-ID opt-in is over; Kythira IDs always have the long form. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeImageAttribute` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `DescribeImageAttribute` | task 13 | Built (`ec2_images.hpp`, the image group; roots are snapshots or `ImageLocation` manifests); answered as unsupported until `ec2_node` hosts the image and volume groups, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeImageReferences` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeImageUsageReportEntries` | none (out of scope) | Image usage reports are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeImageUsageReports` | none (out of scope) | Image usage reports are not in the spec. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeImages` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `DescribeImages` | task 13 | Built (`ec2_images.hpp`, the image group; roots are snapshots or `ImageLocation` manifests); answered as unsupported until `ec2_node` hosts the image and volume groups, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeImportImageTasks` | none (out of scope) | VM import has no Kythira counterpart; images come from RegisterImage. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeImportSnapshotTasks` | none (out of scope) | VM import has no Kythira counterpart; images come from RegisterImage. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeInstanceAttribute` | task 13 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
@@ -666,7 +666,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `ModifyHosts` | task 13 (refusal) | Dedicated hosts have no Kythira counterpart (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `ModifyIdFormat` | none (out of scope) | EC2's long-ID opt-in is over; Kythira IDs always have the long form. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyIdentityIdFormat` | none (out of scope) | EC2's long-ID opt-in is over; Kythira IDs always have the long form. | `UnsupportedOperation`, HTTP 400 |
-| `ModifyImageAttribute` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `ModifyImageAttribute` | task 13 | Built (`ec2_images.hpp`, the image group; roots are snapshots or `ImageLocation` manifests); answered as unsupported until `ec2_node` hosts the image and volume groups, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyInstanceAttribute` | task 13 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyInstanceCapacityReservationAttributes` | none (out of scope) | Capacity reservations have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyInstanceConnectEndpoint` | none (out of scope) | EC2 Instance Connect endpoints have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -750,7 +750,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `PurchaseReservedInstancesOffering` | none (out of scope) | Reserved Instances are a billing feature with no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `PurchaseScheduledInstances` | none (out of scope) | Scheduled Instances have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `RebootInstances` | task 13 (refusal) | Hull has no reset command yet (Requirement 14.1, design open question 2). | `UnsupportedOperation`, HTTP 400 |
-| `RegisterImage` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `RegisterImage` | task 13 | Built (`ec2_images.hpp`, the image group; roots are snapshots or `ImageLocation` manifests); answered as unsupported until `ec2_node` hosts the image and volume groups, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `RegisterInstanceEventNotificationAttributes` | none (out of scope) | Scheduled events have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `RegisterTransitGatewayMulticastGroupMembers` | task 13 (refusal) | Transit gateways have no antikythera backing (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `RegisterTransitGatewayMulticastGroupSources` | task 13 (refusal) | Transit gateways have no antikythera backing (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
@@ -776,7 +776,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `RequestSpotInstances` | task 13 (refusal) | Spot capacity has no Kythira counterpart (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `ResetAddressAttribute` | task 13 (refusal) | Elastic IP addresses have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `ResetFpgaImageAttribute` | none (out of scope) | FPGA images have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `ResetImageAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
+| `ResetImageAttribute` | task 13 | Built (`ec2_images.hpp`, the image group; roots are snapshots or `ImageLocation` manifests); answered as unsupported until `ec2_node` hosts the image and volume groups, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `ResetInstanceAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `ResetNetworkInterfaceAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `ResetSnapshotAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |

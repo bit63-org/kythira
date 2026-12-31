@@ -102,6 +102,9 @@ kythira_ec2_test(ec2_volumes_test ec2_volumes_test.cpp)
 # fast snapshot restores and CopyVolumes over a fake backend; hold refuses snapshots, the router sends them to
 # khold.
 kythira_ec2_test(ec2_snapshots_test ec2_snapshots_test.cpp)
+# Task 12: RegisterImage, DescribeImages, DeregisterImage, launch
+# permissions and image attributes; images hold their snapshots.
+kythira_ec2_test(ec2_images_test ec2_images_test.cpp)
 kythira_ec2_test(ec2_kms_client_test ec2_kms_client_test.cpp)
 # khold-block-service task 21, Requirement 18.3: EC2_VOLUME_BACKENDS
 # (each class's backend, hold by default), the router (new volumes by
