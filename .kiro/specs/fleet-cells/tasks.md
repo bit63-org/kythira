@@ -61,6 +61,20 @@ for live update; 16-17 for lifecycle; 18 closes.
   lifetimes, storage-role key rotation; migration from the single key
   table to delegated keys and back with servers running.
   _Requirements: 5.3-5.5, 6.1-6.4_
+  - Built (cell keys, library half): `ec2_cell_keys.hpp`, the regional
+    registry of cell key certificates (certify, then the root signature
+    in a second command, checked against the root's public half; key IDs
+    never reused; each cell's signer: root, certified or halted), the
+    root-signed `CellKeyRevocations` list (at most 1,024 unexpired
+    entries, pruned as they expire), `sign_cell_key_work` for the leader
+    and `plan_cell_key_rotation` (certify, sign, push, switch, wait,
+    retire), which also moves a one-cell deployment to delegated keys
+    and back; `ec2_cell_keys_test`.
+  - Left: the registry as a catalog group part with link records 40 and
+    41 sent to helm, and the cell signer signing with its certified key
+    (both wait for the EC2 data layer in `ec2_node`); the CA half
+    (Requirement 6: per-cell intermediates, leaf lifetimes, storage role
+    key rotation).
 
 - [ ] 5. Cell router: `CellSummary` publishing, scoring, ordered
   candidates with hand-back, ClientToken binding, placement-group rules,
