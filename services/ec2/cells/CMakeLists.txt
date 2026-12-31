@@ -19,3 +19,9 @@ kythira_ec2_test(ec2_cells_test "${_ec2_dir}tests/ec2_cells_test.cpp")
 find_package(Threads REQUIRED)
 kythira_ec2_test(ec2_cell_routing_test "${_ec2_dir}tests/ec2_cell_routing_test.cpp")
 target_link_libraries(ec2_cell_routing_test PRIVATE Threads::Threads)
+
+# Task 5, Requirements 3.1-3.5: capacity summaries on the wire, fitting and
+# ordering cells, stale summaries, hand-back on "no room", ClientToken
+# binding, cluster placement groups, new volumes, and RunInstances through
+# the dispatcher.
+kythira_ec2_test(ec2_cell_router_test "${_ec2_dir}tests/ec2_cell_router_test.cpp")

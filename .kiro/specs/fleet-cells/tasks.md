@@ -65,6 +65,22 @@ for live update; 16-17 for lifecycle; 18 closes.
 - [ ] 5. Cell router: `CellSummary` publishing, scoring, ordered
   candidates with hand-back, ClientToken binding, placement-group rules,
   account spread across cells first. _Requirements: 3.1-3.5_
+  - Library half in `ec2_cell_router.hpp` (test `ec2_cell_router_test`):
+    `cell_summary` (per family and spine: servers by whole-core band
+    1-128, free pages, servers with room, reservation rate; free volume
+    bytes) with its codec; `cell_router` keeps the newest per cell,
+    drops a cell after 30 s of silence, fits by band and pages, orders
+    by the account's instances then room over (reservation rate + this
+    router's picks in the last 10 s); `launch` binds the ClientToken
+    before asking, hands back only on `InsufficientInstanceCapacity` /
+    `InsufficientVolumeCapacity` and keeps the binding on any other
+    answer; a cluster group is bound to the cell of its first launch.
+    The dispatcher's new `_launch` hook runs RunInstances and
+    CreateVolume through it (`cell_launch_hook`).
+  - Left: cells publishing summaries from their capacity index
+    (ec2-controller-scale task 9), the token and group bindings in
+    ClientToken groups (its task 8) and EC2 placement groups, and the
+    in-cell placement after the pick (EC2 task 13).
 
 - [ ] 6. Two-level placement: router then the cell's capacity index; an
   instance's volumes placed in its cell. _Requirements: 1.3, 3.2_
