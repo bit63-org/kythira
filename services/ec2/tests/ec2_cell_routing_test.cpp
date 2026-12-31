@@ -523,7 +523,8 @@ BOOST_AUTO_TEST_CASE(one_cell_answers_as_before) {
                                     return only._fe->handle_routed(call);
                                 },
                             ._call_regional = {},
-                            ._place = {}},
+                            ._place = {},
+                            ._launch = {}},
                            k_page_key);
     ec2::front_end<recording_authorizer> fe{ec2::front_end_config{}, auth};
     fe.set_router([&](const ec2::routed_call& c) { return d.route(c); });

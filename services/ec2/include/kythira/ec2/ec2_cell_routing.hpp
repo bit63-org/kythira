@@ -239,6 +239,12 @@ struct cell_dispatch_hooks {
     std::function<aws_ec2::result<std::string>(const routed_call&)> _call_regional;
     /// The cell a launch or a new volume goes to; unset: cell 0.
     std::function<aws_ec2::result<cell_id>(const routed_call&)> _place;
+    /// Runs a launch or a new volume itself, asking cells in turn through
+    /// `ask` (the cell router, ec2_cell_router.hpp); nullopt leaves the call
+    /// to `_place`. Takes precedence over `_place` when set.
+    std::function<std::optional<aws_ec2::result<std::string>>(
+        const routed_call&, const std::function<aws_ec2::result<std::string>(cell_id)>& ask)>
+        _launch;
 };
 
 namespace cell_routing_detail {
@@ -563,6 +569,14 @@ private:
 
     [[nodiscard]] auto dispatch(const cell_route& r, const routed_call& call)
         -> aws_ec2::result<std::string> {
+        if (r._placement && _hooks._launch) {
+            auto launched = _hooks._launch(call, [&](cell_id c) {
+                return call_part(call, {._to = c, ._params = call._params});
+            });
+            if (launched) {
+                return std::move(*launched);
+            }
+        }
         auto parts = plan(r, call);
         if (!parts) {
             return parts.err();
