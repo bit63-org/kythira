@@ -58,8 +58,17 @@
 /// 3 per GiB between 100 and 16,000; gp3's default is 3,000 IOPS and
 /// 125 MiB/s; io1/io2 need `Iops`. `capacity_blocks = Size × 2³⁰ / 512`:
 /// 512-byte blocks, as EBS presents. `st1`, `sc1`, `standard`,
-/// `OutpostArn`, `Operator` and `SnapshotId` (task 12, which waits on
-/// khold phase 2) are refused with UnsupportedOperation.
+/// `OutpostArn` and `Operator` are refused with UnsupportedOperation.
+///
+/// ### Restores (task 12)
+///
+/// `SnapshotId` restores one of the caller's completed snapshots
+/// (ec2_snapshots.hpp): the size defaults to the snapshot's and may not be
+/// smaller, and the volume joins the snapshot's lineage, so it keeps the
+/// snapshot's KMS key and its group (a `KmsKeyId` naming another key is
+/// refused until a backend re-encrypts as it copies).
+/// `VolumeInitializationRate` (100-300 MiB/s) is the backend's copy rate.
+/// Only khold restores: hold refuses with UnsupportedOperation.
 ///
 /// AttachVolume and DetachVolume need instances and arrive with task 13.
 
@@ -162,7 +171,29 @@ struct volume_record {
     bool _failed = false;                               ///< the master refused it
     std::int64_t _deleted_ms = 0;                       ///< 0: not deleted
     std::vector<volume_modification> _modifications{};  ///< oldest first, at most 16 kept
+    std::uint64_t _snapshot = 0;                        ///< restored from this snapshot (0: none)
+    std::uint64_t _source_volume = 0;                   ///< copied from this volume (0: none)
+    bool _fast_restored = false;                        ///< restored with fast snapshot restore
+    std::uint32_t _initialization_rate = 0;             ///< MiB/s asked for its copy (0: default)
     friend auto operator==(const volume_record&, const volume_record&) -> bool = default;
+};
+
+/// What EBS shows of a snapshot besides what its backend knows (task 12).
+/// The backend cuts and stores it; its state and progress are derived
+/// from the backend's view on every describe, as a volume's are.
+struct snapshot_record {
+    std::uint64_t _id = 0;
+    std::string _account{};
+    std::uint64_t _volume = 0;  ///< the volume it was taken of
+    std::uint64_t _lineage = 0;
+    std::uint32_t _volume_size = 0;  ///< GiB, the volume's at the snapshot
+    std::string _kms_key{};          ///< ARN, the volume's
+    std::string _description{};
+    std::int64_t _created_ms = 0;
+    tag_map _tags{};
+    bool _failed = false;          ///< the backend refused it
+    std::int64_t _deleted_ms = 0;  ///< 0: not deleted
+    friend auto operator==(const snapshot_record&, const snapshot_record&) -> bool = default;
 };
 
 inline constexpr std::size_t k_kept_modifications = 16;
@@ -195,11 +226,30 @@ struct set_auto_enable_io_command {
 struct purge_volumes_command {
     std::int64_t _now_ms = 0;
 };
+struct put_snapshot_command {
+    snapshot_record _record{};  ///< a create when `_id` is new, else `duplicate`
+};
+struct fail_snapshot_command {
+    std::string _account{};
+    std::uint64_t _id = 0;
+};
+/// Hides the snapshot; its record stays until the backend no longer holds
+/// it (`forget_snapshot_command`), so its lineage's key outlives its data.
+struct delete_snapshot_record_command {
+    std::string _account{};
+    std::uint64_t _id = 0;
+    std::int64_t _now_ms = 0;
+};
+struct forget_snapshot_command {
+    std::uint64_t _id = 0;
+};
 
 using volume_record_command =
     std::variant<put_volume_command, fail_volume_command, delete_volume_record_command,
                  modify_volume_record_command, set_auto_enable_io_command, purge_volumes_command,
-                 put_lineage_command, lineage_ready_command, lineage_state_command>;
+                 put_lineage_command, lineage_ready_command, lineage_state_command,
+                 put_snapshot_command, fail_snapshot_command, delete_snapshot_record_command,
+                 forget_snapshot_command>;
 
 /// 0 applied, 1 unknown volume, 2 duplicate ID (a retried create: done),
 /// 3 invalid.
@@ -252,9 +302,13 @@ inline auto put(codec::writer& w, const volume_record& v) -> void {
     for (const auto& m : v._modifications) {
         put(w, m);
     }
+    w.u64(v._snapshot).u64(v._source_volume).boolean(v._fast_restored);
+    w.u32(v._initialization_rate);
 }
 
-inline auto get_record(codec::reader& r) -> volume_record {
+/// `with_source`: encoded by command version 2 or snapshot version 3 on,
+/// which carry where the volume's contents came from.
+inline auto get_record(codec::reader& r, bool with_source) -> volume_record {
     volume_record v;
     v._id = r.u64();
     v._account = r.str();
@@ -278,12 +332,41 @@ inline auto get_record(codec::reader& r) -> volume_record {
     for (std::uint32_t i = 0; i < n; ++i) {
         v._modifications.push_back(get_modification(r));
     }
+    if (with_source) {
+        v._snapshot = r.u64();
+        v._source_volume = r.u64();
+        v._fast_restored = r.boolean();
+        v._initialization_rate = r.u32();
+    }
     return v;
+}
+
+inline auto put(codec::writer& w, const snapshot_record& s) -> void {
+    w.u64(s._id).str(s._account).u64(s._volume).u64(s._lineage).u32(s._volume_size);
+    w.str(s._kms_key).str(s._description).i64(s._created_ms).strings(s._tags);
+    w.boolean(s._failed).i64(s._deleted_ms);
+}
+
+inline auto get_snapshot(codec::reader& r) -> snapshot_record {
+    snapshot_record s;
+    s._id = r.u64();
+    s._account = r.str();
+    s._volume = r.u64();
+    s._lineage = r.u64();
+    s._volume_size = r.u32();
+    s._kms_key = r.str();
+    s._description = r.str();
+    s._created_ms = r.i64();
+    s._tags = r.strings();
+    s._failed = r.boolean();
+    s._deleted_ms = r.i64();
+    return s;
 }
 
 }  // namespace volume_codec
 
-inline constexpr std::uint8_t k_volume_command_version = 1;
+/// v1: task 11; v2: volume records carry their source (task 12).
+inline constexpr std::uint8_t k_volume_command_version = 2;
 
 [[nodiscard]] inline auto encode_command(const volume_record_command& c) -> std::vector<std::byte> {
     codec::writer w;
@@ -291,11 +374,14 @@ inline constexpr std::uint8_t k_volume_command_version = 1;
     std::visit(
         [&w](const auto& v) {
             using T = std::decay_t<decltype(v)>;
-            if constexpr (std::is_same_v<T, put_volume_command>) {
+            if constexpr (std::is_same_v<T, put_volume_command> ||
+                          std::is_same_v<T, put_snapshot_command>) {
                 volume_codec::put(w, v._record);
-            } else if constexpr (std::is_same_v<T, fail_volume_command>) {
+            } else if constexpr (std::is_same_v<T, fail_volume_command> ||
+                                 std::is_same_v<T, fail_snapshot_command>) {
                 w.str(v._account).u64(v._id);
-            } else if constexpr (std::is_same_v<T, delete_volume_record_command>) {
+            } else if constexpr (std::is_same_v<T, delete_volume_record_command> ||
+                                 std::is_same_v<T, delete_snapshot_record_command>) {
                 w.str(v._account).u64(v._id).i64(v._now_ms);
             } else if constexpr (std::is_same_v<T, modify_volume_record_command>) {
                 w.str(v._account).u64(v._id);
@@ -308,8 +394,10 @@ inline constexpr std::uint8_t k_volume_command_version = 1;
                 lineage_codec::put(w, v._record);
             } else if constexpr (std::is_same_v<T, lineage_ready_command>) {
                 w.str(v._account).u64(v._id).str(v._key).bytes(v._wrapped).str(v._grant);
-            } else {
+            } else if constexpr (std::is_same_v<T, lineage_state_command>) {
                 w.str(v._account).u64(v._id).u8(static_cast<std::uint8_t>(v._state));
+            } else {
+                w.u64(v._id);
             }
         },
         c);
@@ -319,13 +407,14 @@ inline constexpr std::uint8_t k_volume_command_version = 1;
 [[nodiscard]] inline auto decode_volume_command(std::span<const std::byte> bytes)
     -> volume_record_command {
     codec::reader r(bytes);
-    if (r.u8() != k_volume_command_version) {
+    const auto version = r.u8();
+    if (version < 1 || version > k_volume_command_version) {
         throw ec2_codec_error("ec2 codec: unknown volume command version");
     }
     volume_record_command out;
     switch (r.u8()) {
         case 0:
-            out = put_volume_command{volume_codec::get_record(r)};
+            out = put_volume_command{volume_codec::get_record(r, version >= 2)};
             break;
         case 1: {
             fail_volume_command c;
@@ -386,6 +475,27 @@ inline constexpr std::uint8_t k_volume_command_version = 1;
             out = std::move(c);
             break;
         }
+        case 9:
+            out = put_snapshot_command{volume_codec::get_snapshot(r)};
+            break;
+        case 10: {
+            fail_snapshot_command c;
+            c._account = r.str();
+            c._id = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 11: {
+            delete_snapshot_record_command c;
+            c._account = r.str();
+            c._id = r.u64();
+            c._now_ms = r.i64();
+            out = std::move(c);
+            break;
+        }
+        case 12:
+            out = forget_snapshot_command{r.u64()};
+            break;
         default:
             throw ec2_codec_error("ec2 codec: unknown volume command");
     }
@@ -417,6 +527,10 @@ public:
             volume_codec::put(w, v);
         }
         _lineages.put(w);
+        w.u32(static_cast<std::uint32_t>(_snapshots.size()));
+        for (const auto& [_, sn] : _snapshots) {
+            volume_codec::put(w, sn);
+        }
         return w.take();
     }
 
@@ -429,7 +543,7 @@ public:
         std::map<std::uint64_t, volume_record> out;
         const auto n = r.count(16);
         for (std::uint32_t i = 0; i < n; ++i) {
-            auto v = volume_codec::get_record(r);
+            auto v = volume_codec::get_record(r, version >= 3);
             if (v._id == 0 || !out.emplace(v._id, v).second) {
                 throw ec2_codec_error("ec2 codec: bad volume ID in snapshot");
             }
@@ -438,9 +552,20 @@ public:
         if (version >= 2) {
             lineages.get(r);
         }
+        std::map<std::uint64_t, snapshot_record> snapshots;
+        if (version >= 3) {
+            const auto m = r.count(16);
+            for (std::uint32_t i = 0; i < m; ++i) {
+                auto sn = volume_codec::get_snapshot(r);
+                if (sn._id == 0 || !snapshots.emplace(sn._id, sn).second) {
+                    throw ec2_codec_error("ec2 codec: bad snapshot ID in snapshot");
+                }
+            }
+        }
         r.expect_end("volume snapshot");
         _volumes = std::move(out);
         _lineages = std::move(lineages);
+        _snapshots = std::move(snapshots);
         _last_applied = index;
     }
 
@@ -454,17 +579,31 @@ public:
         return it == _volumes.end() || it->second._account != account ? nullptr : &it->second;
     }
     [[nodiscard]] auto lineages() const -> const lineage_table& { return _lineages; }
-    /// Whether any volume of `lineage` is not deleted (snapshots, task 12,
-    /// will hold lineages too).
+    [[nodiscard]] auto snapshots() const -> const std::map<std::uint64_t, snapshot_record>& {
+        return _snapshots;
+    }
+    [[nodiscard]] auto find_snapshot(std::string_view account, std::uint64_t id) const
+        -> const snapshot_record* {
+        const auto it = _snapshots.find(id);
+        return it == _snapshots.end() || it->second._account != account ? nullptr : &it->second;
+    }
+    /// Whether any volume of `lineage` is not deleted, or any snapshot of
+    /// it is still held (a deleted one until its backend swept its data,
+    /// which the lineage's key must outlive).
     [[nodiscard]] auto lineage_in_use(std::uint64_t lineage) const -> bool {
-        return std::ranges::any_of(_volumes, [&](const auto& kv) {
-            return kv.second._lineage == lineage && kv.second._deleted_ms == 0;
-        });
+        return std::ranges::any_of(_volumes,
+                                   [&](const auto& kv) {
+                                       return kv.second._lineage == lineage &&
+                                              kv.second._deleted_ms == 0;
+                                   }) ||
+               std::ranges::any_of(_snapshots,
+                                   [&](const auto& kv) { return kv.second._lineage == lineage; });
     }
 
 private:
-    /// v1: volumes; v2 adds lineages.
-    static constexpr std::uint8_t k_snapshot_version = 2;
+    /// v1: volumes; v2 adds lineages; v3 adds snapshots and each volume's
+    /// source.
+    static constexpr std::uint8_t k_snapshot_version = 3;
 
     auto mutable_find(std::string_view account, std::uint64_t id) -> volume_record* {
         const auto it = _volumes.find(id);
@@ -536,12 +675,54 @@ private:
         return volume_record_status::ok;
     }
 
+    auto apply_one(const put_snapshot_command& c) -> volume_record_status {
+        const auto& sn = c._record;
+        if (sn._id == 0 || sn._account.empty() || sn._volume == 0) {
+            return volume_record_status::invalid;
+        }
+        if (_snapshots.contains(sn._id)) {
+            return volume_record_status::duplicate;
+        }
+        _snapshots.emplace(sn._id, sn);
+        return volume_record_status::ok;
+    }
+    auto apply_one(const fail_snapshot_command& c) -> volume_record_status {
+        const auto it = _snapshots.find(c._id);
+        if (it == _snapshots.end() || it->second._account != c._account) {
+            return volume_record_status::unknown;
+        }
+        it->second._failed = true;
+        return volume_record_status::ok;
+    }
+    auto apply_one(const delete_snapshot_record_command& c) -> volume_record_status {
+        const auto it = _snapshots.find(c._id);
+        if (it == _snapshots.end() || it->second._account != c._account) {
+            return volume_record_status::unknown;
+        }
+        if (it->second._deleted_ms == 0) {
+            it->second._deleted_ms = c._now_ms;
+        }
+        return volume_record_status::ok;
+    }
+    auto apply_one(const forget_snapshot_command& c) -> volume_record_status {
+        const auto it = _snapshots.find(c._id);
+        if (it == _snapshots.end()) {
+            return volume_record_status::unknown;
+        }
+        if (it->second._deleted_ms == 0) {
+            return volume_record_status::invalid;  // only a deleted one is forgotten
+        }
+        _snapshots.erase(it);
+        return volume_record_status::ok;
+    }
+
     auto apply_one(const put_lineage_command& c) -> lineage_status { return _lineages.apply(c); }
     auto apply_one(const lineage_ready_command& c) -> lineage_status { return _lineages.apply(c); }
     auto apply_one(const lineage_state_command& c) -> lineage_status { return _lineages.apply(c); }
 
     std::map<std::uint64_t, volume_record> _volumes;
     lineage_table _lineages;
+    std::map<std::uint64_t, snapshot_record> _snapshots;
     std::uint64_t _last_applied = 0;
 };
 
@@ -556,6 +737,10 @@ using volume_spec = kythira::block_volume_spec;
 using volume_condition = kythira::block_volume_condition;
 using volume_refusal = kythira::block_volume_refusal;
 using volume_backend = kythira::block_volume_backend;
+using volume_source = kythira::block_volume_source;
+using snapshot_spec = kythira::block_snapshot_spec;
+using snapshot_state = kythira::block_snapshot_state;
+using snapshot_condition = kythira::block_snapshot_condition;
 
 /// The volume-record group, as the service reaches it.
 class volume_record_store : public lineage_store {
@@ -684,10 +869,28 @@ public:
         fe.on("DescribeVolumesModifications", read(&volume_service::describe_modifications));
     }
 
-    /// The leader's sweep: retires lineages no volume uses (finishing any a
-    /// lost answer left half done), then drops records deleted more than
-    /// an hour ago.
+    /// The leader's sweep: forgets deleted snapshots the backend has swept
+    /// (asking it to delete each again, which is how a lost DeleteSnapshot
+    /// answer is finished too), retires lineages no volume or snapshot uses
+    /// (finishing any a lost answer left half done), then drops volume
+    /// records deleted more than an hour ago.
     auto purge(std::int64_t now_ms) -> void {
+        std::vector<std::uint64_t> deleted;
+        _records.read([&](const volume_record_state_machine& sm) {
+            for (const auto& [id, sn] : sm.snapshots()) {
+                if (sn._deleted_ms != 0) {
+                    deleted.push_back(id);
+                }
+            }
+        });
+        for (const auto id : deleted) {
+            const auto r = _backend.delete_snapshot(id);
+            // Gone from the backend, or one it never held (hold refuses
+            // every snapshot, so only a failed create leaves one there).
+            if (r == volume_refusal::unknown_snapshot || r == volume_refusal::unsupported) {
+                (void)_records.submit(forget_snapshot_command{id});
+            }
+        }
         std::vector<std::pair<std::string, std::uint64_t>> unused;
         _records.read([&](const volume_record_state_machine& sm) {
             for (const auto& [id, l] : sm.lineages().all()) {
@@ -759,6 +962,18 @@ private:
                 return aws_ec2::make_error(
                     "IncorrectState",
                     "No replica of volume " + std::string(id) + " can resume I/O yet.");
+            case volume_refusal::unsupported:
+                return unsupported("Volume " + std::string(id) +
+                                   ": snapshots, restores and copies need a volume class that "
+                                   "khold serves (EC2_VOLUME_BACKENDS).");
+            case volume_refusal::unknown_snapshot:
+                return aws_ec2::make_error(
+                    "InvalidSnapshot.NotFound",
+                    "The snapshot named for " + std::string(id) + " does not exist.");
+            case volume_refusal::snapshot_busy:
+                return aws_ec2::make_error("IncorrectState",
+                                           "The snapshot named for " + std::string(id) +
+                                               " is not in a state that allows it.");
             case volume_refusal::unavailable:
             case volume_refusal::none:
             case volume_refusal::other:
@@ -962,18 +1177,63 @@ private:
         std::string _zone{};
         std::string _kms_key{};
         tag_map _tags{};
+        std::optional<snapshot_record> _snapshot{};  ///< restored from it
+        std::uint32_t _hydrate_mib_per_s = 0;        ///< VolumeInitializationRate
     };
+
+    /// The snapshot a restore names: the caller's, completed, not deleted.
+    [[nodiscard]] auto restorable(const call_context& ctx, std::string_view text) const
+        -> aws_ec2::result<snapshot_record> {
+        const auto id = parse_id(id_kind::snapshot, text);
+        if (!id) {
+            return aws_ec2::make_error(malformed_id_code(id_kind::snapshot),
+                                       "Invalid id: \"" + std::string(text) + "\"");
+        }
+        const auto sn = read_records([&](const volume_record_state_machine& sm) {
+            const auto* r = sm.find_snapshot(ctx._principal.account, *id);
+            return r == nullptr || r->_deleted_ms != 0 ? std::nullopt : std::optional{*r};
+        });
+        if (!sn) {
+            return aws_ec2::make_error("InvalidSnapshot.NotFound",
+                                       "The snapshot '" + std::string(text) + "' does not exist.");
+        }
+        const auto c = _backend.snapshot_condition(*id);
+        if (sn->_failed || !c || c->_state != snapshot_state::completed) {
+            return aws_ec2::make_error("IncorrectState",
+                                       "Snapshot '" + std::string(text) +
+                                           "' is not completed; a volume can be created only "
+                                           "from a completed snapshot.");
+        }
+        return *sn;
+    }
 
     [[nodiscard]] auto create_inputs(const call_context& ctx, const aws_ec2::params& p) const
         -> aws_ec2::result<create_input> {
-        for (const auto* name :
-             {"OutpostArn", "Operator.Principal", "SnapshotId", "VolumeInitializationRate"}) {
+        for (const auto* name : {"OutpostArn", "Operator.Principal"}) {
             if (p.has(name)) {
-                return unsupported(std::string(name) +
-                                   " is not supported yet (snapshots wait for task 12).");
+                return unsupported(std::string(name) + " is not supported.");
             }
         }
         create_input in;
+        if (const auto snap = p.get("SnapshotId"); snap && !snap->empty()) {
+            auto sn = restorable(ctx, *snap);
+            if (!sn) {
+                return sn.err();
+            }
+            in._snapshot = *sn;
+        }
+        auto rate = p.integer("VolumeInitializationRate", 100, 300);
+        if (!rate) {
+            return rate.err();
+        }
+        if (*rate) {
+            if (!in._snapshot) {
+                return aws_ec2::make_error(aws_ec2::codes::invalid_parameter_combination,
+                                           "VolumeInitializationRate can be specified only with "
+                                           "SnapshotId.");
+            }
+            in._hydrate_mib_per_s = static_cast<std::uint32_t>(**rate);
+        }
         const auto type_text = p.get("VolumeType").value_or("gp2");
         const auto type = parse_volume_type(type_text);
         if (!type) {
@@ -984,14 +1244,25 @@ private:
             return invalid("Value (" + std::string(type_text) +
                            ") for parameter volumeType is invalid.");
         }
-        auto size = p.integer("Size", 1, 1LL << 20);
-        if (!size) {
-            return size.err();
+        auto given = p.integer("Size", 1, 1LL << 20);
+        if (!given) {
+            return given.err();
         }
+        std::optional<std::int64_t> size_gib = *given;
+        if (!size_gib && in._snapshot) {
+            size_gib = in._snapshot->_volume_size;  // the snapshot's size by default
+        }
+        const auto* size = &size_gib;
         if (!*size) {
             return aws_ec2::make_error(aws_ec2::codes::missing_parameter,
                                        "The request must contain the parameter size or "
                                        "snapshotId");
+        }
+        if (in._snapshot && **size < in._snapshot->_volume_size) {
+            return invalid(
+                "Volume of size " + std::to_string(**size) + "GiB is smaller than snapshot '" +
+                render_id(id_kind::snapshot, in._snapshot->_id) +
+                "', expect size >= " + std::to_string(in._snapshot->_volume_size) + "GiB");
         }
         auto iops = p.integer("Iops", 1, 1LL << 20);
         if (!iops) {
@@ -1039,8 +1310,16 @@ private:
                                "\" (expecting \"key ID, alias or ARN\")");
             }
             in._kms_key = *arn;
+            // A restore keeps the snapshot's lineage, and so its key: one
+            // under another key is a new lineage whose data oar-blk would
+            // re-encrypt as it copies, which no backend does yet.
+            if (in._snapshot && in._kms_key != in._snapshot->_kms_key) {
+                return unsupported(
+                    "A volume restored from a snapshot keeps the snapshot's KMS "
+                    "key; re-encrypting it under another is not supported yet.");
+            }
         } else {
-            in._kms_key = _default_key(ctx);
+            in._kms_key = in._snapshot ? in._snapshot->_kms_key : _default_key(ctx);
         }
         auto tags = tags_of(p);
         if (!tags) {
@@ -1064,6 +1343,14 @@ private:
                              std::vector<std::string>{std::to_string(in->_shape._size)});
         c._keys.emplace_back("ec2:Encrypted", std::vector<std::string>{"true"});
         c._keys.emplace_back("ec2:AvailabilityZone", std::vector<std::string>{in->_zone});
+        if (in->_snapshot) {
+            // EC2 also checks CreateVolume on the snapshot it restores.
+            auto& sn = plan.on("snapshot", render_id(id_kind::snapshot, in->_snapshot->_id));
+            sn._resource_tags = to_pairs(in->_snapshot->_tags);
+            sn._keys.emplace_back(
+                "ec2:VolumeSize",
+                std::vector<std::string>{std::to_string(in->_snapshot->_volume_size)});
+        }
         if (!in->_tags.empty()) {
             plan.tag_on_create(ctx._operation, "volume", "*", to_pairs(in->_tags));
         }
@@ -1106,10 +1393,17 @@ private:
         w.boolean("encrypted", true)
             .element("kmsKeyId", v._kms_key)
             .boolean("multiAttachEnabled", v._multi_attach)
-            .boolean("fastRestored", false)
-            .element("snapshotId", "")
+            .boolean("fastRestored", v._fast_restored)
+            .element("snapshotId",
+                     v._snapshot == 0 ? std::string{} : render_id(id_kind::snapshot, v._snapshot))
             .element("ownerId", v._account)
             .element("sseType", "sse-ebs");
+        if (v._source_volume != 0) {
+            w.element("sourceVolumeId", render_id(id_kind::volume, v._source_volume));
+        }
+        if (v._initialization_rate != 0) {
+            w.element("volumeInitializationRate", std::to_string(v._initialization_rate));
+        }
         aws_ec2::tag_set(w, v._tags);
     }
 
@@ -1137,7 +1431,11 @@ private:
             v._throughput = in->_shape._throughput;
             v._multi_attach = in->_shape._multi_attach;
             v._kms_key = in->_kms_key;
-            v._lineage = v._id;  // a new volume starts its own lineage; IDs are never reused
+            // A new volume starts its own lineage (IDs are never reused); a
+            // restore joins its snapshot's, whose key reads its chunks.
+            v._lineage = in->_snapshot ? in->_snapshot->_lineage : v._id;
+            v._snapshot = in->_snapshot ? in->_snapshot->_id : 0;
+            v._initialization_rate = in->_hydrate_mib_per_s;
             v._created_ms = now_ms();
             v._tags = in->_tags;
             const auto put = _records.submit(put_volume_command{v});
@@ -1149,7 +1447,13 @@ private:
                 (void)_records.submit(fail_volume_command{v._account, v._id});
                 return *e;
             }
-            const auto r = _backend.create(spec_of(v._id, v._lineage, in->_shape));
+            auto spec = spec_of(v._id, v._lineage, in->_shape);
+            if (in->_snapshot) {
+                spec._source = volume_source{._kind = volume_source::kind::snapshot,
+                                             ._id = in->_snapshot->_id,
+                                             ._hydrate_mib_per_s = in->_hydrate_mib_per_s};
+            }
+            const auto r = _backend.create(spec);
             if (r != volume_refusal::none) {
                 (void)_records.submit(fail_volume_command{v._account, v._id});
                 return refusal_error(r, render_id(id_kind::volume, v._id));
@@ -1466,9 +1770,13 @@ private:
                 return {v._multi_attach ? "true" : "false"};
             }
             if (n == "fast-restored") {
-                return {"false"};
+                return {v._fast_restored ? "true" : "false"};
             }
-            return {};  // attachment.*, snapshot-id: none yet
+            if (n == "snapshot-id") {
+                return v._snapshot == 0 ? std::vector<std::string>{}
+                                        : std::vector{render_id(id_kind::snapshot, v._snapshot)};
+            }
+            return {};  // attachment.*: none yet
         };
         return describe(ctx, p, "VolumeId", "volumeSet",
                         {"attachment.attach-time", "attachment.delete-on-termination",

@@ -398,6 +398,27 @@ is one PR unless noted.
     `CreateImage`, `DescribeImages`, `DeregisterImage`, launch
     permissions
   - _Requirements: 8.1-8.4, 9.1, 9.6_
+  - Split (December 31, 2026): `CreateSnapshots` and `CreateImage` start
+    from an instance, so they move to task 13. Snapshots are khold's
+    only (Clark's rule): hold refuses every snapshot call.
+  - Part done (December 31, 2026): the snapshot operations
+    (`ec2_snapshots.hpp`): `CreateSnapshot`, `DeleteSnapshot`,
+    `DescribeSnapshots`, and `CreateVolume` with `SnapshotId`. The volume
+    backend concept (`raft/block_volume_backend.hpp`) gains
+    `create_snapshots`, `delete_snapshot`, `snapshot_condition` and a
+    volume's `_source` (snapshot, image or copy), with defaults that
+    refuse as `unsupported`, so hold keeps them and the router sends
+    every snapshot call to khold. The volume group keeps a
+    `snapshot_record` per snapshot (what EBS shows besides the backend's
+    data); states and progress are derived from the backend on every
+    describe; a deleted snapshot's record stays until the backend swept
+    its data, so the lineage's key outlives every chunk it encrypted. A
+    restore joins the snapshot's lineage (its key and its group);
+    `KmsKeyId` naming another key is refused until a backend re-encrypts
+    as it copies. `VolumeInitializationRate` is the backend's copy rate.
+    Still open: khold's hosted controller answering the calls (after
+    khold task 28d), fast snapshot restores, `CopyVolumes`, images, and
+    `ec2_node` serving them.
 
 - [ ] 12a. The data and fleet layers in `ec2_node`
   - Added December 28, 2026. Tasks 5-11 built the state machines, the
@@ -486,9 +507,12 @@ is one PR unless noted.
     `ephemeralN` mappings, NICs), `TerminateInstances`, `StopInstances`,
     `StartInstances`, `DescribeInstances`, `DescribeInstanceStatus`,
     instance attributes; `vm_exited` handling; server loss
+  - `CreateSnapshots` (an instance's volumes at one cut) and
+    `CreateImage` (`NoReboot` as a crash-consistent cut), moved from
+    task 12 on December 31, 2026
   - The refusals of Requirement 14 and the empty describes for refused
     features
-  - _Requirements: 5.6, 7.1-7.8, 9.2, 14.1, 14.2_
+  - _Requirements: 5.6, 7.1-7.8, 8.2, 9.2, 14.1, 14.2_
 
 - [ ] 13a. Hydration and local ↔ network conversion
   - Per-replica `total_bytes` / `hydrated_bytes` from `replica_status`

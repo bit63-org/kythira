@@ -19,9 +19,16 @@
 /// Sizes are in 512-byte blocks, as EBS presents a volume; a backend with
 /// larger blocks converts. Classes are `general` (gp2/gp3) and
 /// `provisioned` (io1/io2).
+///
+/// Snapshots (ec2-compatible-api task 12) are the backend's too: it cuts
+/// them, stores them in its object store and restores volumes from them,
+/// and the API keeps only what EBS shows besides. A backend without
+/// snapshots (hold: snapshots come from khold) keeps the defaults, which
+/// refuse every snapshot call as `unsupported`.
 
 #include <raft/committed_records.hpp>
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +40,28 @@ namespace kythira {
 /// The bytes in one block of `block_volume_spec::_capacity_blocks`.
 inline constexpr std::uint32_t k_block_volume_block_size = 512;
 
+/// Where a new volume's first contents come from: one of the backend's
+/// snapshots, a stored image manifest, or another of its volumes (a copy).
+/// A volume without one starts zeroed.
+struct block_volume_source {
+    enum class kind : std::uint8_t {
+        snapshot,  ///< `_id` is the snapshot's ID
+        image,     ///< `_store` and `_manifest` name the manifest
+        copy,      ///< `_id` is the source volume's ID
+    };
+    kind _kind = kind::snapshot;
+    std::uint64_t _id = 0;
+    std::uint32_t _store = 0;
+    std::array<std::byte, 32> _manifest{};  ///< the manifest's SHA-256
+    std::uint8_t _chunk_shift = 0;          ///< image: its chunk size, log 2
+    /// A fast restore: copied at the backend's fast rate, and not
+    /// attachable until every block is there.
+    bool _fast = false;
+    std::uint32_t _hydrate_mib_per_s = 0;  ///< 0: the backend's default rate
+    friend auto operator==(const block_volume_source&, const block_volume_source&)
+        -> bool = default;
+};
+
 /// What the API asks of the backend: blocks, class, QoS.
 struct block_volume_spec {
     std::uint64_t _id = 0;
@@ -42,6 +71,7 @@ struct block_volume_spec {
     std::uint32_t _iops = 0;
     std::uint32_t _mib_per_s = 0;
     bool _multi_attach = false;
+    std::optional<block_volume_source> _source{};
 };
 
 /// The backend's view of one volume, which the API derives its states from.
@@ -73,6 +103,34 @@ enum class block_volume_refusal : std::uint8_t {
     no_candidate,  ///< nothing to resume I/O from
     unavailable,   ///< not leading, or the commit was lost: retry
     other,
+    unsupported,       ///< the backend has no such call (hold's snapshots)
+    unknown_snapshot,  ///< InvalidSnapshot.NotFound
+    snapshot_busy,     ///< a snapshot not completed, or one a restore still reads
+};
+
+/// One snapshot of a CreateSnapshot(s) call: all of one call's are cut at
+/// one point.
+struct block_snapshot_spec {
+    std::uint64_t _id = 0;
+    std::uint64_t _volume = 0;
+};
+
+enum class block_snapshot_state : std::uint8_t {
+    pending,    ///< queued, being cut or being stored
+    completed,  ///< stored: volumes can be restored from it
+    failed,     ///< it could not be stored; only deleting it is left
+    deleting,   ///< asked to go: its data is being swept
+};
+
+/// The backend's view of one snapshot.
+struct block_snapshot_condition {
+    block_snapshot_state _state = block_snapshot_state::pending;
+    std::uint64_t _volume = 0;
+    std::uint64_t _lineage = 0;
+    /// Chunks stored and chunks still to store over the snapshot's parts,
+    /// as last reported: the API's progress.
+    std::uint64_t _stored = 0;
+    std::uint64_t _pending = 0;
 };
 
 class block_volume_backend {
@@ -91,6 +149,27 @@ public:
     virtual auto enable_io(std::uint64_t id) -> block_volume_refusal = 0;
     [[nodiscard]] virtual auto condition(std::uint64_t id) const
         -> std::optional<block_volume_condition> = 0;
+
+    // ---- snapshots ---------------------------------------------------------
+
+    /// Queues one snapshot per spec, all cut at one point. A retry of a
+    /// call that landed answers `none`.
+    virtual auto create_snapshots(std::span<const block_snapshot_spec> /*specs*/)
+        -> block_volume_refusal {
+        return block_volume_refusal::unsupported;
+    }
+    /// Deletes a snapshot: its data goes in the backend's next sweep. One
+    /// already being deleted answers `none`; one the backend no longer
+    /// holds `unknown_snapshot`.
+    virtual auto delete_snapshot(std::uint64_t /*id*/) -> block_volume_refusal {
+        return block_volume_refusal::unsupported;
+    }
+    /// Nothing for a snapshot the backend does not hold, or when it cannot
+    /// answer (not leading).
+    [[nodiscard]] virtual auto snapshot_condition(std::uint64_t /*id*/) const
+        -> std::optional<block_snapshot_condition> {
+        return std::nullopt;
+    }
 };
 
 /// A backend whose controller runs on a Raft group's leader over records
