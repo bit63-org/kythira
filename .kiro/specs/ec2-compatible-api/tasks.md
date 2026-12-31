@@ -417,8 +417,19 @@ is one PR unless noted.
     `KmsKeyId` naming another key is refused until a backend re-encrypts
     as it copies. `VolumeInitializationRate` is the backend's copy rate.
     Still open: khold's hosted controller answering the calls (after
-    khold task 28d), fast snapshot restores, `CopyVolumes`, images, and
-    `ec2_node` serving them.
+    khold task 28d), images, and `ec2_node` serving them.
+  - Part done (December 31, 2026): fast snapshot restores and
+    `CopyVolumes`. `EnableFastSnapshotRestores`,
+    `DisableFastSnapshotRestores` and `DescribeFastSnapshotRestores`
+    keep (snapshot, zone) pairs in the volume group, at most 50 per
+    account, gone with their snapshot. khold's fast restore copies a
+    volume whole before it can be attached, so there is nothing to warm
+    ahead: a pair is `enabled` at once, and a volume restored in an
+    enabled zone is a fast restore (`fastRestored`, `creating` until
+    whole). EBS's creation credits are not modelled. `CopyVolumes` is the
+    backend's clone: same lineage, size and zone, read from a cut of the
+    source while it keeps serving; the type may change within the
+    source's class, and another size, class or key is refused.
 
 - [ ] 12a. The data and fleet layers in `ec2_node`
   - Added December 28, 2026. Tasks 5-11 built the state machines, the
