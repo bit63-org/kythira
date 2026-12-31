@@ -61,11 +61,11 @@ permissions:
 # only the queue is collapsed (GitHub keeps one pending run per group and
 # cancels older pending ones regardless of this flag); a run already in
 # progress keeps the group. cancel-stale-runs.yml cancels a superseded main
-# run (Clark, 2026-11-30: cancel runs a newer one will test) only while
-# main has a finished CI result from the last six hours, so main always gets
-# one. From 2026-11-28 to 11-30 main had none: pending runs were replaced by
-# each merge (48 in a row) while the started run waited hours for runners
-# and was then cancelled by hand as superseded.
+# run only while it has not started (Clark, 2026-12-31): a started main run
+# always finishes, because main's runs are the ones that write the compiler
+# cache PR builds read. Cancelling them left main with no finished run from
+# 2026-11-28 to 11-30, and again from 12-29 to 12-30 (28 in a row), while PR
+# builds compiled nearly from scratch; see scripts/cancel_stale_runs.py.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
