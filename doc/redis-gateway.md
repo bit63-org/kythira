@@ -887,13 +887,18 @@ line (from the key positions, or `numkeys` for the scripts, functions,
 | hash | † `HSET` `HSETNX` `HMSET` `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN` |
 | set | † `SADD` `SREM` `SISMEMBER` `SMISMEMBER` `SMEMBERS` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERCARD` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SSCAN` |
 | list | † `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LRANGE` `LSET` `LINSERT` `LREM` `LTRIM` `LPOS` `LMOVE` `RPOPLPUSH` `LMPOP` |
+| sorted set | ‡ `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE` `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREVRANGE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `DBSIZE` `INFO`, and † `FLUSHDB` `FLUSHALL` `MEMORY USAGE` `SLOWLOG` |
 | Kythira | `KYTHIRA.FORMAT` (*Format level and the rolling upgrade*), `KYTHIRA.ADVISE`, `KYTHIRA.ISOLATION` and `KYTHIRA.TXN` (*Transactions*), and † `KYTHIRA.USAGE` `KYTHIRA.DELPREFIX` (*Admin tools and introspection*) |
 
-The blocking list commands, scripting, functions, pub/sub, sorted sets,
-streams and the rest of Redis are phase 2 and phase 3 of the spec; until
+‡ marks a phase 3 command, served once the cluster has passed format
+level 8 (*Format level and the rolling upgrade*); below it the command
+answers the format refusal. The rest of the sorted-set group
+(`ZRANGESTORE`, `ZMPOP`, `ZSCAN`, `ZINTER`, `ZUNION`, `ZDIFF` and their
+`STORE` forms, `ZINTERCARD` and the blocking `BZPOPMIN`, `BZPOPMAX` and
+`BZMPOP`), streams and the rest of Redis are later phase 3 tasks; until
 they ship they answer `unknown command`, exactly as a command Redis does
 not know.
 
@@ -1185,6 +1190,62 @@ Differences from Redis:
 `kythira_blocked_total`, `kythira_block_timeouts`,
 `kythira_block_wakes_sent` (as a leader) and
 `kythira_block_wakes_received` (as a front end).
+
+## Sorted sets
+
+`ZADD` (with `NX`, `XX`, `GT`, `LT`, `CH` and `INCR`), `ZINCRBY`, `ZREM`,
+`ZCARD`, `ZCOUNT`, `ZLEXCOUNT`, `ZSCORE`, `ZMSCORE`, `ZRANK` and
+`ZREVRANK` (with `WITHSCORE`), `ZRANGE` (with `BYSCORE`, `BYLEX`, `REV`,
+`LIMIT` and `WITHSCORES`), the legacy `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`,
+`ZRANGEBYLEX`, `ZREVRANGEBYLEX` and `ZREVRANGE`, `ZREMRANGEBYRANK`,
+`ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, `ZPOPMIN`, `ZPOPMAX` and
+`ZRANDMEMBER` behave as in Redis 7.4, with the same type errors, argument
+errors in the same order, limits, deadlines and immutable-value rule as
+the other collections. They need format level 8 (`KYTHIRA.FORMAT UPGRADE
+8`), and a build without Lua does not have them.
+
+- A sorted set is stored in chunks of at most 128 members in (score,
+  member) order, with an index by member, so a write copies the chunks it
+  touches and the index, never the whole set. The engine store keeps one
+  row per member, keyed by member, holding the score's eight bytes.
+- Text becomes a score once, on the node that received the command, with
+  Redis's `strtod` rules (`0x10` is 16, `inf` and `+inf` are accepted,
+  `nan`, surrounding spaces and values that overflow or underflow are
+  not). The log entry carries the score's bits, so every replica applies
+  the same double. `ZINCRBY` and `ZADD INCR` add in binary64 where the
+  entry applies, and refuse a result that is not a number as Redis does.
+- Scores print exactly as Redis 7.4 prints them: integers within 2^62 as
+  integers, `inf` and `-inf`, and other values through the same Grisu2
+  conversion Redis uses (`fpconv`), which is not always the shortest text
+  that reads back. 100,000 random doubles print the same as Redis; a
+  sample of them is the test's golden file.
+- A score of -0 answers `0` while the set is small enough for Redis's
+  listpack encoding (at most 128 members of at most 64 bytes), because
+  Redis 7.2+ stores an integral listpack score as an integer, and `-0` in a
+  larger set, as Redis's skiplist does. `OBJECT ENCODING` reports
+  `listpack` or `skiplist` by the same limits.
+- `ZRANDMEMBER` picks on the node that serves the read. `ZPOPMIN` and
+  `ZPOPMAX` pop where the entry applies, so concurrent pops never return a
+  member twice.
+- RESP3 clients get scores as doubles and member-score pairs as two-element
+  arrays, as Redis 7.4 sends them; RESP2 clients get the flat form.
+- `DUMP`, `RESTORE`, RDB import and export, the key copier and the
+  verifier carry sorted sets: Kythira writes the listpack form (RDB type
+  17) for a small set and `ZSET_2` (type 5) beyond it, and reads types 3,
+  5, 12 and 17. Every server in `services/redis/tests/golden/rdb/` restores
+  Kythira's dumps with the encoding and contents of its own. Below level 8
+  a `RESTORE` of a sorted set answers the format refusal, and an RDB
+  import or key copy refuses each sorted set as `unsupported` (`ERR sorted
+  sets need format level 8`) and writes the keys beside it; a record that
+  still carries one is refused where it applies, so no group below the
+  level ever stores one. A `DRYRUN` import does not know the level and
+  counts those keys as written.
+- Inside `MULTI` they answer `-ERR ... is not supported inside MULTI on
+  this gateway` for now, and scripts cannot call them yet; both come with
+  the multi-key sorted-set commands.
+- A `ZADD` that only changes scores, without `CH`, raises no `zadd`
+  keyspace notification. Redis raises one; the event is decided where the
+  entry is proposed, from the reply.
 
 ## Serialization and key migration
 
@@ -2594,8 +2655,8 @@ and snapshot format (`0x03` records, the `KRV3` snapshot marker). A binary's
 **format level** is the newest format it reads: level 2 is the earlier
 records, level 3 adds the typed-value records, level 4 the catalog group
 level 5 the `script` record, level 6 the stream fence and level 7 the
-shared-chunk snapshot (a build without Lua stops at 4, and `UPGRADE 5` or
-higher names it as below the level). Each node reports its level
+shared-chunk snapshot and level 8 sorted sets (a build without Lua stops
+at 4, and `UPGRADE 5` or higher names it as below the level). Each node reports its level
 as `kythira_format_level` in `INFO`, as the module's `format_level` health
 metric, and to `KYTHIRA.FORMAT LEVEL`. A node whose store does not read the
 newer formats (the disk-backed cache, and the multi-version store until its
