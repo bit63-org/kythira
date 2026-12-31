@@ -12,9 +12,9 @@
 /// level 2 is records `0x01`-`0x07`, level 3 adds the format-`0x03` records
 /// (`exec`, `range_delete`, `format_gate`, `remove_members`), level 4 the
 /// catalog group, level 5 the format-`0x05` `script` record and level 6 the
-/// format-`0x06` stream fence (redis_stream_fence.hpp) and level 7 the
+/// format-`0x06` stream fence (redis_stream_fence.hpp), level 7 the
 /// multi-version snapshot that shares chunks between a key's versions
-/// (redis_kv_mvcc_state_machine.hpp). A group writes
+/// (redis_kv_mvcc_state_machine.hpp) and level 8 sorted sets. A group writes
 /// the newer formats only after a `format_gate{level}` entry has applied on
 /// it, and `KYTHIRA.FORMAT UPGRADE` proposes that gate only once every node
 /// reports a level at least as high, so no replica is ever handed an entry it
@@ -32,14 +32,17 @@
 ///   is refused: it changes nothing and its apply result says so. Only a bug
 ///   can propose one, since front ends check the level first.
 
+#include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
 
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <variant>
 #include <vector>
 
@@ -70,21 +73,29 @@ inline constexpr std::uint16_t k_redis_fence_level = 6;
 /// every version in full. It adds no log record.
 inline constexpr std::uint16_t k_redis_shared_versions_level = 7;
 
+/// The level sorted sets need (task 37): the `zset` value in snapshots,
+/// engine rows and `KYTHIRA.INSTALL`, and the sorted-set `exec` records. It
+/// adds no record format (the records are format `0x03` execs), so a level
+/// 7 replica could decode a sorted-set record but not apply it; the gate
+/// keeps every one away from such a replica.
+inline constexpr std::uint16_t k_redis_zset_level = 8;
+
 /// The newest Redis format level this binary reads and writes. Level 4
 /// (redis-general-data-types task 23) adds the catalog group; it changes no
 /// data group's records. Level 5 (task 26) adds the `script` record, so a
 /// build without Lua stops at 4: `KYTHIRA.FORMAT UPGRADE 5` then waits for
 /// it, and a script record reaching it halts the group as too new. Level 6
-/// adds the stream fence, and level 7 the shared-chunk snapshot. Levels are
-/// one line, so a build without Lua stops at 4 for them too: its inbound
-/// replication goes unfenced and its snapshots write every version whole.
+/// adds the stream fence, level 7 the shared-chunk snapshot and level 8
+/// sorted sets. Levels are one line, so a build without Lua stops at 4 for
+/// them too: its inbound replication goes unfenced, its snapshots write
+/// every version whole, and it has no sorted sets.
 inline constexpr std::uint16_t k_redis_format_level =
-    k_redis_has_scripting ? k_redis_shared_versions_level : 4;
+    k_redis_has_scripting ? k_redis_zset_level : 4;
 
 /// The newest version byte of a data group's log record this build decodes.
 /// A record's version byte is the level it needs. Levels 4 (the catalog
-/// group) and 7 (shared-chunk snapshots) added no data record, so no
-/// record carries version byte 4 or 7.
+/// group), 7 (shared-chunk snapshots) and 8 (sorted sets) added no data
+/// record format, so no record carries version byte 4, 7 or 8.
 inline constexpr std::uint16_t k_redis_newest_record_version =
     k_redis_has_scripting ? k_redis_fence_level : 3;
 
@@ -165,6 +176,47 @@ inline auto require_redis_record_level(std::span<const std::byte> record) -> voi
     }
 }
 
+/// Whether an `exec` record of command `id` can make or change a sorted
+/// set, so needs `k_redis_zset_level` (registry ids 215-249, the
+/// sortedset group of redis_commands.yaml).
+[[nodiscard]] constexpr auto redis_command_needs_zset_level(std::uint16_t id) noexcept -> bool {
+    return id >= 215 && id <= 249;
+}
+
+/// Whether an `exec` record installs a whole sorted set, which needs
+/// `k_redis_zset_level` as the sorted-set commands do: `KYTHIRA.INSTALL`
+/// (type at argument 1), `RESTORE` (type at argument 3) or `KYTHIRA.LOAD`
+/// (a mode, then key, deadline, type, count and that many elements per
+/// key). A malformed `KYTHIRA.LOAD` answers false
+/// here and its own error where it applies.
+[[nodiscard]] inline auto redis_exec_installs_zset(std::uint16_t id,
+                                                   const std::vector<std::string>& a) -> bool {
+    switch (static_cast<redis_command_id>(id)) {
+        case redis_command_id::kythira_install:
+            return a.size() > 1 && a[1] == "zset";
+        case redis_command_id::restore:
+            return a.size() > 3 && a[3] == "zset";
+        case redis_command_id::kythira_load:
+            for (std::size_t at = 1; at + 3 < a.size();) {
+                if (a[at + 2] == "zset") {
+                    return true;
+                }
+                std::uint64_t n = 0;
+                const auto& count = a[at + 3];
+                const auto [ptr, ec] =
+                    std::from_chars(count.data(), count.data() + count.size(), n);
+                if (ec != std::errc{} || ptr != count.data() + count.size() ||
+                    n > a.size() - (at + 4)) {
+                    return false;
+                }
+                at += 4 + static_cast<std::size_t>(n);
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
 /// What applying a format-`0x03` record did, as its apply result byte.
 enum class redis_v3_apply_status : std::uint8_t {
     unchanged = 0,
@@ -200,6 +252,12 @@ auto apply_redis_v3_common(SM& sm, const redis_kv_v3_command& record)
     }
     if (std::holds_alternative<redis_kv_script_command>(record) &&
         sm.format_level() < k_redis_scripts_level) {
+        return redis_v3_apply_status::refused_before_gate;
+    }
+    if (const auto* exec = std::get_if<redis_kv_exec_command>(&record);
+        exec != nullptr && sm.format_level() < k_redis_zset_level &&
+        (redis_command_needs_zset_level(exec->_command_id) ||
+         redis_exec_installs_zset(exec->_command_id, exec->_args))) {
         return redis_v3_apply_status::refused_before_gate;
     }
     return std::nullopt;

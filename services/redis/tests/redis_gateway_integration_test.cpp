@@ -2609,6 +2609,35 @@ auto typed_cluster(redis_gateway_config cfg = {}) -> std::unique_ptr<cluster> {
     BOOST_REQUIRE_EQUAL(ops.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
     return c;
 }
+
+/// Raises both shards to the newest level the build has, so imports of the
+/// reference files can write their sorted sets. These clusters have no
+/// catalog group, which UPGRADE needs from level 4 on, so the peers' gate
+/// hop raises each group through a key it owns ("a" below the "m" cut,
+/// "z" above), on its leader, and waits for every replica to follow.
+void raise_both_groups(cluster& c) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_zset_level) {
+        return;
+    }
+    const auto level = std::to_string(gateway_type::k_node_format_level);
+    for (const auto& [group, key] :
+         {std::pair<group_id_type, std::string>{1, "a"}, {k_sccache_group, "z"}}) {
+        resp_client peer(c.port(c.leader_of(group)));
+        BOOST_REQUIRE_EQUAL(peer.auth("kythira-internal", "internal-secret"), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(peer.call({"KYTHIRA.FORMAT", "GATE", level, key}), "+OK\r\n");
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    for (node_id_t n = 1; n <= k_node_count; ++n) {
+        resp_client r(c.port(n));
+        BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+        for (const std::string key : {"a/z", "z/z"}) {
+            while (r.call({"ZCARD", key}) != ":0\r\n" &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{20});
+            }
+        }
+    }
+}
 }  // namespace
 
 // Before the gate the new commands answer the gate error; plain SET, GET
@@ -2985,6 +3014,86 @@ BOOST_AUTO_TEST_CASE(set_commands, *boost::unit_test::timeout(120)) {
     BOOST_CHECK_EQUAL(call({"SDIFF", "a/z", "sccache/u"}), "~1\r\n$1\r\nq\r\n");
 }
 
+// Task 37: sorted sets end to end from a follower, at format level 8:
+// Redis 7.4's replies byte for byte in RESP2 and RESP3, its argument
+// errors before the type check, and the format refusal below level 8.
+BOOST_AUTO_TEST_CASE(sorted_set_commands, *boost::unit_test::timeout(120)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_zset_level) {
+        return;
+    }
+    auto c = typed_cluster();
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/z", "1", "a"}),
+                      "-ERR this cluster has not enabled typed values yet (KYTHIRA.FORMAT)\r\n");
+    // This cluster has no catalog group, so the gate is raised on the key's
+    // group alone, as replicate_in_keeps_a_write_the_cluster_cannot_take_yet
+    // does.
+    resp_client peer(c->port(c->leader_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(peer.auth("kythira-internal", "internal-secret"), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(peer.call({"KYTHIRA.FORMAT", "GATE",
+                                   std::to_string(kythira::k_redis_zset_level), "sccache/z"}),
+                        "+OK\r\n");
+    // The follower's replica applies the gate a moment later.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (call({"ZCARD", "sccache/z"}) != ":0\r\n" &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    const std::string wrongtype =
+        "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    const std::string not_float = "-ERR value is not a valid float\r\n";
+
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/z", "1", "a", "2.5", "b", "3", "c"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/z", "XX", "CH", "INCR", "1", "a"}), "$1\r\n2\r\n");
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/z", "NX", "GT", "1", "a"}),
+                      "-ERR GT, LT, and/or NX options at the same time are not compatible\r\n");
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/z", "NX", "XX", "1", "a"}),
+                      "-ERR XX and NX options at the same time are not compatible\r\n");
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/z", "INCR", "1", "a", "2", "b"}),
+                      "-ERR INCR option supports a single increment-element pair\r\n");
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/z", "1", "a", "2"}), "-ERR syntax error\r\n");
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/z", "nan", "a"}), not_float);
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/z", "FOO", "1", "a"}), "-ERR syntax error\r\n");
+    BOOST_CHECK_EQUAL(call({"ZINCRBY", "sccache/z", "x", "a"}), not_float);
+    BOOST_CHECK_EQUAL(call({"ZSCORE", "sccache/z", "b"}), "$3\r\n2.5\r\n");
+    BOOST_CHECK_EQUAL(call({"ZRANGE", "sccache/z", "0", "-1", "WITHSCORES"}),
+                      "*6\r\n$1\r\na\r\n$1\r\n2\r\n$1\r\nb\r\n$3\r\n2.5\r\n$1\r\nc\r\n$1\r\n3\r\n");
+    BOOST_CHECK_EQUAL(call({"ZRANK", "sccache/z", "b", "WITHSCORE"}), "*2\r\n:1\r\n$3\r\n2.5\r\n");
+    BOOST_CHECK_EQUAL(call({"ZPOPMIN", "sccache/z"}), "*2\r\n$1\r\na\r\n$1\r\n2\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"ZRANGEBYSCORE", "sccache/z", "-inf", "+inf", "WITHSCORES", "LIMIT", "0", "1"}),
+        "*2\r\n$1\r\nb\r\n$3\r\n2.5\r\n");
+    BOOST_CHECK_EQUAL(call({"TYPE", "sccache/z"}), "+zset\r\n");
+    BOOST_CHECK_EQUAL(call({"OBJECT", "ENCODING", "sccache/z"}), bulk("listpack"));
+
+    // Argument errors come before the type check, as in Redis.
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/s", "v"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/s", "x", "a"}), not_float);
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/s", "1", "a"}), wrongtype);
+    BOOST_CHECK_EQUAL(call({"ZRANGE", "sccache/s", "0", "-1"}), wrongtype);
+    BOOST_CHECK_EQUAL(call({"ZRANGE", "sccache/s", "0", "-1", "BYLEX"}),
+                      "-ERR min or max not valid string range item\r\n");
+    BOOST_CHECK_EQUAL(call({"ZCARD", "sccache/none"}), ":0\r\n");
+    BOOST_CHECK(call({"ZRANDMEMBER", "sccache/z", "-3", "WITHSCORES"}).starts_with("*6\r\n"));
+
+    BOOST_CHECK(call({"HELLO", "3"}).starts_with("%"));
+    BOOST_CHECK_EQUAL(call({"ZSCORE", "sccache/z", "b"}), ",2.5\r\n");
+    BOOST_CHECK_EQUAL(call({"ZRANGE", "sccache/z", "0", "-1", "WITHSCORES"}),
+                      "*2\r\n*2\r\n$1\r\nb\r\n,2.5\r\n*2\r\n$1\r\nc\r\n,3\r\n");
+    BOOST_CHECK_EQUAL(call({"ZRANK", "sccache/z", "c", "WITHSCORE"}), "*2\r\n:1\r\n,3\r\n");
+    BOOST_CHECK_EQUAL(call({"ZMSCORE", "sccache/z", "c", "nope"}), "*2\r\n,3\r\n_\r\n");
+    BOOST_CHECK_EQUAL(call({"ZPOPMIN", "sccache/z"}), "*2\r\n$1\r\nb\r\n,2.5\r\n");
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/y", "1", "a", "2", "b", "3", "c"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(call({"ZPOPMAX", "sccache/y", "2"}),
+                      "*2\r\n*2\r\n$1\r\nc\r\n,3\r\n*2\r\n$1\r\nb\r\n,2\r\n");
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/y", "INCR", "2.5", "a"}), ",3.5\r\n");
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/y", "NX", "INCR", "2.5", "a"}), "_\r\n");
+    BOOST_CHECK_EQUAL(call({"ZRANDMEMBER", "sccache/y", "1", "WITHSCORES"}),
+                      "*1\r\n*2\r\n$1\r\na\r\n,3.5\r\n");
+}
+
 // Task 9: lists end to end from a follower; the blocking forms stay
 // unknown until phase 2.
 
@@ -3227,6 +3336,7 @@ BOOST_AUTO_TEST_CASE(rdb_import_jobs, *boost::unit_test::timeout(240)) {
     redis_gateway_config cfg;
     cfg._migration_dir = KYTHIRA_REDIS_RDB_GOLDEN_DIR;
     auto c = typed_cluster(cfg);
+    raise_both_groups(*c);
     resp_client r(c->port(c->a_follower_of(k_sccache_group)));
     BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
     const auto status = [&](const std::vector<std::string>& argv) {
@@ -3408,6 +3518,7 @@ BOOST_AUTO_TEST_CASE(managed_service_backups_import_and_verify, *boost::unit_tes
             redis_gateway_config cfg;
             cfg._migration_dir = KYTHIRA_REDIS_RDB_GOLDEN_DIR;
             auto c = typed_cluster(cfg);
+            raise_both_groups(*c);
             resp_client r(c->port(c->leader_of(k_sccache_group)));
             BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
             auto tree =
@@ -3498,6 +3609,7 @@ BOOST_AUTO_TEST_CASE(rdb_export_round_trip, *boost::unit_test::timeout(240)) {
     redis_gateway_config cfg;
     cfg._migration_dir = dir.string();
     auto c = typed_cluster(cfg);
+    raise_both_groups(*c);
     // The export reads this node's replicas; on the group it leads (keys
     // from "m", where zz:after lives) after a read barrier.
     resp_client r(c->port(c->leader_of(k_sccache_group)));

@@ -26,9 +26,11 @@
 /// | `KYTHIRA.INSTALL` | key type expire-at-ms element [element ...]       | OK    |
 /// | `RESTORE`         | key flags ttl-ms type element [element ...]       | OK, or `BUSYKEY` |
 ///
-/// `type` is `string`, `hash`, `set` or `list`; the elements are the value
-/// (a string's bytes; a hash's field and value pairs, fields in byte order;
-/// a set's members in byte order; a list's elements in order). A deadline
+/// `type` is `string`, `hash`, `set`, `list` or `zset`; the elements are the
+/// value (a string's bytes; a hash's field and value pairs, fields in byte
+/// order; a set's members in byte order; a list's elements in order; a
+/// sorted set's member and score pairs in (score, member) order, each score
+/// as `redis_zset_detail::score_arg` writes it). A deadline
 /// at or before the command time deletes the key, as `SET ... PXAT` does.
 /// The command has a registry id like any other, so the record format is
 /// unchanged (Requirement 14.1); no client can send it.
@@ -44,6 +46,7 @@
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_string_exec.hpp>
 #include <kythira/redis/redis_value.hpp>
+#include <kythira/redis/redis_zset_exec.hpp>
 
 #include <algorithm>
 #include <charconv>
@@ -91,6 +94,15 @@ template<typename Entry>
                 out.push_back(v);
                 return true;
             });
+            break;
+        case redis_value_type::zset:
+            if constexpr (requires { e._zset; }) {
+                out.reserve(out.size() + 2 * e._zset->size());
+                e._zset->for_each([&](const redis_zset_entry& z) {
+                    out.push_back(z._member);
+                    out.push_back(redis_zset_detail::score_arg(z._score));
+                });
+            }
             break;
     }
     return out;
@@ -142,6 +154,31 @@ template<typename Entry, typename It>
         e->_type = redis_value_type::list;
         e->_list = std::make_shared<const redis_list>(
             redis_list::from_elements(std::vector<std::string>(first, last)));
+    } else if (type == "zset") {
+        if constexpr (requires { e->_zset; }) {
+            if (n % 2 != 0) {
+                return nullptr;
+            }
+            std::vector<redis_zset_entry> entries;
+            entries.reserve(n / 2);
+            for (auto it = first; it != last; it += 2) {
+                const auto score = redis_zset_detail::parse_score_arg(*(it + 1));
+                if (!score ||
+                    (!entries.empty() && !redis_zset_less(entries.back()._score,
+                                                          entries.back()._member, *score, *it))) {
+                    return nullptr;
+                }
+                entries.push_back({*score, *it});
+            }
+            auto z = redis_zset::from_sorted(std::move(entries));
+            if (z.size() != n / 2) {
+                return nullptr;
+            }
+            e->_type = redis_value_type::zset;
+            e->_zset = std::make_shared<const redis_zset>(std::move(z));
+        } else {
+            return nullptr;
+        }
     } else {
         return nullptr;
     }

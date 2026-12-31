@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -198,6 +199,27 @@ struct redis_verify_options {
             for (const auto* f : fields) {
                 item(f->_field);
                 item(f->_value);
+            }
+            break;
+        }
+        case rdb_value_kind::zset: {
+            // Member, then the score's bits, sorted by member.
+            std::vector<const rdb_zset_member*> members;
+            members.reserve(v._scored.size());
+            for (const auto& m : v._scored) {
+                members.push_back(&m);
+            }
+            std::ranges::sort(members, {}, &rdb_zset_member::_member);
+            for (const auto* m : members) {
+                item(m->_member);
+                // -0 and 0 are one score to a client.
+                const double score = m->_score == 0 ? 0.0 : m->_score;
+                std::string bits;
+                const auto b = std::bit_cast<std::uint64_t>(score);
+                for (int shift = 56; shift >= 0; shift -= 8) {
+                    bits.push_back(static_cast<char>((b >> static_cast<unsigned>(shift)) & 0xffU));
+                }
+                item(bits);
             }
             break;
         }

@@ -1160,7 +1160,7 @@ auto redis_front_end<Host, Logger, Metrics>::return_forward_socket(
 /// has.
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::forward(session& s, const resp_command& cmd,
-                                                     const node_id_type& to)
+                                                     const node_id_type& to, bool keep_resp2)
     -> std::optional<std::string> {
     // A front end without data never hands a whole command to another
     // node: it reaches the data layer only through KYTHIRA.DATA and
@@ -1182,7 +1182,7 @@ auto redis_front_end<Host, Logger, Metrics>::forward(session& s, const resp_comm
     // The internal hop speaks RESP2; a RESP3 client expects `_` for every
     // null, nested ones included. Shapes RESP2 flattens (maps, sets) are
     // restored by the handlers that know them.
-    if (reply && s._writer.version() >= 3 &&
+    if (reply && !keep_resp2 && s._writer.version() >= 3 &&
         (reply->find("$-1\r\n") != std::string::npos ||
          reply->find("*-1\r\n") != std::string::npos)) {
         if (auto tree = parse_resp2_reply(*reply)) {
@@ -1673,6 +1673,17 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
             default:
                 break;
         }
+    }
+    if (const auto* info = find_redis_command(upper);
+        info != nullptr && info->group == "sortedset" &&
+        info->status == redis_command_status::shipped) {
+        const auto argc = static_cast<std::ptrdiff_t>(cmd._argv.size());
+        if ((info->arity > 0 && argc != info->arity) || (info->arity < 0 && argc < -info->arity) ||
+            ((upper == "ZRANK" || upper == "ZREVRANK") && argc > 4) ||
+            ((upper == "ZPOPMIN" || upper == "ZPOPMAX") && argc > 3)) {
+            return *arity(std::numeric_limits<std::size_t>::max(), 0);
+        }
+        return handle_zset(s, *info, cmd);
     }
     if (const auto* info = find_redis_command(upper);
         info != nullptr &&
@@ -6401,6 +6412,10 @@ auto redis_front_end<Host, Logger, Metrics>::propose_exec(
             }
         }
     }
+    // Sorted-set pops answer member, score pairs: flat in RESP2.
+    if (s._writer.version() < 3 && redis_zset_detail::is_zset_write(id)) {
+        reply = redis_flatten_pairs(std::move(reply));
+    }
     return render_redis_reply(reply, s._writer.version());
 }
 
@@ -7080,6 +7095,13 @@ auto redis_front_end<Host, Logger, Metrics>::handle_restore(session& s, const re
         return s._writer.error(*err);
     }
     auto& value = std::get<redis_restore_value>(decoded);
+    // A sorted set is a level-8 value: below it, an older replica could
+    // not read the snapshot that holds it.
+    if (value._type == "zset") {
+        if (auto refused = format_refusal(s, key, k_redis_zset_level)) {
+            return *refused;
+        }
+    }
     if (value._type == "string") {
         if (value._bytes > _config._max_value_bytes) {
             ++_stats._oversize_rejections;
@@ -7587,6 +7609,242 @@ auto redis_front_end<Host, Logger, Metrics>::handle_collection(session& s,
         return render_redis_reply(*reply, s._writer.version());
     } else {
         return s._writer.error(std::string(k_redis_string_only_store_error));
+    }
+}
+
+namespace redis_gateway_detail {
+
+/// A sorted-set reply that crossed a hop (answered in RESP2) in the shape a
+/// RESP3 client gets: scores as doubles and pairs nested, as the local
+/// path builds it. `pairs`: the reply is a flat run of member, score pairs.
+inline auto zset_resp3_of_resp2(redis_reply tree, bool pairs, redis_command_id id) -> redis_reply {
+    const auto as_double = [](redis_reply& r) {
+        if (r._kind == redis_reply_kind::bulk) {
+            r = redis_reply::double_value(std::move(r._text));
+        }
+    };
+    using c = redis_command_id;
+    if (tree._kind == redis_reply_kind::bulk &&
+        (id == c::zscore || id == c::zincrby || id == c::zadd)) {
+        as_double(tree);
+        return tree;
+    }
+    if (tree._kind != redis_reply_kind::array) {
+        return tree;
+    }
+    auto& el = tree._elements;
+    if (id == c::zmscore) {
+        for (auto& e : el) {
+            as_double(e);
+        }
+        return tree;
+    }
+    if ((id == c::zrank || id == c::zrevrank) && el.size() == 2) {
+        as_double(el[1]);
+        return tree;
+    }
+    if (pairs) {
+        std::vector<redis_reply> nested;
+        nested.reserve(el.size() / 2);
+        for (std::size_t i = 0; i + 1 < el.size(); i += 2) {
+            as_double(el[i + 1]);
+            nested.push_back(redis_reply::array({std::move(el[i]), std::move(el[i + 1])}));
+        }
+        return redis_reply::array(std::move(nested));
+    }
+    if ((id == c::zpopmin || id == c::zpopmax) && el.size() == 2) {
+        as_double(el[1]);
+    }
+    return tree;
+}
+
+}  // namespace redis_gateway_detail
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_zset(session& s, const redis_command_info& info,
+                                                         const resp_command& cmd) -> std::string {
+    using namespace redis_zset_detail;
+    const auto id = static_cast<redis_command_id>(info.id);
+    const auto& a = cmd._argv;
+    const auto& key = a[1];
+    const std::string upper(info.name);
+    const auto version = s._writer.version();
+    const auto error = [&](std::string_view text) { return s._writer.error(std::string(text)); };
+    // Whether the reply is member, score pairs (nested in RESP3, flat in
+    // RESP2).
+    bool pairs = false;
+
+    // A reply rendered here (`local`) or relayed from another node in RESP2,
+    // in the client's protocol.
+    const auto shaped = [&](std::string reply) -> std::string {
+        if (version < 3 || reply.starts_with('-')) {
+            return reply;
+        }
+        if (auto tree = parse_resp2_reply(reply)) {
+            return render_redis_reply(
+                redis_gateway_detail::zset_resp3_of_resp2(std::move(*tree), pairs, id), version);
+        }
+        return reply;
+    };
+
+    if (is_zset_write(id)) {
+        if (auto e = authorize(s, upper, {key})) {
+            return *e;
+        }
+        const auto max_bytes = std::to_string(_config._max_collection_bytes);
+        const auto max_count = std::to_string(_config._max_collection_elements);
+        std::vector<std::string> args{key};
+        bool grows = false;
+        switch (id) {
+            case redis_command_id::zadd: {
+                unsigned flags = 0;
+                std::size_t at = 2;
+                for (; at < a.size(); ++at) {
+                    const auto opt = resp_to_upper(a[at]);
+                    if (opt == "NX") {
+                        flags |= k_nx;
+                    } else if (opt == "XX") {
+                        flags |= k_xx;
+                    } else if (opt == "CH") {
+                        flags |= k_ch;
+                    } else if (opt == "INCR") {
+                        flags |= k_incr;
+                    } else if (opt == "GT") {
+                        flags |= k_gt;
+                    } else if (opt == "LT") {
+                        flags |= k_lt;
+                    } else {
+                        break;
+                    }
+                }
+                const auto elements = a.size() - at;
+                if (elements == 0 || elements % 2 != 0) {
+                    return error(redis_string_detail::k_syntax);
+                }
+                const bool nx = (flags & k_nx) != 0;
+                const bool xx = (flags & k_xx) != 0;
+                const bool gt = (flags & k_gt) != 0;
+                const bool lt = (flags & k_lt) != 0;
+                if (nx && xx) {
+                    return error("ERR XX and NX options at the same time are not compatible");
+                }
+                if ((gt && nx) || (lt && nx) || (gt && lt)) {
+                    return error(
+                        "ERR GT, LT, and/or NX options at the same time are not compatible");
+                }
+                if ((flags & k_incr) != 0 && elements > 2) {
+                    return error("ERR INCR option supports a single increment-element pair");
+                }
+                args.insert(args.end(), {max_bytes, max_count, std::to_string(flags)});
+                for (std::size_t i = at; i < a.size(); i += 2) {
+                    const auto score = parse_score(a[i]);
+                    if (!score) {
+                        return error(k_not_float);
+                    }
+                    args.push_back(score_arg(*score));
+                    args.push_back(a[i + 1]);
+                }
+                grows = true;
+                break;
+            }
+            case redis_command_id::zincrby: {
+                const auto incr = parse_score(a[2]);
+                if (!incr) {
+                    return error(k_not_float);
+                }
+                args.insert(args.end(), {max_bytes, max_count, score_arg(*incr), a[3]});
+                grows = true;
+                break;
+            }
+            case redis_command_id::zrem:
+                args.insert(args.end(), a.begin() + 2, a.end());
+                break;
+            case redis_command_id::zpopmin:
+            case redis_command_id::zpopmax: {
+                std::int64_t count = -1;
+                if (a.size() == 3) {
+                    const auto v = redis_string_detail::parse_int64(a[2]);
+                    if (!v || *v < 0) {
+                        return error("ERR value is out of range, must be positive");
+                    }
+                    count = *v;
+                    pairs = true;
+                }
+                args.push_back(std::to_string(count));
+                break;
+            }
+            case redis_command_id::zremrangebyrank: {
+                if (!redis_string_detail::parse_int64(a[2]) ||
+                    !redis_string_detail::parse_int64(a[3])) {
+                    return error(k_not_integer);
+                }
+                args.insert(args.end(), {a[2], a[3]});
+                break;
+            }
+            case redis_command_id::zremrangebyscore: {
+                const auto lo = parse_score_bound(a[2]);
+                const auto hi = parse_score_bound(a[3]);
+                if (!lo || !hi) {
+                    return error(k_bad_score_range);
+                }
+                args.insert(args.end(), {bound_arg(*lo), bound_arg(*hi)});
+                break;
+            }
+            case redis_command_id::zremrangebylex: {
+                if (!parse_lex_bound(a[2]) || !parse_lex_bound(a[3])) {
+                    return error(k_bad_lex_range);
+                }
+                args.insert(args.end(), {a[2], a[3]});
+                break;
+            }
+            default:
+                return error("ERR unknown command id " + std::to_string(info.id));
+        }
+        if (auto refused = format_refusal(s, key, k_redis_zset_level)) {
+            return *refused;
+        }
+        return shaped(propose_exec(s, cmd, key, id, std::move(args), grows));
+    }
+
+    // A read: its arguments checked before the key is looked up.
+    if (auto e = authorize(s, upper, {key})) {
+        return *e;
+    }
+    std::vector<std::string> args(a.begin() + 2, a.end());
+    auto parsed = parse_zset_read(id, args);
+    if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+        return render_redis_reply(*refusal, version);
+    }
+    const auto& q = std::get<read_query>(parsed);
+    pairs = q._with_scores && id != redis_command_id::zrank && id != redis_command_id::zrevrank;
+    if (auto refused = format_refusal(s, key, k_redis_zset_level)) {
+        return *refused;
+    }
+    auto r = read_local(s, key);
+    if (!r._error.empty()) {
+        if (r._forward_to) {
+            if (auto reply = forward(s, cmd, *r._forward_to, true)) {
+                return shaped(std::move(*reply));
+            }
+        }
+        return r._error;
+    }
+    if constexpr (requires(const entry_type& e) {
+                      e._value;
+                      e._expire_at_ms;
+                  }) {
+        // The handle keeps the entry and its immutable set alive: the reply
+        // is built after the lock (Requirement 10.2).
+        auto reply = evaluate_redis_read(r._entry.get(), id, args, now_ms());
+        if (!reply) {
+            return error("ERR unknown command id " + std::to_string(info.id));
+        }
+        if (version < 3) {
+            *reply = redis_flatten_pairs(std::move(*reply));
+        }
+        return render_redis_reply(*reply, version);
+    } else {
+        return error(k_redis_string_only_store_error);
     }
 }
 

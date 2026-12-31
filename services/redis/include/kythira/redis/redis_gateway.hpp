@@ -1013,6 +1013,16 @@ protected:
             if (items.empty()) {
                 return {};
             }
+            // A group below the sorted-set level refuses a batch carrying
+            // one whole; answer those keys here and send the rest.
+            return redis_load_write_at_level(
+                _front_end.group_format_level(items.front()._key), items,
+                [&](const std::vector<redis_load_item>& batch) { return send(mode, batch); });
+        }
+
+    private:
+        auto send(redis_load_mode mode, const std::vector<redis_load_item>& items)
+            -> std::vector<redis_reply> {
             auto args = make_redis_load_args(mode, items);
             std::string bits;
             for (const auto& it : items) {
@@ -1045,7 +1055,6 @@ protected:
             throw std::runtime_error(last.empty() ? "KYTHIRA.LOAD failed" : last);
         }
 
-    private:
         redis_front_end& _front_end;
         session _session;
         resp_command _cmd;
@@ -1239,6 +1248,11 @@ protected:
     /// the entry handle after the node lock is released
     /// (redis_typed_read.hpp).
     auto handle_collection(session& s, const redis_command_info& info, const resp_command& cmd)
+        -> std::string;
+    /// Every shipped single-key sorted-set command (task 37): arguments
+    /// checked in Redis's order, writes as `exec` records in the normal
+    /// form of redis_zset_exec.hpp, reads evaluated on the entry handle.
+    auto handle_zset(session& s, const redis_command_info& info, const resp_command& cmd)
         -> std::string;
     /// The list writes (task 9) in normal form; `nullopt` for any other
     /// command.
@@ -1703,8 +1717,10 @@ protected:
                 std::string& error_reply, std::optional<node_id_type>& forward_to,
                 std::vector<std::byte>* result = nullptr,
                 const std::vector<std::string>* keys = nullptr, bool* moved = nullptr) -> bool;
-    auto forward(session& s, const resp_command& cmd, const node_id_type& to)
-        -> std::optional<std::string>;
+    /// `keep_resp2`: return the hop's RESP2 reply untouched, for a handler
+    /// that renders it for the client itself (sorted sets).
+    auto forward(session& s, const resp_command& cmd, const node_id_type& to,
+                 bool keep_resp2 = false) -> std::optional<std::string>;
     /// The forward link itself, with none of `forward()`'s one-hop and
     /// session checks: `KYTHIRA.TXN` is one hop by construction, as the
     /// receiving gateway never forwards it again.

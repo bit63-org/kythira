@@ -20,6 +20,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/redis/redis_dump_restore.hpp>
+#include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_kv_state_machine.hpp>
 #include <kythira/redis/redis_rdb_export.hpp>
 #include <kythira/redis/redis_rdb_import.hpp>
@@ -55,19 +56,27 @@ struct sm_sink {
     std::uint64_t index = 0;
     std::size_t batches = 0;
 
-    sm_sink() {
+    /// A group at format `level` (the newest this build has, unless a
+    /// case asks for an older one).
+    explicit sm_sink(std::uint16_t level = k_redis_format_level) {
         (void)sm.apply(encode_redis_kv_command(redis_kv_format_gate_command{"", 3}), ++index);
+        (void)sm.apply(encode_redis_kv_command(redis_kv_format_gate_command{"", level}), ++index);
     }
     auto group_of(const std::string&) -> std::optional<std::uint64_t> { return 1; }
+    /// As the gateway's migration sink: sorted sets are answered here while
+    /// the group is below their level.
     auto write(redis_load_mode mode, std::vector<redis_load_item>& items)
         -> std::vector<redis_reply> {
-        ++batches;
-        redis_kv_exec_command c;
-        c._args = make_redis_load_args(mode, items);
-        c._key = items.front()._key;
-        c._command_id = static_cast<std::uint16_t>(redis_command_id::kythira_load);
-        c._now_ms = k_now;
-        return decode_redis_reply(sm.apply(encode_redis_kv_command(c), ++index))._elements;
+        return redis_load_write_at_level(
+            sm.format_level(), items, [&](const std::vector<redis_load_item>& batch) {
+                ++batches;
+                redis_kv_exec_command c;
+                c._args = make_redis_load_args(mode, batch);
+                c._key = batch.front()._key;
+                c._command_id = static_cast<std::uint16_t>(redis_command_id::kythira_load);
+                c._now_ms = k_now;
+                return decode_redis_reply(sm.apply(encode_redis_kv_command(c), ++index))._elements;
+            });
     }
 };
 
@@ -111,6 +120,11 @@ auto canonical(rdb_value v) -> rdb_value {
     if (v._kind == rdb_value_kind::hash) {
         std::ranges::sort(v._fields, {}, &rdb_hash_field::_field);
     }
+    if (v._kind == rdb_value_kind::zset) {
+        std::ranges::sort(v._scored, [](const rdb_zset_member& a, const rdb_zset_member& b) {
+            return a._score != b._score ? a._score < b._score : a._member < b._member;
+        });
+    }
     return v;
 }
 
@@ -153,49 +167,60 @@ auto server_files() -> std::vector<fs::path> {
 
 }  // namespace
 
+// At the build's newest level every key Kythira can hold arrives; one level
+// below sorted sets, each sorted set is refused as `unsupported` and the
+// keys beside it in its batch still arrive.
 BOOST_AUTO_TEST_CASE(every_reference_file_imports_what_kythira_holds) {
     const auto files = server_files();
     BOOST_REQUIRE(files.size() >= 9U);
-    for (const auto& rdb : files) {
-        BOOST_TEST_CONTEXT(rdb.filename().string()) {
-            sm_sink sink;
-            const auto r = import_file(rdb, sink);
-            BOOST_TEST(r._error.empty(), r._error);
-            BOOST_TEST(sink.batches > 0U);
-            std::map<std::string, std::string> refused;
-            for (const auto& f : r._refusals) {
-                refused[std::to_string(f._db) + "/" + f._key] = f._reason;
-            }
-            std::uint64_t expect_written = 0;
-            for (const auto& k : listing(fs::path(rdb).replace_extension(".keys"))) {
-                BOOST_TEST_CONTEXT(k.key) {
-                    const auto name = std::to_string(k.db) + "/" + k.key;
-                    const auto parts = rdb_dump_unwrap(k.dump);
-                    std::optional<rdb_value> want;
-                    try {
-                        want = rdb_decode_value(parts._format, parts._type, parts._payload);
-                    } catch (const rdb_error& e) {
-                        BOOST_TEST((e.kind() == rdb_error_kind::unsupported_type));
-                    }
-                    if (k.db != 0) {
-                        BOOST_TEST(refused[name] == "database");
-                    } else if (!want || want->has_field_expiry()) {
-                        BOOST_TEST(refused[name] == "unsupported");
-                        BOOST_TEST(!stored(sink.sm, k.key).has_value());
-                    } else {
-                        ++expect_written;
-                        BOOST_TEST(!refused.contains(name));
-                        auto got = stored(sink.sm, k.key);
-                        BOOST_TEST_REQUIRE(got.has_value());
-                        BOOST_TEST((*got == canonical(*want)));
-                        BOOST_TEST(sink.sm.lookup(k.key)->_expire_at_ms ==
-                                   static_cast<std::uint64_t>(k.expire < 0 ? 0 : k.expire));
+    std::vector<std::uint16_t> levels{k_redis_format_level};
+    if (k_redis_format_level >= k_redis_zset_level) {
+        levels.push_back(k_redis_zset_level - 1);
+    }
+    for (const auto level : levels) {
+        for (const auto& rdb : files) {
+            BOOST_TEST_CONTEXT(rdb.filename().string() << " at level " << level) {
+                const bool zsets = level >= k_redis_zset_level;
+                sm_sink sink(level);
+                const auto r = import_file(rdb, sink);
+                BOOST_TEST(r._error.empty(), r._error);
+                BOOST_TEST(sink.batches > 0U);
+                std::map<std::string, std::string> refused;
+                for (const auto& f : r._refusals) {
+                    refused[std::to_string(f._db) + "/" + f._key] = f._reason;
+                }
+                std::uint64_t expect_written = 0;
+                for (const auto& k : listing(fs::path(rdb).replace_extension(".keys"))) {
+                    BOOST_TEST_CONTEXT(k.key) {
+                        const auto name = std::to_string(k.db) + "/" + k.key;
+                        const auto parts = rdb_dump_unwrap(k.dump);
+                        std::optional<rdb_value> want;
+                        try {
+                            want = rdb_decode_value(parts._format, parts._type, parts._payload);
+                        } catch (const rdb_error& e) {
+                            BOOST_TEST((e.kind() == rdb_error_kind::unsupported_type));
+                        }
+                        if (k.db != 0) {
+                            BOOST_TEST(refused[name] == "database");
+                        } else if (!want || want->has_field_expiry() ||
+                                   (want->_kind == rdb_value_kind::zset && !zsets)) {
+                            BOOST_TEST(refused[name] == "unsupported");
+                            BOOST_TEST(!stored(sink.sm, k.key).has_value());
+                        } else {
+                            ++expect_written;
+                            BOOST_TEST(!refused.contains(name));
+                            auto got = stored(sink.sm, k.key);
+                            BOOST_TEST_REQUIRE(got.has_value());
+                            BOOST_TEST((*got == canonical(*want)));
+                            BOOST_TEST(sink.sm.lookup(k.key)->_expire_at_ms ==
+                                       static_cast<std::uint64_t>(k.expire < 0 ? 0 : k.expire));
+                        }
                     }
                 }
+                BOOST_TEST(r._counts._written == expect_written);
+                BOOST_TEST(r._counts._refused == r._refusals.size());
+                BOOST_TEST(r._checkpoint._position == r._bytes_read);
             }
-            BOOST_TEST(r._counts._written == expect_written);
-            BOOST_TEST(r._counts._refused == r._refusals.size());
-            BOOST_TEST(r._checkpoint._position == r._bytes_read);
         }
     }
 }

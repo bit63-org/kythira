@@ -589,6 +589,37 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
          "migration task 6; starts a replication stream, checked by the replicate-out tests"},
         {"REPLCONF", "migration task 6; replica handshake, checked by the replicate-out tests"},
         {"WAIT", "migration task 6; counts external replicas, checked by the replicate-out tests"},
+        // Phase 3 task 37: sorted sets need format level 8, which the streams'
+        // gate (UPGRADE 3) and the AWS recordings predate. Their unit tests
+        // pin Redis 7.4's answers; the generator takes them once the whole
+        // group has shipped, with new recordings.
+        {"ZADD", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZINCRBY", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZREM", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZCARD", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZCOUNT", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZLEXCOUNT", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZSCORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZMSCORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZRANK", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZREVRANK", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZRANGE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZRANGEBYSCORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZREVRANGEBYSCORE",
+         "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZRANGEBYLEX", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZREVRANGEBYLEX",
+         "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZREVRANGE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZREMRANGEBYRANK",
+         "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZREMRANGEBYSCORE",
+         "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZREMRANGEBYLEX",
+         "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZPOPMIN", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZPOPMAX", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZRANDMEMBER", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
     };
     return table;
 }

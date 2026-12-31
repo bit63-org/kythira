@@ -10,11 +10,11 @@
 /// Valkey 7.2, 8.0, 8.1, 9.0. For each server:
 ///
 /// - every `DUMP` unwraps (CRC64, version naming the server's format) and
-///   every string, list, set and hash decodes to exactly what the generator
+///   every string, list, set, hash and sorted set decodes to exactly what the generator
 ///   wrote, field expirations included (Redis 7.4+ types 24/25, Valkey 9
 ///   type 22); the keys built from the generator's seeded random words
 ///   decode to the same value on every server;
-/// - sorted sets, streams and module values are refused as
+/// - streams and module values are refused as
 ///   `unsupported_type`, naming the type;
 /// - every decoded value encodes at the server's format and decodes back
 ///   equal, and the encoding is pinned in `kythira-<server>.keys` (same
@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -132,8 +133,11 @@ auto field_map(const rdb_value& v) -> std::map<std::string, std::pair<std::strin
 
 /// Kinds the generator's keys hold, by name prefix; `nullopt`: refused.
 auto expected_kind(std::string_view key) -> std::optional<rdb_value_kind> {
-    if (key.starts_with("z:") || key.starts_with("st") || key.starts_with("m:")) {
+    if (key.starts_with("st") || key.starts_with("m:")) {
         return std::nullopt;
+    }
+    if (key.starts_with("z:")) {
+        return rdb_value_kind::zset;
     }
     if (key.starts_with("l:") || key == "db1:list") {
         return rdb_value_kind::list;
@@ -145,6 +149,23 @@ auto expected_kind(std::string_view key) -> std::optional<rdb_value_kind> {
         return rdb_value_kind::hash;
     }
     return rdb_value_kind::string;
+}
+
+/// The value with set members and hash fields in byte order, so values
+/// from servers that store them in different orders compare equal.
+auto canonical(rdb_value v) -> rdb_value {
+    if (v._kind == rdb_value_kind::set) {
+        std::ranges::sort(v._elements);
+    }
+    if (v._kind == rdb_value_kind::hash) {
+        std::ranges::sort(v._fields, {}, &rdb_hash_field::_field);
+    }
+    if (v._kind == rdb_value_kind::zset) {
+        std::ranges::sort(v._scored, [](const rdb_zset_member& a, const rdb_zset_member& b) {
+            return a._score != b._score ? a._score < b._score : a._member < b._member;
+        });
+    }
+    return v;
 }
 
 /// The generator's deterministic values (generate_rdb_goldens.py populate).
@@ -165,6 +186,21 @@ void check_known_value(const std::string& key, const rdb_value& v) {
     };
     if (const auto it = strings.find(key); it != strings.end()) {
         BOOST_TEST(v._string == it->second);
+    }
+    if (key == "z:small") {
+        BOOST_TEST((canonical(v)._scored == std::vector<rdb_zset_member>{
+                                                {"three", -3},
+                                                {"one", 1},
+                                                {"two", 2.5},
+                                                {"top", std::numeric_limits<double>::infinity()}}));
+    }
+    if (key == "z:big") {
+        const auto c = canonical(v);
+        BOOST_TEST_REQUIRE(c._scored.size() == 200U);
+        for (std::size_t i = 0; i < c._scored.size(); ++i) {
+            BOOST_TEST(c._scored[i]._member == "zm" + std::to_string(i));
+            BOOST_TEST(c._scored[i]._score == static_cast<double>(i) * 1.25);
+        }
     }
     if (key == "s:lzf") {
         std::string want;
@@ -252,18 +288,6 @@ void check_known_value(const std::string& key, const rdb_value& v) {
     }
 }
 
-/// The value with set members and hash fields in byte order, so values
-/// from servers that store them in different orders compare equal.
-auto canonical(rdb_value v) -> rdb_value {
-    if (v._kind == rdb_value_kind::set) {
-        std::ranges::sort(v._elements);
-    }
-    if (v._kind == rdb_value_kind::hash) {
-        std::ranges::sort(v._fields, {}, &rdb_hash_field::_field);
-    }
-    return v;
-}
-
 }  // namespace
 
 BOOST_AUTO_TEST_CASE(every_server_dump_decodes_to_the_generated_values) {
@@ -300,11 +324,11 @@ BOOST_AUTO_TEST_CASE(every_server_dump_decodes_to_the_generated_values) {
                     }
                 }
             }
-            // 25 keys of the four kinds everywhere, plus hx:* where the server
+            // 27 keys of the five kinds everywhere, plus hx:* where the server
             // has field expiry.
             const bool field_ttls = name.starts_with("redis-7.4") || name.starts_with("redis-8") ||
                                     name == "valkey-9.0";
-            BOOST_TEST(decoded == (field_ttls ? 28U : 25U));
+            BOOST_TEST(decoded == (field_ttls ? 30U : 27U));
         }
     }
 }

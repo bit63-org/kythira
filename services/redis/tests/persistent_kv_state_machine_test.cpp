@@ -547,6 +547,12 @@ auto describe(const kythira::redis_kv_value_entry& e) -> std::string {
             });
             out += "#" + std::to_string(e._list->bytes());
             break;
+        case kythira::redis_value_type::zset:
+            e._zset->for_each([&](const kythira::redis_zset_entry& z) {
+                out += z._member + "=" + kythira::redis_double_text(z._score) + ",";
+            });
+            out += "#" + std::to_string(e._zset->bytes());
+            break;
     }
     return out;
 }

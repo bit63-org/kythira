@@ -60,6 +60,7 @@ inline constexpr std::uint32_t dangerous = 1U << 11U;
 inline constexpr std::uint32_t connection = 1U << 12U;
 inline constexpr std::uint32_t transaction = 1U << 13U;
 inline constexpr std::uint32_t pubsub = 1U << 14U;
+inline constexpr std::uint32_t sortedset = 1U << 15U;
 }  // namespace redis_acl_category
 
 /// How a command reaches data (the design's command tables).

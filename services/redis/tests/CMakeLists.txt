@@ -78,6 +78,15 @@ kythira_redis_test(redis_string_exec_unit_test redis_string_exec_unit_test.cpp)
 kythira_redis_test(redis_hash_exec_unit_test redis_hash_exec_unit_test.cpp)
 kythira_redis_test(redis_set_exec_unit_test redis_set_exec_unit_test.cpp)
 kythira_redis_test(redis_list_exec_unit_test redis_list_exec_unit_test.cpp)
+# Task 37: sorted sets, and scores printed as Redis prints them. Sorted
+# sets are format level 8, past the scripts level, so their cases need a
+# build with Lua (KYTHIRA_REDIS_SCRIPTING).
+kythira_redis_test(redis_double_text_unit_test redis_double_text_unit_test.cpp)
+target_compile_definitions(redis_double_text_unit_test PRIVATE
+    KYTHIRA_REDIS_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden/redis")
+if(TARGET kythira_redis_lua)
+    kythira_redis_test(redis_zset_exec_unit_test redis_zset_exec_unit_test.cpp)
+endif()
 # Task 11: typed values in transactions (view, commit records, KYTHIRA.INSTALL).
 kythira_redis_test(redis_txn_view_unit_test redis_txn_view_unit_test.cpp)
 # redis-migration-tooling task 2: the key writer, KYTHIRA.LOAD and job state.
