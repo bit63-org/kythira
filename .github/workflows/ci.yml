@@ -3443,8 +3443,8 @@ jobs:
   # final open follow-up: their concurrency-safety claims (Property 6/
   # Requirement 3.5's structural per-connection serialization, in
   # particular) had only ever been exercised under ad hoc, uncommitted
-  # `-fsanitize=address` runs during development (doc/CHANGELOG.md's July
-  # 28, 2026 entry), never a registered, repeatable CI build. This is
+  # `-fsanitize=address` runs during development (the July 28, 2026 entry in
+  # doc/changelog/), never a registered, repeatable CI build. This is
   # that — the first ThreadSanitizer-instrumented CI job for any transport
   # in this project, via KYTHIRA_SANITIZER=thread (root CMakeLists.txt,
   # this project's first sanitizer-support CMake option). Single leg
@@ -4450,6 +4450,14 @@ jobs:
       # (.kiro/specs/heavy-translation-unit-split/ task 6).
       - name: Slow-TU report passes its tests
         run: python3 scripts/tests/test_report_slow_tus.py -v
+      # doc/changelog/README.md: one file per changelog entry, so open PRs
+      # stop conflicting at the top of a shared doc/CHANGELOG.md. Fails a
+      # misnamed or malformed entry, a broken relative link, or an entry
+      # added to the old file by a branch rebased without `split --rev`.
+      - name: Changelog tool passes its tests
+        run: python3 scripts/tests/test_changelog.py -v
+      - name: Changelog entries are well formed
+        run: python3 scripts/changelog.py check
       # .kiro/specs/az-cold-start/ Requirements 1 and 14.5: the cold-start
       # dependency graph has no cycle and no tier inversion, every module
       # declares its needs in services/<m>/cold_start.yaml and agrees with

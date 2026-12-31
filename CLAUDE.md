@@ -46,6 +46,22 @@ This keeps each working branch's history clean and reviewable — one (or a
 few, logically-separated) well-described commits rather than an
 accumulation of "wip" / "fix typo" / "address feedback" commits.
 
+## Changelog entries
+
+Each changelog entry is its own file under `doc/changelog/`, named
+`YYYY-MM-DD-slug.md` and holding one Markdown bullet as it should read in
+the changelog (`python3 scripts/changelog.py new "Lead sentence"` makes
+one). **Never add entries to `doc/CHANGELOG.md`**: it is a fixed pointer,
+and CI's changelog check fails a change that adds entries to it. Two PRs
+that each add a file never conflict; two that edit one shared file always
+did, and a kythira PR that conflicts gets no CI at all.
+
+When rebasing a branch that still edits the old single-file
+`doc/CHANGELOG.md`, keep main's copy of that file and run
+`python3 scripts/changelog.py split --rev <the branch's old head>` to turn
+the branch's own entries into files (`doc/changelog/README.md` has the
+steps). The fragments are Markdown, so they carry no copyright header.
+
 ## Copyright headers
 
 Every **new** file that can carry a comment MUST open with:
