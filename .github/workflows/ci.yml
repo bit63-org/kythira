@@ -3822,7 +3822,7 @@ jobs:
     # Full matrix only: skipped on stacked PRs (see the note under `on:`).
     needs: pick-runner
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
-    name: Full suite (${{ matrix.backend }} future backend)
+    name: Full suite (${{ matrix.backend }} future backend${{ matrix.part != 0 && format(', part {0} of {1}', matrix.part, matrix.parts) || '' }})
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')[format('future-{0}', matrix.backend)] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     # Was 180 ("matches build-and-test's budget"), and that stopped being
     # enough. The stdexec leg is materially heavier than a Build & Test leg,
@@ -3870,10 +3870,37 @@ jobs:
     # 4h04m and was cut off at 473 of 992 tests. Fork PRs and the
     # KYTHIRA_X64_RUNNER=ubuntu-* kill switch keep 300.
     timeout-minutes: ${{ (matrix.backend == 'stdexec' && !github.event.pull_request.head.repo.fork && !startsWith(fromJSON(needs.pick-runner.outputs.runners || '{}')[format('future-{0}', matrix.backend)] || vars.KYTHIRA_X64_RUNNER || 'bit63', 'ubuntu')) && 480 || 300 }}
+    # The stdexec leg is split into `parts` jobs that build and test in
+    # parallel; the boost leg stays whole (part 0). On PR #1426 (December
+    # 2026) the whole stdexec leg took 5 h 58 m on bit63: 5 h 24 m of Build
+    # and 30 min of tests. The build's last ~140 steps were `heavy_tu` pool
+    # members (services/redis, dynamodb and the module stacks), and with a
+    # pool of depth 1 they compiled one at a time for 3 h 20 m while the
+    # runner's other two workers had nothing left to do. Splitting the tests
+    # alone would not have helped. Splitting the build does: each part has
+    # its own pool on its own runner.
+    #
+    # scripts/ctest-shard.py makes the split. Every part configures the same
+    # tree, runs it with the same arguments and its own index, and so gets
+    # the same plan without a planning job: which tests it runs, and which
+    # build outputs it needs for them. The parts together build everything
+    # the default target set builds, so a target no test uses is still
+    # compiled under stdexec, which is what this leg is for (see the Build
+    # step). Units that share code are kept in one part, so only the core
+    # libraries are compiled by every part. Each part prints the whole plan's
+    # weights, so a lopsided split shows in its log.
+    #
+    # The required check "Full suite (stdexec future backend)" is reported
+    # by the future-backend-stdexec job below, which passes only when every
+    # part did. Changing `parts` needs no change anywhere else.
     strategy:
       fail-fast: false
       matrix:
-        backend: [stdexec, boost]
+        include:
+          - { backend: stdexec, part: 1, parts: 3 }
+          - { backend: stdexec, part: 2, parts: 3 }
+          - { backend: stdexec, part: 3, parts: 3 }
+          - { backend: boost, part: 0, parts: 0 }
 
     # The read-write build-cache key is an environment secret of
     # build-cache-write, whose deployment branches are main only, so a
@@ -4058,11 +4085,30 @@ jobs:
             --expect KYTHIRA_TEST_TIMEOUT_SCALE=4 \
             --expect KYTHIRA_TEST_REPORT_DIR=${{ github.workspace }}/case-reports
 
+      # Which tests this part runs and which build outputs they need; see the
+      # strategy note above and the script's header. The whole leg (part 0)
+      # skips it and builds the default target set.
+      - name: Plan this part of the suite
+        if: matrix.part != 0
+        run: |
+          scripts/ctest-shard.py \
+            --build-dir build-${{ matrix.backend }} \
+            --parts ${{ matrix.parts }} \
+            --index ${{ matrix.part }} \
+            --targets-out ${{ github.workspace }}/part-targets.txt \
+            --tests-out ${{ github.workspace }}/part-tests.txt \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --floor 400 \
+            -- -LE '^(slow|performance|verbose|benchmark|docker)$'
+
       # No --target list. An explicit list is what kept this job HTTP-only for
       # as long as it was: it covered exactly the targets somebody had already
       # suspected, and nothing else -- including every target added since.
       # Building the default target set means a test added tomorrow is covered
       # under all three backends without anyone remembering to add it here.
+      # A split part builds the list the plan step derived, which is computed
+      # from the same default target set and the registered tests, so the
+      # parts together keep that property: nothing here is hand-listed.
       # This job builds the DEFAULT target set (see the note above): on a cold
       # ccache that is ~1000 compile and link steps, most of them test binaries
       # statically linking Folly, Boost, OpenSSL and the AWS SDK.
@@ -4201,6 +4247,8 @@ jobs:
         env:
           BACKEND: ${{ matrix.backend }}
           RUNNER_KIND: ${{ runner.environment }}
+          PART: ${{ matrix.part }}
+          TARGETS_FILE: ${{ github.workspace }}/part-targets.txt
         run: |
           set -euo pipefail
           scripts/sample-build-memory.sh 30 &
@@ -4210,8 +4258,14 @@ jobs:
           if [ "$BACKEND" = stdexec ] && [ "$RUNNER_KIND" != self-hosted ]; then
             jobs=2
           fi
-          echo "building with -j${jobs} (${BACKEND} backend, ${RUNNER_KIND} runner)"
-          cmake --build "build-${BACKEND}" -j"${jobs}"
+          if [ "$PART" != 0 ]; then
+            mapfile -t targets < "$TARGETS_FILE"
+            echo "building with -j${jobs} (${BACKEND} backend, ${RUNNER_KIND} runner, part ${PART}: ${#targets[@]} targets)"
+            cmake --build "build-${BACKEND}" -j"${jobs}" --target "${targets[@]}"
+          else
+            echo "building with -j${jobs} (${BACKEND} backend, ${RUNNER_KIND} runner)"
+            cmake --build "build-${BACKEND}" -j"${jobs}"
+          fi
 
       # Same check as build-and-test's; see scripts/check-linker.sh.
       - name: Assert binaries were linked by mold
@@ -4241,8 +4295,8 @@ jobs:
           # As in build-and-test. This leg keeps no sccache server log, so
           # every compile edge over the budget is listed (a hit takes
           # seconds, so in practice those are compiles).
-          scripts/report-slow-tus.py build/.ninja_log \
-            --compile-commands build/compile_commands.json \
+          scripts/report-slow-tus.py build-${{ matrix.backend }}/.ninja_log \
+            --compile-commands build-${{ matrix.backend }}/compile_commands.json \
             --title "Slow translation units — ${{ matrix.backend }} backend" \
             --summary "$GITHUB_STEP_SUMMARY"
       # Same selection as build-and-test's own Test step -- the whole registered
@@ -4255,18 +4309,39 @@ jobs:
       # below still runs and reports on a red run. It is on a red run that its
       # output matters most: it distinguishes "N tests failed" from "the job
       # ran nothing and ctest reported that as a failure".
-      - name: Test (whole suite under the ${{ matrix.backend }} backend)
+      #
+      # The 400-test floor that guards the whole suite is checked by the plan
+      # step for a split part, over all parts together; a part's own count
+      # can be small (42 in part 1 of the first green plan), so
+      # check-test-run.sh only asks it for at least one test.
+      #
+      # A split part selects with `-I part-tests.txt` INSTEAD of the label
+      # filter. The plan made that list with the filter already applied, and
+      # the two cannot be combined: given -LE, ctest counts -I's numbers
+      # within the filtered list, not by the absolute numbers it prints, so
+      # every test after the first excluded one shifts (the first run of
+      # this split ran the wrong tests that way). check-test-run.sh gets
+      # the same selection, so its expected count is this part's.
+      - name: Test (${{ matrix.part != 0 && format('part {0} of the suite', matrix.part) || 'whole suite' }} under the ${{ matrix.backend }} backend)
         id: test
+        env:
+          PART: ${{ matrix.part }}
+          PART_TESTS: ${{ github.workspace }}/part-tests.txt
         run: |
           set -o pipefail
+          if [ "$PART" != 0 ]; then
+            select=(-I "$PART_TESTS")
+          else
+            select=(-LE '^(slow|performance|verbose|benchmark|docker)$')
+          fi
           ctest --test-dir build-${{ matrix.backend }} \
+            "${select[@]}" \
             -j$(nproc) \
             --output-on-failure \
             --output-junit ${{ github.workspace }}/test-results-${{ matrix.backend }}.xml \
             --repeat until-pass:3 \
             --no-tests=error \
             --timeout 900 \
-            -LE '^(slow|performance|verbose|benchmark|docker)$' \
             2>&1 | tee ctest-out.txt
         continue-on-error: true
 
@@ -4279,26 +4354,89 @@ jobs:
       # follows the CMake test registry rather than a literal that goes stale.
       - name: Check the ${{ matrix.backend }} run did the work
         if: always()
+        env:
+          PART: ${{ matrix.part }}
+          PART_TESTS: ${{ github.workspace }}/part-tests.txt
         run: |
+          if [ "$PART" != 0 ]; then
+            select=(-I "$PART_TESTS")
+          else
+            select=(-LE '^(slow|performance|verbose|benchmark|docker)$')
+          fi
           scripts/check-test-run.sh \
             --build-dir build-${{ matrix.backend }} \
             --log ctest-out.txt \
             --case-reports ${{ github.workspace }}/case-reports \
-            --floor 400 \
+            --floor ${{ matrix.part != 0 && 1 || 400 }} \
             ${{ vars.CTEST_STRICT_RETRIES == 'true' && '--strict-retries' || '' }} \
             --allow-retry-file .github/ctest-retry-allowlist.txt \
-            -- -LE '^(slow|performance|verbose|benchmark|docker)$'
+            -- "${select[@]}"
 
       - name: Upload ${{ matrix.backend }} test results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: test-results-future-backend-${{ matrix.backend }}
+          name: test-results-future-backend-${{ matrix.backend }}${{ matrix.part != 0 && format('-part{0}', matrix.part) || '' }}
           path: test-results-${{ matrix.backend }}.xml
 
       - name: Fail if tests failed
         if: steps.test.outcome == 'failure'
         run: exit 1
+
+  # The required check "Full suite (stdexec future backend)". The leg it
+  # names is split into parts (see future-backend-compat's strategy note),
+  # each reporting as "..., part N of M", so this job keeps the required
+  # name and passes only when every part passed. Without it the required
+  # check would never report, and every PR would wait on it forever.
+  #
+  # `needs` gives one result for the whole matrix, boost leg included, so a
+  # matrix that did not fully pass is resolved per job through the API: a
+  # red boost leg fails its own required check, not this one. Same `if` as
+  # the matrix, so it is skipped exactly when the matrix is (a skipped
+  # required check counts as passing, as it did for the unsplit leg).
+  future-backend-stdexec:
+    needs: future-backend-compat
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
+    name: Full suite (stdexec future backend)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read   # list this run's jobs to find the stdexec parts
+    steps:
+      - name: Every stdexec part passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MATRIX_RESULT: ${{ needs.future-backend-compat.result }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [ "$MATRIX_RESULT" = success ]; then
+            echo "every leg of the matrix passed"
+            exit 0
+          fi
+          prefix='Full suite (stdexec future backend, part '
+          : > parts.tsv
+          page=1
+          while :; do
+            gh api "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100&page=${page}" \
+              --jq '.jobs[] | [.name, (.conclusion // .status)] | @tsv' > page.tsv
+            [ -s page.tsv ] || break
+            cat page.tsv >> parts.tsv
+            page=$((page + 1))
+          done
+          grep -F "$prefix" parts.tsv > stdexec.tsv || true
+          cat stdexec.tsv
+          if [ ! -s stdexec.tsv ]; then
+            echo "::error::no stdexec part found in this run (matrix result: ${MATRIX_RESULT})"
+            exit 1
+          fi
+          if awk -F'\t' '$2 != "success" { bad = 1 } END { exit bad ? 0 : 1 }' stdexec.tsv; then
+            echo "::error::a stdexec part did not pass (matrix result: ${MATRIX_RESULT})"
+            exit 1
+          fi
+          echo "every stdexec part passed; the matrix result (${MATRIX_RESULT}) comes from the boost leg"
 
   # ── Packer template checks (ca_cluster_node AMI) ────────────────────────────
   # Static-only: no AWS credentials, no EC2 spend, no vcpkg/C++ build — cheap
