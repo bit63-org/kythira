@@ -14,7 +14,13 @@ would arrive before anyone can act on it. This script cancels four kinds:
               so the newer run covers everything the older one would have.
               On the default branch only a run that has not started yet is
               cancelled: a started main run always finishes (Clark,
-              2026-12-31). Main's runs are the only ones that write the
+              2026-12-31). "Started" means any of the run's jobs has
+              started, not the run's own status: a run whose hosted jobs
+              are done while its bit63 jobs wait for a runner still
+              reports "queued", and judging by that status cancelled all
+              12 main CI runs after this rule first landed (#1448), the
+              first of them after 1 h 39 min of building. Main's runs are
+              the only ones that write the
               compiler cache PR builds read, and CI on main takes longer
               than the gap between merges, so cancelling started runs
               left main with no finished run for days and PR builds
@@ -60,6 +66,7 @@ import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from typing import Callable
 
 # Statuses of a run that has not finished. GitHub's list endpoint filters
 # by one status at a time, and a run whose jobs are partly running still
@@ -68,6 +75,22 @@ ACTIVE_STATUSES = ("queued", "in_progress", "pending", "waiting", "requested")
 
 # Only these events are ever cancelled; everything else is left alone.
 CANCELLABLE_EVENTS = ("pull_request", "push")
+
+
+def run_has_started(jobs: list[dict]) -> bool:
+    """Whether any of a run's jobs has started.
+
+    A job is started when it is running, or finished other than by being
+    skipped (a skipped job never ran; a job cancelled before it got a
+    runner has no started_at either, so started_at is checked too).
+    """
+    for job in jobs:
+        if job.get("status") == "in_progress":
+            return True
+        if (job.get("status") == "completed" and job.get("conclusion") != "skipped"
+                and job.get("started_at") and job.get("steps")):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -84,7 +107,8 @@ def _label(run: dict) -> str:
 
 def find_stale(runs: list[dict], open_prs: list[dict], default_branch: str,
                keep_workflows: set[str], own_run_id: int | None = None,
-               recent_dispatches: list[dict] | None = None) -> list[Decision]:
+               recent_dispatches: list[dict] | None = None,
+               started: Callable[[dict], bool] | None = None) -> list[Decision]:
     """Return the runs to cancel, oldest first.
 
     runs: active workflow runs as the REST API returns them.
@@ -93,7 +117,13 @@ def find_stale(runs: list[dict], open_prs: list[dict], default_branch: str,
     recent_dispatches: finished workflow_dispatch runs that succeeded, so a
       dispatch that already covered a commit still marks the PR run there
       as a duplicate. Active dispatch runs come from `runs`.
+    started: whether a run has a job that started (see run_has_started).
+      Asked only of default-branch push runs a newer push supersedes.
+      Without it, only the run's own status counts, which misses a run
+      whose first jobs ran while the rest still wait.
     """
+    if started is None:
+        started = lambda r: r["status"] == "in_progress"  # noqa: E731
     prs_by_head: dict[str, list[dict]] = {}
     for pr in open_prs:
         prs_by_head.setdefault(pr["head"]["ref"], []).append(pr)
@@ -146,18 +176,17 @@ def find_stale(runs: list[dict], open_prs: list[dict], default_branch: str,
                                           f"{_label(run)}: stacked ({bases}); reruns when rebased onto {default_branch}"))
                 continue
         else:  # push
-            if run.get("head_branch") == default_branch and run["status"] == "in_progress":
-                # A started main run always finishes (see the module
-                # docstring). Newer pushes still collapse into a single
-                # pending run behind it, and a superseded run that has not
-                # started is still cancelled below.
-                continue
             newer = [o for o in runs
                      if o["event"] == "push" and o["status"] != "completed"
                      and o.get("head_branch") == run.get("head_branch")
                      and o["workflow_id"] == run["workflow_id"]
                      and (o["created_at"], o["id"]) > (run["created_at"], run["id"])]
             if newer:
+                if run.get("head_branch") == default_branch and started(run):
+                    # A started main run always finishes (see the module
+                    # docstring). Newer pushes still collapse into a single
+                    # pending run behind it.
+                    continue
                 n = max(newer, key=lambda o: (o["created_at"], o["id"]))
                 decisions.append(Decision(run["id"], "superseded",
                                           f"{_label(run)}: newer push run #{n['id']} at {n['head_sha'][:8]}"))
@@ -207,6 +236,9 @@ class GitHub:
         return self._pages("/actions/runs?event=workflow_dispatch&status=success",
                            "workflow_runs", limit=1)
 
+    def jobs(self, run_id: int) -> list[dict]:
+        return self._pages(f"/actions/runs/{run_id}/jobs?filter=latest", "jobs")
+
     def open_prs(self) -> list[dict]:
         return self._pages("/pulls?state=open", None)
 
@@ -234,7 +266,9 @@ def main(argv: list[str] | None = None) -> int:
     runs = gh.active_runs()
     decisions = find_stale(runs, gh.open_prs(), args.default_branch,
                            set(args.keep_workflow), int(own) if own else None,
-                           gh.recent_dispatches())
+                           gh.recent_dispatches(),
+                           started=lambda r: (r["status"] == "in_progress"
+                                              or run_has_started(gh.jobs(r["id"]))))
     print(f"{len(runs)} active runs, {len(decisions)} stale")
     failed = 0
     for d in decisions:
