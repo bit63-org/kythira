@@ -275,6 +275,10 @@ public:
     [[nodiscard]] auto in_flight() const noexcept -> std::size_t { return _in_flight; }
     // Responses that did not encode (always a bug; never sent).
     [[nodiscard]] auto unencodable() const noexcept -> std::uint64_t { return _unencodable; }
+    // Second answers for one part, dropped (always a group's bug).
+    [[nodiscard]] auto duplicate_answers() const noexcept -> std::uint64_t {
+        return _duplicate_answers;
+    }
     [[nodiscard]] auto queued() const noexcept -> std::size_t { return _queue.size(); }
 
 private:
@@ -535,14 +539,27 @@ private:
             const auto header = p->part.header;
             // A group may answer after the gateway is gone (its owner
             // tears both down): the answer is then dropped.
-            p->group->serve(std::move(p->part), [this, life = std::weak_ptr<const int>{_life},
-                                                 session, header](PartResult r) {
-                if (life.expired()) {
-                    return;
-                }
-                --_in_flight;
-                finish(session, header, std::move(r));
-            });
+            // A part is answered once. A group that answered twice used
+            // to count the part out of `_in_flight` twice: the counter
+            // wrapped below zero, the loop above never ran again, and the
+            // gateway queued every later part for good (a forward link
+            // that reported a refused HELLO and then the part's own
+            // answer, khold_node_server_test). A second answer is dropped
+            // and counted.
+            p->group->serve(std::move(p->part),
+                            [this, life = std::weak_ptr<const int>{_life}, session, header,
+                             answered = std::make_shared<bool>(false)](PartResult r) {
+                                if (life.expired()) {
+                                    return;
+                                }
+                                if (*answered) {
+                                    ++_duplicate_answers;
+                                    return;
+                                }
+                                *answered = true;
+                                --_in_flight;
+                                finish(session, header, std::move(r));
+                            });
         }
         _dispatching = false;
     }
@@ -592,6 +609,7 @@ private:
     SessionId _next_session{0};
     std::size_t _in_flight{0};
     std::uint64_t _unencodable{0};
+    std::uint64_t _duplicate_answers{0};
     bool _dispatching{false};
 };
 

@@ -68,6 +68,9 @@ public:
         last_part = part;
         if (answer_now) {
             done(answer_with(part));
+            if (answer_twice) {
+                done(answer_with(part));
+            }
             return;
         }
         waiting.emplace_back(std::move(part), std::move(done));
@@ -92,6 +95,7 @@ public:
     kh::Leadership lead{true, 3, 1};
     S status{S::ok};
     bool answer_now{true};
+    bool answer_twice{false};  // a broken group: every part answered twice
     std::vector<proto::HoldV2Header> served;
     std::optional<kh::Part> last_part;
     std::deque<std::pair<kh::Part, kh::PartDone>> waiting;
@@ -529,6 +533,29 @@ BOOST_AUTO_TEST_CASE(answers_for_a_closed_session_are_dropped) {
     r.g100->answer_one();
     BOOST_TEST(r.out.size() == before);
     BOOST_TEST(r.gw.in_flight() == 0U);
+}
+
+// A group that answers a part twice must not wedge the gateway: the
+// second answer once counted the part out of the in-flight total again,
+// which wrapped below zero and stopped every later dispatch.
+BOOST_AUTO_TEST_CASE(a_second_answer_for_a_part_is_dropped) {
+    Rig r{kh::GatewayOptions{.max_in_flight = 1, .max_queued = 4}};
+    r.g100->answer_twice = true;
+    const auto s = r.open(1);
+    r.hello(s);
+    const auto before = r.out.size();
+    r.write(s, 100, 0, 1, 1);
+    BOOST_TEST(r.gw.in_flight() == 0U);
+    BOOST_TEST(r.gw.duplicate_answers() == 1U);
+    BOOST_REQUIRE_EQUAL(r.out.size(), before + 1);
+    // The next parts still go out and come back.
+    r.g100->answer_twice = false;
+    r.write(s, 100, 1, 1, 2);
+    r.write(s, 100, 2, 1, 3);
+    BOOST_TEST(r.g100->served.size() == 3U);
+    BOOST_REQUIRE_EQUAL(r.out.size(), before + 3);
+    BOOST_TEST(r.out[before + 2].header.request_id == 3U);
+    BOOST_TEST(r.out[before + 2].header.status == S::ok);
 }
 
 BOOST_AUTO_TEST_CASE(tick_turns_every_local_group) {
