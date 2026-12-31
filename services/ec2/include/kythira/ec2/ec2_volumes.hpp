@@ -68,7 +68,17 @@
 /// snapshot's KMS key and its group (a `KmsKeyId` naming another key is
 /// refused until a backend re-encrypts as it copies).
 /// `VolumeInitializationRate` (100-300 MiB/s) is the backend's copy rate.
-/// Only khold restores: hold refuses with UnsupportedOperation.
+/// With fast snapshot restore on for the snapshot in the volume's zone the
+/// restore is fast: the backend copies at its fast rate and the volume
+/// stays `creating` until every block is there, and it shows
+/// `fastRestored`.
+///
+/// `CopyVolumes` is the backend's clone of a volume: the copy shares the
+/// source's lineage (key and group), size and zone and reads a cut of the
+/// source while the guest keeps writing. The type may change within the
+/// source's class; another size, class or key is refused.
+///
+/// Only khold restores or copies: hold refuses with UnsupportedOperation.
 ///
 /// AttachVolume and DetachVolume need instances and arrive with task 13.
 
@@ -243,21 +253,40 @@ struct delete_snapshot_record_command {
 struct forget_snapshot_command {
     std::uint64_t _id = 0;
 };
+/// Fast snapshot restore on for one snapshot in one zone (a retry keeps
+/// the first time).
+struct enable_fast_restore_command {
+    std::string _account{};
+    std::uint64_t _snapshot = 0;
+    std::string _zone{};
+    std::int64_t _now_ms = 0;
+};
+struct disable_fast_restore_command {
+    std::string _account{};
+    std::uint64_t _snapshot = 0;
+    std::string _zone{};
+};
+
+/// The most snapshot and zone pairs with fast snapshot restore on per
+/// account, EBS's default quota.
+inline constexpr std::size_t k_max_fast_restores = 50;
 
 using volume_record_command =
     std::variant<put_volume_command, fail_volume_command, delete_volume_record_command,
                  modify_volume_record_command, set_auto_enable_io_command, purge_volumes_command,
                  put_lineage_command, lineage_ready_command, lineage_state_command,
                  put_snapshot_command, fail_snapshot_command, delete_snapshot_record_command,
-                 forget_snapshot_command>;
+                 forget_snapshot_command, enable_fast_restore_command,
+                 disable_fast_restore_command>;
 
-/// 0 applied, 1 unknown volume, 2 duplicate ID (a retried create: done),
-/// 3 invalid.
+/// 0 applied, 1 unknown volume or snapshot, 2 duplicate ID (a retried
+/// create: done), 3 invalid, 4 over a quota.
 enum class volume_record_status : std::uint8_t {
     ok,
     unknown,
     duplicate,
-    invalid
+    invalid,
+    limit
 };
 
 namespace volume_codec {
@@ -396,8 +425,12 @@ inline constexpr std::uint8_t k_volume_command_version = 2;
                 w.str(v._account).u64(v._id).str(v._key).bytes(v._wrapped).str(v._grant);
             } else if constexpr (std::is_same_v<T, lineage_state_command>) {
                 w.str(v._account).u64(v._id).u8(static_cast<std::uint8_t>(v._state));
-            } else {
+            } else if constexpr (std::is_same_v<T, forget_snapshot_command>) {
                 w.u64(v._id);
+            } else if constexpr (std::is_same_v<T, enable_fast_restore_command>) {
+                w.str(v._account).u64(v._snapshot).str(v._zone).i64(v._now_ms);
+            } else {
+                w.str(v._account).u64(v._snapshot).str(v._zone);
             }
         },
         c);
@@ -496,6 +529,23 @@ inline constexpr std::uint8_t k_volume_command_version = 2;
         case 12:
             out = forget_snapshot_command{r.u64()};
             break;
+        case 13: {
+            enable_fast_restore_command c;
+            c._account = r.str();
+            c._snapshot = r.u64();
+            c._zone = r.str();
+            c._now_ms = r.i64();
+            out = std::move(c);
+            break;
+        }
+        case 14: {
+            disable_fast_restore_command c;
+            c._account = r.str();
+            c._snapshot = r.u64();
+            c._zone = r.str();
+            out = std::move(c);
+            break;
+        }
         default:
             throw ec2_codec_error("ec2 codec: unknown volume command");
     }
@@ -531,6 +581,10 @@ public:
         for (const auto& [_, sn] : _snapshots) {
             volume_codec::put(w, sn);
         }
+        w.u32(static_cast<std::uint32_t>(_fast_restores.size()));
+        for (const auto& [key, since] : _fast_restores) {
+            w.u64(key.first).str(key.second).i64(since);
+        }
         return w.take();
     }
 
@@ -562,10 +616,23 @@ public:
                 }
             }
         }
+        std::map<std::pair<std::uint64_t, std::string>, std::int64_t> fast;
+        if (version >= 4) {
+            const auto m = r.count(16);
+            for (std::uint32_t i = 0; i < m; ++i) {
+                const auto id = r.u64();
+                auto zone = r.str();
+                const auto since = r.i64();
+                if (!snapshots.contains(id) || !fast.emplace(std::pair{id, zone}, since).second) {
+                    throw ec2_codec_error("ec2 codec: bad fast restore in snapshot");
+                }
+            }
+        }
         r.expect_end("volume snapshot");
         _volumes = std::move(out);
         _lineages = std::move(lineages);
         _snapshots = std::move(snapshots);
+        _fast_restores = std::move(fast);
         _last_applied = index;
     }
 
@@ -587,6 +654,17 @@ public:
         const auto it = _snapshots.find(id);
         return it == _snapshots.end() || it->second._account != account ? nullptr : &it->second;
     }
+    /// Fast snapshot restore on `snapshot` in `zone`: since when, if on.
+    [[nodiscard]] auto fast_restore(std::uint64_t snapshot, std::string_view zone) const
+        -> std::optional<std::int64_t> {
+        const auto it = _fast_restores.find(std::pair{snapshot, std::string(zone)});
+        return it == _fast_restores.end() ? std::nullopt : std::optional{it->second};
+    }
+    /// Every (snapshot, zone) with fast snapshot restore on, and since when.
+    [[nodiscard]] auto fast_restores() const
+        -> const std::map<std::pair<std::uint64_t, std::string>, std::int64_t>& {
+        return _fast_restores;
+    }
     /// Whether any volume of `lineage` is not deleted, or any snapshot of
     /// it is still held (a deleted one until its backend swept its data,
     /// which the lineage's key must outlive).
@@ -602,8 +680,8 @@ public:
 
 private:
     /// v1: volumes; v2 adds lineages; v3 adds snapshots and each volume's
-    /// source.
-    static constexpr std::uint8_t k_snapshot_version = 3;
+    /// source; v4 adds fast snapshot restores.
+    static constexpr std::uint8_t k_snapshot_version = 4;
 
     auto mutable_find(std::string_view account, std::uint64_t id) -> volume_record* {
         const auto it = _volumes.find(id);
@@ -702,6 +780,39 @@ private:
         if (it->second._deleted_ms == 0) {
             it->second._deleted_ms = c._now_ms;
         }
+        // A deleted snapshot restores nothing, fast or not.
+        std::erase_if(_fast_restores, [&](const auto& kv) { return kv.first.first == c._id; });
+        return volume_record_status::ok;
+    }
+    auto apply_one(const enable_fast_restore_command& c) -> volume_record_status {
+        const auto it = _snapshots.find(c._snapshot);
+        if (it == _snapshots.end() || it->second._account != c._account ||
+            it->second._deleted_ms != 0) {
+            return volume_record_status::unknown;
+        }
+        if (c._zone.empty()) {
+            return volume_record_status::invalid;
+        }
+        const std::pair key{c._snapshot, c._zone};
+        if (_fast_restores.contains(key)) {
+            return volume_record_status::ok;  // already on: keeps its first time
+        }
+        const auto held = std::ranges::count_if(_fast_restores, [&](const auto& kv) {
+            const auto s = _snapshots.find(kv.first.first);
+            return s != _snapshots.end() && s->second._account == c._account;
+        });
+        if (static_cast<std::size_t>(held) >= k_max_fast_restores) {
+            return volume_record_status::limit;
+        }
+        _fast_restores.emplace(key, c._now_ms);
+        return volume_record_status::ok;
+    }
+    auto apply_one(const disable_fast_restore_command& c) -> volume_record_status {
+        const auto it = _snapshots.find(c._snapshot);
+        if (it == _snapshots.end() || it->second._account != c._account) {
+            return volume_record_status::unknown;
+        }
+        _fast_restores.erase(std::pair{c._snapshot, c._zone});
         return volume_record_status::ok;
     }
     auto apply_one(const forget_snapshot_command& c) -> volume_record_status {
@@ -723,6 +834,7 @@ private:
     std::map<std::uint64_t, volume_record> _volumes;
     lineage_table _lineages;
     std::map<std::uint64_t, snapshot_record> _snapshots;
+    std::map<std::pair<std::uint64_t, std::string>, std::int64_t> _fast_restores;
     std::uint64_t _last_applied = 0;
 };
 
@@ -857,6 +969,7 @@ public:
                     }};
         };
         fe.on("CreateVolume", bind(&volume_service::prepare_create, &volume_service::create));
+        fe.on("CopyVolumes", bind(&volume_service::prepare_copy, &volume_service::copy));
         fe.on("DeleteVolume", bind(&volume_service::prepare_volume, &volume_service::remove));
         fe.on("ModifyVolume", bind(&volume_service::prepare_volume, &volume_service::modify));
         fe.on("EnableVolumeIO", bind(&volume_service::prepare_volume, &volume_service::enable_io));
@@ -1438,6 +1551,12 @@ private:
             v._initialization_rate = in->_hydrate_mib_per_s;
             v._created_ms = now_ms();
             v._tags = in->_tags;
+            // Fast snapshot restore on for this snapshot in this zone: the
+            // backend copies it at its fast rate and keeps it `creating`
+            // until every block is there.
+            v._fast_restored = in->_snapshot && read_records([&](const auto& sm) {
+                                   return sm.fast_restore(in->_snapshot->_id, v._zone).has_value();
+                               });
             const auto put = _records.submit(put_volume_command{v});
             if (!put ||
                 (*put != volume_record_status::ok && *put != volume_record_status::duplicate)) {
@@ -1451,6 +1570,7 @@ private:
             if (in->_snapshot) {
                 spec._source = volume_source{._kind = volume_source::kind::snapshot,
                                              ._id = in->_snapshot->_id,
+                                             ._fast = v._fast_restored,
                                              ._hydrate_mib_per_s = in->_hydrate_mib_per_s};
             }
             const auto r = _backend.create(spec);
@@ -1460,6 +1580,187 @@ private:
             }
             aws_query::xml_writer w;
             render_volume(w, v, _backend.condition(v._id));
+            return w.str();
+        });
+    }
+
+    // ---- CopyVolumes -------------------------------------------------------------
+
+    struct copy_input {
+        volume_record _source{};
+        shape _shape{};
+        tag_map _tags{};
+    };
+
+    /// A copy is the backend's clone: same lineage (so the same key and
+    /// group), size and zone as its source, read from a cut of the source
+    /// while the guest keeps writing. The type may change within the
+    /// source's class; a size, class or key of its own is refused until a
+    /// backend can copy into one.
+    [[nodiscard]] auto copy_inputs(const call_context& ctx, const aws_ec2::params& p) const
+        -> aws_ec2::result<copy_input> {
+        const auto text = p.get("SourceVolumeId");
+        if (!text || text->empty()) {
+            return aws_ec2::make_error(aws_ec2::codes::missing_parameter,
+                                       "The request must contain the parameter SourceVolumeId");
+        }
+        const auto id = parse_id(id_kind::volume, *text);
+        if (!id) {
+            return aws_ec2::make_error(malformed_id_code(id_kind::volume),
+                                       "Invalid id: \"" + std::string(*text) + "\"");
+        }
+        const auto src = record(ctx, *id);
+        if (!src || src->_deleted_ms != 0 || src->_failed) {
+            return not_found(*text);
+        }
+        copy_input in;
+        in._source = *src;
+        auto size = p.integer("Size", 1, 1LL << 20);
+        auto iops = p.integer("Iops", 1, 1LL << 20);
+        auto tput = p.integer("Throughput", 1, 1LL << 20);
+        for (const auto* e : {&size, &iops, &tput}) {
+            if (!*e) {
+                return e->err();
+            }
+        }
+        auto multi = p.boolean("MultiAttachEnabled");
+        if (!multi) {
+            return multi.err();
+        }
+        auto encrypted = p.boolean("Encrypted");
+        if (!encrypted) {
+            return encrypted.err();
+        }
+        if (*encrypted && !**encrypted) {
+            return aws_ec2::make_error(aws_ec2::codes::invalid_parameter_combination,
+                                       "Every volume is encrypted; Encrypted cannot be false.");
+        }
+        if (*size && **size != src->_size_gib) {
+            return unsupported(
+                "A copy keeps its source's size; grow it with ModifyVolume once "
+                "it is available.");
+        }
+        auto type = src->_type;
+        if (const auto t = p.get("VolumeType")) {
+            const auto parsed = parse_volume_type(*t);
+            if (!parsed) {
+                return invalid("Value (" + std::string(*t) +
+                               ") for parameter volumeType is invalid.");
+            }
+            type = *parsed;
+        }
+        if (provisioned(type) != provisioned(src->_type)) {
+            return unsupported("A copy keeps its source's class: " +
+                               std::string(provisioned(src->_type) ? "io1 or io2" : "gp2 or gp3") +
+                               ".");
+        }
+        if (const auto key = p.get("KmsKeyId")) {
+            const auto arn = kms_key_arn(*key, ctx._partition, ctx._region, ctx._principal.account);
+            if (!arn) {
+                return invalid("Invalid id: \"" + std::string(*key) +
+                               "\" (expecting \"key ID, alias or ARN\")");
+            }
+            if (*arn != src->_kms_key) {
+                return unsupported(
+                    "A copy keeps its source's KMS key; re-encrypting it under "
+                    "another is not supported yet.");
+            }
+        }
+        const bool same_type = type == src->_type;
+        auto checked = check_shape(
+            shape{._type = type,
+                  ._size = src->_size_gib,
+                  ._iops = static_cast<std::uint32_t>(iops->value_or(same_type ? src->_iops : 0)),
+                  ._throughput =
+                      static_cast<std::uint32_t>(tput->value_or(same_type ? src->_throughput : 0)),
+                  ._multi_attach = multi->value_or(src->_multi_attach)},
+            iops->has_value() || (same_type && type != volume_type::gp2),
+            tput->has_value() || (same_type && type == volume_type::gp3));
+        if (!checked) {
+            return checked.err();
+        }
+        in._shape = *checked;
+        auto tags = tags_of(p);
+        if (!tags) {
+            return tags.err();
+        }
+        in._tags = *tags;
+        return in;
+    }
+
+    auto prepare_copy(call_context& ctx, const aws_ec2::params& p) -> plan_result {
+        auto in = copy_inputs(ctx, p);
+        if (!in) {
+            return in.err();
+        }
+        authz_plan plan;
+        auto& src = plan.on("volume", render_id(id_kind::volume, in->_source._id));
+        src._resource_tags = to_pairs(in->_source._tags);
+        auto& c = plan.on("volume", "*");
+        c._keys.emplace_back(
+            "ec2:VolumeType",
+            std::vector<std::string>{std::string(volume_type_name(in->_shape._type))});
+        c._keys.emplace_back("ec2:VolumeSize",
+                             std::vector<std::string>{std::to_string(in->_shape._size)});
+        c._keys.emplace_back("ec2:Encrypted", std::vector<std::string>{"true"});
+        c._keys.emplace_back("ec2:AvailabilityZone", std::vector<std::string>{in->_source._zone});
+        if (!in->_tags.empty()) {
+            plan.tag_on_create(ctx._operation, "volume", "*", to_pairs(in->_tags));
+        }
+        return plan;
+    }
+
+    auto copy(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        return run_once(_catalog, ctx, p, 24LL * 60 * 60 * 1000, [&]() -> result_xml {
+            auto in = copy_inputs(ctx, p);
+            if (!in) {
+                return in.err();
+            }
+            const auto ids = _catalog.catalog(allocate_ids_command{id_kind::volume, 1});
+            if (!ids) {
+                return unavailable();
+            }
+            if (ids->_status != catalog_status::ok) {
+                return aws_ec2::make_error(aws_ec2::codes::internal_error,
+                                           "The region has run out of volume identifiers.");
+            }
+            const auto& src = in->_source;
+            volume_record v;
+            v._id = ids->_first;
+            v._account = src._account;
+            v._zone = src._zone;
+            v._type = in->_shape._type;
+            v._size_gib = in->_shape._size;
+            v._iops = in->_shape._iops;
+            v._throughput = in->_shape._throughput;
+            v._multi_attach = in->_shape._multi_attach;
+            v._kms_key = src._kms_key;
+            v._lineage = src._lineage;  // a clone shares its source's lineage
+            v._source_volume = src._id;
+            v._created_ms = now_ms();
+            v._tags = in->_tags;
+            const auto put = _records.submit(put_volume_command{v});
+            if (!put ||
+                (*put != volume_record_status::ok && *put != volume_record_status::duplicate)) {
+                return unavailable();
+            }
+            auto spec = spec_of(v._id, v._lineage, in->_shape);
+            spec._source = volume_source{._kind = volume_source::kind::copy, ._id = src._id};
+            const auto r = _backend.create(spec);
+            if (r != volume_refusal::none) {
+                (void)_records.submit(fail_volume_command{v._account, v._id});
+                if (r == volume_refusal::busy) {
+                    return aws_ec2::make_error("IncorrectState",
+                                               "Volume " + render_id(id_kind::volume, src._id) +
+                                                   " is being moved, or is still copying its own "
+                                                   "contents; copy it once that ends.");
+                }
+                return refusal_error(r, render_id(id_kind::volume, src._id));
+            }
+            aws_query::xml_writer w;
+            w.open("volumeSet").open("item");
+            render_volume(w, v, _backend.condition(v._id));
+            w.close().close();
             return w.str();
         });
     }

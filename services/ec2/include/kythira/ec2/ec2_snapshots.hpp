@@ -6,8 +6,9 @@
 /// @file ec2_snapshots.hpp
 /// @brief The EBS snapshot operations (`.kiro/specs/ec2-compatible-api/`
 ///        task 12, Requirements 9.1 and 9.6): CreateSnapshot,
-///        DeleteSnapshot and DescribeSnapshots over the volume group's
-///        snapshot records and the volume backend.
+///        DeleteSnapshot, DescribeSnapshots and fast snapshot restores
+///        (Enable, Disable, DescribeFastSnapshotRestores) over the volume
+///        group's snapshot records and the volume backend.
 ///
 /// ### The backend stores them
 ///
@@ -39,6 +40,20 @@
 /// forgets it then), because the lineage's key must outlive every chunk it
 /// encrypted.
 ///
+/// ### Fast snapshot restores
+///
+/// EBS pre-warms a snapshot per zone, so a volume restored there is fully
+/// readable at once. khold's fast restore does the same per volume: it
+/// copies every chunk at its fast rate and refuses attachments until the
+/// volume is whole, so a fast-restored volume is `creating` until then and
+/// never serves a read that waits on the store. There is nothing to warm
+/// beforehand, so an enabled pair is `enabled` at once (its enabling,
+/// optimizing and enabled times are the same) and a disabled one goes at
+/// once (`disabling` in the answer). Pairs are records in the volume group
+/// (`enable_fast_restore_command`), at most 50 per account as EBS's
+/// default quota, and go with their snapshot. EBS's volume creation
+/// credits are not modelled: every restore in an enabled zone is fast.
+///
 /// ### Left for later
 ///
 /// `CreateSnapshots` (an instance's volumes at one cut) needs instances
@@ -52,6 +67,7 @@
 #include <kythira/ec2/ec2_filters.hpp>
 #include <kythira/ec2/ec2_front_end.hpp>
 #include <kythira/ec2/ec2_ids.hpp>
+#include <kythira/ec2/ec2_region.hpp>
 #include <kythira/ec2/ec2_tags.hpp>
 #include <kythira/ec2/ec2_volumes.hpp>
 
@@ -78,8 +94,12 @@ public:
     using in_use_fn = std::function<std::string(std::string_view account, std::uint64_t id)>;
 
     snapshot_service(catalog_store& catalog, volume_record_store& records, volume_backend& backend,
-                     std::shared_ptr<const aws_query::marker_sealer> sealer)
-        : _catalog(catalog), _records(records), _backend(backend), _sealer(std::move(sealer)) {}
+                     region_config region, std::shared_ptr<const aws_query::marker_sealer> sealer)
+        : _catalog(catalog),
+          _records(records),
+          _backend(backend),
+          _region(std::move(region)),
+          _sealer(std::move(sealer)) {}
 
     template<class FrontEnd> void register_with(FrontEnd& fe) {
         const auto bind = [this](auto prep, auto exec) -> operation_handler {
@@ -93,12 +113,20 @@ public:
         fe.on("CreateSnapshot", bind(&snapshot_service::prepare_create, &snapshot_service::create));
         fe.on("DeleteSnapshot",
               bind(&snapshot_service::prepare_snapshot, &snapshot_service::remove));
-        fe.on("DescribeSnapshots",
-              operation_handler{
-                  [](call_context&, const aws_ec2::params&) -> aws_ec2::result<authz_plan> {
-                      return authz_plan{};
-                  },
-                  [this](call_context& c, const aws_ec2::params& p) { return describe(c, p); }});
+        fe.on("EnableFastSnapshotRestores",
+              bind(&snapshot_service::prepare_fast, &snapshot_service::enable_fast));
+        fe.on("DisableFastSnapshotRestores",
+              bind(&snapshot_service::prepare_fast, &snapshot_service::disable_fast));
+        const auto read = [this](auto exec) -> operation_handler {
+            return {[](call_context&, const aws_ec2::params&) -> aws_ec2::result<authz_plan> {
+                        return authz_plan{};
+                    },
+                    [this, exec](call_context& c, const aws_ec2::params& p) {
+                        return (this->*exec)(c, p);
+                    }};
+        };
+        fe.on("DescribeSnapshots", read(&snapshot_service::describe));
+        fe.on("DescribeFastSnapshotRestores", read(&snapshot_service::describe_fast));
     }
 
     /// Set by the image service: DeleteSnapshot refuses a snapshot an image
@@ -145,6 +173,7 @@ private:
     catalog_store& _catalog;
     volume_record_store& _records;
     volume_backend& _backend;
+    region_config _region;
     std::shared_ptr<const aws_query::marker_sealer> _sealer;
     in_use_fn _in_use;
 
@@ -539,6 +568,262 @@ private:
             out += x;
         }
         return out + "</snapshotSet>" + next_token_xml(pg._next_token);
+    }
+
+    // ---- fast snapshot restores ----------------------------------------------------
+
+    static constexpr std::string_view k_user_initiated =
+        "Client.UserInitiated - Lifecycle state transition";
+
+    [[nodiscard]] auto zone_id(std::string_view name) const -> std::string {
+        for (const auto& z : _region._zones) {
+            if (z._name == name) {
+                return z._id;
+            }
+        }
+        return {};
+    }
+
+    struct fast_input {
+        std::vector<std::string> _snapshots{};  ///< as given
+        std::vector<std::string> _zones{};      ///< names
+    };
+
+    [[nodiscard]] auto fast_inputs(const aws_ec2::params& p) const -> aws_ec2::result<fast_input> {
+        fast_input in;
+        auto snaps = p.list("SourceSnapshotId");
+        if (!snaps) {
+            return snaps.err();
+        }
+        if (snaps->empty()) {
+            return aws_ec2::make_error(aws_ec2::codes::missing_parameter,
+                                       "The request must contain the parameter SourceSnapshotId");
+        }
+        auto names = p.list("AvailabilityZone");
+        auto ids = p.list("AvailabilityZoneId");
+        if (!names) {
+            return names.err();
+        }
+        if (!ids) {
+            return ids.err();
+        }
+        if (names->empty() == ids->empty()) {
+            return aws_ec2::make_error(aws_ec2::codes::invalid_parameter_combination,
+                                       "Specify either AvailabilityZone or AvailabilityZoneId, "
+                                       "but not both.");
+        }
+        for (const auto& t : names->empty() ? *ids : *names) {
+            const auto z = std::ranges::find_if(
+                _region._zones, [&](const auto& zone) { return zone._name == t || zone._id == t; });
+            if (z == _region._zones.end()) {
+                return aws_ec2::make_error(aws_ec2::codes::invalid_parameter_value,
+                                           "Value (" + t +
+                                               ") for parameter availabilityZone is "
+                                               "invalid.");
+            }
+            if (std::ranges::find(in._zones, z->_name) == in._zones.end()) {
+                in._zones.push_back(z->_name);
+            }
+        }
+        for (const auto& t : *snaps) {
+            if (!parse_id(id_kind::snapshot, t)) {
+                return aws_ec2::make_error(malformed_id_code(id_kind::snapshot),
+                                           "Invalid id: \"" + t + "\"");
+            }
+            in._snapshots.push_back(t);
+        }
+        return in;
+    }
+
+    auto prepare_fast(call_context& ctx, const aws_ec2::params& p) -> plan_result {
+        auto in = fast_inputs(p);
+        if (!in) {
+            return in.err();
+        }
+        authz_plan plan;
+        for (const auto& t : in->_snapshots) {
+            auto& c = plan.on("snapshot", t);
+            if (const auto s = snapshot(ctx, *parse_id(id_kind::snapshot, t))) {
+                c._resource_tags = to_pairs(s->_tags);
+            }
+        }
+        return plan;
+    }
+
+    auto write_fast(aws_query::xml_writer& w, std::string_view snapshot, std::string_view zone,
+                    std::string_view state, std::string_view owner, std::int64_t since_ms,
+                    std::optional<std::int64_t> disabling_ms) const -> void {
+        const auto at = [](std::int64_t ms) {
+            return aws_ec2::timestamp(
+                std::chrono::system_clock::time_point(std::chrono::milliseconds(ms)));
+        };
+        w.element("snapshotId", snapshot)
+            .element("availabilityZone", zone)
+            .element("availabilityZoneId", zone_id(zone))
+            .element("state", state)
+            .element("stateTransitionReason", k_user_initiated)
+            .element("ownerId", owner);
+        if (since_ms != 0) {
+            w.element("enablingTime", at(since_ms))
+                .element("optimizingTime", at(since_ms))
+                .element("enabledTime", at(since_ms));
+        }
+        if (disabling_ms) {
+            w.element("disablingTime", at(*disabling_ms));
+        }
+    }
+
+    /// One answer per snapshot: its zones that succeeded and those that
+    /// did not, as EBS's successful and unsuccessful sets.
+    auto run_fast(call_context& ctx, const aws_ec2::params& p, bool enable) -> result_xml {
+        const auto in = *fast_inputs(p);
+        aws_query::xml_writer ok;
+        aws_query::xml_writer failed;
+        ok.open("successful");
+        failed.open("unsuccessful");
+        for (const auto& text : in._snapshots) {
+            const auto id = *parse_id(id_kind::snapshot, text);
+            const auto s = snapshot(ctx, id);
+            std::vector<std::pair<std::string, aws_ec2::error>> errors;
+            for (const auto& zone : in._zones) {
+                if (!s) {
+                    errors.emplace_back(zone, snapshot_not_found(text));
+                    continue;
+                }
+                const auto before = read_records([&](const volume_record_state_machine& sm) {
+                    return sm.fast_restore(id, zone);
+                });
+                if (!enable) {
+                    if (!_records.submit(
+                            disable_fast_restore_command{s->_account, id, std::string(zone)})) {
+                        errors.emplace_back(zone, unavailable());
+                        continue;
+                    }
+                    ok.open("item");
+                    write_fast(ok, text, zone, before ? "disabling" : "disabled", s->_account,
+                               before.value_or(0), now_ms());
+                    ok.close();
+                    continue;
+                }
+                const auto c = _backend.snapshot_condition(id);
+                if (s->_failed || !c || c->_state != snapshot_state::completed) {
+                    errors.emplace_back(
+                        zone, aws_ec2::make_error("IncorrectState",
+                                                  "Snapshot " + text + " is not completed."));
+                    continue;
+                }
+                const auto r = _records.submit(
+                    enable_fast_restore_command{s->_account, id, std::string(zone), now_ms()});
+                if (!r || *r == volume_record_status::invalid) {
+                    errors.emplace_back(zone, unavailable());
+                    continue;
+                }
+                if (*r == volume_record_status::unknown) {
+                    errors.emplace_back(zone, snapshot_not_found(text));
+                    continue;
+                }
+                if (*r == volume_record_status::limit) {
+                    errors.emplace_back(
+                        zone, aws_ec2::make_error("FastSnapshotRestoreLimitExceeded",
+                                                  "The account has fast snapshot restore on "
+                                                  "for 50 snapshot and zone pairs already."));
+                    continue;
+                }
+                const auto since = read_records([&](const volume_record_state_machine& sm) {
+                    return sm.fast_restore(id, zone);
+                });
+                ok.open("item");
+                write_fast(ok, text, zone, "enabled", s->_account, since.value_or(0), std::nullopt);
+                ok.close();
+            }
+            if (!errors.empty()) {
+                failed.open("item").element("snapshotId", text);
+                failed.open("fastSnapshotRestoreStateErrorSet");
+                for (const auto& [zone, e] : errors) {
+                    failed.open("item")
+                        .element("availabilityZone", zone)
+                        .element("availabilityZoneId", zone_id(zone))
+                        .open("error")
+                        .element("code", e.code)
+                        .element("message", e.message)
+                        .close()
+                        .close();
+                }
+                failed.close().close();
+            }
+        }
+        ok.close();
+        failed.close();
+        return ok.str() + failed.str();
+    }
+
+    auto enable_fast(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        return run_fast(ctx, p, true);
+    }
+    auto disable_fast(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        return run_fast(ctx, p, false);
+    }
+
+    auto describe_fast(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        const auto fs = filter_set::read(
+            p, {"availability-zone", "availability-zone-id", "owner-id", "snapshot-id", "state"});
+        if (!fs) {
+            return fs.err();
+        }
+        const auto context = page_context(ctx._operation, ctx._principal.account);
+        const auto req = read_page(p, *_sealer, context, 0, 200);
+        if (!req) {
+            return req.err();
+        }
+        struct pair_row {
+            std::uint64_t _snapshot;
+            std::string _zone;
+            std::int64_t _since;
+        };
+        const auto rows = read_records([&](const volume_record_state_machine& sm) {
+            std::vector<pair_row> out;
+            for (const auto& [key, since] : sm.fast_restores()) {
+                const auto* s = sm.find_snapshot(ctx._principal.account, key.first);
+                if (s != nullptr && s->_deleted_ms == 0) {
+                    out.push_back({key.first, key.second, since});
+                }
+            }
+            return out;
+        });
+        std::vector<std::pair<std::string, std::string>> items;
+        for (const auto& row : rows) {
+            const auto id = render_id(id_kind::snapshot, row._snapshot);
+            const auto fields = [&](std::string_view n) -> std::vector<std::string> {
+                if (n == "availability-zone") {
+                    return {row._zone};
+                }
+                if (n == "availability-zone-id") {
+                    return {zone_id(row._zone)};
+                }
+                if (n == "owner-id") {
+                    return {ctx._principal.account};
+                }
+                if (n == "snapshot-id") {
+                    return {id};
+                }
+                return {"enabled"};  // state
+            };
+            if (!fs->matches(fields, {})) {
+                continue;
+            }
+            aws_query::xml_writer w;
+            w.open("item");
+            write_fast(w, id, row._zone, "enabled", ctx._principal.account, row._since,
+                       std::nullopt);
+            w.close();
+            items.emplace_back(id + "/" + row._zone, w.str());
+        }
+        const auto pg = paginate(items, *req, *_sealer, context);
+        std::string out = "<fastSnapshotRestoreSet>";
+        for (const auto& x : pg._items) {
+            out += x;
+        }
+        return out + "</fastSnapshotRestoreSet>" + next_token_xml(pg._next_token);
     }
 };
 

@@ -638,23 +638,29 @@ BOOST_AUTO_TEST_CASE(record_group_round_trips) {
     BOOST_TEST((with_lineage.lineages().all() == sm.lineages().all()));
     BOOST_TEST(with_lineage.lineages().find(v._account, 7)->_grant == "g");
 
-    // A v1 snapshot (volumes only) and a v2 one (volumes and lineages, no
-    // snapshots, volumes without a source) still restore. `copy` has one
-    // volume, no lineage and no snapshot, so v3 ends with that volume's
-    // source (snapshot 8 bytes, volume 8, fast 1, rate 4), the empty
-    // lineage table's count (4) and the empty snapshot table's count (4).
-    const auto v3 = copy.get_state();
-    std::vector<std::byte> v1(v3.begin(), v3.end() - 29);
+    // Every older version still restores: v1 (volumes only), v2 (and
+    // lineages, volumes without a source), v3 (and snapshots, volumes with
+    // their source). `copy` has one volume and nothing else, so v4 ends
+    // with that volume's source (snapshot 8 bytes, volume 8, fast 1, rate
+    // 4) and the empty lineage, snapshot and fast restore tables' counts
+    // (4 each).
+    const auto v4 = copy.get_state();
+    std::vector<std::byte> v1(v4.begin(), v4.end() - 33);
     v1.front() = std::byte{1};
     ec2::volume_record_state_machine old;
     old.restore_from_snapshot(v1, 7);
     BOOST_TEST((old.volumes() == copy.volumes()));
     auto v2 = v1;
     v2.front() = std::byte{2};
-    v2.insert(v2.end(), v3.end() - 8, v3.end() - 4);
+    v2.insert(v2.end(), v4.end() - 12, v4.end() - 8);
     ec2::volume_record_state_machine older;
     older.restore_from_snapshot(v2, 7);
     BOOST_TEST((older.volumes() == copy.volumes()));
+    std::vector<std::byte> v3(v4.begin(), v4.end() - 4);
+    v3.front() = std::byte{3};
+    ec2::volume_record_state_machine v3_restored;
+    v3_restored.restore_from_snapshot(v3, 7);
+    BOOST_TEST((v3_restored.volumes() == copy.volumes()));
 
     BOOST_TEST(st(ec2::purge_volumes_command{1000 + ec2::k_deleted_shown_ms + 1}, 15) == 0);
     BOOST_TEST(sm.volumes().empty());

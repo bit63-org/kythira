@@ -3,9 +3,9 @@
 
 // The EBS snapshot operations and restores (`.kiro/specs/ec2-compatible-api/`
 // task 12, Requirements 9.1 and 9.6) over a fake backend: CreateSnapshot,
-// DeleteSnapshot, DescribeSnapshots, CreateVolume from a snapshot, the
-// states derived from the backend, the records' codec, and the router
-// sending every snapshot to khold.
+// DeleteSnapshot, DescribeSnapshots, CreateVolume from a snapshot, fast
+// snapshot restores, CopyVolumes, the states derived from the backend,
+// the records' codec, and the router sending every snapshot to khold.
 
 #define BOOST_TEST_MODULE ec2_snapshots_test
 #include <boost/test/unit_test.hpp>
@@ -324,7 +324,12 @@ struct fixture {
             return "arn:aws:kms:us-east-1:" + c._principal.account + ":alias/aws/ebs";
         }};
 
-    ec2::snapshot_service snaps{catalog, records, backend, sealer()};
+    ec2::snapshot_service snaps{
+        catalog, records, backend,
+        ec2::region_config{"us-east-1",
+                           "ec2.us-east-1.amazonaws.com",
+                           {{"us-east-1a", "use1-az1"}, {"us-east-1b", "use1-az2"}}},
+        sealer()};
 
     fixture() {
         svc.register_with(fe);
@@ -709,4 +714,139 @@ BOOST_AUTO_TEST_CASE(the_router_sends_snapshots_to_khold) {
     BOOST_TEST((alone.create_snapshots(on_hold) == ec2::volume_refusal::unsupported));
     BOOST_TEST((alone.delete_snapshot(10) == ec2::volume_refusal::unsupported));
     BOOST_TEST(!alone.snapshot_condition(10).has_value());
+}
+
+BOOST_FIXTURE_TEST_CASE(fast_restores_are_per_snapshot_and_zone, fixture) {
+    const auto vol = make();
+    const auto id = snap(vol);
+    const auto pending = ok("Action=EnableFastSnapshotRestores&SourceSnapshotId.1=" + id +
+                            "&AvailabilityZone.1=us-east-1a");
+    // Only a completed snapshot, and the error is per zone.
+    BOOST_TEST(count(element(pending, "successful"), "<item>") == 0U);
+    BOOST_TEST(element(element(pending, "unsuccessful"), "code") == "IncorrectState");
+    backend.complete(sid(id));
+
+    const auto on = ok("Action=EnableFastSnapshotRestores&SourceSnapshotId.1=" + id +
+                       "&SourceSnapshotId.2=snap-0123456789abcdef0&AvailabilityZoneId.1=use1-az2");
+    const auto good = element(on, "successful");
+    BOOST_TEST(count(good, "<item>") == 1U);
+    BOOST_TEST(element(good, "availabilityZone") == "us-east-1b");
+    BOOST_TEST(element(good, "state") == "enabled");
+    BOOST_TEST(element(good, "enabledTime") == element(good, "enablingTime"));
+    const auto bad = element(on, "unsuccessful");
+    BOOST_TEST(element(bad, "snapshotId") == "snap-0123456789abcdef0");
+    BOOST_TEST(element(bad, "code") == "InvalidSnapshot.NotFound");
+    BOOST_TEST(code("Action=EnableFastSnapshotRestores&SourceSnapshotId.1=" + id) ==
+               "InvalidParameterCombination");
+    BOOST_TEST(code("Action=EnableFastSnapshotRestores&SourceSnapshotId.1=" + id +
+                    "&AvailabilityZone.1=eu-west-1a") == "InvalidParameterValue");
+
+    const auto listed = ok("Action=DescribeFastSnapshotRestores");
+    BOOST_TEST(count(listed, "<item>") == 1U);
+    BOOST_TEST(element(listed, "snapshotId") == id);
+    BOOST_TEST(count(ok("Action=DescribeFastSnapshotRestores&Filter.1.Name=availability-zone"
+                        "&Filter.1.Value.1=us-east-1a"),
+                     "<item>") == 0U);
+
+    // A restore in the enabled zone is fast; in another it is not.
+    const std::string base = "Action=CreateVolume&SnapshotId=" + id;
+    const auto fast = ok(base + "&AvailabilityZone=us-east-1b");
+    BOOST_TEST(element(fast, "fastRestored") == "true");
+    BOOST_TEST(backend._specs.at(id_of(element(fast, "volumeId")))._source->_fast);
+    const auto slow = ok(base + "&AvailabilityZone=us-east-1a");
+    BOOST_TEST(element(slow, "fastRestored") == "false");
+    BOOST_TEST(!backend._specs.at(id_of(element(slow, "volumeId")))._source->_fast);
+    BOOST_TEST(count(ok("Action=DescribeVolumes&Filter.1.Name=fast-restored&Filter.1.Value.1=true"),
+                     "<item>") == 1U);
+
+    const auto off = ok("Action=DisableFastSnapshotRestores&SourceSnapshotId.1=" + id +
+                        "&AvailabilityZone.1=us-east-1b");
+    BOOST_TEST(element(element(off, "successful"), "state") == "disabling");
+    BOOST_TEST(count(ok("Action=DescribeFastSnapshotRestores"), "<item>") == 0U);
+    BOOST_TEST(element(ok(base + "&AvailabilityZone=us-east-1b"), "fastRestored") == "false");
+
+    // A deleted snapshot takes its pairs with it.
+    ok("Action=EnableFastSnapshotRestores&SourceSnapshotId.1=" + id +
+       "&AvailabilityZone.1=us-east-1a");
+    ok("Action=DeleteSnapshot&SnapshotId=" + id);
+    BOOST_TEST(count(ok("Action=DescribeFastSnapshotRestores"), "<item>") == 0U);
+}
+
+BOOST_AUTO_TEST_CASE(fast_restores_have_a_quota_and_round_trip) {
+    ec2::volume_record_state_machine sm;
+    const auto st = [&](const ec2::volume_record_command& c, std::uint64_t i) {
+        return std::to_integer<int>(sm.apply(ec2::encode_command(c), i).front());
+    };
+    std::uint64_t index = 0;
+    for (std::uint64_t id = 1; id <= 26; ++id) {
+        ec2::snapshot_record s;
+        s._id = id;
+        s._account = "111122223333";
+        s._volume = 1;
+        BOOST_TEST(st(ec2::put_snapshot_command{s}, ++index) == 0);
+        for (const auto* zone : {"us-east-1a", "us-east-1b"}) {
+            const auto r = st(ec2::enable_fast_restore_command{s._account, id, zone, 7}, ++index);
+            BOOST_TEST(r == (id * 2 <= ec2::k_max_fast_restores + 1 ? 0 : 4));
+        }
+    }
+    BOOST_TEST(sm.fast_restores().size() == ec2::k_max_fast_restores);
+    BOOST_TEST(st(ec2::enable_fast_restore_command{"111122223333", 1, "us-east-1a", 9}, ++index) ==
+               0);  // already on
+    BOOST_TEST(*sm.fast_restore(1, "us-east-1a") == 7);
+    BOOST_TEST(st(ec2::enable_fast_restore_command{"444455556666", 1, "us-east-1a", 9}, ++index) ==
+               1);
+    BOOST_TEST(st(ec2::disable_fast_restore_command{"111122223333", 1, "us-east-1a"}, ++index) ==
+               0);
+    ec2::volume_record_state_machine copy;
+    copy.restore_from_snapshot(sm.get_state(), index);
+    BOOST_TEST((copy.fast_restores() == sm.fast_restores()));
+    BOOST_TEST(!copy.fast_restore(1, "us-east-1a"));
+    BOOST_TEST(copy.fast_restore(1, "us-east-1b").has_value());
+}
+
+BOOST_FIXTURE_TEST_CASE(copies_clone_their_source, fixture) {
+    const auto src = element(ok("Action=CreateVolume&AvailabilityZone=us-east-1b&Size=20"
+                                "&VolumeType=gp3&Iops=4000"),
+                             "volumeId");
+    const auto lineage = backend._specs.at(id_of(src))._lineage;
+    const auto copied = ok("Action=CopyVolumes&SourceVolumeId=" + src +
+                           "&TagSpecification.1.ResourceType=volume&TagSpecification.1.Tag.1.Key=k"
+                           "&TagSpecification.1.Tag.1.Value=v");
+    const auto item = element(copied, "volumeSet");
+    const auto id = element(item, "volumeId");
+    BOOST_TEST(id != src);
+    BOOST_TEST(element(item, "sourceVolumeId") == src);
+    BOOST_TEST(element(item, "size") == "20");
+    BOOST_TEST(element(item, "availabilityZone") == "us-east-1b");
+    BOOST_TEST(element(item, "iops") == "4000");  // the source's, unless given
+    BOOST_TEST(element(item, "value") == "v");
+    const auto& spec = backend._specs.at(id_of(id));
+    BOOST_TEST(spec._lineage == lineage);
+    BOOST_TEST((spec._source->_kind == ec2::volume_source::kind::copy));
+    BOOST_TEST(spec._source->_id == id_of(src));
+
+    // Within the class the type may change; size, class and key may not.
+    BOOST_TEST(element(element(ok("Action=CopyVolumes&SourceVolumeId=" + src + "&VolumeType=gp2"),
+                               "volumeSet"),
+                       "volumeType") == "gp2");
+    const std::string base = "Action=CopyVolumes&SourceVolumeId=" + src;
+    BOOST_TEST(code(base + "&Size=30") == "UnsupportedOperation");
+    BOOST_TEST(code(base + "&Size=20") == "");
+    BOOST_TEST(code(base + "&VolumeType=io2&Iops=1000") == "UnsupportedOperation");
+    BOOST_TEST(code(base + "&KmsKeyId=alias/other") == "UnsupportedOperation");
+    BOOST_TEST(code(base + "&Encrypted=false") == "InvalidParameterCombination");
+    BOOST_TEST(code("Action=CopyVolumes") == "MissingParameter");
+    BOOST_TEST(code("Action=CopyVolumes&SourceVolumeId=vol-0123456789abcdef0") ==
+               "InvalidVolume.NotFound");
+
+    // A source still copying its own contents, or moving, refuses.
+    backend._next = ec2::volume_refusal::busy;
+    BOOST_TEST(code(base) == "IncorrectState");
+    backend._next = ec2::volume_refusal::unsupported;
+    BOOST_TEST(code(base) == "UnsupportedOperation");
+
+    // A ClientToken copies once.
+    const auto a = ok(base + "&ClientToken=t1");
+    const auto b = ok(base + "&ClientToken=t1");
+    BOOST_TEST(element(a, "volumeId") == element(b, "volumeId"));
 }

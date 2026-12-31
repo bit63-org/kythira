@@ -102,7 +102,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `CopyFpgaImage` | none (out of scope) | FPGA images have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CopyImage` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `CopySnapshot` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
-| `CopyVolumes` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `CopyVolumes` | task 13 | Built (`ec2_volumes.hpp` over the volume backend; khold's only); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `CreateApplicationStatusCheck` | none (out of scope) | Application status checks are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `CreateCapacityManagerDataExport` | none (out of scope) | Capacity Manager has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateCapacityReservation` | none (out of scope) | Capacity reservations have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -346,7 +346,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeExportImageTasks` | none (out of scope) | Export tasks have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeExportTasks` | none (out of scope) | Export tasks have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeFastLaunchImages` | none (out of scope) | Windows fast launch has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeFastSnapshotRestores` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `DescribeFastSnapshotRestores` | task 13 | Built (`ec2_snapshots.hpp` over the volume backend; khold's only); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeFleetHistory` | none (out of scope) | EC2 Fleet has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeFleetInstances` | none (out of scope) | EC2 Fleet has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeFleets` | none (out of scope) | EC2 Fleet has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -504,7 +504,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `DisableCapacityManager` | none (out of scope) | Capacity Manager has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DisableEbsEncryptionByDefault` | task 11 (refusal) | Every network volume is encrypted, so encryption by default cannot be turned off (Requirement 10.6). | `UnsupportedOperation`, HTTP 400 |
 | `DisableFastLaunch` | none (out of scope) | Windows fast launch has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DisableFastSnapshotRestores` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `DisableFastSnapshotRestores` | task 13 | Built (`ec2_snapshots.hpp` over the volume backend; khold's only); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `DisableImage` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `DisableImageBlockPublicAccess` | none (out of scope) | Block public access settings are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DisableImageDeprecation` | none (out of scope) | Image deprecation is not in the spec. | `UnsupportedOperation`, HTTP 400 |
@@ -541,7 +541,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `EnableAwsNetworkPerformanceMetricSubscription` | none (out of scope) | AWS network performance metrics have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `EnableCapacityManager` | none (out of scope) | Capacity Manager has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `EnableFastLaunch` | none (out of scope) | Windows fast launch has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `EnableFastSnapshotRestores` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `EnableFastSnapshotRestores` | task 13 | Built (`ec2_snapshots.hpp` over the volume backend; khold's only); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `EnableImage` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `EnableImageBlockPublicAccess` | none (out of scope) | Block public access settings are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `EnableImageDeprecation` | none (out of scope) | Image deprecation is not in the spec. | `UnsupportedOperation`, HTTP 400 |
