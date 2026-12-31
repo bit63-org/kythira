@@ -180,6 +180,17 @@ BOOST_AUTO_TEST_CASE(vnis_and_macs_never_wrap) {
     BOOST_TEST(c.run(ec2::allocate_mac_command{})._first == mac._first + 1);
 }
 
+BOOST_AUTO_TEST_CASE(the_card_mailbox_mac_is_never_handed_out) {
+    // A prefix whose counter reaches 02:41:4b:4d:42:01 (antikythera's
+    // BlueField-2 mailbox function) skips it: here its first value.
+    ec2::catalog_config cfg;
+    cfg._mac_prefix = 0x02'41'4b'4d'42'00ULL;
+    cluster c{cfg};
+    c.leader = ec2::catalog_state_machine{cfg};
+    BOOST_TEST(c.run(ec2::allocate_mac_command{})._first == 0x02'41'4b'4d'42'02ULL);
+    BOOST_TEST(c.run(ec2::allocate_mac_command{})._first == 0x02'41'4b'4d'42'03ULL);
+}
+
 BOOST_AUTO_TEST_CASE(ids_are_never_reused_across_leader_changes_and_splits) {
     // Property (Requirement 4.1): groups take blocks, split (the new side
     // takes its own block, the old side keeps what it had), the catalog's

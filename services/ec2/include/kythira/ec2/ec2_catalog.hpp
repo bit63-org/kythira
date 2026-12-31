@@ -120,6 +120,10 @@ struct id_block {
     friend auto operator==(const id_block&, const id_block&) -> bool = default;
 };
 
+/// A BlueField-2 card's mailbox function MAC (antikythera
+/// host-model-profiles), never handed out.
+inline constexpr std::uint64_t k_catalog_card_mailbox_mac = 0x02'41'4b'4d'42'01ULL;
+
 /// The catalog's fixed configuration (the same on every replica).
 struct catalog_config {
     /// The first VNI handed out; VNIs below it are left to the operator.
@@ -713,6 +717,12 @@ private:
 
     auto apply_one(const allocate_mac_command&) -> catalog_result {
         const auto limit = (std::uint64_t{1} << _config._mac_counter_bits) - 1U;
+        // Never a BlueField-2 card's mailbox MAC, which a prefix of 02:41:4b
+        // or 02:41 could reach (02:41:4b:4d:42:01; the card refuses a NIC
+        // with it). Skipped by the counter alone, so every replica agrees.
+        if ((_config._mac_prefix | _next_mac) == k_catalog_card_mailbox_mac) {
+            ++_next_mac;
+        }
         if (_next_mac > limit) {
             return {._status = catalog_status::exhausted};
         }

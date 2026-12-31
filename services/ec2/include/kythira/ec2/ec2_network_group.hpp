@@ -99,6 +99,11 @@ inline constexpr std::size_t k_max_vpc_interfaces = 4096;
 /// MAC every VPC's VpcConfig names, 02:4b:59:ff:ff:fe
 /// (`network_frame_config`), and the all-ones value are never handed out.
 inline constexpr std::uint64_t k_vpc_mac_prefix = 0x02'4b'59'00'00'00ULL;
+/// The MAC of a BlueField-2 card's mailbox function, 02:41:4b:4d:42:01
+/// (antikythera host-model-profiles design, task 3): hull finds its
+/// mailbox by it, and the card refuses a guest NIC that has it, so no
+/// interface may be given it, chosen or allocated.
+inline constexpr std::uint64_t k_card_mailbox_mac = 0x02'41'4b'4d'42'01ULL;
 inline constexpr std::uint32_t k_vpc_mac_last = 0xFF'FF'FDU;
 [[nodiscard]] constexpr auto vpc_mac_low(std::uint64_t mac) -> std::uint32_t {
     return (mac & ~std::uint64_t{0xFF'FF'FF}) == k_vpc_mac_prefix
@@ -2113,6 +2118,10 @@ inline auto network_state_machine::apply_one(const create_interface_command& c) 
                         (c._mac & 0x01'00'00'00'00'00ULL) != 0)) {
         return fail(aws_ec2::codes::invalid_parameter_value,
                     "The MAC address is in use in the VPC, or is not a unicast address.");
+    }
+    if (c._mac == k_card_mailbox_mac) {
+        return fail(aws_ec2::codes::invalid_parameter_value,
+                    "The MAC address is reserved for the host's card mailbox.");
     }
     const auto mac = c._mac != 0 ? std::optional{c._mac} : take_mac(v);
     if (!mac) {
