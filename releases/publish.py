@@ -43,7 +43,7 @@ takes from its node settings rather than PutImage.
 
 Stores: `s3://BUCKET[/PREFIX]` through the `aws s3api` CLI
 (KYTHIRA_AWS_CLI overrides the binary, --endpoint-url reaches a Kythira
-S3), or `dir:PATH`, a directory laid out the same way, for the test
+S3, --ca-bundle trusts a fleet's own CA for it), or `dir:PATH`, a directory laid out the same way, for the test
 fleet and local checks. Metal: its admin API (POST /, X-Amz-Target,
 SigV4 for service `metal`), with credentials from METAL_ACCESS_KEY_ID /
 METAL_SECRET_ACCESS_KEY (and METAL_SESSION_TOKEN).
@@ -222,10 +222,11 @@ class DirStore:
 class S3Store:
     """A bucket through the aws s3api CLI."""
 
-    def __init__(self, bucket, prefix, endpoint=None, aws=None):
+    def __init__(self, bucket, prefix, endpoint=None, aws=None, ca_bundle=None):
         self.bucket, self.prefix = bucket, prefix.strip("/")
         self.aws = aws or os.environ.get("KYTHIRA_AWS_CLI", "aws")
         self.endpoint = endpoint
+        self.ca_bundle = ca_bundle
 
     def key(self, key):
         return f"{self.prefix}/{key}" if self.prefix else key
@@ -237,6 +238,8 @@ class S3Store:
         argv = [self.aws, "s3api", *args, "--bucket", self.bucket]
         if self.endpoint:
             argv += ["--endpoint-url", self.endpoint]
+        if self.ca_bundle:
+            argv += ["--ca-bundle", self.ca_bundle]
         try:
             return subprocess.run(argv, capture_output=True, check=False)
         except FileNotFoundError as e:
@@ -267,13 +270,13 @@ class S3Store:
         raise PublishError(f"put {self.describe(key)}: {err.strip()}")
 
 
-def open_store(ref, endpoint=None):
+def open_store(ref, endpoint=None, ca_bundle=None):
     if ref.startswith("dir:"):
         return DirStore(ref[4:])
     m = re.fullmatch(r"s3://([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])(/.*)?", ref)
     if not m:
         raise PublishError(f"--store {ref}: neither s3://BUCKET[/PREFIX] nor dir:PATH")
-    return S3Store(m.group(1), m.group(2) or "", endpoint)
+    return S3Store(m.group(1), m.group(2) or "", endpoint, ca_bundle=ca_bundle)
 
 
 def put_once(store, key, data, log):
@@ -474,6 +477,7 @@ def main(argv=None):
                     help="print the ledger's next release number and publish nothing")
     ap.add_argument("--store", required=True, help="s3://BUCKET[/PREFIX] or dir:PATH")
     ap.add_argument("--endpoint-url", help="the fleet's S3 endpoint (Kythira S3)")
+    ap.add_argument("--ca-bundle", help="CA bundle for the store's endpoint (a fleet's own CA)")
     ap.add_argument("--metal", help="metal's admin API URL; leave out to skip PutImage")
     ap.add_argument("--metal-region", default="us-east-1")
     ap.add_argument("--metal-ca", help="CA bundle for metal's admin API")
@@ -484,7 +488,7 @@ def main(argv=None):
     try:
         if bool(a.ak_image_sign) != bool(a.image_keys):
             raise PublishError("--ak-image-sign and --image-keys go together")
-        store = open_store(a.store, a.endpoint_url)
+        store = open_store(a.store, a.endpoint_url, a.ca_bundle)
         if a.next_number:
             if a.release_dir:
                 raise PublishError("--next-number takes no release directory")

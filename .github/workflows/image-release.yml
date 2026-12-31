@@ -196,6 +196,9 @@ jobs:
       FLEET_PROFILE: ${{ vars.FLEET_PROFILE }}
       IMAGE_STORE: ${{ vars.IMAGE_STORE }}
       IMAGE_STORE_ENDPOINT: ${{ vars.IMAGE_STORE_ENDPOINT }}
+      # PEM of the CA the store's certificate chains to, when it is the
+      # fleet's own (the lab's Kythira S3); empty for a public one.
+      IMAGE_STORE_CA: ${{ vars.IMAGE_STORE_CA }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -229,8 +232,13 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.IMAGE_STORE_WRITE_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.IMAGE_STORE_WRITE_SECRET_ACCESS_KEY }}
         run: |
+          ca=()
+          if [[ -n "${IMAGE_STORE_CA}" ]]; then
+            printf '%s\n' "${IMAGE_STORE_CA}" > "$RUNNER_TEMP/store-ca.pem"
+            ca=(--ca-bundle "$RUNNER_TEMP/store-ca.pem")
+          fi
           n="$(python3 -I releases/publish.py --next-number --store "${IMAGE_STORE}" \
-            ${IMAGE_STORE_ENDPOINT:+--endpoint-url "$IMAGE_STORE_ENDPOINT"})"
+            ${IMAGE_STORE_ENDPOINT:+--endpoint-url "$IMAGE_STORE_ENDPOINT"} "${ca[@]}")"
           [[ "${n}" =~ ^[0-9]+$ ]] || { echo "::error::no release number from the ledger" >&2; exit 1; }
           echo "number=${n}" >> "$GITHUB_OUTPUT"
           echo "release ${FLEET} ${n} (channel ${CHANNEL})" >> "$GITHUB_STEP_SUMMARY"
@@ -717,6 +725,9 @@ jobs:
       FLEET: ${{ inputs.fleet }}
       IMAGE_STORE: ${{ vars.IMAGE_STORE }}
       IMAGE_STORE_ENDPOINT: ${{ vars.IMAGE_STORE_ENDPOINT }}
+      # PEM of the CA the store's certificate chains to, when it is the
+      # fleet's own (the lab's Kythira S3); empty for a public one.
+      IMAGE_STORE_CA: ${{ vars.IMAGE_STORE_CA }}
       METAL_URL: ${{ vars.METAL_URL }}
       METAL_REGION: ${{ vars.METAL_REGION }}
     steps:
@@ -757,8 +768,13 @@ jobs:
           else
             echo "::notice::image-publish-${FLEET} names no METAL_URL: published without PutImage"
           fi
+          ca=()
+          if [[ -n "${IMAGE_STORE_CA}" ]]; then
+            printf '%s\n' "${IMAGE_STORE_CA}" > "$RUNNER_TEMP/store-ca.pem"
+            ca=(--ca-bundle "$RUNNER_TEMP/store-ca.pem")
+          fi
           python3 -I releases/publish.py "$RUNNER_TEMP/signed" --store "${IMAGE_STORE}" \
-            ${IMAGE_STORE_ENDPOINT:+--endpoint-url "$IMAGE_STORE_ENDPOINT"} \
+            ${IMAGE_STORE_ENDPOINT:+--endpoint-url "$IMAGE_STORE_ENDPOINT"} "${ca[@]}" \
             --ak-image-sign "$RUNNER_TEMP/build/ak-bin/ak-image-sign" --image-keys "${keys}" \
             "${metal[@]}" --out "$RUNNER_TEMP/published.json"
           {

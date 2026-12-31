@@ -50,6 +50,8 @@ jobs:
       DB_KEY_ARN: ${{ vars.DB_KEY_ARN }}
       IMAGE_STORE: ${{ vars.IMAGE_STORE }}
       IMAGE_STORE_ENDPOINT: ${{ vars.IMAGE_STORE_ENDPOINT }}
+      # PEM of the store's own CA (the lab's Kythira S3); empty for a public one.
+      IMAGE_STORE_CA: ${{ vars.IMAGE_STORE_CA }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,7 +80,12 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.IMAGE_STORE_READ_SECRET_ACCESS_KEY }}
         run: |
           mkdir -p "$RUNNER_TEMP/ledger"
-          aws s3 cp --recursive ${IMAGE_STORE_ENDPOINT:+--endpoint-url "$IMAGE_STORE_ENDPOINT"} \
+          ca=()
+          if [[ -n "${IMAGE_STORE_CA}" ]]; then
+            printf '%s\n' "${IMAGE_STORE_CA}" > "$RUNNER_TEMP/store-ca.pem"
+            ca=(--ca-bundle "$RUNNER_TEMP/store-ca.pem")
+          fi
+          aws s3 cp --recursive ${IMAGE_STORE_ENDPOINT:+--endpoint-url "$IMAGE_STORE_ENDPOINT"} "${ca[@]}" \
             "${IMAGE_STORE%/}/v1/releases/" "$RUNNER_TEMP/ledger/"
           ls "$RUNNER_TEMP/ledger"
       - name: Assume the audit role
