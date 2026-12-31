@@ -274,6 +274,8 @@ BOOST_AUTO_TEST_CASE(macs_are_per_vpc_and_freed_with_the_interface) {
     BOOST_TEST(n.nic(subnet_a, a1._mac)._code == "InvalidParameterValue");
     BOOST_TEST(n.nic(subnet_a, 0x02'4b'59'ff'ff'feULL)._code == "InvalidParameterValue");
     BOOST_TEST(n.nic(subnet_a, 0x03'00'00'00'00'01ULL)._code == "InvalidParameterValue");
+    // Nor a BlueField-2 card's mailbox function's.
+    BOOST_TEST(n.nic(subnet_a, ec2::k_card_mailbox_mac)._code == "InvalidParameterValue");
     const auto chosen = n.nic(subnet_a, 0x02'4b'59'00'00'03ULL);
     BOOST_REQUIRE(chosen.ok());
     // The counter skips a MAC an interface holds.
