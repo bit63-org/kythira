@@ -251,4 +251,8 @@ endforeach()
 # harness, its CI baseline and the spec's tests, listed in ../scale/.
 add_subdirectory("${_ec2_dir}scale" "${CMAKE_CURRENT_BINARY_DIR}/scale")
 
+# The fleet-cells spec (.kiro/specs/fleet-cells/): its tests, listed in
+# ../cells/.
+add_subdirectory("${_ec2_dir}cells" "${CMAKE_CURRENT_BINARY_DIR}/cells")
+
 kythira_scale_test_timeouts()
