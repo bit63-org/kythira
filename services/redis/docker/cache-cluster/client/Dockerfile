@@ -18,7 +18,7 @@
 #
 # Everything that needs the internet happens here, at image build time: the
 # sccache download, the vcpkg checkout and tool bootstrap, and the zlib
-# source tarball (`--only-downloads`). VCPKG_FORCE_SYSTEM_BINARIES keeps
+# source tarball and patchelf (`--only-downloads`). VCPKG_FORCE_SYSTEM_BINARIES keeps
 # vcpkg on the system cmake and ninja. So when the test runs, the only
 # network the client needs is the compose network, and stopping the cache
 # nodes really does leave it with nothing to talk to.
@@ -70,6 +70,13 @@ RUN arch="$(uname -m)" \
 # that fetch is reset the test fails on the very thing this image exists
 # to rule out. So success here means the tarball is in downloads/, where
 # vcpkg only renames a file once its SHA-512 matches the port's.
+#
+# patchelf needs the same check. Every Linux port build ends by fixing up
+# RPATHs with it, so download mode fetches vcpkg's pinned patchelf from
+# GitHub as well. When that fetch was reset, the step still exited 0 (the
+# zlib tarball was there), the image shipped without patchelf, and the
+# test's first zlib build fetched it from GitHub and failed on the reset
+# (main run 52925003215).
 ENV VCPKG_ROOT=/opt/vcpkg \
     VCPKG_DISABLE_METRICS=1 \
     VCPKG_FORCE_SYSTEM_BINARIES=1
@@ -83,7 +90,8 @@ RUN retry() { \
     } \
     && zlib_downloaded() { \
         VCPKG_BINARY_SOURCES=clear "$VCPKG_ROOT/vcpkg" install zlib --only-downloads \
-        && find "$VCPKG_ROOT/downloads" -maxdepth 1 -name '*zlib*.tar.gz' | grep -q .; \
+        && find "$VCPKG_ROOT/downloads" -maxdepth 1 -name '*zlib*.tar.gz' | grep -q . \
+        && find "$VCPKG_ROOT/downloads" -maxdepth 1 -name 'patchelf-*.tar.gz' | grep -q .; \
     } \
     && git init -q "$VCPKG_ROOT" \
     && retry git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 \
