@@ -341,7 +341,7 @@ BOOST_FIXTURE_TEST_CASE(create_refuses_what_it_cannot_serve, fixture) {
     const std::string base = "Action=CreateVolume&AvailabilityZone=us-east-1a&Size=10";
     BOOST_TEST(code(base + "&VolumeType=st1") == "UnsupportedOperation");
     BOOST_TEST(code(base + "&VolumeType=magnetic") == "InvalidParameterValue");
-    BOOST_TEST(code(base + "&SnapshotId=snap-0123456789abcdef0") == "UnsupportedOperation");
+    BOOST_TEST(code(base + "&SnapshotId=snap-0123456789abcdef0") == "InvalidSnapshot.NotFound");
     BOOST_TEST(code(base + "&OutpostArn=arn:aws:outposts:x") == "UnsupportedOperation");
     BOOST_TEST(code(base + "&VolumeType=io1") == "MissingParameter");
     BOOST_TEST(code(base + "&VolumeType=io1&Iops=5000") == "InvalidParameterValue");  // > 50/GiB
@@ -638,13 +638,23 @@ BOOST_AUTO_TEST_CASE(record_group_round_trips) {
     BOOST_TEST((with_lineage.lineages().all() == sm.lineages().all()));
     BOOST_TEST(with_lineage.lineages().find(v._account, 7)->_grant == "g");
 
-    // A v1 snapshot (volumes only) still restores.
-    auto v1 = copy.get_state();
+    // A v1 snapshot (volumes only) and a v2 one (volumes and lineages, no
+    // snapshots, volumes without a source) still restore. `copy` has one
+    // volume, no lineage and no snapshot, so v3 ends with that volume's
+    // source (snapshot 8 bytes, volume 8, fast 1, rate 4), the empty
+    // lineage table's count (4) and the empty snapshot table's count (4).
+    const auto v3 = copy.get_state();
+    std::vector<std::byte> v1(v3.begin(), v3.end() - 29);
     v1.front() = std::byte{1};
-    v1.resize(v1.size() - 4);  // the empty lineage table's count
     ec2::volume_record_state_machine old;
     old.restore_from_snapshot(v1, 7);
     BOOST_TEST((old.volumes() == copy.volumes()));
+    auto v2 = v1;
+    v2.front() = std::byte{2};
+    v2.insert(v2.end(), v3.end() - 8, v3.end() - 4);
+    ec2::volume_record_state_machine older;
+    older.restore_from_snapshot(v2, 7);
+    BOOST_TEST((older.volumes() == copy.volumes()));
 
     BOOST_TEST(st(ec2::purge_volumes_command{1000 + ec2::k_deleted_shown_ms + 1}, 15) == 0);
     BOOST_TEST(sm.volumes().empty());

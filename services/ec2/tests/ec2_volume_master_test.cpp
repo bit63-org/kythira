@@ -34,6 +34,7 @@
 #include "proto/volume_op.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -1005,6 +1006,14 @@ BOOST_AUTO_TEST_CASE(volume_backend_drives_the_master) {
     auto other = gp3;
     other._lineage = 11;
     BOOST_TEST((b.create(other) == ec2::volume_refusal::other));
+    // hold restores nothing and takes no snapshots (task 12: khold's).
+    auto restored = gp3;
+    restored._id = 12;
+    restored._source = ec2::volume_source{._kind = ec2::volume_source::kind::snapshot, ._id = 1};
+    BOOST_TEST((b.create(restored) == ec2::volume_refusal::unsupported));
+    const std::array cut{ec2::snapshot_spec{._id = 1, ._volume = 10}};
+    BOOST_TEST((b.create_snapshots(cut) == ec2::volume_refusal::unsupported));
+    BOOST_TEST(!b.snapshot_condition(1).has_value());
     const auto& v = r.vol(10);
     BOOST_TEST(v.spec.block_size == 512U);
     BOOST_TEST(v.spec.volume_class.replicas == 2U);

@@ -122,7 +122,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `CreateFleet` | none (out of scope) | EC2 Fleet has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateFlowLogs` | none (out of scope) | Flow logs have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `CreateFpgaImage` | none (out of scope) | FPGA images have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `CreateImage` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `CreateImage` | task 13 | Planned: an instance's volumes snapshotted and registered, so it needs instances (moved from task 12). | `UnsupportedOperation`, HTTP 400 |
 | `CreateImageUsageReport` | none (out of scope) | Image usage reports are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `CreateInstanceConnectEndpoint` | none (out of scope) | EC2 Instance Connect endpoints have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateInstanceEventWindow` | none (out of scope) | Scheduled-event windows have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -166,8 +166,8 @@ The `Planned` column says which task of the spec takes the operation:
 | `CreateSecondaryNetwork` | none (out of scope) | Secondary networks have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `CreateSecondarySubnet` | none (out of scope) | Secondary networks have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `CreateSecurityGroup` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
-| `CreateSnapshot` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
-| `CreateSnapshots` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `CreateSnapshot` | task 13 | Built (`ec2_snapshots.hpp` over the volume backend; khold's only); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
+| `CreateSnapshots` | task 13 | Planned: an instance's volumes at one cut, so it needs instances (moved from task 12). | `UnsupportedOperation`, HTTP 400 |
 | `CreateSpotDatafeedSubscription` | task 13 (refusal) | Spot capacity has no Kythira counterpart (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `CreateStoreImageTask` | none (out of scope) | Storing AMIs in S3 is not in the spec; images are kept in the configured store already. | `UnsupportedOperation`, HTTP 400 |
 | `CreateSubnetCidrReservation` | none (out of scope) | Subnet CIDR reservations are not in the spec. | `UnsupportedOperation`, HTTP 400 |
@@ -259,7 +259,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `DeleteSecondaryNetwork` | none (out of scope) | Secondary networks have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteSecondarySubnet` | none (out of scope) | Secondary networks have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteSecurityGroup` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
-| `DeleteSnapshot` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `DeleteSnapshot` | task 13 | Built (`ec2_snapshots.hpp` over the volume backend; khold's only); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteSpotDatafeedSubscription` | task 13 (refusal) | Spot capacity has no Kythira counterpart (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `DeleteSubnetCidrReservation` | none (out of scope) | Subnet CIDR reservations are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteTags` | task 4 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
@@ -438,7 +438,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeServiceLinkVirtualInterfaces` | none (out of scope) | Outposts have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeSnapshotAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeSnapshotTierStatus` | none (out of scope) | Snapshot archive tiers have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeSnapshots` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `DescribeSnapshots` | task 13 | Built (`ec2_snapshots.hpp` over the volume backend; khold's only); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeSpotDatafeedSubscription` | task 13 (empty list) | Spot capacity has no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeSpotFleetInstances` | task 13 (empty list) | Spot capacity has no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeSpotFleetRequestHistory` | task 13 (empty list) | Spot capacity has no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |

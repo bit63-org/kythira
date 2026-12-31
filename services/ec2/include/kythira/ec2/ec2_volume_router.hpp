@@ -28,6 +28,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 
 namespace kythira::ec2 {
 
@@ -87,6 +88,35 @@ public:
             return c;
         }
         return _khold != nullptr ? _khold->condition(id) : std::nullopt;
+    }
+
+    // ---- snapshots: hold has none, so they are khold's whatever the class --
+
+    /// Every volume of one call must be held by one backend (one cut).
+    auto create_snapshots(std::span<const block_snapshot_spec> specs) -> volume_refusal override {
+        volume_backend* owner = nullptr;
+        for (const auto& s : specs) {
+            auto* b = holder(s._volume);
+            if (b == nullptr) {
+                // The service knows the volume, so a backend that cannot
+                // answer (khold not leading) is the likelier cause.
+                return _khold == nullptr ? volume_refusal::unknown : volume_refusal::unavailable;
+            }
+            if (owner != nullptr && owner != b) {
+                return volume_refusal::unsupported;
+            }
+            owner = b;
+        }
+        return owner == nullptr ? volume_refusal::other : owner->create_snapshots(specs);
+    }
+
+    auto delete_snapshot(std::uint64_t id) -> volume_refusal override {
+        return _khold != nullptr ? _khold->delete_snapshot(id) : _hold.delete_snapshot(id);
+    }
+
+    [[nodiscard]] auto snapshot_condition(std::uint64_t id) const
+        -> std::optional<block_snapshot_condition> override {
+        return _khold != nullptr ? _khold->snapshot_condition(id) : _hold.snapshot_condition(id);
     }
 
 private:

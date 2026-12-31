@@ -47,6 +47,11 @@ public:
     }
 
     auto create(const volume_spec& s) -> volume_refusal override {
+        if (s._source) {
+            // hold restores nothing: snapshots, images and copies are
+            // khold's (ec2-compatible-api task 12).
+            return volume_refusal::unsupported;
+        }
         ak_master::VolumeSpec spec;
         spec.volume_id = s._id;
         spec.lineage_id = s._lineage;

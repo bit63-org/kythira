@@ -40,8 +40,9 @@
 /// `retired` after, so a sweep after a lost answer finishes the job;
 /// `ScheduleKeyDeletion` of a key already pending deletion counts as done.
 ///
-/// Snapshots (task 12) will hold lineages too; until then a lineage is
-/// in use while any of its volumes is not deleted.
+/// A lineage is in use while any of its volumes is not deleted or any of
+/// its snapshots (task 12) is still held, a deleted one until its backend
+/// swept the data (`volume_record_state_machine::lineage_in_use`).
 ///
 /// Error codes for KMS failures are this module's choice for task 19 to
 /// confirm: a missing, disabled or refused tenant key answers
