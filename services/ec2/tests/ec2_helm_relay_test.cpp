@@ -15,7 +15,11 @@
 //   origin, with every error it answers;
 // - power policies (az-cold-start task 2c): a signed power_policy frame,
 //   a new version only when the timing changes, sent on every connection
-//   and kept by helm, refused outside helm's rules or with no key.
+//   and kept by helm, refused outside helm's rules or with no key;
+// - service VM layouts and boot images (metal task 16c-3): signed
+//   service_vm_layout and boot_image frames (version 2 when a model
+//   profile is named), a new generation or assignment only on a change,
+//   kept by helm, refused where helm would refuse them.
 
 #define BOOST_TEST_MODULE ec2_helm_relay_test
 #include <boost/test/unit_test.hpp>
@@ -29,9 +33,12 @@
 #include "ec2_fleet_test_support.hpp"
 #include "ec2_signing_test_support.hpp"
 #include "helm/mailbox.hpp"
+#include "proto/boot_image.hpp"
+#include "proto/host_image.hpp"
 #include "proto/host_lifecycle.hpp"
 #include "proto/power_policy.hpp"
 #include "proto/report.hpp"
+#include "proto/service_vm_layout.hpp"
 
 #include <boost/json.hpp>
 
@@ -660,4 +667,185 @@ BOOST_AUTO_TEST_CASE(a_power_policy_outside_helms_rules_or_unsigned_is_refused) 
     const auto [st, s] = fresh.call({{"Op", "Status"}, {"Server", s7}});
     BOOST_TEST(st == 200);
     BOOST_TEST(s.at("PowerPolicy").is_null());
+}
+
+// ---- service VM layouts and boot images (metal task 16c-3) ---------------------
+
+namespace {
+
+auto hex_of(std::span<const std::byte> b) -> std::string {
+    static constexpr std::string_view digits = "0123456789abcdef";
+    std::string out;
+    for (const auto x : b) {
+        const auto v = std::to_integer<unsigned>(x);
+        out.push_back(digits[v >> 4U]);
+        out.push_back(digits[v & 0xFU]);
+    }
+    return out;
+}
+
+/// A hull descriptor the release pipeline could have signed (the relay
+/// does not check the image key's signature: helm does).
+auto hull_descriptor(std::uint64_t release, std::byte fill) -> std::vector<std::byte> {
+    p::HostImage h{
+        .key_id = 9, .image_version = release, .size = 4096, .kind = p::HostImageKind::hull};
+    h.digest.fill(fill);
+    h.signature.fill(std::byte{0x5A});
+    auto d = p::encode_host_image(h);
+    BOOST_REQUIRE(d.has_value());
+    return *d;
+}
+
+auto layout_call(std::uint64_t server, std::string layout) -> boost::json::object {
+    return {{"Op", "ServiceVmLayout"}, {"Server", server}, {"Layout", std::move(layout)}};
+}
+
+auto boot_call(std::uint64_t server, const std::vector<std::byte>& descriptor,
+               std::optional<std::string> profile) -> boost::json::object {
+    boost::json::object o{
+        {"Op", "BootImage"}, {"Server", server}, {"Descriptor", hex_of(descriptor)}};
+    if (profile) {
+        o["ProfileSha256"] = *profile;
+    }
+    return o;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(the_relay_stores_a_signed_service_vm_layout_that_helm_keeps) {
+    relay_world w;
+    auto backend = w.g.backend();
+    ec2::sim_helm helm{s7, controller_keys()};
+    const std::string lines = "service-vm khold cpus=4 memory=8192 drives=D0\n";
+    const auto [st, body] = w.call(layout_call(s7, lines));
+    BOOST_TEST(st == 200);
+    BOOST_TEST(body.at("Generation").as_int64() == 1);
+    BOOST_TEST(body.at("Changed").as_bool());
+    const auto* rec = w.g.leader.server(s7);
+    BOOST_TEST(rec->_commands.empty());
+    const auto& f = rec->_frames.at(std::string(ec2::k_service_vm_layout_frame));
+    BOOST_TEST(f._type == static_cast<std::uint16_t>(p::RecordType::service_vm_layout));
+    const auto l = p::decode_service_vm_layout(f._payload);
+    BOOST_REQUIRE(l.has_value());
+    BOOST_TEST(l->server_id == s7);
+    BOOST_TEST(l->key_id == key1);
+    BOOST_TEST(l->layout == lines);
+    BOOST_TEST(ec2::ed25519_verify(ec2::test::fixed<32>(ec2::test::rfc_test1_public),
+                                   p::service_vm_layout_signed_bytes(f._payload), l->signature));
+    // The same lines store nothing new.
+    const auto [st2, same] = w.call(layout_call(s7, lines));
+    BOOST_TEST(st2 == 200);
+    BOOST_TEST(same.at("Generation").as_int64() == 1);
+    BOOST_TEST(!same.at("Changed").as_bool());
+    helm.connect(*backend, 0);
+    helm.pump(1);
+    BOOST_REQUIRE(helm.service_vm_layout().has_value());
+    BOOST_TEST(helm.service_vm_layout()->layout == lines);
+    // Taking the service VMs away is a layout of no lines: a new generation.
+    const auto [st3, empty] = w.call(layout_call(s7, ""));
+    BOOST_TEST(st3 == 200);
+    BOOST_TEST(empty.at("Generation").as_int64() == 2);
+    helm.pump(2);
+    BOOST_REQUIRE(helm.service_vm_layout().has_value());
+    BOOST_TEST(helm.service_vm_layout()->generation == 2U);
+    BOOST_TEST(helm.service_vm_layout()->layout.empty());
+    const auto [sst, s] = w.call({{"Op", "Status"}, {"Server", s7}});
+    BOOST_TEST(sst == 200);
+    BOOST_TEST(s.at("ServiceVmLayout").as_object().at("Generation").as_int64() == 2);
+    BOOST_TEST(s.at("ServiceVmLayout").as_object().at("Layout").as_string() == "");
+    w.g.change_leader();
+    BOOST_TEST(ec2::stored_service_vm_layout(*w.g.leader.server(s7))->generation == 2U);
+}
+
+BOOST_AUTO_TEST_CASE(the_relay_stores_a_signed_boot_image_naming_the_model_profile) {
+    relay_world w;
+    auto backend = w.g.backend();
+    ec2::sim_helm helm{s7, controller_keys()};
+    const auto r1 = hull_descriptor(41, std::byte{0x11});
+    // Without a profile: a version 1 record, for a hull with a baked config.
+    const auto [st, body] = w.call(boot_call(s7, r1, std::nullopt));
+    BOOST_TEST(st == 200);
+    BOOST_TEST(body.at("Version").as_int64() == 1);
+    BOOST_TEST(body.at("Changed").as_bool());
+    const auto key = std::string(ec2::k_boot_image_frame_prefix) + "1";
+    {
+        const auto& f = w.g.leader.server(s7)->_frames.at(key);
+        BOOST_TEST(f._type == static_cast<std::uint16_t>(p::RecordType::boot_image));
+        BOOST_TEST(f._payload.size() == p::boot_image_size);
+    }
+    // Naming a profile is a new assignment, version 2 of the format, 0x100 bytes.
+    const std::string profile(64, 'c');
+    const auto [st2, named] = w.call(boot_call(s7, r1, profile));
+    BOOST_TEST(st2 == 200);
+    BOOST_TEST(named.at("Version").as_int64() == 2);
+    const auto& f = w.g.leader.server(s7)->_frames.at(key);
+    BOOST_TEST(f._payload.size() == p::boot_image_profile_size);
+    const auto b = p::decode_boot_image(f._payload);
+    BOOST_REQUIRE(b.has_value());
+    BOOST_TEST(b->server_id == s7);
+    BOOST_TEST(b->key_id == key1);
+    BOOST_TEST(b->image.image_version == 41U);
+    BOOST_REQUIRE(b->profile_sha256.has_value());
+    BOOST_TEST(std::to_integer<unsigned>((*b->profile_sha256)[0]) == 0xCCU);
+    BOOST_TEST(ec2::ed25519_verify(ec2::test::fixed<32>(ec2::test::rfc_test1_public),
+                                   p::boot_image_signed_bytes(f._payload), b->signature));
+    // The same again stores nothing; helm keeps what it is sent.
+    const auto [st3, same] = w.call(boot_call(s7, r1, profile));
+    BOOST_TEST(st3 == 200);
+    BOOST_TEST(!same.at("Changed").as_bool());
+    helm.connect(*backend, 0);
+    helm.pump(1);
+    BOOST_REQUIRE(helm.boot_image().has_value());
+    BOOST_TEST(helm.boot_image()->assignment_version == 2U);
+    BOOST_TEST(helm.boot_image()->profile_sha256.has_value());
+    // A new release replaces it.
+    const auto [st4, moved] = w.call(boot_call(s7, hull_descriptor(42, std::byte{0x22}), profile));
+    BOOST_TEST(st4 == 200);
+    BOOST_TEST(moved.at("Version").as_int64() == 3);
+    helm.pump(2);
+    BOOST_TEST(helm.boot_image()->image.image_version == 42U);
+    const auto [sst, s] = w.call({{"Op", "Status"}, {"Server", s7}});
+    BOOST_TEST(sst == 200);
+    const auto& images = s.at("BootImages").as_array();
+    BOOST_REQUIRE(images.size() == 1U);
+    BOOST_TEST(images[0].as_object().at("Version").as_int64() == 3);
+    BOOST_TEST(images[0].as_object().at("ImageVersion").as_int64() == 42);
+    BOOST_TEST(images[0].as_object().at("ProfileSha256").as_string() == profile);
+}
+
+BOOST_AUTO_TEST_CASE(a_layout_or_boot_image_helm_would_refuse_is_not_stored) {
+    relay_world w;
+    const auto code = [&w](const boost::json::object& o) {
+        const auto [st, body] = w.call(o);
+        if (st != 200) {
+            BOOST_TEST(body.contains("Error"));
+        }
+        return st;
+    };
+    BOOST_TEST(code(layout_call(s7, "no newline")) == 400);
+    BOOST_TEST(code(layout_call(s7, "tab\there\n")) == 400);
+    BOOST_TEST(code(layout_call(s7, std::string(3000, 'a') + "\n")) == 400);
+    BOOST_TEST(code({{"Op", "ServiceVmLayout"}, {"Server", s7}}) == 400);
+    BOOST_TEST(code(layout_call(s8, "")) == 404);
+    const auto d = hull_descriptor(41, std::byte{0x11});
+    BOOST_TEST(code(boot_call(s7, d, std::string(64, '0'))) == 400);  // all-zero profile
+    BOOST_TEST(code(boot_call(s7, d, std::string(62, 'a'))) == 400);  // short profile
+    BOOST_TEST(code(boot_call(s7, d, std::string(64, 'g'))) == 400);  // not hex
+    auto truncated = d;
+    truncated.pop_back();
+    BOOST_TEST(code(boot_call(s7, truncated, std::nullopt)) == 400);
+    BOOST_TEST(code(boot_call(s8, d, std::nullopt)) == 404);
+    w.key.reset();
+    BOOST_TEST(code(layout_call(s7, "")) == 503);
+    BOOST_TEST(code(boot_call(s7, d, std::nullopt)) == 503);
+    BOOST_TEST(w.g.leader.server(s7)->_frames.empty());
+    w.key = local_key1();
+    w.g.run(ec2::declare_lost_command{s7, 1});
+    BOOST_TEST(code(layout_call(s7, "")) == 409);
+    BOOST_TEST(code(boot_call(s7, d, std::nullopt)) == 409);
+    relay_world fresh;
+    const auto [st, s] = fresh.call({{"Op", "Status"}, {"Server", s7}});
+    BOOST_TEST(st == 200);
+    BOOST_TEST(s.at("ServiceVmLayout").is_null());
+    BOOST_TEST(s.at("BootImages").as_array().empty());
 }

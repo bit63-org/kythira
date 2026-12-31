@@ -43,11 +43,13 @@
 #include <kythira/ec2/ec2_fleet.hpp>
 
 #include "helm/mailbox.hpp"
+#include "proto/boot_image.hpp"
 #include "proto/envelope.hpp"
 #include "proto/host_lifecycle.hpp"
 #include "proto/link.hpp"
 #include "proto/power_policy.hpp"
 #include "proto/report.hpp"
+#include "proto/service_vm_layout.hpp"
 
 #include <cstdint>
 #include <deque>
@@ -223,6 +225,18 @@ public:
     [[nodiscard]] auto power_policy() const -> const std::optional<ak::proto::PowerPolicy>& {
         return _power_policy;
     }
+    /// The service VM layout helm keeps (antikythera
+    /// `ServiceVmLayoutKeeper`): only a verified record of a newer
+    /// generation replaces it.
+    [[nodiscard]] auto service_vm_layout() const
+        -> const std::optional<ak::proto::ServiceVmLayout>& {
+        return _layout;
+    }
+    /// The host's hull assignment helm keeps (antikythera `HostBooter`):
+    /// only a verified record of a newer assignment version replaces it.
+    [[nodiscard]] auto boot_image() const -> const std::optional<ak::proto::BootImage>& {
+        return _boot_image;
+    }
     [[nodiscard]] auto outcomes() const -> const std::vector<ak::proto::CommandOutcome>& {
         return _outcomes;
     }
@@ -321,7 +335,40 @@ private:
             run_host_power(rec.payload);
         } else if (rec.type == p::RecordType::power_policy) {
             keep_power_policy(rec.payload);
+        } else if (rec.type == p::RecordType::service_vm_layout) {
+            keep_layout(rec.payload);
+        } else if (rec.type == p::RecordType::boot_image) {
+            keep_boot_image(rec.payload);
         }
+    }
+
+    [[nodiscard]] auto verified(ak::proto::KeyId key_id, std::span<const std::byte> signed_bytes,
+                                const ak::proto::Ed25519Signature& signature) const -> bool {
+        const auto key = _keys.find(key_id);
+        return key != _keys.end() && ed25519_verify(key->second, signed_bytes, signature);
+    }
+
+    auto keep_layout(std::span<const std::byte> payload) -> void {
+        namespace p = ak::proto;
+        const auto layout = p::decode_service_vm_layout(payload);
+        if (!layout || layout->server_id != _server ||
+            (_layout && layout->generation <= _layout->generation) ||
+            !verified(layout->key_id, p::service_vm_layout_signed_bytes(payload),
+                      layout->signature)) {
+            return;
+        }
+        _layout = *layout;
+    }
+
+    auto keep_boot_image(std::span<const std::byte> payload) -> void {
+        namespace p = ak::proto;
+        const auto b = p::decode_boot_image(payload);
+        if (!b || b->server_id != _server || b->image.kind != p::HostImageKind::hull ||
+            (_boot_image && b->assignment_version <= _boot_image->assignment_version) ||
+            !verified(b->key_id, p::boot_image_signed_bytes(payload), b->signature)) {
+            return;
+        }
+        _boot_image = *b;
     }
 
     auto keep_power_policy(std::span<const std::byte> payload) -> void {
@@ -558,6 +605,8 @@ private:
     sim_hull _hull;
     std::vector<ak::proto::Record> _received{};
     std::optional<ak::proto::PowerPolicy> _power_policy{};
+    std::optional<ak::proto::ServiceVmLayout> _layout{};
+    std::optional<ak::proto::BootImage> _boot_image{};
     std::vector<ak::proto::CommandOutcome> _outcomes{};
 };
 
