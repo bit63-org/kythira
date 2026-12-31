@@ -1207,6 +1207,36 @@ struct rack_record {
     friend auto operator==(const rack_record&, const rack_record&) -> bool = default;
 };
 
+/// antikythera's `HostImage` descriptor (proto/host_image.hpp): 0x80
+/// bytes, 'AKHI', version 1, a non-zero image key, the kind at 0x18
+/// (hull = 1) and the image's SHA-256 at 0x20. Metal checks only what
+/// it relies on; the EC2 module decodes it strictly, and helm checks the
+/// image key's signature.
+inline constexpr std::size_t host_image_descriptor_size = 0x80;
+inline constexpr std::uint8_t host_image_kind_hull = 1;
+
+/// Why `descriptor` is not a hull descriptor of the image `digest`
+/// names, or nothing (also for an empty descriptor).
+[[nodiscard]] inline auto hull_descriptor_fault(const bytes& descriptor, const bytes& digest)
+    -> std::optional<std::string> {
+    if (descriptor.empty()) {
+        return std::nullopt;
+    }
+    if (descriptor.size() != host_image_descriptor_size || descriptor[0] != 'A' ||
+        descriptor[1] != 'K' || descriptor[2] != 'H' || descriptor[3] != 'I' ||
+        descriptor[4] != 1 || descriptor[5] != 0 || (descriptor[6] == 0 && descriptor[7] == 0)) {
+        return "a descriptor is antikythera's 128-byte signed HostImage";
+    }
+    if (descriptor[0x18] != host_image_kind_hull) {
+        return "the descriptor is not a hull image's";
+    }
+    if (digest.size() != 32 ||
+        !std::equal(digest.begin(), digest.end(), descriptor.begin() + 0x20)) {
+        return "the descriptor names another image than the record's digest";
+    }
+    return std::nullopt;
+}
+
 struct image_record {
     std::uint64_t image_id = 0;
     std::string name;
@@ -1221,6 +1251,16 @@ struct image_record {
     /// VM and service VM images), which an S3 service VM's quote covers.
     /// Empty for none.
     bytes pcr13;
+    /// A `vm_host` image only (task 16c-3): antikythera's signed `HostImage`
+    /// descriptor of the hull image (0x80 bytes, kind hull, its digest this
+    /// record's), which the EC2 module puts in the host's `boot_image`
+    /// record for helm. Empty for none: metal then assigns helm nothing.
+    bytes descriptor;
+    /// With a descriptor only: the SHA-256 of the model profile hosts
+    /// booting this image boot with (antikythera host-model-profiles), one
+    /// image record per release and model. Empty for a hull with a baked
+    /// config (a version 1 `boot_image`).
+    bytes profile_sha256;
     std::int64_t created_ms = 0;
 
     friend auto operator==(const image_record&, const image_record&) -> bool = default;
@@ -1566,8 +1606,12 @@ struct put_image_command {
     bytes digest;
     bytes pcr11;
     /// As `image_record::pcr13`; appended after PCR 11 and written only
-    /// when set.
+    /// when set (or when a descriptor follows it).
     bytes pcr13;
+    /// As `image_record::descriptor` and `profile_sha256`; appended after
+    /// PCR 13 and written only when either is set (task 16c-3).
+    bytes descriptor;
+    bytes profile_sha256;
 
     friend auto operator==(const put_image_command&, const put_image_command&) -> bool = default;
 };
@@ -2055,8 +2099,12 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                     .str(c.s3_key)
                     .octets(c.digest)
                     .octets(c.pcr11);
-                if (!c.pcr13.empty()) {
+                const bool hull = !c.descriptor.empty() || !c.profile_sha256.empty();
+                if (!c.pcr13.empty() || hull) {
                     w.octets(c.pcr13);
+                }
+                if (hull) {
+                    w.octets(c.descriptor).octets(c.profile_sha256);
                 }
             } else if constexpr (std::is_same_v<T, delete_image_command>) {
                 w.u64(c.image_id);
@@ -2278,6 +2326,10 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.pcr11 = r.octets(registry_limits::hash);
             if (!r.rest().empty()) {
                 c.pcr13 = r.octets(registry_limits::hash);
+            }
+            if (!r.rest().empty()) {
+                c.descriptor = r.octets(host_image_descriptor_size);
+                c.profile_sha256 = r.octets(registry_limits::hash);
             }
             return c;
         }
@@ -2652,6 +2704,8 @@ public:
                 .octets(i.digest)
                 .octets(i.pcr11)
                 .octets(i.pcr13)
+                .octets(i.descriptor)
+                .octets(i.profile_sha256)
                 .i64(i.created_ms);
         }
         w.u32(static_cast<std::uint32_t>(_boot_nodes.size()));
@@ -2836,7 +2890,7 @@ private:
     /// 17 added each host's power-on tier, domain, inrush and BMC report
     /// (az-cold-start task 2) after its helm report, and the power domain
     /// section after the racks; older hosts take their role's tier.
-    static constexpr std::uint8_t snapshot_version = 18;
+    static constexpr std::uint8_t snapshot_version = 19;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -4191,6 +4245,19 @@ private:
             return fail(registry_status::invalid_parameter,
                         "an expected PCR 13 is 32 bytes and only a vm_host image's");
         }
+        if (!op.descriptor.empty() && op.role != host_role::vm_host) {
+            return fail(registry_status::invalid_parameter,
+                        "only a vm_host image has an antikythera descriptor");
+        }
+        if (auto f = hull_descriptor_fault(op.descriptor, op.digest)) {
+            return fail(registry_status::invalid_parameter, *f);
+        }
+        if (!op.profile_sha256.empty() &&
+            (op.descriptor.empty() || op.profile_sha256.size() != 32 ||
+             std::ranges::all_of(op.profile_sha256, [](std::uint8_t b) { return b == 0; }))) {
+            return fail(registry_status::invalid_parameter,
+                        "a model profile is a non-zero SHA-256 and needs the image's descriptor");
+        }
         if (auto f = placement_fault(host_class::storage, op.role, op.kind)) {
             return fail(registry_status::invalid_parameter, *f);
         }
@@ -4198,7 +4265,8 @@ private:
             if (i.name == op.name) {
                 if (i.role == op.role && i.kind == op.kind && i.s3_bucket == op.s3_bucket &&
                     i.s3_key == op.s3_key && i.digest == op.digest && i.pcr11 == op.pcr11 &&
-                    i.pcr13 == op.pcr13) {
+                    i.pcr13 == op.pcr13 && i.descriptor == op.descriptor &&
+                    i.profile_sha256 == op.profile_sha256) {
                     return {.id = id, .existing = true};
                 }
                 auto r = fail(registry_status::image_exists,
@@ -4216,6 +4284,8 @@ private:
                        .digest = op.digest,
                        .pcr11 = op.pcr11,
                        .pcr13 = op.pcr13,
+                       .descriptor = op.descriptor,
+                       .profile_sha256 = op.profile_sha256,
                        .created_ms = _clock_ms};
         const auto id = i.image_id;
         _images.emplace(id, std::move(i));
@@ -5023,6 +5093,10 @@ private:
             i.pcr11 = r.octets(registry_limits::hash);
             if (version >= 12) {
                 i.pcr13 = r.octets(registry_limits::hash);
+            }
+            if (version >= 19) {
+                i.descriptor = r.octets(host_image_descriptor_size);
+                i.profile_sha256 = r.octets(registry_limits::hash);
             }
             i.created_ms = r.i64();
             const auto id = i.image_id;

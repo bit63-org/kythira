@@ -80,8 +80,10 @@
 ///                                   dialled with the node's certificate
 ///                                   and CA: the `helm` power driver on boot
 ///                                   nodes, and on the leader the drive
-///                                   sanitizer and each antikythera host's
-///                                   helm report, read once a minute.
+///                                   sanitizer, each antikythera host's
+///                                   helm report, read once a minute, and
+///                                   the records helm boots from (its
+///                                   service VM layout and hull image).
 ///                                   [none: helm steps fail saying so,
 ///                                   sanitize steps wait]
 ///   KYTHIRA_METAL_WORKFLOW_INTERVAL_MS  the leader's pass interval [1000]
@@ -948,6 +950,7 @@ public:
                 _helm_reports = std::make_unique<m::helm_report_agent>(
                     *_registry, _helm->relay(),
                     "helm-reports@" + kythira::host_node_id_text(_settings.node_id));
+                _helm_records = std::make_unique<m::helm_records_agent>(*_registry, _helm->relay());
             }
         }
         return _helm.get();
@@ -1592,6 +1595,12 @@ private:
                                  .count();
             try {
                 (void)_engine->tick(now);
+                // Between the engine and the boot agent: a host that just
+                // entered booting has its layout and image stored for helm
+                // before the boot's power order is recorded (task 16c-3).
+                if (_helm_records) {
+                    (void)_helm_records->tick(now);
+                }
                 if (_agent) {
                     (void)_agent->tick(now);
                 }
@@ -1648,6 +1657,7 @@ private:
     std::unique_ptr<m::helm_drive_sanitizer> _helm_sanitizer;
 #endif
     std::unique_ptr<m::helm_report_agent> _helm_reports;
+    std::unique_ptr<m::helm_records_agent> _helm_records;
     std::unique_ptr<api_type> _api;
     std::unique_ptr<kythira::https::server> _server;
     // The boot layer (task 5b-2).

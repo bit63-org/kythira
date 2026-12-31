@@ -135,8 +135,13 @@ the order `data`, `manifest`, `descriptor`, `release` per image, then the
 ledger entry; an existing object with equal bytes is skipped, with
 different bytes is an error. It then calls `PutImage` for each kind metal
 boots (`discovery`, `wipe`, `kythira_host`, `service_vm`) with the
-expected PCRs. antikythera's kinds need no registration: helm finds them
-by digest from the controller's `boot_image`.
+expected PCRs. antikythera's kinds are fetched by helm by digest from
+the controller's `boot_image`, but metal must still know which hull a
+host boots: a `vm_host` image record per release and model carries the
+hull's signed `descriptor` and the model profile's digest (`PutImage`
+`Descriptor`, `ProfileSha256`; metal-host-lifecycle task 16c-3), from
+which the EC2 module signs each host's `boot_image`. The publisher does
+not register those yet.
 
 Splitting sign from publish keeps the key-holding job off any machine in
 the fleet, and the store-writing job away from any key.

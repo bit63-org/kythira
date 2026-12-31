@@ -696,6 +696,27 @@ is one PR unless noted.
     on a mixed layout, a service VM not running), and `DescribeHosts`
     shows both as `Helm`. Nothing acts on a fault yet: task 21c is where
     custody from helm decides trust
+  - [x] 16c-3. The records helm boots from (antikythera hull task 13a's
+    `service_vm_layout`, link 36, and host-model-profiles task 5's
+    `boot_image` version 2). The relay signs and stores both as outbox
+    frames, like the power policy: `ServiceVmLayout` (a new generation
+    only when the lines change; no lines removes the service VMs) and
+    `BootImage` (a new assignment version only when the descriptor or
+    profile changes; version 2 when a profile is named), each shown by
+    `Status`. A `vm_host` image record carries antikythera's signed hull
+    `HostImage` descriptor (whose digest must be the record's) and the
+    model profile's SHA-256 (`PutImage` `Descriptor`, `ProfileSha256`;
+    snapshot v19): one image record per release and model, so the
+    host's image names its model. The leader's `helm_records_agent`
+    sends each antikythera host its running layout (`vm_host` only) and
+    its image's descriptor and profile whenever they change, after a
+    failure, and every 10 minutes, between the workflow engine and the
+    boot agent so a host entering `booting` has them before the boot's
+    power order. The antikythera-proto pin moved to AK b99140d for record
+    36. EC2 also refuses the BlueField-2 mailbox MAC 02:41:4b:4d:42:01
+    for an interface, chosen or allocated. Not here: the release
+    pipeline registering those image records (it registers metal's own
+    kinds only), and a per-host model apart from its image record
 
 - [ ] 17. Real hardware run
   - One Redfish host through the whole lifecycle on Clark's go

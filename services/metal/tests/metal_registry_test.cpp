@@ -65,6 +65,24 @@ auto hash_of(std::uint64_t seed) -> m::bytes {
     return out;
 }
 
+/// antikythera's HostImage descriptor of a hull image with `digest`, as
+/// far as metal reads it (task 16c-3).
+auto hull_descriptor(const m::bytes& digest) -> m::bytes {
+    m::bytes d(m::host_image_descriptor_size, 0);
+    d[0] = 'A';
+    d[1] = 'K';
+    d[2] = 'H';
+    d[3] = 'I';
+    d[4] = 1;
+    d[6] = 9;
+    d[0x08] = 41;
+    d[0x10] = 0x10;
+    d[0x18] = m::host_image_kind_hull;
+    std::ranges::copy(digest, d.begin() + 0x20);
+    std::fill(d.begin() + 0x40, d.end(), std::uint8_t{0x5A});
+    return d;
+}
+
 auto identity_of(std::uint64_t machine) -> m::host_identity {
     return {.ek_hash = hash_of(machine),
             .macs = {mac_of(machine), mac_of(machine, 1)},
@@ -671,6 +689,79 @@ BOOST_AUTO_TEST_CASE(images_and_boot_nodes) {
     BOOST_TEST(h.run(img).id == image_id + 1);
 }
 
+// Task 16c-3: a vm_host image carries antikythera's signed hull descriptor
+// and, per model, the profile hosts boot it with; both survive a snapshot,
+// and a version 18 snapshot restores its images without them.
+BOOST_AUTO_TEST_CASE(a_vm_host_image_carries_its_hull_descriptor_and_profile) {
+    harness h;
+    m::put_image_command img{.name = "hull-41-r640",
+                             .role = m::host_role::vm_host,
+                             .kind = m::host_kind::antikythera,
+                             .s3_bucket = "images",
+                             .s3_key = "UNIQUEKEY",
+                             .digest = hash_of(1),
+                             .pcr11 = hash_of(2),
+                             .descriptor = hull_descriptor(hash_of(1)),
+                             .profile_sha256 = hash_of(5)};
+    const auto bad = [&](auto change) {
+        auto c = img;
+        c.name = "bad";
+        change(c);
+        return h.run(c).status == m::registry_status::invalid_parameter;
+    };
+    BOOST_TEST(bad([](auto& c) { c.descriptor.pop_back(); }));
+    BOOST_TEST(bad([](auto& c) { c.descriptor[0] = 'X'; }));
+    BOOST_TEST(bad([](auto& c) { c.descriptor[6] = 0; }));                 // no image key
+    BOOST_TEST(bad([](auto& c) { c.descriptor[0x18] = 2; }));              // not a hull
+    BOOST_TEST(bad([](auto& c) { c.digest = hash_of(7); }));               // another image
+    BOOST_TEST(bad([](auto& c) { c.profile_sha256 = m::bytes(32, 0); }));  // all zero
+    BOOST_TEST(bad([](auto& c) { c.profile_sha256.pop_back(); }));
+    BOOST_TEST(bad([](auto& c) { c.descriptor.clear(); }));  // a profile needs a descriptor
+    BOOST_TEST(bad([](auto& c) {
+        c.role = m::host_role::khold;
+        c.kind = m::host_kind::linux_host;
+    }));
+    auto r = h.run(img);
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    const auto id = r.id;
+    BOOST_TEST((h.sm.image(id)->descriptor == img.descriptor));
+    BOOST_TEST((h.sm.image(id)->profile_sha256 == img.profile_sha256));
+    // The same again is the same image; another profile under the name is not.
+    BOOST_TEST(h.run(img).existing);
+    auto other = img;
+    other.profile_sha256 = hash_of(6);
+    BOOST_TEST((h.run(other).status == m::registry_status::image_exists));
+    // Without a profile: a hull with a baked config.
+    auto baked = img;
+    baked.name = "hull-41-baked";
+    baked.s3_key = "baked";
+    baked.profile_sha256.clear();
+    BOOST_TEST_REQUIRE(h.run(baked).ok());
+    sm_type copy;
+    copy.restore_from_snapshot(h.sm.get_state(), h.index);
+    BOOST_TEST((copy.image(id)->descriptor == img.descriptor));
+    BOOST_TEST((copy.image(id)->profile_sha256 == img.profile_sha256));
+    BOOST_TEST((copy.get_state() == h.sm.get_state()));
+    // A version 18 snapshot: no descriptor or profile after PCR 13.
+    harness one;
+    BOOST_TEST_REQUIRE(one.run(img).ok());
+    auto state = one.sm.get_state();
+    const std::string_view key = "UNIQUEKEY";
+    const auto at = std::search(state.begin(), state.end(), key.begin(), key.end(),
+                                [](std::byte b, char c) { return b == std::byte(c); });
+    BOOST_TEST_REQUIRE((at != state.end()));
+    // After the key: digest and PCR 11 (4 + 32 each), an empty PCR 13 (4).
+    const auto descriptor_at = at + static_cast<std::ptrdiff_t>(key.size()) + 36 + 36 + 4;
+    state.erase(descriptor_at, descriptor_at + 4 + 128 + 4 + 32);
+    state[0] = std::byte{18};
+    sm_type old;
+    old.restore_from_snapshot(state, one.index);
+    const auto first = old.images().begin()->first;
+    BOOST_TEST(old.image(first)->descriptor.empty());
+    BOOST_TEST(old.image(first)->profile_sha256.empty());
+    BOOST_TEST(old.image(first)->name == img.name);
+}
+
 // Task 2b, Requirement 1.7: racks name a spine and a power domain; a host
 // names its rack in any state, and only a rack that exists.
 BOOST_AUTO_TEST_CASE(racks_name_the_failure_domains_above_a_host) {
@@ -941,7 +1032,7 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
         BOOST_TEST((old.get_state() == current));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{19};
+    v1[0] = std::byte{20};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -1089,6 +1180,15 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                           .digest = hash_of(1),
                                           .pcr11 = hash_of(2),
                                           .pcr13 = hash_of(3)});
+    ops.emplace_back(m::put_image_command{.name = "hull-profiled",
+                                          .role = m::host_role::vm_host,
+                                          .kind = m::host_kind::antikythera,
+                                          .s3_bucket = "b",
+                                          .s3_key = "p",
+                                          .digest = hash_of(1),
+                                          .pcr11 = hash_of(2),
+                                          .descriptor = hull_descriptor(hash_of(1)),
+                                          .profile_sha256 = hash_of(4)});
     ops.emplace_back(m::delete_image_command{.image_id = 8});
     ops.emplace_back(m::put_boot_node_command{
         .id = "bn", .certificate_fingerprint = hash_of(5), .address = "a"});
@@ -1202,7 +1302,7 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                                .max_duration_ms = 600'000});
     ops.emplace_back(
         m::end_recovery_command{.exit = raft::recovery_exit::timed_out, .still_silent = {3, 9}});
-    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 14);
+    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 15);
 
     std::mt19937_64 rng(42);
     sm_type a;
@@ -1268,8 +1368,16 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                 older.insert(before_pcr);
             }
         } else if (const auto* pi = std::get_if<m::put_image_command>(&op)) {
-            if (!pi->pcr13.empty()) {  // before task 7c's PCR 13
-                older = {bytes.size() - 4 - pi->pcr13.size()};
+            // Before task 16c-3's descriptor and profile, and before task
+            // 7c's PCR 13.
+            const bool hull = !pi->descriptor.empty() || !pi->profile_sha256.empty();
+            const auto before_descriptor =
+                bytes.size() - (hull ? 8 + pi->descriptor.size() + pi->profile_sha256.size() : 0);
+            if (hull) {
+                older.insert(before_descriptor);
+            }
+            if (!pi->pcr13.empty() || hull) {
+                older.insert(before_descriptor - 4 - pi->pcr13.size());
             }
         } else if (std::holds_alternative<m::open_window_command>(op)) {
             older = {bytes.size() - 1};  // before task 21b's confirmation flag

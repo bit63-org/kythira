@@ -15,7 +15,10 @@
 // - the sanitizer orders one sanitize per service VM holding a released
 //   drive, waits, and finishes or refuses on hull's results;
 // - a fresh step on a card host that is off powers it on, as the boot
-//   agent calls the driver.
+//   agent calls the driver;
+// - the records agent (task 16c-3) gives each antikythera host's helm its
+//   service VM layout and the hull image (and model profile) its image
+//   record describes, again only on a change, a failure or a refresh.
 
 #define BOOST_TEST_MODULE metal_helm_driver_test
 #include <boost/test/unit_test.hpp>
@@ -64,6 +67,12 @@ struct fake_relay {
     std::optional<std::pair<unsigned, std::string>> force_answer;
     std::optional<boost::json::object> power_policy;  ///< what PowerPolicy stored
     int policy_calls = 0;
+    std::optional<std::string> layout;  ///< what ServiceVmLayout stored
+    std::uint64_t generation = 0;
+    std::optional<boost::json::object> boot;  ///< what BootImage stored
+    std::uint64_t boot_version = 0;
+    int layout_calls = 0;
+    int boot_calls = 0;
 
     auto transport() -> m::link_transport {
         return [this](std::string body) -> std::optional<std::pair<unsigned, std::string>> {
@@ -170,6 +179,35 @@ struct fake_relay {
             }
             return {200, boost::json::serialize(
                              boost::json::object{{"Version", version}, {"Changed", changed}})};
+        }
+        if (op == "ServiceVmLayout") {
+            ++layout_calls;
+            if (!can_sign) {
+                return {503, R"({"Error":"Unavailable","Message":"no signing key"})"};
+            }
+            const std::string want(o.at("Layout").as_string());
+            const bool changed = layout != want;
+            if (changed) {
+                layout = want;
+                ++generation;
+            }
+            return {200, boost::json::serialize(boost::json::object{{"Generation", generation},
+                                                                    {"Changed", changed}})};
+        }
+        if (op == "BootImage") {
+            ++boot_calls;
+            if (!can_sign) {
+                return {503, R"({"Error":"Unavailable","Message":"no signing key"})"};
+            }
+            boost::json::object want{{"Descriptor", o.at("Descriptor")},
+                                     {"ProfileSha256", o.at("ProfileSha256")}};
+            const bool changed = boot != want;
+            if (changed) {
+                boot = want;
+                ++boot_version;
+            }
+            return {200, boost::json::serialize(
+                             boost::json::object{{"Version", boot_version}, {"Changed", changed}})};
         }
         const std::string origin(o.at("Origin").as_string());
         auto [it, fresh] = orders.try_emplace(origin);
@@ -533,6 +571,156 @@ BOOST_AUTO_TEST_CASE(the_report_agent_brings_helms_reports_in_when_they_change) 
     // A relay that is away leaves the record as it is.
     relay.force_answer = std::pair<unsigned, std::string>{0, ""};
     BOOST_TEST(agent.tick(now + 244'000) == 0U);
+}
+
+// ---- the records helm boots from (task 16c-3) -----------------------------------
+
+namespace {
+
+auto hull_descriptor(std::uint8_t fill) -> m::bytes {
+    m::bytes d(m::host_image_descriptor_size, 0);
+    d[0] = 'A';
+    d[1] = 'K';
+    d[2] = 'H';
+    d[3] = 'I';
+    d[4] = 1;
+    d[6] = 9;
+    d[0x18] = m::host_image_kind_hull;
+    std::fill(d.begin() + 0x20, d.begin() + 0x40, fill);
+    return d;
+}
+
+auto put_hull(m::local_registry& r, std::int64_t& now, const std::string& name, std::uint8_t fill,
+              m::bytes profile) -> std::uint64_t {
+    const auto res = r.propose({.now_ms = ++now,
+                                .actor = "operator",
+                                .op = m::put_image_command{.name = name,
+                                                           .role = m::host_role::vm_host,
+                                                           .kind = m::host_kind::antikythera,
+                                                           .s3_bucket = "images",
+                                                           .s3_key = name,
+                                                           .digest = m::bytes(32, fill),
+                                                           .pcr11 = m::bytes(32, 2),
+                                                           .descriptor = hull_descriptor(fill),
+                                                           .profile_sha256 = std::move(profile)}});
+    BOOST_TEST_REQUIRE(res.has_value());
+    BOOST_TEST_REQUIRE(res->ok(), res->detail);
+    return res->id;
+}
+
+auto update(m::local_registry& r, std::int64_t& now, m::update_host_command u) -> void {
+    const auto res = r.propose({.now_ms = ++now, .actor = "operator", .op = std::move(u)});
+    BOOST_TEST_REQUIRE(res.has_value());
+    BOOST_TEST_REQUIRE(res->ok(), res->detail);
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(the_records_agent_gives_helm_its_layout_and_hull_image) {
+    m::local_registry r;
+    std::int64_t now = 1000;
+    fake_relay relay;
+    relay.server = register_kvm(r, now);
+    m::helm_relay client(relay.transport());
+    m::helm_records_agent agent(r, client, 600'000, 5'000);
+    // A vm_host with no layout and no image: helm is told it has no
+    // service VMs, and is assigned nothing.
+    BOOST_TEST(agent.tick(now) == 1U);
+    BOOST_TEST((relay.layout == std::optional<std::string>{""}));
+    BOOST_TEST(!relay.boot.has_value());
+    BOOST_TEST(agent.tick(now + 1000) == 0U);  // nothing changed: no call
+    BOOST_TEST(relay.layout_calls == 1);
+    // An image with a descriptor and a model profile is assigned at once.
+    const auto image = put_hull(r, now, "hull-41-r640", 0x41, m::bytes(32, 0xCC));
+    m::update_host_command u{.host_id = relay.server};
+    u.image_id = image;
+    update(r, now, u);
+    BOOST_TEST(agent.tick(now + 2000) == 1U);
+    BOOST_REQUIRE(relay.boot.has_value());
+    BOOST_TEST(relay.boot->at("Descriptor").as_string() ==
+               m::helm_detail::hex(hull_descriptor(0x41)));
+    BOOST_TEST(relay.boot->at("ProfileSha256").as_string() == std::string(64, 'c'));
+    BOOST_TEST(relay.boot_version == 1U);
+    // A layout is the lines metal renders for the boot's frame.
+    m::service_layout layout{.vms = {{.service = m::service_kind::s3_storage,
+                                      .drives = {"S3"},
+                                      .cpus = "11,12",
+                                      .memory_mib = 6144,
+                                      .net = "port 0000:42:00.1"}},
+                             .mixed = false};
+    m::update_host_command ul{.host_id = relay.server};
+    ul.layout = layout;
+    update(r, now, ul);
+    const auto h = read_host(r, relay.server);
+    BOOST_TEST_REQUIRE(h.layout.vms.size() == 1U);  // registered: applied at once
+    BOOST_TEST(agent.tick(now + 3000) == 1U);
+    BOOST_TEST((relay.layout == std::optional{m::render_service_vm_lines(layout)}));
+    BOOST_TEST(relay.generation == 2U);
+    BOOST_TEST(relay.boot_version == 1U);  // the same image: not a new assignment
+    // A baked hull (no profile) is a new assignment.
+    const auto baked = put_hull(r, now, "hull-42-baked", 0x42, {});
+    u.image_id = baked;
+    update(r, now, u);
+    BOOST_TEST(agent.tick(now + 4000) == 1U);
+    BOOST_TEST(relay.boot->at("ProfileSha256").is_null());
+    BOOST_TEST(relay.boot_version == 2U);
+    // With no signing key the call fails, is tried again after the retry
+    // time only, and then succeeds.
+    const auto other = put_hull(r, now, "hull-43-r640", 0x43, m::bytes(32, 0xDD));
+    u.image_id = other;
+    update(r, now, u);
+    relay.can_sign = false;
+    BOOST_TEST(agent.tick(now + 5000) == 0U);
+    BOOST_TEST(agent.last_error(relay.server).find("no signing key") != std::string::npos);
+    const auto calls = relay.layout_calls;
+    BOOST_TEST(agent.tick(now + 6000) == 0U);
+    BOOST_TEST(relay.layout_calls == calls);  // waiting
+    relay.can_sign = true;
+    BOOST_TEST(agent.tick(now + 11'000) == 1U);
+    BOOST_TEST(agent.last_error(relay.server).empty());
+    BOOST_TEST(relay.boot_version == 3U);
+    // Every refresh_ms it is sent again, in case the EC2 module lost it;
+    // the relay stores nothing new.
+    BOOST_TEST(agent.tick(now + 12'000) == 0U);
+    BOOST_TEST(agent.tick(now + 612'000) == 1U);
+    BOOST_TEST(relay.boot_version == 3U);
+    BOOST_TEST(relay.generation == 2U);
+}
+
+BOOST_AUTO_TEST_CASE(only_antikythera_hosts_get_records_and_only_vm_hosts_a_layout) {
+    m::local_registry r;
+    std::int64_t now = 1000;
+    fake_relay relay;
+    m::register_host_command c;
+    c.role = m::host_role::khold;
+    c.kind = m::host_kind::linux_host;
+    c.identity = {.ek_hash = m::bytes(32, 8), .macs = {"02:00:00:00:00:08"}, .serial = "SN-8"};
+    BOOST_TEST_REQUIRE(r.propose({.now_ms = ++now, .actor = "operator", .op = c})->ok());
+    m::helm_relay client(relay.transport());
+    m::helm_records_agent agent(r, client);
+    BOOST_TEST(agent.tick(now) == 0U);
+    BOOST_TEST(relay.layout_calls == 0);
+    BOOST_TEST(relay.boot_calls == 0);
+    // The records a host wants, from its record and its image's.
+    m::host_record h;
+    h.kind = m::host_kind::antikythera;
+    h.role = m::host_role::khold;
+    BOOST_TEST_REQUIRE(r.read([&](const m::registry_state_machine<>& sm) {
+        BOOST_TEST(!m::helm_records_for(sm, h).layout.has_value());
+        h.image_id = 99;  // no such image: nothing assigned
+        BOOST_TEST(m::helm_records_for(sm, h).descriptor.empty());
+    }));
+}
+
+BOOST_AUTO_TEST_CASE(the_relays_record_answers_decode_strictly) {
+    BOOST_TEST(m::decode_helm_versioned_answer(R"({"Generation":3,"Changed":false})", "Generation")
+                   .value() == 3U);
+    BOOST_TEST(
+        !m::decode_helm_versioned_answer(R"({"Generation":0,"Changed":true})", "Generation").ok());
+    BOOST_TEST(
+        !m::decode_helm_versioned_answer(R"({"Version":3,"Changed":true})", "Generation").ok());
+    BOOST_TEST(!m::decode_helm_versioned_answer(R"({"Version":3})", "Version").ok());
+    BOOST_TEST(!m::decode_helm_versioned_answer("[]", "Version").ok());
 }
 
 // ---- power-on policy (az-cold-start task 2c) ----------------------------------
