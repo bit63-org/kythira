@@ -474,6 +474,16 @@ is extended as the rest land.
     command, blocking `BZPOPMIN`/`BZPOPMAX`/`BZMPOP` on key watches,
     shortest round-trip score printing, engine rows, format gate level
   - _Requirements: 38.1-38.4_
+  - Progress (2026-12-31): the `zset` type in every store (memory,
+    engine rows, multi-version shared chunks), snapshots, RDB types 3, 5,
+    12 and 17, `DUMP`/`RESTORE`/import/export/copy/verify, Redis's own
+    score printing (Grisu2, checked on 100,000 doubles), format level 8,
+    and `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE`
+    `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` (+ legacy ranges)
+    `ZREMRANGEBY*` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER`. Left: `ZRANGESTORE`,
+    `ZMPOP`, `ZSCAN`, `ZINTER`/`ZUNION`/`ZDIFF` (+ `STORE`),
+    `ZINTERCARD`, sorted sets in `MULTI` and scripts, the blocking pops,
+    and the differential generator and client-suite shapes.
 
 - [ ] 38. Geo
   - Geohash scores over zsets; reads on the serving node;
