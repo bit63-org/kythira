@@ -24,6 +24,29 @@ still need Clark's go to create.
   per-model configuration (hull.conf allow-list, helm guest
   `helm.conf`, card init lines) out of the image into a signed,
   measured record, and for antikythera #363.
+  Built in antikythera #393 (merged 12-31; `release/build-images.sh`,
+  `release/assemble.sh`, CI job `release images (test fleet)`; docs
+  `docs/release-images.md`): all five kinds for the **test fleet
+  only** (coordinator's pick, 12-31, easy to change), plus the
+  hull-storage UKI and the kvm installer; it refuses any other fleet.
+  Open before a real fleet's release, tracked as antikythera
+  host-model-profiles tasks 11-15:
+  - helm's identity from outside the image: the helm guest's and the
+    card's `helm.conf` bake a numeric `server-id`, the host's
+    certificate and its controller, so neither is one image per
+    fleet; the fleet profile also needs the fleet's helm values
+    (controller address and CA, enroll endpoint): the test fleet
+    stands its boot CA in for the controller CA (task 11);
+  - huge pages on a release hull: no per-machine `hugepages=N` on its
+    command line and none reserved at runtime (task 12);
+  - images that hold signed images (installer, hull-storage, card
+    container): built here from unsigned parts and listed under
+    `assemble` in the manifest; the sign stage must sign the inner
+    images, run `release/assemble.sh --signed` in the release builder,
+    then sign what it makes (task 13; this spec's task 7c);
+  - the kvm installer is per model (its `--disk` argument) (task 14);
+  - the card carries helm alone (cross-built with `AK_VFIO_USER=OFF`)
+    (task 15).
 
 - [x] 2. `releases/`: the fleet profile parser and `releases/fleets/test.conf`;
   `releases/antikythera.ref`, read by the Metal Module job's `AK_REF`;
@@ -153,6 +176,15 @@ still need Clark's go to create.
     the profile's db certificate. Not yet run: it needs
     `image-publish-<fleet>`. Left: booting the service VM kinds from
     the release.
+  - [ ] 7c. antikythera's images in the release: the build job runs
+    antikythera's `release/build-images.sh` (its packages in
+    `release/packages.txt`, which the release builder must carry, with
+    the arm64 multiarch libraries), and the sign job signs hull.efi,
+    the card's UKIs and the helm guest's and storage VM's descriptors
+    first, then runs `release/assemble.sh --build OUT --signed DIR`
+    (with kythira's service VM images for the installer) in the
+    release builder, and signs and packs the installer, hull-storage
+    UKI and card container it makes (task 1's "assemble" list).
 
 - [ ] 8. Publish: `releases/publish.py` (ordered, idempotent writes to
   `v1/images/<digest>/`, conditional ledger put) and metal `PutImage`
