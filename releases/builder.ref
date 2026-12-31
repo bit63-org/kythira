@@ -7,4 +7,4 @@
 # digest. release-builder.yml builds releases/builder/Dockerfile and
 # prints the digest; a pull request moves this line. The package is
 # private, so the jobs log in with their token (packages: read).
-ghcr.io/bit63-org/kythira-release-builder@sha256:a78b18e68f18eb347210bb48cdf298d763a8de06c2f8f293c29746ea7b7f8255
+ghcr.io/bit63-org/kythira-release-builder@sha256:b361419aef9145fec89310f0cbf30410ca8a0531c9c19c0e3ceb1e9695b01f27
