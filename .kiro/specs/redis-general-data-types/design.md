@@ -848,6 +848,15 @@ connection limit and the idle timer read. Parameters a node cannot change
 at run time (its listeners, its files, limits fixed at start) are marked
 `set: no` and refused as immutable.
 
+As built (task 45, third part): `CLIENT LIST` and `KILL` fan out to the
+gateways a node knows (its peers, the layer membership group's gateways
+and those of the nodes holding its groups, as pub/sub's broadcast does)
+with `KYTHIRA.CLIENTS LIST|KILL`, which a gateway answers from its own
+connections. Client ids are `counter << 12 | node`, unique across the
+cluster, so an id names one connection. Each connection keeps a record
+of what its last command left (name, user, protocol, `MULTI` and `WATCH`
+counts, flags), refreshed around each command, which any thread reads.
+
 ### Component 22: Redis 8 types
 
 Each type is a command family registered in the command registry with its

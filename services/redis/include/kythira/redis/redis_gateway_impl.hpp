@@ -46,12 +46,18 @@ public:
     connection(redis_gateway& gw, tcp::socket socket,
                std::shared_ptr<boost::asio::ssl::context> ssl_ctx)
         : _gw(gw),
+          _created(std::chrono::steady_clock::now()),
+          _fd(static_cast<std::int64_t>(socket.native_handle())),
+          _last_interaction(_created),
           _strand(boost::asio::make_strand(gw._io)),
           _idle_timer(_strand),
           _pause_timer(_strand) {
         boost::system::error_code ec;
         (void)socket.set_option(tcp::no_delay(true), ec);
-        _session._client_id = ++gw._next_client_id;
+        _session._client_id = gw.next_client_id();
+        if (auto local = socket.local_endpoint(ec); !ec) {
+            _laddr = local.address().to_string() + ":" + std::to_string(local.port());
+        }
         auto remote = socket.remote_endpoint(ec);
         if (!ec) {
             _session._rate_key = redis_auth_limiter::rate_key(remote.address());
@@ -134,6 +140,35 @@ public:
     auto close_unstranded() -> void { do_close(); }
 
     [[nodiscard]] auto source() const -> const std::string& { return _session._source; }
+
+    /// `CLIENT LIST`'s view of this connection (task 45), from any thread:
+    /// what the last command left, refreshed around every command.
+    [[nodiscard]] auto client_record() -> redis_client_info::record {
+        redis_client_info::record r;
+        {
+            std::lock_guard lock(_info_mu);
+            r = _info;
+            const auto now = std::chrono::steady_clock::now();
+            r._age_s = std::chrono::duration_cast<std::chrono::seconds>(now - _created).count();
+            r._idle_s =
+                std::chrono::duration_cast<std::chrono::seconds>(now - _last_interaction).count();
+        }
+        r._id = _session._client_id;
+        r._addr = _session._source;
+        r._laddr = _laddr;
+        r._fd = _fd;
+        r._blocked = _is_parked.load();
+        const auto counts = _gw._pubsub.counts(_session._conn_id);
+        r._sub = counts[0];
+        r._psub = counts[1];
+        r._ssub = counts[2];
+        r._pubsub = counts[0] + counts[1] + counts[2] != 0;
+        return r;
+    }
+
+    /// The same for the connection's own session, as the command running
+    /// on it sees itself (`CLIENT INFO`).
+    [[nodiscard]] auto is_session(const session* s) const -> bool { return s == &_session; }
 
     /// A pub/sub message from any thread (task 29). Past the output buffer
     /// limit the subscriber is too slow: it is disconnected, as Redis's
@@ -513,6 +548,7 @@ private:
             if (!q._prebuilt.empty()) {
                 reply = std::move(q._prebuilt);
             } else {
+                note_command(q._cmd, true);
                 try {
                     reply = _gw.execute(_session, q._cmd);
                 } catch (const std::exception& e) {
@@ -538,6 +574,21 @@ private:
                         self->arm_idle();
                     }
                 });
+            }
+            if (q._prebuilt.empty()) {
+                note_command(q._cmd, false);
+            }
+            // CLIENT REPLY (task 45): OFF drops every reply, SKIP the next
+            // command's. The SKIP command's own reply is empty already.
+            if (_session._reply_off) {
+                reply.clear();
+            } else if (_session._reply_skip) {
+                reply.clear();
+                _session._reply_skip = false;
+            }
+            if (_session._reply_skip_next) {
+                _session._reply_skip_next = false;
+                _session._reply_skip = true;
             }
             if (!reply.empty()) {
                 queue_reply(reply);
@@ -715,7 +766,38 @@ private:
         _gw.unregister_connection(this);
     }
 
+    /// Refreshes `_info` from the session on the worker running the
+    /// command: its name when it starts (CLIENT INFO names itself), the
+    /// rest when it has run.
+    auto note_command(const resp_command& cmd, bool starting) -> void {
+        std::lock_guard lock(_info_mu);
+        _last_interaction = std::chrono::steady_clock::now();
+        if (starting) {
+            _info._cmd = redis_client_info::full_name(cmd._argv);
+            return;
+        }
+        _info._name = _session._client_name;
+        _info._user = _session._identity ? _session._identity->_user : std::string{};
+        _info._resp = _session._writer.version();
+        _info._lib_name = _session._lib_name;
+        _info._lib_ver = _session._lib_version;
+        _info._multi = _session._in_multi;
+        _info._multi_count = _session._queued.size();
+        _info._watch = _session._watched.size();
+        _info._readonly = _session._cluster_readonly;
+        _info._no_evict = _session._no_evict;
+        _info._no_touch = _session._no_touch;
+        _info._replica = _session._feed_replica != nullptr;
+    }
+
     redis_gateway& _gw;
+    std::chrono::steady_clock::time_point _created;
+    std::string _laddr;
+    std::int64_t _fd = -1;
+    /// Guards `_info` and `_last_interaction`.
+    std::mutex _info_mu;
+    redis_client_info::record _info;
+    std::chrono::steady_clock::time_point _last_interaction;
     boost::asio::strand<boost::asio::io_context::executor_type> _strand;
     std::optional<tcp::socket> _plain;
     std::optional<ssl_stream> _ssl;
@@ -1290,6 +1372,10 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         if (upper == "KYTHIRA.PUBLISH" || upper == "KYTHIRA.SPUBLISH") {
             return finish(this->handle_internal_publish(s, cmd));
         }
+        // Another gateway's CLIENT LIST or KILL (task 45).
+        if (upper == "KYTHIRA.CLIENTS") {
+            return finish(handle_internal_clients(s, cmd));
+        }
         // A catalog writer's REFRESH (task 23) reaches every gateway,
         // including one without a front end, which keeps its own copy.
         if (upper == "KYTHIRA.DATA" && cmd._argv.size() >= 2 &&
@@ -1322,6 +1408,9 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
     }
     if (upper == "KYTHIRA.PUBLISH" || upper == "KYTHIRA.SPUBLISH") {
         return finish(this->handle_internal_publish(s, cmd));  // refused: not a peer
+    }
+    if (upper == "KYTHIRA.CLIENTS") {
+        return finish(handle_internal_clients(s, cmd));  // refused: not a peer
     }
     // Pub/sub lives at the connection's gateway (task 29, Requirement
     // 31.3), whichever layer runs the front end.
@@ -1598,38 +1687,263 @@ auto redis_gateway<Host, Logger, Metrics>::handle_hello(session& s, const resp_c
 }
 
 template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::next_client_id() -> std::uint64_t {
+    std::uint64_t node = 0;
+    const auto self = this->data().self();
+    if constexpr (std::is_integral_v<std::remove_cvref_t<decltype(self)>>) {
+        node = static_cast<std::uint64_t>(self);
+    } else {
+        node = std::hash<std::remove_cvref_t<decltype(self)>>{}(self);
+    }
+    return ((_next_client_id.fetch_add(1) + 1) << 12U) | (node & 0xFFFU);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::client_records()
+    -> std::vector<std::pair<redis_client_info::record, std::shared_ptr<connection>>> {
+    std::vector<std::shared_ptr<connection>> live;
+    {
+        std::lock_guard<std::mutex> lock(_connections_mutex);
+        live.reserve(_connections.size());
+        for (auto& [ptr, weak] : _connections) {
+            if (auto c = weak.lock()) {
+                live.push_back(std::move(c));
+            }
+        }
+    }
+    std::vector<std::pair<redis_client_info::record, std::shared_ptr<connection>>> out;
+    out.reserve(live.size());
+    for (auto& c : live) {
+        out.emplace_back(c->client_record(), std::move(c));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const auto& a, const auto& b) { return a.first._id < b.first._id; });
+    return out;
+}
+
+/// The lines of `CLIENT LIST`: this gateway's connections, then (when
+/// `everywhere`) every other gateway's, asked with `KYTHIRA.CLIENTS LIST`.
+/// A gateway that does not answer in time is left out, as a node that is
+/// down has no clients to list.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::client_list_text(
+    const session& s, std::optional<redis_client_info::client_type> type,
+    const std::optional<std::vector<std::uint64_t>>& ids, bool everywhere) -> std::string {
+    (void)s;
+    std::string out;
+    for (const auto& [r, c] : client_records()) {
+        if (type && r.type() != *type) {
+            continue;
+        }
+        if (ids && std::find(ids->begin(), ids->end(), r._id) == ids->end()) {
+            continue;
+        }
+        out += redis_client_info::line(r);
+        out += '\n';
+    }
+    if (!everywhere || !this->can_call_peers()) {
+        return out;
+    }
+    std::vector<std::string> argv{"KYTHIRA.CLIENTS", "LIST"};
+    if (type) {
+        constexpr std::string_view names[] = {"normal", "replica", "pubsub", "master"};
+        argv.insert(argv.end(), {"TYPE", std::string(names[static_cast<std::size_t>(*type)])});
+    }
+    if (ids) {
+        argv.emplace_back("ID");
+        for (const auto id : *ids) {
+            argv.push_back(std::to_string(id));
+        }
+    }
+    for (const auto& peer : this->pubsub_peers()) {
+        const auto r = this->exchange(argv, peer, std::chrono::milliseconds{500});
+        if (r._kind != front_end::exchange_result::kind::answered) {
+            continue;
+        }
+        auto tree = parse_resp2_reply(r._reply);
+        if (tree && tree->_kind == redis_reply_kind::bulk) {
+            out += tree->_text;
+        }
+    }
+    return out;
+}
+
+/// `CLIENT KILL`: closes the matching connections here and, when
+/// `everywhere`, on every other gateway; answers how many went.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::client_kill(const session& s,
+                                                       const redis_client_info::kill_filter& f,
+                                                       bool everywhere) -> std::size_t {
+    std::size_t killed = 0;
+    for (const auto& [r, c] : client_records()) {
+        const bool self = c->is_session(&s);
+        if (!f.matches(r, self)) {
+            continue;
+        }
+        ++killed;
+        if (!self) {
+            c->close();
+        }
+    }
+    if (!everywhere || !this->can_call_peers()) {
+        return killed;
+    }
+    std::vector<std::string> argv{"KYTHIRA.CLIENTS", "KILL"};
+    for (auto& a : f.args()) {
+        argv.push_back(std::move(a));
+    }
+    for (const auto& peer : this->pubsub_peers()) {
+        const auto r = this->exchange(argv, peer, std::chrono::milliseconds{500});
+        if (r._kind != front_end::exchange_result::kind::answered) {
+            continue;
+        }
+        auto tree = parse_resp2_reply(r._reply);
+        if (tree && tree->_kind == redis_reply_kind::integer && tree->_integer > 0) {
+            killed += static_cast<std::size_t>(tree->_integer);
+        }
+    }
+    return killed;
+}
+
+/// `KYTHIRA.CLIENTS LIST [TYPE t] [ID id ...]` and `KYTHIRA.CLIENTS KILL
+/// <option> <value> ...`: another gateway's `CLIENT LIST` and `KILL`, run
+/// on this gateway's connections only.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::handle_internal_clients(session& s,
+                                                                   const resp_command& cmd)
+    -> std::string {
+    if (!s._internal) {
+        audit(s, "KYTHIRA.CLIENTS", "internal command from a client");
+        return s._writer.error("NOPERM KYTHIRA.CLIENTS is internal to the gateways");
+    }
+    const auto& a = cmd._argv;
+    const auto sub = a.size() >= 2 ? resp_to_upper(a[1]) : std::string{};
+    if (sub == "LIST") {
+        std::optional<redis_client_info::client_type> type;
+        std::optional<std::vector<std::uint64_t>> ids;
+        for (std::size_t i = 2; i < a.size(); ++i) {
+            const auto opt = resp_to_upper(a[i]);
+            if (opt == "TYPE" && i + 1 < a.size()) {
+                type = redis_client_info::parse_type(a[++i]);
+            } else if (opt == "ID") {
+                ids.emplace();
+                for (++i; i < a.size(); ++i) {
+                    ids->push_back(std::strtoull(a[i].c_str(), nullptr, 10));
+                }
+            }
+        }
+        return s._writer.bulk(client_list_text(s, type, ids, false));
+    }
+    if (sub == "KILL") {
+        const std::vector<std::string> opts(a.begin() + 2, a.end());
+        auto f = redis_client_info::parse_kill(opts, [](const std::string&) { return true; });
+        if (f.index() == 1) {
+            return s._writer.error("ERR " + std::get<1>(f));
+        }
+        return s._writer.integer(static_cast<std::int64_t>(client_kill(s, std::get<0>(f), false)));
+    }
+    return s._writer.error("ERR unknown subcommand for 'kythira.clients'");
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::client_unblock(std::uint64_t id, bool error) -> bool {
+    std::shared_ptr<typename front_end::blocked_client> client;
+    {
+        std::lock_guard lock(this->_block_mu);
+        for (const auto wid : this->_waiters.ids()) {
+            auto* w = this->_waiters.find(wid);
+            if (w != nullptr && !w->_payload->_gone.load() && w->_payload->_session != nullptr &&
+                w->_payload->_session->_client_id == id) {
+                client = *this->_waiters.remove(wid);
+                this->_block_retry.erase(wid);
+                break;
+            }
+        }
+    }
+    if (!client) {
+        return false;
+    }
+    --_stats._blocked_clients;
+    auto& w = client->_session->_writer;
+    auto reply = error ? w.error("UNBLOCKED client unblocked via CLIENT UNBLOCK")
+                       : (client->_request._null_array ? w.null_array() : w.null());
+    if (auto resume = std::move(client->_resume)) {
+        resume(std::move(reply));
+    }
+    return true;
+}
+
+/// `CLIENT` (Requirement 45.2), as Redis 7.4 parses and answers it.
+/// `LIST` and `KILL` span every gateway; `PAUSE` is cluster-wide through
+/// the catalog; `TRACKING`, `CACHING`, `GETREDIR` and `TRACKINGINFO`
+/// describe a connection that is not tracking until client-side caching
+/// (task 46).
+template<typename Host, typename Logger, typename Metrics>
 auto redis_gateway<Host, Logger, Metrics>::handle_client(session& s, const resp_command& cmd)
     -> std::string {
-    if (cmd._argv.size() < 2) {
+    const auto& a = cmd._argv;
+    if (a.size() < 2) {
         if (auto e = authorize(s, "CLIENT", {})) {
             return *e;
         }
         return s._writer.error("ERR wrong number of arguments for 'client' command");
     }
-    auto sub = resp_to_upper(cmd._argv[1]);
+    auto sub = resp_to_upper(a[1]);
+    std::string lower = sub;
+    for (auto& c : lower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    // Each subcommand's arity, checked before ACL as Redis does.
+    struct shape {
+        std::string_view name;
+        int arity;  // Redis's: negative is a minimum
+    };
+    static constexpr shape k_shapes[] = {
+        {"CACHING", 3},      {"GETNAME", 2},  {"GETREDIR", 2}, {"HELP", 2},     {"ID", 2},
+        {"INFO", 2},         {"KILL", -3},    {"LIST", -2},    {"NO-EVICT", 3}, {"NO-TOUCH", 3},
+        {"PAUSE", -3},       {"REPLY", 3},    {"SETINFO", 4},  {"SETNAME", 3},  {"TRACKING", -3},
+        {"TRACKINGINFO", 2}, {"UNBLOCK", -3}, {"UNPAUSE", 2},
+    };
+    const auto* shp = std::find_if(std::begin(k_shapes), std::end(k_shapes),
+                                   [&](const shape& x) { return x.name == sub; });
+    if (shp == std::end(k_shapes)) {
+        return s._writer.error("ERR unknown subcommand '" + a[1] + "'. Try CLIENT HELP.");
+    }
+    const auto n = static_cast<int>(a.size());
+    if ((shp->arity > 0 && n != shp->arity) || (shp->arity < 0 && n < -shp->arity)) {
+        return s._writer.error("ERR wrong number of arguments for 'client|" + lower + "' command");
+    }
     // The subcommand's categories: CLIENT LIST and KILL are @admin.
     if (auto e = authorize(s, "CLIENT|" + sub, {})) {
         return *e;
     }
+    const auto syntax = [&] { return s._writer.error("ERR syntax error"); };
+    const auto on_off = [&](bool& flag) {
+        const auto v = resp_to_upper(a[2]);
+        if (v != "ON" && v != "OFF") {
+            return syntax();
+        }
+        flag = v == "ON";
+        return s._writer.simple_string("OK");
+    };
     if (sub == "SETINFO") {
-        if (cmd._argv.size() != 4) {
-            return s._writer.error("ERR wrong number of arguments for 'client|setinfo' command");
+        auto attr = resp_to_upper(a[2]);
+        if (attr != "LIB-NAME" && attr != "LIB-VER") {
+            return s._writer.error("ERR Unrecognized option '" + a[2] + "'");
         }
-        auto attr = resp_to_upper(cmd._argv[2]);
-        if (attr == "LIB-NAME") {
-            s._lib_name = cmd._argv[3];
-        } else if (attr == "LIB-VER") {
-            s._lib_version = cmd._argv[3];
-        } else {
-            return s._writer.error("ERR Unrecognized option '" + cmd._argv[2] + "'");
+        if (!redis_client_info::valid_name(a[3])) {
+            return s._writer.error("ERR " + a[2] +
+                                   " cannot contain spaces, newlines or special characters.");
         }
+        (attr == "LIB-NAME" ? s._lib_name : s._lib_version) = a[3];
         return s._writer.simple_string("OK");
     }
     if (sub == "SETNAME") {
-        if (cmd._argv.size() != 3) {
-            return s._writer.error("ERR wrong number of arguments for 'client|setname' command");
+        if (!redis_client_info::valid_name(a[2])) {
+            return s._writer.error(
+                "ERR Client names cannot contain spaces, newlines or special characters.");
         }
-        s._client_name = cmd._argv[2];
+        s._client_name = a[2];
         return s._writer.simple_string("OK");
     }
     if (sub == "GETNAME") {
@@ -1641,12 +1955,212 @@ auto redis_gateway<Host, Logger, Metrics>::handle_client(session& s, const resp_
     if (sub == "PAUSE" || sub == "UNPAUSE") {
         // Cluster-wide (redis-migration-tooling task 11c): a catalog
         // record every gateway honours, so it holds clients everywhere.
-        if (sub == "UNPAUSE" && cmd._argv.size() != 2) {
-            return s._writer.error("ERR wrong number of arguments for 'client|unpause' command");
-        }
         return this->client_pause(s, cmd, sub == "PAUSE");
     }
-    return s._writer.error("ERR unknown subcommand '" + cmd._argv[1] + "'. Try CLIENT HELP.");
+    if (sub == "INFO") {
+        for (const auto& [r, c] : client_records()) {
+            if (c->is_session(&s)) {
+                return s._writer.verbatim(redis_client_info::line(r) + "\n");
+            }
+        }
+        // A session without a connection (a forwarded call): its own
+        // fields, as far as it has them.
+        redis_client_info::record r;
+        r._id = s._client_id;
+        r._addr = s._source;
+        r._name = s._client_name;
+        r._cmd = "client|info";
+        r._user = s._identity ? s._identity->_user : std::string{};
+        r._resp = s._writer.version();
+        return s._writer.verbatim(redis_client_info::line(r) + "\n");
+    }
+    if (sub == "LIST") {
+        std::optional<redis_client_info::client_type> type;
+        std::optional<std::vector<std::uint64_t>> ids;
+        if (n == 4 && resp_to_upper(a[2]) == "TYPE") {
+            type = redis_client_info::parse_type(a[3]);
+            if (!type) {
+                return s._writer.error("ERR Unknown client type '" + a[3] + "'");
+            }
+        } else if (n > 3 && resp_to_upper(a[2]) == "ID") {
+            ids.emplace();
+            for (std::size_t i = 3; i < a.size(); ++i) {
+                const auto id = redis_client_info::detail::to_ll(a[i]);
+                if (!id) {
+                    return s._writer.error("ERR Invalid client ID");
+                }
+                ids->push_back(static_cast<std::uint64_t>(*id));
+            }
+        } else if (n != 2) {
+            return syntax();
+        }
+        return s._writer.verbatim(client_list_text(s, type, ids, true));
+    }
+    if (sub == "KILL") {
+        const std::vector<std::string> opts(a.begin() + 2, a.end());
+        auto f = redis_client_info::parse_kill(opts, [this](const std::string& user) {
+            return this->_acl.identity_of(user).has_value();
+        });
+        if (f.index() == 1) {
+            return s._writer.error("ERR " + std::get<1>(f));
+        }
+        const auto& filter = std::get<0>(f);
+        // The caller itself goes after its reply, as Redis's
+        // CLIENT_CLOSE_AFTER_REPLY.
+        std::optional<redis_client_info::record> mine;
+        for (const auto& [r, c] : client_records()) {
+            if (c->is_session(&s)) {
+                mine = r;
+            }
+        }
+        const auto killed = client_kill(s, filter, true);
+        if (mine && filter.matches(*mine, true)) {
+            s._closing = true;
+        }
+        audit(s, "CLIENT", "KILL " + std::to_string(killed));
+        if (filter._old_form) {
+            return killed == 0 ? s._writer.error("ERR No such client")
+                               : s._writer.simple_string("OK");
+        }
+        return s._writer.integer(static_cast<std::int64_t>(killed));
+    }
+    if (sub == "NO-EVICT") {
+        return on_off(s._no_evict);
+    }
+    if (sub == "NO-TOUCH") {
+        return on_off(s._no_touch);
+    }
+    if (sub == "REPLY") {
+        const auto v = resp_to_upper(a[2]);
+        if (v == "ON") {
+            s._reply_off = false;
+            s._reply_skip = false;
+            return s._writer.simple_string("OK");
+        }
+        if (v == "OFF") {
+            s._reply_off = true;
+            return {};
+        }
+        if (v == "SKIP") {
+            if (!s._reply_off) {
+                s._reply_skip_next = true;
+            }
+            return {};
+        }
+        return syntax();
+    }
+    if (sub == "UNBLOCK") {
+        if (n > 4) {
+            return s._writer.error("ERR wrong number of arguments for 'client|unblock' command");
+        }
+        bool error = false;
+        if (n == 4) {
+            const auto why = resp_to_upper(a[3]);
+            if (why == "ERROR") {
+                error = true;
+            } else if (why != "TIMEOUT") {
+                return s._writer.error("ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR");
+            }
+        }
+        const auto id = redis_client_info::detail::to_ll(a[2]);
+        if (!id) {
+            return s._writer.error("ERR value is not an integer or out of range");
+        }
+        return s._writer.integer(client_unblock(static_cast<std::uint64_t>(*id), error) ? 1 : 0);
+    }
+    if (sub == "GETREDIR") {
+        return s._writer.integer(-1);
+    }
+    if (sub == "TRACKINGINFO") {
+        std::vector<std::pair<std::string, std::string>> m{
+            {"flags", s._writer.array({s._writer.bulk("off")})},
+            {"redirect", s._writer.integer(-1)},
+            {"prefixes", s._writer.array({})}};
+        if (s._writer.version() >= 3) {
+            return s._writer.map(m);
+        }
+        std::vector<std::string> flat;
+        for (auto& [k, v] : m) {
+            flat.push_back(s._writer.bulk(k));
+            flat.push_back(std::move(v));
+        }
+        return s._writer.array(flat);
+    }
+    if (sub == "CACHING") {
+        return s._writer.error(
+            "ERR CLIENT CACHING can be called only when the client is in "
+            "tracking mode with OPTIN or OPTOUT mode enabled");
+    }
+    if (sub == "TRACKING") {
+        return s._writer.error(
+            "ERR CLIENT TRACKING is not supported yet (client-side caching "
+            "comes with .kiro/specs/redis-general-data-types/ task 46)");
+    }
+    // HELP
+    std::vector<std::string> lines;
+    for (const char* line : {
+             "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+             "CACHING (YES|NO)",
+             "    Enable/disable tracking of the keys for next command in OPTIN/OPTOUT modes.",
+             "GETREDIR",
+             "    Return the client ID we are redirecting to when tracking is enabled.",
+             "GETNAME",
+             "    Return the name of the current connection.",
+             "ID",
+             "    Return the ID of the current connection.",
+             "INFO",
+             "    Return information about the current client connection.",
+             "KILL <ip:port>",
+             "    Kill connection made from <ip:port>.",
+             "KILL <option> <value> [<option> <value> [...]]",
+             "    Kill connections. Options are:",
+             "    * ADDR (<ip:port>|<unixsocket>:0)",
+             "      Kill connections made from the specified address",
+             "    * LADDR (<ip:port>|<unixsocket>:0)",
+             "      Kill connections made to specified local address",
+             "    * TYPE (NORMAL|MASTER|REPLICA|PUBSUB)",
+             "      Kill connections by type.",
+             "    * USER <username>",
+             "      Kill connections authenticated by <username>.",
+             "    * SKIPME (YES|NO)",
+             "      Skip killing current connection (default: yes).",
+             "    * ID <client-id>",
+             "      Kill connections by client id.",
+             "    * MAXAGE <maxage>",
+             "      Kill connections older than the specified age.",
+             "LIST [options ...]",
+             "    Return information about client connections. Options:",
+             "    * TYPE (NORMAL|MASTER|REPLICA|PUBSUB)",
+             "      Return clients of specified type.",
+             "UNPAUSE",
+             "    Stop the current client pause, resuming traffic.",
+             "PAUSE <timeout> [WRITE|ALL]",
+             "    Suspend all, or just write, clients for <timeout> milliseconds.",
+             "REPLY (ON|OFF|SKIP)",
+             "    Control the replies sent to the current connection.",
+             "SETNAME <name>",
+             "    Assign the name <name> to the current connection.",
+             "SETINFO <option> <value>",
+             "    Set client meta attr. Options are:",
+             "    * LIB-NAME: the client lib name.",
+             "    * LIB-VER: the client lib version.",
+             "UNBLOCK <clientid> [TIMEOUT|ERROR]",
+             "    Unblock the specified blocked client.",
+             "TRACKING (ON|OFF) [REDIRECT <id>] [BCAST] [PREFIX <prefix> [...]]",
+             "         [OPTIN] [OPTOUT] [NOLOOP]",
+             "    Control server assisted client side caching.",
+             "TRACKINGINFO",
+             "    Report tracking status for the current connection.",
+             "NO-EVICT (ON|OFF)",
+             "    Protect current client connection from eviction.",
+             "NO-TOUCH (ON|OFF)",
+             "    Will not touch LRU/LFU stats when this mode is on.",
+             "HELP",
+             "    Print this help.",
+         }) {
+        lines.push_back(s._writer.simple_string(line));
+    }
+    return s._writer.array(lines);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

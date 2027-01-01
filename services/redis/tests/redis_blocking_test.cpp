@@ -114,6 +114,16 @@ public:
         return reply;
     }
 
+    /// Sends a command without waiting for a reply (`CLIENT REPLY OFF`
+    /// and `SKIP` send none).
+    auto send(const std::vector<std::string>& argv) -> void {
+        std::string out = "*" + std::to_string(argv.size()) + "\r\n";
+        for (const auto& a : argv) {
+            out += "$" + std::to_string(a.size()) + "\r\n" + a + "\r\n";
+        }
+        boost::asio::write(_socket, boost::asio::buffer(out));
+    }
+
     /// Hangs up, waking a call blocked in a read on another thread.
     void hang_up() {
         boost::system::error_code ec;
@@ -725,6 +735,108 @@ BOOST_AUTO_TEST_CASE(killing_the_leader_while_clients_are_blocked_loses_no_push,
     }
     BOOST_TEST(served == pushed);
     BOOST_TEST(w->call({"LLEN", "jobs"}) == ":0\r\n");
+}
+
+// Task 45 (Requirement 45.2): CLIENT LIST and KILL span every gateway,
+// CLIENT UNBLOCK answers a parked client, and CLIENT INFO, REPLY,
+// NO-EVICT and NO-TOUCH answer as Redis 7.4 does.
+BOOST_AUTO_TEST_CASE(client_list_kill_and_unblock_span_the_gateways,
+                     *boost::unit_test::timeout(120)) {
+    cluster c;
+    c.ready();
+    auto far = c.client(3);
+    BOOST_TEST(far->call({"CLIENT", "SETNAME", "far-away"}) == "+OK\r\n");
+    const auto far_id = far->call({"CLIENT", "ID"});
+    BOOST_REQUIRE(far_id.starts_with(":"));
+    const auto id = far_id.substr(1, far_id.size() - 3);
+    auto ops = c.client(1, "ops");
+    const auto line_of = [](const std::string& text, const std::string& needle) {
+        const auto at = text.find(needle);
+        if (at == std::string::npos) {
+            return std::string{};
+        }
+        const auto start = text.rfind('\n', at);
+        const auto end = text.find('\n', at);
+        return text.substr(start == std::string::npos ? 0 : start + 1,
+                           end - (start == std::string::npos ? 0 : start + 1));
+    };
+    // Node 1 lists node 3's connection, as Redis 7.4 prints a client.
+    const auto list = ops->call({"CLIENT", "LIST"});
+    const auto line = line_of(list, "name=far-away ");
+    BOOST_TEST(line.find("id=" + id + " addr=127.0.0.1:") != std::string::npos, list);
+    BOOST_TEST(line.find(" age=") != std::string::npos);
+    BOOST_TEST(line.find(" flags=N db=0 sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 ") !=
+               std::string::npos);
+    BOOST_TEST(line.find(" events=r cmd=client|id user=farm redir=-1 resp=2 lib-name= lib-ver=") !=
+               std::string::npos);
+    const auto info = ops->call({"CLIENT", "INFO"});
+    BOOST_TEST(info.find(" cmd=client|info user=ops ") != std::string::npos, info);
+    BOOST_TEST(info.ends_with("lib-ver=\n\r\n"));
+    auto two = c.client(2, "ops");
+    BOOST_TEST(two->call({"CLIENT", "LIST", "ID", id}).find("name=far-away") != std::string::npos);
+    BOOST_TEST(two->call({"CLIENT", "LIST", "TYPE", "pubsub"}) == "$0\r\n\r\n");
+    BOOST_TEST(two->call({"CLIENT", "LIST", "ID", "x"}) == "-ERR Invalid client ID\r\n");
+    BOOST_TEST(two->call({"CLIENT", "LIST", "TYPE", "foo"}) ==
+               "-ERR Unknown client type 'foo'\r\n");
+    BOOST_TEST(two->call({"CLIENT", "LIST", "ID"}) == "-ERR syntax error\r\n");
+    // Clients may not list or kill.
+    auto farm = c.client(2);
+    BOOST_TEST(farm->call({"CLIENT", "LIST"}).rfind("-NOPERM", 0) == 0);
+
+    // KILL on node 2 closes node 3's connection.
+    BOOST_TEST(two->call({"CLIENT", "KILL", "ID", id}) == ":1\r\n");
+    BOOST_CHECK_THROW((void)far->call({"PING"}), std::exception);
+    BOOST_TEST(two->call({"CLIENT", "LIST"}).find("name=far-away") == std::string::npos);
+    BOOST_TEST(ops->call({"CLIENT", "KILL", "1.2.3.4:5"}) == "-ERR No such client\r\n");
+    BOOST_TEST(ops->call({"CLIENT", "KILL", "ID", "0"}) ==
+               "-ERR client-id should be greater than 0\r\n");
+    BOOST_TEST(ops->call({"CLIENT", "KILL", "USER", "nobody"}) == "-ERR No such user 'nobody'\r\n");
+    BOOST_TEST(ops->call({"CLIENT", "KILL", "MAXAGE", "x"}) ==
+               "-ERR maxage is not an integer or out of range\r\n");
+    BOOST_TEST(ops->call({"CLIENT", "KILL", "SKIPME", "maybe"}) == "-ERR syntax error\r\n");
+    BOOST_TEST(ops->call({"CLIENT", "KILL", "TYPE", "master"}) == ":0\r\n");
+
+    // UNBLOCK answers a parked BLPOP with an error, or as its timeout.
+    for (const std::string why : {"ERROR", "TIMEOUT"}) {
+        blocked_call b(c, 1, {"BLPOP", "nothing", "0"});
+        BOOST_REQUIRE(c.await([&] { return c.blocked(1) == 1; }, 5s));
+        const auto parked = line_of(ops->call({"CLIENT", "LIST"}), " flags=b ");
+        BOOST_REQUIRE(parked.starts_with("id="));
+        const auto bid = parked.substr(3, parked.find(' ') - 3);
+        BOOST_TEST(ops->call({"CLIENT", "UNBLOCK", bid, why}) == ":1\r\n");
+        BOOST_TEST(b.get() == (why == "ERROR" ? "-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n"
+                                              : "*-1\r\n"));
+        BOOST_TEST(ops->call({"CLIENT", "UNBLOCK", bid}) == ":0\r\n");
+    }
+    BOOST_TEST(ops->call({"CLIENT", "UNBLOCK", "x"}) ==
+               "-ERR value is not an integer or out of range\r\n");
+    BOOST_TEST(ops->call({"CLIENT", "UNBLOCK", "1", "later"}) ==
+               "-ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR\r\n");
+
+    // REPLY SKIP drops the next reply, OFF all of them until ON.
+    auto q = c.client(2);
+    q->send({"CLIENT", "REPLY", "SKIP"});
+    q->send({"SET", "skipped", "1"});
+    BOOST_TEST(q->call({"GET", "skipped"}) == bulk("1"));
+    q->send({"CLIENT", "REPLY", "OFF"});
+    q->send({"SET", "silent", "2"});
+    BOOST_TEST(q->call({"CLIENT", "REPLY", "ON"}) == "+OK\r\n");
+    BOOST_TEST(q->call({"GET", "silent"}) == bulk("2"));
+    BOOST_TEST(q->call({"CLIENT", "REPLY", "MAYBE"}) == "-ERR syntax error\r\n");
+    // NO-EVICT (admin, as in Redis) and NO-TOUCH show in the flags.
+    BOOST_TEST(q->call({"CLIENT", "NO-EVICT", "on"}).rfind("-NOPERM", 0) == 0);
+    BOOST_TEST(q->call({"AUTH", "ops", "ops-secret"}) == "+OK\r\n");
+    BOOST_TEST(q->call({"CLIENT", "NO-EVICT", "on"}) == "+OK\r\n");
+    BOOST_TEST(q->call({"CLIENT", "NO-TOUCH", "ON"}) == "+OK\r\n");
+    BOOST_TEST(q->call({"CLIENT", "NO-TOUCH", "yes"}) == "-ERR syntax error\r\n");
+    BOOST_TEST(q->call({"CLIENT", "INFO"}).find(" flags=eT ") != std::string::npos);
+    BOOST_TEST(q->call({"CLIENT", "SETNAME", "a b"}) ==
+               "-ERR Client names cannot contain spaces, newlines or special characters.\r\n");
+    BOOST_TEST(q->call({"CLIENT", "INFO", "x"}) ==
+               "-ERR wrong number of arguments for 'client|info' command\r\n");
+    BOOST_TEST(q->call({"CLIENT", "GETREDIR"}) == ":-1\r\n");
+    BOOST_TEST(q->call({"CLIENT", "NOPE"}) ==
+               "-ERR unknown subcommand 'NOPE'. Try CLIENT HELP.\r\n");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

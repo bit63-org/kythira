@@ -2359,6 +2359,24 @@ watch the gateway, without a client walking the keyspace.
   `INFO` counters, command statistics, error statistics and latency
   histograms. `CONFIG REWRITE` answers `OK`: a `SET` is already durable in
   the catalog.
+- `CLIENT` answers every Redis 7.4 subcommand as Redis parses and answers
+  it. `CLIENT LIST` (with `TYPE` or `ID`) and `CLIENT KILL` (the old
+  `ip:port` form and the `ID`, `ADDR`, `LADDR`, `TYPE`, `USER`, `SKIPME`
+  and `MAXAGE` filters) span every gateway of the cluster: the gateway
+  asks each other gateway it knows with the internal `KYTHIRA.CLIENTS`,
+  and one that does not answer within half a second is left out. Client
+  ids are unique across the cluster (their low 12 bits name the node),
+  so `CLIENT KILL ID` closes one connection wherever it is. A client line
+  has Redis's fields in Redis's order; the buffer and memory fields
+  (`qbuf`, `omem`, `tot-mem`, ...) describe Redis's own buffers and are
+  0. `CLIENT INFO` describes the connection itself. `CLIENT UNBLOCK`
+  answers a client parked on this gateway (`ERROR` answers `-UNBLOCKED`),
+  `CLIENT REPLY ON|OFF|SKIP` drops replies as Redis does, and `NO-EVICT`
+  and `NO-TOUCH` are kept and shown in the flags (no connection is
+  evicted here; `NO-TOUCH` leaves the LRU alone with the memory
+  policies). `CLIENT PAUSE` is cluster-wide (*Copying keys in from a
+  server*). `GETREDIR`, `TRACKINGINFO` and `CACHING` describe a connection
+  that is not tracking; `CLIENT TRACKING` comes with client-side caching.
 - `TIME` is this node's clock. `LOLWUT` draws Redis 5's and 6's pictures
   for `VERSION 5` and `VERSION 6` (the same drawing code, ported) and
   otherwise prints the version line; the version it names is the

@@ -63,6 +63,7 @@
 #include <kythira/redis/redis_migration_job.hpp>
 #include <kythira/redis/redis_bulk_copy.hpp>
 #include <kythira/redis/redis_psync.hpp>
+#include <kythira/redis/redis_client_info.hpp>
 #include <kythira/redis/redis_config_params.hpp>
 #include <kythira/redis/redis_latency.hpp>
 #include <kythira/redis/redis_lolwut.hpp>
@@ -918,6 +919,16 @@ protected:
         std::uint64_t _client_id{0};
         std::string _lib_name;
         std::string _lib_version;
+        /// `CLIENT NO-EVICT` and `NO-TOUCH` (task 45): reported in the
+        /// client's flags; no connection is evicted here, and NO-TOUCH does
+        /// not touch the LRU (task 47).
+        bool _no_evict = false;
+        bool _no_touch = false;
+        /// `CLIENT REPLY OFF|SKIP` (task 45): replies are dropped while
+        /// off; SKIP drops the next command's.
+        bool _reply_off = false;
+        bool _reply_skip = false;
+        bool _reply_skip_next = false;
         bool _closing = false;
         /// `KYTHIRA.ISOLATION`; unset means the configured default.
         std::optional<txn_isolation> _isolation;
@@ -2516,6 +2527,23 @@ private:
         -> std::string;
     auto handle_hello(session& s, const resp_command& cmd) -> std::string;
     auto handle_client(session& s, const resp_command& cmd) -> std::string;
+    /// `CLIENT LIST` and `KILL` (task 45, Requirement 45.2): this
+    /// gateway's connections, and the same asked of every other gateway
+    /// with `KYTHIRA.CLIENTS LIST|KILL`.
+    auto client_records()
+        -> std::vector<std::pair<redis_client_info::record, std::shared_ptr<connection>>>;
+    auto client_list_text(const session& s, std::optional<redis_client_info::client_type> type,
+                          const std::optional<std::vector<std::uint64_t>>& ids, bool everywhere)
+        -> std::string;
+    auto client_kill(const session& s, const redis_client_info::kill_filter& f, bool everywhere)
+        -> std::size_t;
+    auto handle_internal_clients(session& s, const resp_command& cmd) -> std::string;
+    /// `CLIENT UNBLOCK`: answers a client this gateway parked.
+    auto client_unblock(std::uint64_t id, bool error) -> bool;
+    /// A new connection's `CLIENT ID`: unique across the cluster, since
+    /// `CLIENT LIST` and `KILL` span every gateway. The low 12 bits name
+    /// this node.
+    auto next_client_id() -> std::uint64_t;
     /// `CLUSTER`, `READONLY`, `READWRITE` and `ASKING` (task 32), answered
     /// by the gateway the client reached, which names itself.
     auto handle_cluster(session& s, std::string_view upper, const resp_command& cmd) -> std::string;

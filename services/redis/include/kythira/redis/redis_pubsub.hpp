@@ -24,6 +24,7 @@
 #include <kythira/redis/resp_protocol.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -397,6 +398,16 @@ public:
     [[nodiscard]] auto channel_count() const -> std::size_t {
         std::lock_guard lock(_mu);
         return _channels.size();
+    }
+
+    /// `CLIENT LIST`'s sub, psub and ssub for the subscriber `id`.
+    [[nodiscard]] auto counts(std::uint64_t id) const -> std::array<std::size_t, 3> {
+        std::lock_guard lock(_mu);
+        const auto it = _subs.find(id);
+        if (it == _subs.end()) {
+            return {0, 0, 0};
+        }
+        return {it->second._channels.size(), it->second._patterns.size(), it->second._shard.size()};
     }
 
     /// Every subscribed connection, for the revocation sweep.

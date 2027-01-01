@@ -13,6 +13,7 @@
 #define BOOST_TEST_MODULE redis_server_surface_unit_test
 #include <boost/test/unit_test.hpp>
 
+#include <kythira/redis/redis_client_info.hpp>
 #include <kythira/redis/redis_info_fields.hpp>
 #include <kythira/redis/redis_latency.hpp>
 #include <kythira/redis/redis_lolwut.hpp>
@@ -215,4 +216,60 @@ BOOST_AUTO_TEST_CASE(info_fills_missing_redis_fields) {
     BOOST_TEST(filled.substr(server_end - 40, 40).find("listener0") != std::string::npos);
     // Sections Redis has that the text lacks are not invented.
     BOOST_TEST(filled.find("# Memory") == std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(client_lines_have_redis_fields_in_redis_order) {
+    // Redis 7.4.12's CLIENT INFO, with its values replaced by ours.
+    redis_client_info::record r;
+    r._id = 7;
+    r._addr = "172.17.0.1:53156";
+    r._laddr = "172.17.0.2:6379";
+    r._fd = 11;
+    r._cmd = "client|info";
+    r._user = "default";
+    BOOST_CHECK_EQUAL(
+        redis_client_info::line(r),
+        "id=7 addr=172.17.0.1:53156 laddr=172.17.0.2:6379 fd=11 name= age=0 idle=0 flags=N db=0 "
+        "sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 "
+        "rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd=client|info user=default redir=-1 "
+        "resp=2 lib-name= lib-ver=");
+    r._pubsub = true;
+    r._multi = true;
+    r._multi_count = 2;
+    r._blocked = true;
+    r._readonly = true;
+    r._no_evict = true;
+    r._no_touch = true;
+    BOOST_CHECK_EQUAL(redis_client_info::flags(r), "PxbreT");
+    BOOST_CHECK(redis_client_info::line(r).find(" multi=2 ") != std::string::npos);
+    BOOST_CHECK(r.type() == redis_client_info::client_type::pubsub);
+}
+
+BOOST_AUTO_TEST_CASE(client_kill_parses_as_redis_does) {
+    using redis_client_info::parse_kill;
+    const auto none = [](const std::string&) { return false; };
+    const auto err = [&](std::vector<std::string> a) {
+        auto r = parse_kill(a, none);
+        return r.index() == 1 ? std::get<1>(r) : std::string("(filter)");
+    };
+    BOOST_CHECK_EQUAL(err({"ID", "x"}), "client-id should be greater than 0");
+    BOOST_CHECK_EQUAL(err({"ID", "-3"}), "client-id should be greater than 0");
+    BOOST_CHECK_EQUAL(err({"MAXAGE", "0"}), "maxage should be greater than 0");
+    BOOST_CHECK_EQUAL(err({"MAXAGE", "1.5"}), "maxage is not an integer or out of range");
+    BOOST_CHECK_EQUAL(err({"TYPE", "foo"}), "Unknown client type 'foo'");
+    BOOST_CHECK_EQUAL(err({"USER", "u"}), "No such user 'u'");
+    BOOST_CHECK_EQUAL(err({"SKIPME", "maybe"}), "syntax error");
+    BOOST_CHECK_EQUAL(err({"ADDR"}), "(filter)");  // the old form: one address
+    BOOST_CHECK_EQUAL(err({"ADDR", "a", "ID"}), "syntax error");
+    BOOST_CHECK_EQUAL(err({"FOO", "bar"}), "syntax error");
+    auto f = std::get<0>(parse_kill({"type", "SLAVE", "skipme", "no"}, none));
+    redis_client_info::record r;
+    r._replica = true;
+    BOOST_CHECK(f.matches(r, true));
+    auto old = std::get<0>(parse_kill({"1.2.3.4:5"}, none));
+    BOOST_CHECK(old._old_form && !old._skipme);
+    BOOST_CHECK(redis_client_info::valid_name("abc~!"));
+    BOOST_CHECK(!redis_client_info::valid_name("a b"));
+    BOOST_CHECK_EQUAL(redis_client_info::full_name({"CLIENT", "Info"}), "client|info");
+    BOOST_CHECK_EQUAL(redis_client_info::full_name({"GET", "k"}), "get");
 }
