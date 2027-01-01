@@ -94,6 +94,7 @@ inline constexpr std::int64_t k_default_approx_limit = 10000;
         case redis_command_id::xrevrange:
         case redis_command_id::xlen:
         case redis_command_id::xinfo:
+        case redis_command_id::xpending:
             return true;
         default:
             return false;
@@ -569,6 +570,408 @@ struct xread_query {
     return error(k_invalid_id);
 }
 
+// ---- consumer groups' reads (task 40) -------------------------------
+
+[[nodiscard]] inline auto no_group(std::string_view group, std::string_view key) -> redis_reply {
+    return error("NOGROUP No such consumer group '" + std::string(group) + "' for key name '" +
+                 std::string(key) + "'");
+}
+
+[[nodiscard]] inline auto no_key_or_group(std::string_view key, std::string_view group,
+                                          std::string_view suffix = {}) -> redis_reply {
+    return error("NOGROUP No such key '" + std::string(key) + "' or consumer group '" +
+                 std::string(group) + "'" + std::string(suffix));
+}
+
+[[nodiscard]] inline auto is(std::string_view word, std::string_view lower) -> bool {
+    return std::ranges::equal(word, lower, [](char x, char y) {
+        return std::tolower(static_cast<unsigned char>(x)) == y;
+    });
+}
+
+[[nodiscard]] inline auto upper(std::string_view word) -> std::string {
+    std::string out(word);
+    std::ranges::transform(out, out.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return out;
+}
+
+/// `addReplySubcommandSyntaxError`.
+[[nodiscard]] inline auto subcommand_syntax(std::string_view sub, std::string_view command)
+    -> std::string {
+    return "ERR unknown subcommand or wrong number of arguments for '" +
+           std::string(sub.substr(0, 128)) + "'. Try " + std::string(command) + " HELP.";
+}
+
+/// An interval ID (streamParseIntervalIDOrReply): `(id` excludes, else an
+/// ID or `-`/`+`.
+[[nodiscard]] inline auto parse_interval(std::string_view text, std::uint64_t missing,
+                                         bool& exclusive) -> std::optional<redis_stream_id> {
+    const auto c = text.substr(0, text.find('\0'));
+    exclusive = c.size() > 1 && c[0] == '(';
+    return exclusive ? parse_id(text.substr(1), missing, true) : parse_id(text, missing, false);
+}
+
+/// Whether `s` holds a deleted entry between `start` and `end`
+/// (streamRangeHasTombstones; null ends are open).
+[[nodiscard]] inline auto has_tombstones(const redis_stream& s, const redis_stream_id* start,
+                                         const redis_stream_id* end) -> bool {
+    const auto& m = s.meta();
+    if (s.empty() || m._max_deleted_id.zero()) {
+        return false;
+    }
+    const auto from = start != nullptr ? *start : redis_stream_id{};
+    const auto to = end != nullptr ? *end : redis_stream_id::max();
+    return from <= m._max_deleted_id && m._max_deleted_id <= to;
+}
+
+/// An ID's distance from the first entry ever added, or -1 when it cannot
+/// be known (streamEstimateDistanceFromFirstEverEntry).
+[[nodiscard]] inline auto estimate_distance(const redis_stream& s, redis_stream_id id)
+    -> std::int64_t {
+    const auto& m = s.meta();
+    const auto added = static_cast<std::int64_t>(m._entries_added);
+    if (m._entries_added == 0) {
+        return 0;
+    }
+    if (s.empty() && id <= m._last_id) {
+        return added;
+    }
+    if (!id.zero() && id < m._max_deleted_id) {
+        return redis_stream_group::k_invalid_entries_read;
+    }
+    if (id == m._last_id) {
+        return added;
+    }
+    if (id > m._last_id) {
+        return redis_stream_group::k_invalid_entries_read;
+    }
+    if (m._max_deleted_id.zero() || m._max_deleted_id < m._first_id) {
+        const auto length = static_cast<std::int64_t>(s.size());
+        if (id < m._first_id) {
+            return added - length;
+        }
+        if (id == m._first_id) {
+            return added - length + 1;
+        }
+    }
+    return redis_stream_group::k_invalid_entries_read;
+}
+
+/// A group's lag, or nothing when it cannot be known (streamReplyWithCGLag).
+[[nodiscard]] inline auto lag(const redis_stream& s, const redis_stream_group& g)
+    -> std::optional<std::int64_t> {
+    const auto& m = s.meta();
+    const auto added = static_cast<std::int64_t>(m._entries_added);
+    if (m._entries_added == 0 || s.empty()) {
+        return 0;
+    }
+    if (g._last_id < m._first_id && m._max_deleted_id < m._first_id) {
+        return static_cast<std::int64_t>(s.size());
+    }
+    if (g._entries_read != redis_stream_group::k_invalid_entries_read &&
+        !has_tombstones(s, &g._last_id, nullptr)) {
+        return added - g._entries_read;
+    }
+    const auto read = estimate_distance(s, g._last_id);
+    if (read != redis_stream_group::k_invalid_entries_read) {
+        return added - read;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] inline auto integer_or_null(std::optional<std::int64_t> v) -> redis_reply {
+    return v ? redis_reply::integer(*v) : redis_reply::null();
+}
+
+/// `XPENDING key group [[IDLE n] start end count [consumer]]`, parsed.
+struct xpending_query {
+    bool _summary = true;
+    std::int64_t _min_idle = 0;
+    redis_stream_id _start;
+    redis_stream_id _end;
+    std::int64_t _count = 0;
+    std::optional<std::string> _consumer;
+};
+
+/// Parses `XPENDING`'s arguments after the key (the group first), with
+/// the errors Redis answers before the key.
+[[nodiscard]] inline auto parse_xpending(std::span<const std::string> args)
+    -> std::variant<xpending_query, redis_reply> {
+    xpending_query q;
+    const auto argc = args.size() + 2;
+    if (argc != 3 && (argc < 6 || argc > 9)) {
+        return error(redis_string_detail::k_syntax);
+    }
+    if (argc == 3) {
+        return q;
+    }
+    q._summary = false;
+    std::size_t at = 1;
+    if (is(args[1], "idle")) {
+        const auto v = redis_string_detail::parse_int64(args[2]);
+        if (!v) {
+            return error(redis_string_detail::k_not_integer);
+        }
+        q._min_idle = *v;
+        if (argc < 8) {
+            return error(redis_string_detail::k_syntax);
+        }
+        at += 2;
+    }
+    const auto count = redis_string_detail::parse_int64(args[at + 2]);
+    if (!count) {
+        return error(redis_string_detail::k_not_integer);
+    }
+    q._count = std::max<std::int64_t>(*count, 0);
+    bool exclusive = false;
+    const auto start = parse_interval(args[at], 0, exclusive);
+    if (!start) {
+        return error(redis_stream_detail::k_invalid_id);
+    }
+    q._start = *start;
+    if (exclusive && !q._start.increment()) {
+        return error("ERR invalid start ID for the interval");
+    }
+    const auto end =
+        parse_interval(args[at + 1], std::numeric_limits<std::uint64_t>::max(), exclusive);
+    if (!end) {
+        return error(redis_stream_detail::k_invalid_id);
+    }
+    q._end = *end;
+    if (exclusive && !q._end.decrement()) {
+        return error("ERR invalid end ID for the interval");
+    }
+    if (at + 3 < args.size()) {
+        q._consumer = args[at + 3];
+    }
+    return q;
+}
+
+/// `XPENDING`'s answer at `now` (xpendingCommand); `args` starts at the
+/// group.
+[[nodiscard]] inline auto xpending_reply(const redis_stream& s, std::string_view key,
+                                         std::span<const std::string> args, std::int64_t now)
+    -> redis_reply {
+    auto parsed = parse_xpending(args);
+    if (auto* r = std::get_if<redis_reply>(&parsed)) {
+        return std::move(*r);
+    }
+    const auto& q = std::get<xpending_query>(parsed);
+    const auto* g = s.group(args[0]);
+    if (g == nullptr) {
+        return no_key_or_group(key, args[0]);
+    }
+    if (q._summary) {
+        if (g->_pel.empty()) {
+            return redis_reply::array({redis_reply::integer(0), redis_reply::null(),
+                                       redis_reply::null(), redis_reply::null_array()});
+        }
+        std::vector<redis_reply> consumers;
+        for (const auto& [name, c] : g->_consumers) {
+            const auto n = g->pending_of(name);
+            if (n == 0) {
+                continue;
+            }
+            consumers.push_back(redis_reply::array(
+                {redis_reply::bulk(name), redis_reply::bulk(std::to_string(n))}));
+        }
+        return redis_reply::array({redis_reply::integer(static_cast<std::int64_t>(g->_pel.size())),
+                                   redis_reply::bulk(g->_pel.begin()->first.text()),
+                                   redis_reply::bulk(g->_pel.rbegin()->first.text()),
+                                   redis_reply::array(std::move(consumers))});
+    }
+    std::vector<redis_reply> out;
+    if (q._consumer && !g->_consumers.contains(*q._consumer)) {
+        return redis_reply::array({});
+    }
+    auto left = q._count;
+    for (auto it = g->_pel.lower_bound(q._start); left > 0 && it != g->_pel.end(); ++it) {
+        if (it->first > q._end) {
+            break;
+        }
+        const auto& nack = it->second;
+        if (q._consumer && nack._consumer != *q._consumer) {
+            continue;
+        }
+        if (q._min_idle != 0 && now - nack._delivery_time < q._min_idle) {
+            continue;
+        }
+        --left;
+        out.push_back(redis_reply::array(
+            {redis_reply::bulk(it->first.text()), redis_reply::bulk(nack._consumer),
+             redis_reply::integer(std::max<std::int64_t>(now - nack._delivery_time, 0)),
+             redis_reply::integer(static_cast<std::int64_t>(nack._delivery_count))}));
+    }
+    return redis_reply::array(std::move(out));
+}
+
+/// `XINFO GROUPS key`.
+[[nodiscard]] inline auto xinfo_groups_reply(const redis_stream& s) -> redis_reply {
+    std::vector<redis_reply> out;
+    for (const auto& [name, g] : s.groups()) {
+        out.push_back(redis_reply::map({
+            redis_reply::bulk("name"),
+            redis_reply::bulk(name),
+            redis_reply::bulk("consumers"),
+            redis_reply::integer(static_cast<std::int64_t>(g->_consumers.size())),
+            redis_reply::bulk("pending"),
+            redis_reply::integer(static_cast<std::int64_t>(g->_pel.size())),
+            redis_reply::bulk("last-delivered-id"),
+            redis_reply::bulk(g->_last_id.text()),
+            redis_reply::bulk("entries-read"),
+            integer_or_null(g->_entries_read == redis_stream_group::k_invalid_entries_read
+                                ? std::nullopt
+                                : std::optional(g->_entries_read)),
+            redis_reply::bulk("lag"),
+            integer_or_null(lag(s, *g)),
+        }));
+    }
+    return redis_reply::array(std::move(out));
+}
+
+/// `XINFO CONSUMERS key group` at `now`.
+[[nodiscard]] inline auto xinfo_consumers_reply(const redis_stream& s, std::string_view key,
+                                                const std::string& group, std::int64_t now)
+    -> redis_reply {
+    const auto* g = s.group(group);
+    if (g == nullptr) {
+        return no_group(group, key);
+    }
+    std::vector<redis_reply> out;
+    for (const auto& [name, c] : g->_consumers) {
+        out.push_back(redis_reply::map({
+            redis_reply::bulk("name"),
+            redis_reply::bulk(name),
+            redis_reply::bulk("pending"),
+            redis_reply::integer(static_cast<std::int64_t>(g->pending_of(name))),
+            redis_reply::bulk("idle"),
+            redis_reply::integer(std::max<std::int64_t>(now - c._seen_time, 0)),
+            redis_reply::bulk("inactive"),
+            redis_reply::integer(c._active_time != -1 ? now - c._active_time : -1),
+        }));
+    }
+    return redis_reply::array(std::move(out));
+}
+
+/// `XINFO STREAM key FULL`'s `groups` array, each PEL cut at `count` (0:
+/// all).
+[[nodiscard]] inline auto xinfo_full_groups(const redis_stream& s, std::int64_t count)
+    -> redis_reply {
+    std::vector<redis_reply> out;
+    const auto under = [&](std::size_t n) { return count == 0 || std::cmp_less(n, count); };
+    for (const auto& [name, g] : s.groups()) {
+        std::vector<redis_reply> pel;
+        for (const auto& [id, nack] : g->_pel) {
+            if (!under(pel.size())) {
+                break;
+            }
+            pel.push_back(redis_reply::array(
+                {redis_reply::bulk(id.text()), redis_reply::bulk(nack._consumer),
+                 redis_reply::integer(nack._delivery_time),
+                 redis_reply::integer(static_cast<std::int64_t>(nack._delivery_count))}));
+        }
+        std::vector<redis_reply> consumers;
+        for (const auto& [consumer, c] : g->_consumers) {
+            std::vector<redis_reply> own;
+            std::size_t owned = 0;
+            for (const auto& [id, nack] : g->_pel) {
+                if (nack._consumer != consumer) {
+                    continue;
+                }
+                ++owned;
+                if (under(own.size())) {
+                    own.push_back(redis_reply::array(
+                        {redis_reply::bulk(id.text()), redis_reply::integer(nack._delivery_time),
+                         redis_reply::integer(static_cast<std::int64_t>(nack._delivery_count))}));
+                }
+            }
+            consumers.push_back(redis_reply::map({
+                redis_reply::bulk("name"),
+                redis_reply::bulk(consumer),
+                redis_reply::bulk("seen-time"),
+                redis_reply::integer(c._seen_time),
+                redis_reply::bulk("active-time"),
+                redis_reply::integer(c._active_time),
+                redis_reply::bulk("pel-count"),
+                redis_reply::integer(static_cast<std::int64_t>(owned)),
+                redis_reply::bulk("pending"),
+                redis_reply::array(std::move(own)),
+            }));
+        }
+        out.push_back(redis_reply::map({
+            redis_reply::bulk("name"),
+            redis_reply::bulk(name),
+            redis_reply::bulk("last-delivered-id"),
+            redis_reply::bulk(g->_last_id.text()),
+            redis_reply::bulk("entries-read"),
+            integer_or_null(g->_entries_read == redis_stream_group::k_invalid_entries_read
+                                ? std::nullopt
+                                : std::optional(g->_entries_read)),
+            redis_reply::bulk("lag"),
+            integer_or_null(lag(s, *g)),
+            redis_reply::bulk("pel-count"),
+            redis_reply::integer(static_cast<std::int64_t>(g->_pel.size())),
+            redis_reply::bulk("pending"),
+            redis_reply::array(std::move(pel)),
+            redis_reply::bulk("consumers"),
+            redis_reply::array(std::move(consumers)),
+        }));
+    }
+    return redis_reply::array(std::move(out));
+}
+
+/// Turns a group read's RESP2 reply (relayed from another node) back into
+/// its RESP3 shape: the maps of `XINFO GROUPS`, `XINFO CONSUMERS` and the
+/// nested ones of `XINFO STREAM FULL`, and `XREADGROUP`'s map of keys.
+inline auto resp3_of_resp2(redis_reply& r, redis_command_id id, std::string_view sub) -> void {
+    const auto to_map = [](redis_reply& x) {
+        if (x._kind == redis_reply_kind::array && x._elements.size() % 2 == 0) {
+            x._kind = redis_reply_kind::map;
+        }
+    };
+    if (r._kind != redis_reply_kind::array) {
+        return;
+    }
+    if (id == redis_command_id::xreadgroup) {
+        std::vector<redis_reply> flat;
+        for (auto& pair : r._elements) {
+            for (auto& x : pair._elements) {
+                flat.push_back(std::move(x));
+            }
+        }
+        r = redis_reply::map(std::move(flat));
+        return;
+    }
+    if (id != redis_command_id::xinfo) {
+        return;
+    }
+    if (sub == "GROUPS" || sub == "CONSUMERS") {
+        for (auto& x : r._elements) {
+            to_map(x);
+        }
+        return;
+    }
+    // XINFO STREAM: the top map, and with FULL its groups and consumers.
+    to_map(r);
+    for (std::size_t k = 0; k + 1 < r._elements.size(); k += 2) {
+        if (r._elements[k]._text != "groups" ||
+            r._elements[k + 1]._kind != redis_reply_kind::array) {
+            continue;
+        }
+        for (auto& g : r._elements[k + 1]._elements) {
+            to_map(g);
+            for (std::size_t j = 0; j + 1 < g._elements.size(); j += 2) {
+                if (g._elements[j]._text == "consumers") {
+                    for (auto& c : g._elements[j + 1]._elements) {
+                        to_map(c);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `XINFO`'s help text (addReplyHelp around xinfoCommand's lines).
 [[nodiscard]] inline auto xinfo_help() -> redis_reply {
     std::vector<redis_reply> lines;
@@ -619,25 +1022,22 @@ struct xread_query {
     return error("ERR unknown subcommand '" + a[1].substr(0, 128) + "'. Try XINFO HELP.");
 }
 
-/// `XINFO`'s answer on `s` once the key holds a stream: `args` is the
-/// subcommand, the key and the rest (xinfoCommand,
-/// xinfoReplyWithStreamInfo). A stream has no consumer groups until
-/// task 40, so `GROUPS` is empty and `CONSUMERS` names no group. The
-/// radix-tree counts are Kythira's 128-entry runs (D13): Redis's node
-/// layout depends on its settings and history, and for a stream that fits
-/// one Redis node the numbers agree (one key, two nodes; an empty stream
-/// zero and one).
-[[nodiscard]] inline auto xinfo_reply(const redis_stream& s, std::span<const std::string> args)
-    -> redis_reply {
+/// `XINFO`'s answer on `s` once the key holds a stream, at `now` (the
+/// serving node's clock): `args` is the subcommand, the key and the rest
+/// (xinfoCommand, xinfoReplyWithStreamInfo). The radix-tree counts are
+/// Kythira's 128-entry runs (D13): Redis's node layout depends on its
+/// settings and history, and for a stream that fits one Redis node the
+/// numbers agree (one key, two nodes; an empty stream zero and one).
+[[nodiscard]] inline auto xinfo_reply(const redis_stream& s, std::span<const std::string> args,
+                                      std::int64_t now) -> redis_reply {
     std::string sub = args[0];
     std::ranges::transform(sub, sub.begin(),
                            [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
     if (sub == "GROUPS") {
-        return redis_reply::array({});
+        return xinfo_groups_reply(s);
     }
     if (sub == "CONSUMERS") {
-        return error("NOGROUP No such consumer group '" + args[2] + "' for key name '" + args[1] +
-                     "'");
+        return xinfo_consumers_reply(s, args[1], args[2], now);
     }
     const auto opts = args.subspan(2);
     const auto syntax = [&] {
@@ -687,7 +1087,7 @@ struct xread_query {
     };
     if (!full) {
         out.push_back(redis_reply::bulk("groups"));
-        out.push_back(redis_reply::integer(0));
+        out.push_back(redis_reply::integer(static_cast<std::int64_t>(s.groups().size())));
         out.push_back(redis_reply::bulk("first-entry"));
         out.push_back(s.first() != nullptr ? entry_reply(*s.first()) : redis_reply::null());
         out.push_back(redis_reply::bulk("last-entry"));
@@ -701,7 +1101,7 @@ struct xread_query {
         out.push_back(redis_reply::bulk("entries"));
         out.push_back(redis_reply::array(std::move(entries)));
         out.push_back(redis_reply::bulk("groups"));
-        out.push_back(redis_reply::array({}));
+        out.push_back(xinfo_full_groups(s, count));
     }
     return redis_reply::map(std::move(out));
 }
@@ -1039,10 +1439,12 @@ auto apply_redis_stream_exec(Store& store, const redis_kv_exec_command& c, std::
 }
 
 /// Evaluates a single-key stream read on `stream` (null: the key is
-/// missing), with the arguments after the key.
+/// missing) at `now`, with the arguments after the key (`XINFO`'s from its
+/// subcommand, `XPENDING`'s from its key).
 [[nodiscard]] inline auto evaluate_redis_stream_read(const redis_stream* stream,
                                                      redis_command_id id,
-                                                     std::span<const std::string> args)
+                                                     std::span<const std::string> args,
+                                                     std::uint64_t now = 0)
     -> std::optional<redis_reply> {
     using namespace redis_stream_detail;
     switch (id) {
@@ -1065,7 +1467,18 @@ auto apply_redis_stream_exec(Store& store, const redis_kv_exec_command& c, std::
             if (stream == nullptr) {
                 return error("ERR no such key");
             }
-            return xinfo_reply(*stream, args);
+            return xinfo_reply(*stream, args, static_cast<std::int64_t>(now));
+        case redis_command_id::xpending:
+            // `args` is the key, the group and the rest.
+            if (stream == nullptr) {
+                auto parsed = parse_xpending(args.subspan(1));
+                if (auto* bad = std::get_if<redis_reply>(&parsed)) {
+                    return std::move(*bad);
+                }
+                return no_key_or_group(args[0], args[1]);
+            }
+            return xpending_reply(*stream, args[0], args.subspan(1),
+                                  static_cast<std::int64_t>(now));
         default:
             return std::nullopt;
     }

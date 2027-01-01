@@ -155,7 +155,7 @@ auto evaluate_redis_read(const Entry* entry, redis_command_id id, std::span<cons
                 return redis_reply::bulk("stream");
             }
             if (collection_of(id) == redis_value_type::stream) {
-                return evaluate_redis_stream_read(entry->_stream.get(), id, args);
+                return evaluate_redis_stream_read(entry->_stream.get(), id, args, now_ms);
             }
         }
     }

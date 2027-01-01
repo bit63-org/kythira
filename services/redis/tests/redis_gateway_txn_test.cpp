@@ -1412,4 +1412,36 @@ BOOST_AUTO_TEST_CASE(sorted_sets_in_multi_across_groups_and_in_scripts,
         BOOST_CHECK(r.call({"EVAL", "return redis.call('XINFO', 'STREAM', KEYS[1])", "1", "a/s"})
                         .starts_with("*20\r\n$6\r\nlength\r\n:1\r\n"));
     }
+    // Consumer groups (task 40) in MULTI, XREADGROUP reading both groups'
+    // streams as one transaction, and in scripts.
+    if constexpr (kythira::k_redis_format_level >= kythira::k_redis_stream_group_level) {
+        BOOST_CHECK_EQUAL(r.call({"XADD", "a/q", "1-0", "f", "v"}), "$3\r\n1-0\r\n");
+        BOOST_CHECK_EQUAL(r.call({"XADD", "z/q", "1-0", "g", "w"}), "$3\r\n1-0\r\n");
+        BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+        for (const std::vector<std::string>& queued :
+             {std::vector<std::string>{"XGROUP", "CREATE", "a/q", "g", "0"},
+              {"XGROUP", "CREATE", "z/q", "g", "0"},
+              {"XREADGROUP", "GROUP", "g", "c", "STREAMS", "a/q", "z/q", ">", ">"},
+              {"XACK", "a/q", "g", "1-0"},
+              {"XPENDING", "z/q", "g"}}) {
+            BOOST_CHECK_EQUAL(r.call(queued), "+QUEUED\r\n");
+        }
+        BOOST_CHECK_EQUAL(r.call({"EXEC"}),
+                          "*5\r\n+OK\r\n+OK\r\n*2\r\n*2\r\n$3\r\na/q\r\n*1\r\n*2\r\n$3\r\n1-0\r\n*"
+                          "2\r\n$1\r\nf\r\n$1\r\nv\r\n*2\r\n$3\r\nz/q\r\n*1\r\n*2\r\n$3\r\n1-0\r\n*"
+                          "2\r\n$1\r\ng\r\n$1\r\nw\r\n:1\r\n*4\r\n:1\r\n$3\r\n1-0\r\n$3\r\n1-0\r\n*"
+                          "1\r\n*2\r\n$1\r\nc\r\n$1\r\n1\r\n");
+        BOOST_CHECK_EQUAL(
+            r.call({"EVAL",
+                    "redis.call('XGROUP', 'CREATECONSUMER', KEYS[1], 'g', 'd') "
+                    "redis.call('XCLAIM', KEYS[1], 'g', 'd', 0, '1-0') "
+                    "return redis.call('XPENDING', KEYS[1], 'g')",
+                    "1", "z/q"}),
+            "*4\r\n:1\r\n$3\r\n1-0\r\n$3\r\n1-0\r\n*1\r\n*2\r\n$1\r\nd\r\n$1\r\n1\r\n");
+        BOOST_CHECK_EQUAL(
+            r.call({"EVAL",
+                    "return redis.call('XREADGROUP', 'GROUP', 'g', 'e', 'STREAMS', KEYS[1], '>')",
+                    "1", "z/q"}),
+            "$-1\r\n");
+    }
 }

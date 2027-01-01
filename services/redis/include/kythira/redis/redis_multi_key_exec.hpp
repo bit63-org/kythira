@@ -121,6 +121,14 @@ namespace kythira {
             break;
         case redis_command_id::kythira_load:
             return redis_load_key_positions(args);
+        case redis_command_id::xreadgroup: {
+            // group consumer noack count max-bytes max-count n key... id...
+            const auto n = args.size() < 7 ? std::nullopt : redis_string_detail::parse_u64(args[6]);
+            for (std::size_t i = 7; n && i < 7 + *n && i < args.size(); ++i) {
+                out.push_back(i);
+            }
+            break;
+        }
         default:
             if (!args.empty()) {
                 out.push_back(0);

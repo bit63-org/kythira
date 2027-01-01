@@ -239,12 +239,35 @@ inline auto read_stream_meta(reader& in) -> redis_stream_meta {
     return m;
 }
 
-/// A stream's body: its metadata, `u32 BE` consumer groups (none until
-/// task 40), `u32 BE n`, then each entry as its ID, ordinal, `u32 BE`
-/// string count and the strings as `u32 BE len, bytes`.
+/// `write_redis_stream_groups`' sink over a snapshot buffer.
+struct stream_groups_out {
+    std::vector<std::byte>& _out;
+    auto u32(std::uint32_t v) -> void { put_u32(_out, v); }
+    auto u64(std::uint64_t v) -> void { put_u64(_out, v); }
+    auto bytes(std::string_view v) -> void { put_string(_out, v); }
+};
+
+/// A stream's consumer groups in a snapshot (write_redis_stream_groups'
+/// layout), and their reader, which refuses malformed groups.
+inline auto put_stream_groups(std::vector<std::byte>& out, const redis_stream& s) -> void {
+    stream_groups_out sink{out};
+    write_redis_stream_groups(s, sink);
+}
+
+inline auto read_stream_groups(reader& in, const char* what) -> redis_stream_groups {
+    auto groups = read_redis_stream_groups(in);
+    if (!groups) {
+        throw redis_kv_codec_error(std::string("malformed stream consumer groups in ") + what);
+    }
+    return std::move(*groups);
+}
+
+/// A stream's body: its metadata, its consumer groups
+/// (`put_stream_groups`), `u32 BE n`, then each entry as its ID, ordinal,
+/// `u32 BE` string count and the strings as `u32 BE len, bytes`.
 inline auto put_stream_body(std::vector<std::byte>& out, const redis_stream& s) -> void {
     put_stream_meta(out, s.meta());
-    put_u32(out, 0);
+    put_stream_groups(out, s);
     put_u32(out, static_cast<std::uint32_t>(s.size()));
     for (const auto& c : s.chunks()) {
         for (const auto& x : *c) {
@@ -261,12 +284,10 @@ inline auto put_stream_body(std::vector<std::byte>& out, const redis_stream& s) 
 }
 
 /// Reads `put_stream_body`'s body; refuses entries out of order, odd field
-/// counts and consumer groups (which this build does not hold yet).
+/// counts and malformed groups.
 inline auto read_stream_body(reader& in) -> redis_stream {
     const auto meta = read_stream_meta(in);
-    if (in.u32() != 0) {
-        throw redis_kv_codec_error("stream consumer groups in a state blob");
-    }
+    auto groups = read_stream_groups(in, "a state blob");
     const auto n = in.u32();
     std::vector<redis_stream_entry> entries;
     entries.reserve(std::min<std::size_t>(n, in.remaining() / 28));
@@ -283,7 +304,7 @@ inline auto read_stream_body(reader& in) -> redis_stream {
         entries.push_back(std::move(x));
     }
     auto s = redis_stream::from_entries(meta, std::move(entries));
-    if (!s) {
+    if (!s || !s->set_groups(std::move(groups))) {
         throw redis_kv_codec_error("a malformed stream in a state blob");
     }
     return std::move(*s);

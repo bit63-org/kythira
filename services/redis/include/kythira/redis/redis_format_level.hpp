@@ -86,24 +86,31 @@ inline constexpr std::uint16_t k_redis_zset_level = 8;
 /// level 8 it adds no record format.
 inline constexpr std::uint16_t k_redis_stream_level = 9;
 
+/// The level stream consumer groups need (task 40): a stream's groups in
+/// snapshots, engine rows and `KYTHIRA.INSTALL`, and the group `exec`
+/// records (`XGROUP`, `XREADGROUP`, `XACK`, `XCLAIM`, `XAUTOCLAIM`). A level
+/// 9 replica refuses a stream that carries groups, so the gate keeps them
+/// away from one; like level 9 it adds no record format.
+inline constexpr std::uint16_t k_redis_stream_group_level = 10;
+
 /// The newest Redis format level this binary reads and writes. Level 4
 /// (redis-general-data-types task 23) adds the catalog group; it changes no
 /// data group's records. Level 5 (task 26) adds the `script` record, so a
 /// build without Lua stops at 4: `KYTHIRA.FORMAT UPGRADE 5` then waits for
 /// it, and a script record reaching it halts the group as too new. Level 6
 /// adds the stream fence, level 7 the shared-chunk snapshot, level 8
-/// sorted sets and level 9 streams. Levels are one line, so a build without
-/// Lua stops at 4 for them too: its inbound replication goes unfenced, its
-/// snapshots write every version whole, and it has no sorted sets or
-/// streams.
+/// sorted sets, level 9 streams and level 10 their consumer groups. Levels
+/// are one line, so a build without Lua stops at 4 for them too: its
+/// inbound replication goes unfenced, its snapshots write every version
+/// whole, and it has no sorted sets or streams.
 inline constexpr std::uint16_t k_redis_format_level =
-    k_redis_has_scripting ? k_redis_stream_level : 4;
+    k_redis_has_scripting ? k_redis_stream_group_level : 4;
 
 /// The newest version byte of a data group's log record this build decodes.
 /// A record's version byte is the level it needs. Levels 4 (the catalog
-/// group), 7 (shared-chunk snapshots), 8 (sorted sets) and 9 (streams)
-/// added no data record format, so no record carries version byte 4, 7, 8
-/// or 9.
+/// group), 7 (shared-chunk snapshots), 8 (sorted sets), 9 (streams) and
+/// 10 (consumer groups) added no data record format, so no record carries
+/// version byte 4 or 7 to 10.
 inline constexpr std::uint16_t k_redis_newest_record_version =
     k_redis_has_scripting ? k_redis_fence_level : 3;
 
@@ -199,6 +206,14 @@ inline auto require_redis_record_level(std::span<const std::byte> record) -> voi
     return id >= 260 && id <= 279;
 }
 
+/// Whether an `exec` record of command `id` can make or change a consumer
+/// group, so needs `k_redis_stream_group_level` (registry ids 269-279, the
+/// stream group's commands from task 40 on).
+[[nodiscard]] constexpr auto redis_command_needs_stream_group_level(std::uint16_t id) noexcept
+    -> bool {
+    return id >= 269 && id <= 279;
+}
+
 /// Whether an `exec` record installs a whole value of `type` (`zset` needs
 /// `k_redis_zset_level` and `stream` `k_redis_stream_level`, as their
 /// commands do): `KYTHIRA.INSTALL`
@@ -226,6 +241,44 @@ inline auto require_redis_record_level(std::span<const std::byte> record) -> voi
                 if (ec != std::errc{} || ptr != count.data() + count.size() ||
                     n > a.size() - (at + 4)) {
                     return false;
+                }
+                at += 4 + static_cast<std::size_t>(n);
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+/// Whether an `exec` record installs a stream with consumer groups: the
+/// stream's sixth element, after its five metadata values, is its group
+/// count (redis_install_exec.hpp), in `KYTHIRA.INSTALL` (elements from
+/// argument 3), `RESTORE` (from 4) and each key of `KYTHIRA.LOAD`.
+[[nodiscard]] inline auto redis_exec_installs_stream_groups(std::uint16_t id,
+                                                            const std::vector<std::string>& a)
+    -> bool {
+    // `type_at` names the type and `first` the stream's first element.
+    const auto grouped = [&](std::size_t type_at, std::size_t first) {
+        return a.size() > first + 5 && a[type_at] == "stream" && a[first + 5] != "0";
+    };
+    switch (static_cast<redis_command_id>(id)) {
+        case redis_command_id::kythira_install:
+            return grouped(1, 3);
+        case redis_command_id::restore:
+            return grouped(3, 4);
+        case redis_command_id::kythira_load:
+            for (std::size_t at = 1; at + 3 < a.size();) {
+                std::uint64_t n = 0;
+                const auto& count = a[at + 3];
+                const auto [ptr, ec] =
+                    std::from_chars(count.data(), count.data() + count.size(), n);
+                if (ec != std::errc{} || ptr != count.data() + count.size() ||
+                    n > a.size() - (at + 4)) {
+                    return false;
+                }
+                // The type, then the count, then the stream's elements.
+                if (a[at + 2] == "stream" && n > 5 && a[at + 4 + 5] != "0") {
+                    return true;
                 }
                 at += 4 + static_cast<std::size_t>(n);
             }
@@ -288,6 +341,12 @@ auto apply_redis_v3_common(SM& sm, const redis_kv_v3_command& record)
         exec != nullptr && sm.format_level() < k_redis_stream_level &&
         (redis_command_needs_stream_level(exec->_command_id) ||
          redis_exec_installs_type(exec->_command_id, exec->_args, "stream"))) {
+        return redis_v3_apply_status::refused_before_gate;
+    }
+    if (const auto* exec = std::get_if<redis_kv_exec_command>(&record);
+        exec != nullptr && sm.format_level() < k_redis_stream_group_level &&
+        (redis_command_needs_stream_group_level(exec->_command_id) ||
+         redis_exec_installs_stream_groups(exec->_command_id, exec->_args))) {
         return redis_v3_apply_status::refused_before_gate;
     }
     return std::nullopt;

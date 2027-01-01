@@ -516,7 +516,9 @@ auto gate() -> std::vector<std::byte> {
 auto exec_record(redis_command_id id, std::vector<std::string> args, std::uint64_t now = 1000)
     -> std::vector<std::byte> {
     kythira::redis_kv_exec_command c;
-    c._key = args.empty() ? "" : args[0];
+    // The record's first key: XREADGROUP's follow the group and consumer.
+    const auto keys = kythira::redis_exec_keys(id, args);
+    c._key = keys.empty() ? std::string{} : keys.front();
     c._command_id = static_cast<std::uint16_t>(id);
     c._now_ms = now;
     c._args = std::move(args);
@@ -568,6 +570,21 @@ auto describe(const kythira::redis_kv_value_entry& e) -> std::string {
                     out += ";";
                 }
                 out += "]";
+            }
+            // Consumer groups (task 40): every field of each.
+            for (const auto& [name, g] : e._stream->groups()) {
+                out +=
+                    "{" + name + ":" + g->_last_id.text() + "/" + std::to_string(g->_entries_read);
+                for (const auto& [consumer, k] : g->_consumers) {
+                    out += "|" + consumer + "@" + std::to_string(k._seen_time) + "/" +
+                           std::to_string(k._active_time);
+                }
+                for (const auto& [id, nack] : g->_pel) {
+                    out += "|" + id.text() + ">" + nack._consumer + "@" +
+                           std::to_string(nack._delivery_time) + "x" +
+                           std::to_string(nack._delivery_count);
+                }
+                out += "}";
             }
             out += "#" + std::to_string(e._stream->bytes());
             break;
@@ -846,7 +863,7 @@ BOOST_AUTO_TEST_CASE(an_element_write_rewrites_one_row_and_the_header) {
 /// `XADD` with auto or `<ms>-*` IDs and sometimes a trim, `XDEL`, `XTRIM`
 /// and `XSETID`.
 auto random_stream_command(std::mt19937_64& rng, const std::vector<std::string>& keys,
-                           std::uint64_t now) -> std::vector<std::byte> {
+                           std::uint64_t now, bool groups) -> std::vector<std::byte> {
     const auto& key = keys[rng() % keys.size()];
     const auto trim = [&](std::vector<std::string>& args) {
         switch (rng() % 3) {
@@ -863,6 +880,47 @@ auto random_stream_command(std::mt19937_64& rng, const std::vector<std::string>&
                 break;
         }
     };
+    // Consumer groups (task 40), in the front end's record forms, when the
+    // workload runs at their level.
+    if (groups && rng() % 3 == 0) {
+        const std::string group = rng() % 2 == 0 ? "g" : "h";
+        const std::string consumer = std::string(1, static_cast<char>('a' + rng() % 3));
+        const auto some_id = [&] {
+            return std::to_string(now - rng() % 60) + "-" + std::to_string(rng() % 3);
+        };
+        switch (rng() % 7) {
+            case 0:
+                return exec_record(redis_command_id::xgroup,
+                                   {key, "CREATE", group, rng() % 2 == 0 ? "0-0" : "$", "1", "-1",
+                                    k_max_bytes, k_max_count, ""},
+                                   now);
+            case 1:
+                return exec_record(
+                    redis_command_id::xreadgroup,
+                    {group, consumer, rng() % 4 == 0 ? "1" : "0", std::to_string(rng() % 4),
+                     k_max_bytes, k_max_count, "1", key, rng() % 3 == 0 ? "0-0" : ">"},
+                    now);
+            case 2:
+                return exec_record(redis_command_id::xack, {key, group, "", some_id(), some_id()},
+                                   now);
+            case 3:
+                return exec_record(
+                    redis_command_id::xclaim,
+                    {key, group, consumer, k_max_bytes, k_max_count, "", std::to_string(rng() % 20),
+                     "none", "0", "-1", rng() % 4 == 0 ? "1" : "0", "0", "0-0", some_id()},
+                    now);
+            case 4:
+                return exec_record(redis_command_id::xautoclaim,
+                                   {key, group, consumer, k_max_bytes, k_max_count,
+                                    std::to_string(rng() % 20), "0-0", "3", "0"},
+                                   now);
+            case 5:
+                return exec_record(redis_command_id::xgroup, {key, "DELCONSUMER", group, consumer},
+                                   now);
+            default:
+                return exec_record(redis_command_id::xgroup, {key, "DESTROY", group}, now);
+        }
+    }
     switch (rng() % 8) {
         case 0:
         case 1:
@@ -913,7 +971,9 @@ BOOST_AUTO_TEST_CASE(stream_workloads_match_the_in_memory_machine) {
         p->open(engine, k_everything);
         oracle o;
         std::uint64_t index = 0;
-        for (const std::uint16_t level : {std::uint16_t{3}, kythira::k_redis_stream_level}) {
+        // The highest level this build has: consumer groups with Lua.
+        const bool groups = kythira::k_redis_format_level >= kythira::k_redis_stream_group_level;
+        for (const std::uint16_t level : {std::uint16_t{3}, kythira::k_redis_format_level}) {
             const auto g =
                 kythira::encode_redis_kv_command(kythira::redis_kv_format_gate_command{"", level});
             ++index;
@@ -922,7 +982,7 @@ BOOST_AUTO_TEST_CASE(stream_workloads_match_the_in_memory_machine) {
         std::uint64_t now = 1000;
         for (int step = 0; step < 600; ++step) {
             now += rng() % 3;
-            const auto cmd = random_stream_command(rng, keys, now);
+            const auto cmd = random_stream_command(rng, keys, now, groups);
             ++index;
             const auto rp = p->apply(cmd, index);
             const auto ro = o.apply(cmd, index);

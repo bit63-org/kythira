@@ -65,8 +65,9 @@ template<typename Range>
 /// numkeys key...`, `LMPOP`/`SINTERCARD` and the sorted-set `ZMPOP`,
 /// `ZUNION`, `ZINTER`, `ZDIFF` and `ZINTERCARD numkeys key...`, and the
 /// `Z*STORE destination numkeys key...` forms, and `GEORADIUS` and
-/// `GEORADIUSBYMEMBER` (the source and any `STORE` key), and `XREAD`'s
-/// streams (the first half of what follows `STREAMS`). Another movable
+/// `GEORADIUSBYMEMBER` (the source and any `STORE` key), `XREAD`'s and
+/// `XREADGROUP`'s streams (the first half of what follows `STREAMS`), and
+/// the key of `XINFO` and `XGROUP`, third. Another movable
 /// command names no keys here. A malformed count names none either: the
 /// command's own parser refuses it.
 [[nodiscard]] inline auto command_keys(const redis_command_info& info,
@@ -84,8 +85,17 @@ template<typename Range>
         }
         return keys;
     }
-    // The keys after `STREAMS`: the first half of what follows (task 39).
-    if (info.name == "XREAD") {
+    // A stream container's subcommands name their key third (the key
+    // specs of `XINFO|STREAM` and `XGROUP|CREATE`); `HELP` names none.
+    if (info.name == "XINFO" || info.name == "XGROUP") {
+        if (args > 2) {
+            keys.emplace_back(argv[2]);
+        }
+        return keys;
+    }
+    // The keys after `STREAMS`: the first half of what follows (task 39;
+    // XREADGROUP's from task 40).
+    if (info.name == "XREAD" || info.name == "XREADGROUP") {
         for (std::size_t i = 1; i < argv.size(); ++i) {
             std::string word = argv[i];
             for (auto& c : word) {

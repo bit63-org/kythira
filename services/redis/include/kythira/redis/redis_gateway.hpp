@@ -49,6 +49,7 @@
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_scan.hpp>
 #include <kythira/redis/redis_expiry_exec.hpp>
+#include <kythira/redis/redis_stream_group_exec.hpp>
 #include <kythira/redis/redis_string_exec.hpp>
 #include <kythira/redis/redis_string_read.hpp>
 #include <kythira/redis/redis_txn_view.hpp>
@@ -1263,6 +1264,10 @@ protected:
     /// `XREAD` (task 39): each stream read where it lives, and with
     /// `BLOCK` parked as the blocking pops are, its `$` resolved first.
     auto handle_xread(session& s, const resp_command& cmd) -> std::string;
+    /// The consumer-group writes (task 40): `XGROUP`, `XREADGROUP`, `XACK`,
+    /// `XCLAIM` and `XAUTOCLAIM`.
+    auto handle_stream_group(session& s, const redis_command_info& info, const resp_command& cmd)
+        -> std::string;
     /// One single-key stream read (`argv`), here or at the key's node, as
     /// a reply tree; the string is an error reply already rendered.
     auto stream_read(session& s, const std::vector<std::string>& argv)

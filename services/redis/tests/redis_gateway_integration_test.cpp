@@ -3502,7 +3502,7 @@ auto bulk_body(const std::string& reply) -> std::string {
 
 // Task 39c: DUMP writes a stream as Redis does and RESTORE takes back a
 // stream Redis 7.4.12 dumped; both need format level 9, and a stream with
-// consumer groups is refused until task 40.
+// consumer groups level 10 (task 40).
 BOOST_AUTO_TEST_CASE(stream_dump_and_restore, *boost::unit_test::timeout(180)) {
     if constexpr (gateway_type::k_node_format_level < kythira::k_redis_stream_level) {
         return;
@@ -3572,8 +3572,14 @@ BOOST_AUTO_TEST_CASE(stream_dump_and_restore, *boost::unit_test::timeout(180)) {
     const auto grouped = unhex(
         "150110000000000000000100000000000000011c1c0000000a00010100010101816102000102010001000"
         "101010401ff01010101010000010103677270000081ffffffffffffffff00000c00dd4be77fd3151776");
-    BOOST_CHECK(call({"RESTORE", "sccache/g", "0", grouped})
-                    .starts_with("-ERR Bad data format: Kythira does not hold consumer groups"));
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/g", "0", grouped}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"XINFO", "GROUPS", "sccache/g"}),
+                      "*1\r\n*12\r\n$4\r\nname\r\n$3\r\ngrp\r\n$9\r\nconsumers\r\n:0\r\n$"
+                      "7\r\npending\r\n:0\r\n$17\r\nlast-delivered-id\r\n$3\r\n0-0\r\n$"
+                      "12\r\nentries-read\r\n$-1\r\n$3\r\nlag\r\n:1\r\n");
+    // Kythira's DUMP of it restores as the same stream and groups.
+    const auto ours_grouped = bulk_body(call({"DUMP", "sccache/g"}));
+    BOOST_CHECK((kythira::rdb_restore_value(ours_grouped) == kythira::rdb_restore_value(grouped)));
 }
 
 // Task 43 (Requirement 44): DUMP serializes every type as Redis does,

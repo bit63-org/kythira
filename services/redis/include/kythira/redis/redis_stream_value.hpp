@@ -23,6 +23,18 @@
 /// trimming (`~`), which removes whole chunks, removes the same entries on
 /// each (design D13). `XDEL` removes an entry from its chunk instead of
 /// leaving Redis's tombstone; a chunk that empties goes.
+///
+/// **Consumer groups** (task 40) sit beside the entries, by name in byte
+/// order as Redis's radix tree keeps them. Each holds its last delivered
+/// ID, its `entries-read` counter (-1 when unknown), its pending entries
+/// list (PEL) in ID order, each pending entry naming its consumer with
+/// its delivery time and count, and its consumers with their seen and
+/// active times. Redis also keeps a PEL per consumer; here a consumer's
+/// pending entries are the group PEL's entries naming it, found by a walk
+/// of the group PEL, so there is one copy to keep consistent, snapshot
+/// and replicate. Times are command times (Requirement 40.4). A group is
+/// shared copy-on-write: a write that changes one group copies that
+/// group, never the entries or the other groups.
 
 #include <algorithm>
 #include <charconv>
@@ -30,6 +42,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -129,6 +142,72 @@ struct redis_stream_meta {
     friend auto operator==(const redis_stream_meta&, const redis_stream_meta&) -> bool = default;
 };
 
+/// A pending entry: delivered to `_consumer` and not yet acknowledged
+/// (Redis's streamNACK).
+struct redis_stream_nack {
+    std::string _consumer;
+    /// When it was last delivered, in milliseconds.
+    std::int64_t _delivery_time = 0;
+    std::uint64_t _delivery_count = 0;
+
+    friend auto operator==(const redis_stream_nack&, const redis_stream_nack&) -> bool = default;
+};
+
+/// A consumer of a group (Redis's streamConsumer, less its PEL).
+struct redis_stream_consumer {
+    /// The last time it tried to read or claim.
+    std::int64_t _seen_time = 0;
+    /// The last time it was delivered an entry, -1 for never.
+    std::int64_t _active_time = -1;
+
+    friend auto operator==(const redis_stream_consumer&, const redis_stream_consumer&)
+        -> bool = default;
+};
+
+/// A consumer group (Redis's streamCG).
+struct redis_stream_group {
+    /// `entries-read` when it is not known (SCG_INVALID_ENTRIES_READ).
+    static constexpr std::int64_t k_invalid_entries_read = -1;
+
+    redis_stream_id _last_id;
+    std::int64_t _entries_read = k_invalid_entries_read;
+    std::map<redis_stream_id, redis_stream_nack> _pel;
+    std::map<std::string, redis_stream_consumer> _consumers;
+
+    friend auto operator==(const redis_stream_group&, const redis_stream_group&) -> bool = default;
+
+    /// How many pending entries name `consumer`.
+    [[nodiscard]] auto pending_of(std::string_view consumer) const -> std::size_t {
+        return static_cast<std::size_t>(std::ranges::count_if(
+            _pel, [&](const auto& p) { return p.second._consumer == consumer; }));
+    }
+
+    /// The bytes size accounting counts for a group named `name`: its name
+    /// and 32 bytes of counters, each pending entry's ID, times and
+    /// consumer name (40 bytes and the name), each consumer's name and 16
+    /// bytes of times.
+    [[nodiscard]] auto bytes(std::string_view name) const noexcept -> std::size_t {
+        std::size_t n = name.size() + 32;
+        for (const auto& [id, nack] : _pel) {
+            n += 40 + nack._consumer.size();
+        }
+        for (const auto& [consumer, c] : _consumers) {
+            n += consumer.size() + 16;
+        }
+        return n;
+    }
+
+    /// Whether every pending entry names one of the consumers, which
+    /// Redis's loader requires too.
+    [[nodiscard]] auto consistent() const -> bool {
+        return std::ranges::all_of(
+            _pel, [&](const auto& p) { return _consumers.contains(p.second._consumer); });
+    }
+};
+
+/// A stream's groups by name, each shared copy-on-write.
+using redis_stream_groups = std::map<std::string, std::shared_ptr<const redis_stream_group>>;
+
 /// A stream (see the file comment). The mutators change this stream in
 /// place, copying only the chunks they touch, so a caller copies the
 /// stream (sharing every chunk) and mutates the copy.
@@ -141,7 +220,49 @@ public:
     static constexpr std::uint64_t k_chunk_span = 128;
 
     [[nodiscard]] auto size() const noexcept -> std::size_t { return _count; }
-    [[nodiscard]] auto bytes() const noexcept -> std::size_t { return _bytes; }
+    /// The entries' bytes and the groups'.
+    [[nodiscard]] auto bytes() const noexcept -> std::size_t { return _bytes + _group_bytes; }
+
+    [[nodiscard]] auto groups() const noexcept -> const redis_stream_groups& { return _groups; }
+
+    /// The group named `name`, if there is one.
+    [[nodiscard]] auto group(const std::string& name) const -> const redis_stream_group* {
+        const auto it = _groups.find(name);
+        return it == _groups.end() ? nullptr : it->second.get();
+    }
+
+    /// Adds the group `name` or replaces it.
+    auto put_group(const std::string& name, redis_stream_group g) -> void {
+        erase_group(name);
+        _group_bytes += g.bytes(name);
+        _groups.emplace(name, std::make_shared<const redis_stream_group>(std::move(g)));
+    }
+
+    /// Removes the group `name`; false when there is none.
+    auto erase_group(const std::string& name) -> bool {
+        const auto it = _groups.find(name);
+        if (it == _groups.end()) {
+            return false;
+        }
+        _group_bytes -= it->second->bytes(name);
+        _groups.erase(it);
+        return true;
+    }
+
+    /// Sets every group at once (a stream read back from a snapshot or
+    /// rows); false, changing nothing, when a group is not consistent.
+    auto set_groups(redis_stream_groups groups) -> bool {
+        std::size_t bytes = 0;
+        for (const auto& [name, g] : groups) {
+            if (!g || !g->consistent()) {
+                return false;
+            }
+            bytes += g->bytes(name);
+        }
+        _groups = std::move(groups);
+        _group_bytes = bytes;
+        return true;
+    }
     [[nodiscard]] auto empty() const noexcept -> bool { return _count == 0; }
     [[nodiscard]] auto chunks() const noexcept -> const std::vector<std::shared_ptr<const chunk>>& {
         return _chunks;
@@ -375,8 +496,97 @@ private:
 
     std::vector<std::shared_ptr<const chunk>> _chunks;
     redis_stream_meta _meta;
+    redis_stream_groups _groups;
     std::size_t _count = 0;
     std::size_t _bytes = 0;
+    std::size_t _group_bytes = 0;
 };
+
+/// Writes a stream's groups as snapshots, engine rows and transactional
+/// reads carry them: `u32 BE` group count, then each group's name (`u32
+/// BE len, bytes`), last ID (two `u64 BE`), `entries-read` (`u64 BE`, the
+/// int64's bits), `u32 BE` consumer count and each consumer's name, seen
+/// and active times (`u64 BE` bits each), then `u32 BE` pending count and
+/// each pending entry's ID, consumer name, delivery time and count. `out`
+/// has `u32(v)`, `u64(v)` and `bytes(string_view)`; a stream without
+/// groups writes four zero bytes.
+template<typename Out> auto write_redis_stream_groups(const redis_stream& s, Out& out) -> void {
+    const auto text = [&](std::string_view v) {
+        out.u32(static_cast<std::uint32_t>(v.size()));
+        out.bytes(v);
+    };
+    out.u32(static_cast<std::uint32_t>(s.groups().size()));
+    for (const auto& [name, g] : s.groups()) {
+        text(name);
+        out.u64(g->_last_id._ms);
+        out.u64(g->_last_id._seq);
+        out.u64(static_cast<std::uint64_t>(g->_entries_read));
+        out.u32(static_cast<std::uint32_t>(g->_consumers.size()));
+        for (const auto& [consumer, c] : g->_consumers) {
+            text(consumer);
+            out.u64(static_cast<std::uint64_t>(c._seen_time));
+            out.u64(static_cast<std::uint64_t>(c._active_time));
+        }
+        out.u32(static_cast<std::uint32_t>(g->_pel.size()));
+        for (const auto& [id, nack] : g->_pel) {
+            out.u64(id._ms);
+            out.u64(id._seq);
+            text(nack._consumer);
+            out.u64(static_cast<std::uint64_t>(nack._delivery_time));
+            out.u64(nack._delivery_count);
+        }
+    }
+}
+
+/// Reads `write_redis_stream_groups`' layout from `in`, which has `u32()`,
+/// `u64()` and `string(n)` and throws past its end; nothing when names or
+/// pending IDs are out of order or repeated, or a pending entry names no
+/// consumer.
+template<typename In>
+[[nodiscard]] auto read_redis_stream_groups(In& in) -> std::optional<redis_stream_groups> {
+    redis_stream_groups out;
+    const auto groups = in.u32();
+    for (std::uint32_t i = 0; i < groups; ++i) {
+        auto name = in.string(in.u32());
+        if (!out.empty() && !(out.rbegin()->first < name)) {
+            return std::nullopt;
+        }
+        redis_stream_group g;
+        g._last_id._ms = in.u64();
+        g._last_id._seq = in.u64();
+        g._entries_read = static_cast<std::int64_t>(in.u64());
+        const auto consumers = in.u32();
+        for (std::uint32_t j = 0; j < consumers; ++j) {
+            auto consumer = in.string(in.u32());
+            redis_stream_consumer c;
+            c._seen_time = static_cast<std::int64_t>(in.u64());
+            c._active_time = static_cast<std::int64_t>(in.u64());
+            if (!g._consumers.empty() && !(g._consumers.rbegin()->first < consumer)) {
+                return std::nullopt;
+            }
+            g._consumers.emplace_hint(g._consumers.end(), std::move(consumer), c);
+        }
+        const auto pending = in.u32();
+        for (std::uint32_t j = 0; j < pending; ++j) {
+            redis_stream_id id;
+            id._ms = in.u64();
+            id._seq = in.u64();
+            redis_stream_nack nack;
+            nack._consumer = in.string(in.u32());
+            nack._delivery_time = static_cast<std::int64_t>(in.u64());
+            nack._delivery_count = in.u64();
+            if (!g._pel.empty() && !(g._pel.rbegin()->first < id)) {
+                return std::nullopt;
+            }
+            g._pel.emplace_hint(g._pel.end(), id, std::move(nack));
+        }
+        if (!g.consistent()) {
+            return std::nullopt;
+        }
+        out.emplace_hint(out.end(), std::move(name),
+                         std::make_shared<const redis_stream_group>(std::move(g)));
+    }
+    return out;
+}
 
 }  // namespace kythira

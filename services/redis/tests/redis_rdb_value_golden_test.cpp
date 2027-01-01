@@ -14,8 +14,8 @@
 ///   wrote, field expirations included (Redis 7.4+ types 24/25, Valkey 9
 ///   type 22); the keys built from the generator's seeded random words
 ///   decode to the same value on every server;
-/// - `st:empty` decodes to the stream XDEL emptied; `st`, which has
-///   consumer groups (task 40), and module values are refused as
+/// - `st:empty` decodes to the stream XDEL emptied and `st` to its
+///   entries and consumer groups (task 40); module values are refused as
 ///   `unsupported_type`, naming the type;
 /// - every decoded value encodes at the server's format and decodes back
 ///   equal, and the encoding is pinned in `kythira-<server>.keys` (same
@@ -134,10 +134,10 @@ auto field_map(const rdb_value& v) -> std::map<std::string, std::pair<std::strin
 
 /// Kinds the generator's keys hold, by name prefix; `nullopt`: refused.
 auto expected_kind(std::string_view key) -> std::optional<rdb_value_kind> {
-    if (key == "st:empty") {
+    if (key == "st" || key == "st:empty") {
         return rdb_value_kind::stream;
     }
-    if (key.starts_with("st") || key.starts_with("m:")) {
+    if (key.starts_with("m:")) {
         return std::nullopt;
     }
     if (key.starts_with("z:")) {
@@ -153,6 +153,22 @@ auto expected_kind(std::string_view key) -> std::optional<rdb_value_kind> {
         return rdb_value_kind::hash;
     }
     return rdb_value_kind::string;
+}
+
+auto canonical(rdb_value v) -> rdb_value;
+
+/// `canonical(v)` with every consumer-group time zeroed: each server's
+/// clock stamps its own delivery, seen and active times.
+auto timeless(rdb_value v) -> rdb_value {
+    for (auto& [name, g] : v._stream._groups) {
+        for (auto& [id, nack] : g._pel) {
+            nack._delivery_time = 0;
+        }
+        for (auto& [consumer, k] : g._consumers) {
+            k = redis_stream_consumer{};
+        }
+    }
+    return canonical(std::move(v));
 }
 
 /// The value with set members and hash fields in byte order, so values
@@ -205,6 +221,31 @@ void check_known_value(const std::string& key, const rdb_value& v) {
             BOOST_TEST(c._scored[i]._member == "zm" + std::to_string(i));
             BOOST_TEST(c._scored[i]._score == static_cast<double>(i) * 1.25);
         }
+    }
+    if (key == "st") {
+        // 50 entries less one deleted; g1 read 7 entries (alice 5, bob 2)
+        // and acknowledged alice's second; g2 starts at the end. g1's
+        // entries-read is unknown: its reads crossed the deleted entry.
+        const auto& st = v._stream;
+        BOOST_TEST(st._entries.size() == 49U);
+        BOOST_TEST((st._last_id == redis_stream_id{1700000000049, 0}));
+        BOOST_TEST((st._max_deleted_id == redis_stream_id{1700000000003, 0}));
+        BOOST_TEST(st._entries_added == 50U);
+        BOOST_TEST_REQUIRE(st._groups.size() == 2U);
+        const auto& g1 = st._groups.at("g1");
+        BOOST_TEST((g1._last_id == redis_stream_id{1700000000007, 0}));
+        BOOST_TEST(g1._entries_read == redis_stream_group::k_invalid_entries_read);
+        BOOST_TEST(g1._consumers.size() == 2U);
+        BOOST_TEST(g1.pending_of("alice") == 4U);
+        BOOST_TEST(g1.pending_of("bob") == 2U);
+        BOOST_TEST(!g1._pel.contains(redis_stream_id{1700000000001, 0}));
+        for (const auto& [id, nack] : g1._pel) {
+            BOOST_TEST(nack._delivery_count == 1U);
+        }
+        const auto& g2 = st._groups.at("g2");
+        BOOST_TEST((g2._last_id == st._last_id));
+        BOOST_TEST(g2._pel.empty());
+        BOOST_TEST(g2._consumers.empty());
     }
     if (key == "st:empty") {
         // XADD 1-1 then XDEL 1-1: no entries, but the stream remembers them.
@@ -329,18 +370,19 @@ BOOST_AUTO_TEST_CASE(every_server_dump_decodes_to_the_generated_values) {
                     check_known_value(k._key, v);
                     BOOST_TEST((rdb_restore_value(k._dump) == v));
                     ++decoded;
-                    // Same seed, same value on every server.
-                    const auto [it, fresh] = first_seen.try_emplace(k._key, canonical(v));
+                    // Same seed, same value on every server, but for the
+                    // times each server's clock gave its consumer groups.
+                    const auto [it, fresh] = first_seen.try_emplace(k._key, timeless(v));
                     if (!fresh) {
-                        BOOST_TEST((it->second == canonical(v)));
+                        BOOST_TEST((it->second == timeless(v)));
                     }
                 }
             }
-            // 28 keys of the six kinds everywhere, plus hx:* where the server
+            // 29 keys of the six kinds everywhere, plus hx:* where the server
             // has field expiry.
             const bool field_ttls = name.starts_with("redis-7.4") || name.starts_with("redis-8") ||
                                     name == "valkey-9.0";
-            BOOST_TEST(decoded == (field_ttls ? 31U : 28U));
+            BOOST_TEST(decoded == (field_ttls ? 32U : 29U));
         }
     }
 }
@@ -401,15 +443,6 @@ BOOST_AUTO_TEST_CASE(streams_encode_as_every_server_does) {
         BOOST_TEST_CONTEXT("stream " << name) {
             const std::string dump = unhex(dump_hex);
             const auto parts = rdb_dump_unwrap(dump);
-            if (name == "group") {
-                try {
-                    (void)rdb_decode_value(parts._format, parts._type, parts._payload);
-                    BOOST_ERROR("a stream with consumer groups decoded");
-                } catch (const rdb_error& e) {
-                    BOOST_TEST((e.kind() == rdb_error_kind::unsupported_type));
-                }
-                continue;
-            }
             const auto v = rdb_decode_value(parts._format, parts._type, parts._payload);
             BOOST_TEST((v._kind == rdb_value_kind::stream));
             rdb_encode_options plain;
@@ -431,7 +464,7 @@ BOOST_AUTO_TEST_CASE(streams_encode_as_every_server_does) {
             ++checked;
         }
     }
-    BOOST_TEST(checked == 20U);
+    BOOST_TEST(checked == 21U);
     BOOST_TEST(same_bytes >= 10U);
 }
 

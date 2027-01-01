@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -55,6 +56,18 @@ auto expect_error(rdb_error_kind kind, auto&& f) {
         BOOST_ERROR("no rdb_error thrown");
     } catch (const rdb_error& e) {
         BOOST_TEST((e.kind() == kind), e.what());
+    }
+}
+
+/// Damage cut short: `truncated` at the end of input, or `corrupt` where a
+/// count claims more than the bytes left.
+auto expect_short(auto&& f) {
+    try {
+        f();
+        BOOST_ERROR("no rdb_error thrown");
+    } catch (const rdb_error& e) {
+        BOOST_TEST((e.kind() == rdb_error_kind::truncated || e.kind() == rdb_error_kind::corrupt),
+                   e.what());
     }
 }
 
@@ -548,6 +561,151 @@ BOOST_AUTO_TEST_CASE(streams_decode_their_nodes) {
     BOOST_TEST((rdb_decode_value(redis72, e._type, e._payload)._stream == empty));
 }
 
+namespace {
+
+/// A stream with two groups: `g` with entries 5-0 (alice, delivered
+/// twice) and 6-0 (bob) pending, and `h` with none and an unknown
+/// entries-read, as Redis writes them after the stream's metadata.
+auto grouped_stream() -> rdb_stream {
+    rdb_stream st;
+    st._entries = {{{5, 0}, {"f", "v"}}, {{6, 0}, {"f", "w"}}};
+    st._last_id = {6, 0};
+    st._first_id = {5, 0};
+    st._entries_added = 2;
+    redis_stream_group g;
+    g._last_id = {6, 0};
+    g._entries_read = 2;
+    g._pel.emplace(redis_stream_id{5, 0}, redis_stream_nack{"alice", 1700000000000, 2});
+    g._pel.emplace(redis_stream_id{6, 0}, redis_stream_nack{"bob", 1700000000100, 1});
+    g._consumers.emplace("alice", redis_stream_consumer{1700000000200, 1700000000000});
+    g._consumers.emplace("bob", redis_stream_consumer{1700000000100, 1700000000100});
+    g._consumers.emplace("carol", redis_stream_consumer{1700000000300, -1});
+    st._groups.emplace("g", std::move(g));
+    redis_stream_group h;
+    h._entries_read = redis_stream_group::k_invalid_entries_read;
+    st._groups.emplace("h", std::move(h));
+    return st;
+}
+
+/// The groups of `grouped_stream` as a type-`type` payload writes them.
+auto grouped_groups(std::uint8_t type) -> std::string {
+    std::string out;
+    const auto millis = [&](std::uint64_t t) { rdb_detail::put_le(out, t, 8); };
+    const auto id = [&](redis_stream_id i) { out += rdb_value_detail::stream_node_key(i); };
+    rdb_detail::put_length(out, 2);
+    rdb_detail::put_string(out, "g", false);
+    rdb_detail::put_length(out, 6);
+    rdb_detail::put_length(out, 0);
+    if (type != rdb_type::stream_listpacks) {
+        rdb_detail::put_length(out, 2);
+    }
+    rdb_detail::put_length(out, 2);
+    id({5, 0});
+    millis(1700000000000);
+    rdb_detail::put_length(out, 2);
+    id({6, 0});
+    millis(1700000000100);
+    rdb_detail::put_length(out, 1);
+    rdb_detail::put_length(out, 3);
+    for (const auto& [name, seen, active, owned] : std::vector<
+             std::tuple<std::string, std::int64_t, std::int64_t, std::vector<redis_stream_id>>>{
+             {"alice", 1700000000200, 1700000000000, {{5, 0}}},
+             {"bob", 1700000000100, 1700000000100, {{6, 0}}},
+             {"carol", 1700000000300, -1, {}}}) {
+        rdb_detail::put_string(out, name, false);
+        millis(static_cast<std::uint64_t>(seen));
+        if (type == rdb_type::stream_listpacks_3) {
+            millis(static_cast<std::uint64_t>(active));
+        }
+        rdb_detail::put_length(out, owned.size());
+        for (const auto& i : owned) {
+            id(i);
+        }
+    }
+    rdb_detail::put_string(out, "h", false);
+    rdb_detail::put_length(out, 0);
+    rdb_detail::put_length(out, 0);
+    if (type != rdb_type::stream_listpacks) {
+        rdb_detail::put_length(out, std::numeric_limits<std::uint64_t>::max());
+    }
+    rdb_detail::put_length(out, 0);
+    rdb_detail::put_length(out, 0);
+    return out;
+}
+
+auto grouped_payload(std::uint8_t type) -> std::string {
+    const auto node =
+        stream_node({"2", "0", "1", "f", "0", "2", "0", "0", "v", "4", "2", "1", "0", "w", "4"});
+    std::vector<std::uint64_t> meta{2, 6, 0};
+    if (type != rdb_type::stream_listpacks) {
+        meta.insert(meta.end(), {5, 0, 0, 0, 2});
+    }
+    auto out = stream_payload({{{5, 0}, node}}, meta);
+    return out + grouped_groups(type);
+}
+
+}  // namespace
+
+// Task 40: consumer groups, their pending entries and consumers, in all
+// three stream types. Type 19 carries no active time (Redis then takes
+// the seen time) and type 15 no entries-read either (Redis estimates it).
+BOOST_AUTO_TEST_CASE(streams_keep_their_consumer_groups) {
+    const auto want = grouped_stream();
+    const auto v21 = rdb_decode_value(redis72, rdb_type::stream_listpacks_3,
+                                      grouped_payload(rdb_type::stream_listpacks_3));
+    BOOST_TEST((v21._stream == want));
+    BOOST_TEST(rdb_encode_value(v21, redis72)._payload ==
+               grouped_payload(rdb_type::stream_listpacks_3));
+
+    auto seen_active = want;
+    for (auto& [name, g] : seen_active._groups) {
+        for (auto& [consumer, k] : g._consumers) {
+            k._active_time = k._seen_time;
+        }
+    }
+    const rdb_format redis70{rdb_magic::redis, 10};
+    const auto v19 = rdb_decode_value(redis70, rdb_type::stream_listpacks_2,
+                                      grouped_payload(rdb_type::stream_listpacks_2));
+    BOOST_TEST((v19._stream == seen_active));
+    BOOST_TEST(rdb_encode_value(v19, redis70)._payload ==
+               grouped_payload(rdb_type::stream_listpacks_2));
+
+    // Type 15: the first ID from the entries, entries-added the length,
+    // and each group's entries-read estimated from its last ID.
+    const auto v15 = rdb_decode_value(rdb_format{rdb_magic::redis, 9}, rdb_type::stream_listpacks,
+                                      grouped_payload(rdb_type::stream_listpacks));
+    BOOST_TEST(v15._stream._groups.at("g")._entries_read == 2);
+    BOOST_TEST(v15._stream._groups.at("h")._entries_read == 0);
+    BOOST_TEST(v15._stream._groups.at("g")._consumers.at("carol")._active_time == 1700000000300);
+}
+
+BOOST_AUTO_TEST_CASE(damaged_consumer_groups_are_refused) {
+    const auto type = rdb_type::stream_listpacks_3;
+    const auto corrupt = [&](const rdb_stream& st) {
+        // Encode the damage by hand through the encoder, then decode.
+        const auto enc = rdb_encode_value(rdb_value::make_stream(st), redis72);
+        expect_error(rdb_error_kind::corrupt,
+                     [&] { (void)rdb_decode_value(redis72, type, enc._payload); });
+    };
+    // A pending entry no consumer owns.
+    auto st = grouped_stream();
+    st._groups.at("g")._pel.at({6, 0})._consumer = "nobody";
+    corrupt(st);
+    // A consumer naming an entry the group does not have pending: written
+    // by hand, since the encoder derives each consumer's entries.
+    auto payload = grouped_payload(type);
+    const auto at = payload.find(rdb_value_detail::stream_node_key({6, 0}), payload.size() - 60);
+    BOOST_REQUIRE(at != std::string::npos);
+    payload.replace(at, 16, rdb_value_detail::stream_node_key({7, 0}));
+    expect_error(rdb_error_kind::corrupt, [&] { (void)rdb_decode_value(redis72, type, payload); });
+    // Truncated anywhere in the groups.
+    const auto whole = grouped_payload(type);
+    const auto groups_at = whole.size() - grouped_groups(type).size();
+    for (std::size_t cut = groups_at; cut < whole.size(); ++cut) {
+        expect_short([&] { (void)rdb_decode_value(redis72, type, whole.substr(0, cut)); });
+    }
+}
+
 BOOST_AUTO_TEST_CASE(damaged_streams_are_refused) {
     const auto one = [](std::vector<std::string> lp) {
         return stream_payload({{{5, 0}, stream_node(lp)}}, {1, 5, 0, 5, 0, 0, 0, 1, 0});
@@ -592,17 +750,10 @@ BOOST_AUTO_TEST_CASE(damaged_streams_are_refused) {
                              stream_node({"2", "0", "1", "f", "0", "2", "1", "0", "v", "4", "2",
                                           "0", "0", "v", "4"})}},
                            {2, 6, 0, 5, 0, 0, 0, 2, 0}));
-    // Consumer groups are refused by type, not as damage.
+    // A group count with no group after it.
     std::string grouped = one(good);
     grouped.back() = '\x01';
-    try {
-        (void)rdb_decode_value(redis72, rdb_type::stream_listpacks_3, grouped);
-        BOOST_ERROR("a stream with consumer groups decoded");
-    } catch (const rdb_error& e) {
-        BOOST_TEST((e.kind() == rdb_error_kind::unsupported_type));
-        BOOST_TEST(std::string(e.what()).find(std::string(
-                       rdb_type_name(redis72, rdb_type::stream_listpacks_3))) != std::string::npos);
-    }
+    expect_short([&] { (void)rdb_decode_value(redis72, rdb_type::stream_listpacks_3, grouped); });
     // The encoder refuses what Redis could not hold.
     rdb_stream unordered;
     unordered._entries = {{{5, 1}, {"f", "v"}}, {{5, 0}, {"f", "v"}}};

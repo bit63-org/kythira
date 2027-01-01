@@ -124,7 +124,7 @@ struct redis_restore_options {
 }
 
 /// A decoded stream as `KYTHIRA.INSTALL` stream elements (what
-/// redis_install_exec.hpp's `stream_of` reads): the metadata, no consumer
+/// redis_install_exec.hpp's `stream_of` reads): the metadata, the consumer
 /// groups, then each entry with ordinal 0, 1, 2... as if the entries were
 /// appended in order, since an RDB value carries no ordinals. Every
 /// replica installs the record's elements, so they all chunk the stream
@@ -148,7 +148,26 @@ struct redis_stream_install {
     out._elements.push_back(st._max_deleted_id.text());
     out._elements.push_back(st._first_id.text());
     out._elements.push_back(std::to_string(st._entries.size()));
-    out._elements.emplace_back("0");
+    out._elements.push_back(std::to_string(st._groups.size()));
+    for (auto& [name, g] : st._groups) {
+        out._bytes += g.bytes(name);
+        out._elements.push_back(name);
+        out._elements.push_back(g._last_id.text());
+        out._elements.push_back(std::to_string(g._entries_read));
+        out._elements.push_back(std::to_string(g._consumers.size()));
+        for (const auto& [consumer, k] : g._consumers) {
+            out._elements.push_back(consumer);
+            out._elements.push_back(std::to_string(k._seen_time));
+            out._elements.push_back(std::to_string(k._active_time));
+        }
+        out._elements.push_back(std::to_string(g._pel.size()));
+        for (auto& [id, nack] : g._pel) {
+            out._elements.push_back(id.text());
+            out._elements.push_back(std::move(nack._consumer));
+            out._elements.push_back(std::to_string(nack._delivery_time));
+            out._elements.push_back(std::to_string(nack._delivery_count));
+        }
+    }
     std::uint64_t ordinal = 0;
     for (auto& e : st._entries) {
         redis_stream_entry counted{e._id, ordinal, {}};
@@ -325,6 +344,9 @@ template<typename Entry>
                     for (const auto& x : *c) {
                         st._entries.push_back({x._id, x._fields});
                     }
+                }
+                for (const auto& [name, g] : e._stream->groups()) {
+                    st._groups.emplace_hint(st._groups.end(), name, *g);
                 }
             }
             return rdb_value::make_stream(std::move(st));

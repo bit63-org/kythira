@@ -50,6 +50,7 @@
 #include <kythira/redis/redis_typed_read.hpp>
 #include <kythira/redis/redis_geo.hpp>
 #include <kythira/redis/redis_stream_exec.hpp>
+#include <kythira/redis/redis_stream_group_exec.hpp>
 #include <kythira/redis/redis_zset_exec.hpp>
 
 #if defined(KYTHIRA_REDIS_SCRIPTING) && KYTHIRA_REDIS_SCRIPTING
@@ -688,8 +689,10 @@ private:
             default:
                 break;
         }
-        // XREAD blocks only with BLOCK, and answers as without it here.
-        if ((info.flags & redis_command_flag::blocking) != 0 && id != redis_command_id::xread) {
+        // XREAD and XREADGROUP block only with BLOCK, and answer as without
+        // it here.
+        if ((info.flags & redis_command_flag::blocking) != 0 && id != redis_command_id::xread &&
+            id != redis_command_id::xreadgroup) {
             return blocking(id, a);
         }
         switch (id) {
@@ -1258,16 +1261,18 @@ private:
 
     /// The format refusal for a command whose values this group's level
     /// cannot hold yet: a sorted set or geo command below level 8, a
-    /// stream command below 9. A script record only needs level 5, so
+    /// stream command below 9, a consumer-group command below 10. A
+    /// script record only needs level 5, so
     /// without this a script could write a value an older replica of the
     /// same group cannot apply or snapshot. Every replica of a group
     /// shares its level, so they all refuse alike.
     auto below_level(const redis_command_info& info) -> std::optional<redis_reply> {
         if constexpr (requires { _store.format_level(); }) {
-            const auto needs = info.group == "stream" ? k_redis_stream_level
-                               : info.group == "sortedset" || info.group == "geo"
-                                   ? k_redis_zset_level
-                                   : std::uint16_t{0};
+            const auto needs =
+                redis_command_needs_stream_group_level(info.id)    ? k_redis_stream_group_level
+                : info.group == "stream"                           ? k_redis_stream_level
+                : info.group == "sortedset" || info.group == "geo" ? k_redis_zset_level
+                                                                   : std::uint16_t{0};
             if (needs != 0 && _store.format_level() < needs) {
                 return redis_reply::error(std::string(k_redis_format_gate_error));
             }
@@ -1297,12 +1302,29 @@ private:
         if (id == redis_command_id::xread) {
             return xread(a);
         }
+        // Consumer groups (task 40): the same records the front end
+        // builds. A script never blocks, so XREADGROUP's BLOCK is ignored.
+        if (redis_stream_group_detail::is_group_write(id)) {
+            auto built = group_args(id, a);
+            if (auto* refusal = std::get_if<redis_reply>(&built)) {
+                return std::move(*refusal);
+            }
+            return exec(id, std::get<std::vector<std::string>>(std::move(built)));
+        }
         if (id == redis_command_id::xinfo) {
             if (auto answered = xinfo_precheck(a)) {
                 return answered;
             }
             const std::vector<std::string> args(a.begin() + 1, a.end());
             return read(id, a[2], args);
+        }
+        if (id == redis_command_id::xpending) {
+            auto parsed = parse_xpending(std::span<const std::string>(a).subspan(2));
+            if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+                return std::move(*refusal);
+            }
+            const std::vector<std::string> args(a.begin() + 1, a.end());
+            return read(id, a[1], args);
         }
         if (is_stream_read(id)) {
             const std::vector<std::string> args(a.begin() + 2, a.end());
@@ -1315,6 +1337,35 @@ private:
             return read(id, a[1], args);
         }
         return redis_reply::error(std::string(k_redis_script_not_allowed));
+    }
+
+    /// A consumer-group write's record arguments, or the reply that
+    /// refuses it before the key (redis_stream_group_exec.hpp).
+    auto group_args(redis_command_id id, std::span<const std::string> a)
+        -> std::variant<std::vector<std::string>, redis_reply> {
+        using namespace redis_stream_group_detail;
+        const auto bytes = _env._max_collection_bytes;
+        const auto count = _env._max_collection_elements;
+        switch (id) {
+            case redis_command_id::xgroup:
+                if (auto answered = xgroup_precheck(a)) {
+                    return std::move(*answered);
+                }
+                return xgroup_args(a, bytes, count);
+            case redis_command_id::xreadgroup: {
+                auto parsed = parse_xreadgroup(a);
+                if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+                    return std::move(*refusal);
+                }
+                return xreadgroup_args(std::get<xreadgroup_query>(parsed), bytes, count);
+            }
+            case redis_command_id::xack:
+                return xack_args(a);
+            case redis_command_id::xclaim:
+                return xclaim_args(a, bytes, count);
+            default:
+                return xautoclaim_args(a, bytes, count);
+        }
     }
 
     /// `XREAD` on this group's streams. A script never blocks, so `BLOCK`

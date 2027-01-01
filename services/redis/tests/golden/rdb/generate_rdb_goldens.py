@@ -375,7 +375,7 @@ def populate_streams(r):
         add(name, deleted)
     r.call("XADD", "group", "1-1", "a", "1")
     r.call("XGROUP", "CREATE", "group", "g", "0")
-    add("group", True)
+    add("group")
     return [f"{n} {int(d)} {r.call('DUMP', n).hex()}" for n, d in keys]
 
 
@@ -453,6 +453,10 @@ def describe(r, key):
     elif kind == "zset":
         # In score order with each score as the server prints it.
         body = r.call("ZRANGE", key, 0, -1, "WITHSCORES")
+    elif kind == "stream":
+        # Entries, metadata, groups, their pending entries and consumers,
+        # every time absolute as RESTORE set it (task 40).
+        body = r.call("XINFO", "STREAM", key, "FULL")
     else:
         raise RuntimeError(f"unexpected type {kind} for {key!r}")
     return kind, enc, body

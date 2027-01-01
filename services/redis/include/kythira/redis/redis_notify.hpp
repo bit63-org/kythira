@@ -560,6 +560,24 @@ namespace detail {
         case c::xsetid:
             add(stream, "xsetid", key);
             break;
+        case c::xgroup: {
+            // `key SUB group ...` (task 40). DESTROY answers 1 when it
+            // removed the group and CREATECONSUMER 1 when it made the
+            // consumer. DELCONSUMER answers the consumer's pending count,
+            // which is 0 both for a consumer with nothing pending and for
+            // no such consumer, so it raises no event here.
+            const std::string sub = args.size() > 1 ? args[1] : std::string{};
+            if (sub == "CREATE") {
+                add(stream, "xgroup-create", key);
+            } else if (sub == "SETID") {
+                add(stream, "xgroup-setid", key);
+            } else if (sub == "DESTROY" && detail::positive(reply)) {
+                add(stream, "xgroup-destroy", key);
+            } else if (sub == "CREATECONSUMER" && detail::positive(reply)) {
+                add(stream, "xgroup-createconsumer", key);
+            }
+            break;
+        }
         default:
             break;
     }

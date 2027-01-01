@@ -487,7 +487,8 @@ private:
                     refuse(db, item._key, redis_refusal::exists, r._text);
                 }
             } else if (r._text == k_redis_load_zset_level_error ||
-                       r._text == k_redis_load_stream_level_error) {
+                       r._text == k_redis_load_stream_level_error ||
+                       r._text == k_redis_load_stream_group_level_error) {
                 refuse(db, item._key, redis_refusal::unsupported, r._text);
             } else if (r._text.rfind("ERR value conflict", 0) == 0) {
                 refuse(db, item._key, redis_refusal::immutable, r._text);

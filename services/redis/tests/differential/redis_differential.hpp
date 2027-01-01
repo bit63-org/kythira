@@ -749,6 +749,15 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"BZPOPMIN", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZPOPMAX", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZMPOP", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
+        // Phase 3 task 40: consumer groups, checked against Redis 7.4 by
+        // redis_stream_group_exec_unit_test until the generator has their
+        // shapes (task 40c).
+        {"XGROUP", "phase 3 task 40 consumer groups; generator shapes in task 40c"},
+        {"XREADGROUP", "phase 3 task 40 consumer groups; generator shapes in task 40c"},
+        {"XACK", "phase 3 task 40 consumer groups; generator shapes in task 40c"},
+        {"XPENDING", "phase 3 task 40 consumer groups; generator shapes in task 40c"},
+        {"XCLAIM", "phase 3 task 40 consumer groups; generator shapes in task 40c"},
+        {"XAUTOCLAIM", "phase 3 task 40 consumer groups; generator shapes in task 40c"},
     };
     return table;
 }

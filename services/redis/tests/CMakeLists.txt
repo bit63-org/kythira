@@ -90,6 +90,8 @@ if(TARGET kythira_redis_lua)
     kythira_redis_test(redis_zset_exec_unit_test redis_zset_exec_unit_test.cpp)
     # Task 39: streams, which need format level 9 (builds with Lua).
     kythira_redis_test(redis_stream_exec_unit_test redis_stream_exec_unit_test.cpp)
+    # Task 40: stream consumer groups, at format level 10.
+    kythira_redis_test(redis_stream_group_exec_unit_test redis_stream_group_exec_unit_test.cpp)
 endif()
 # Task 11: typed values in transactions (view, commit records, KYTHIRA.INSTALL).
 kythira_redis_test(redis_txn_view_unit_test redis_txn_view_unit_test.cpp)

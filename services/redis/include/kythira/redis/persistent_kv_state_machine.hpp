@@ -329,14 +329,55 @@ inline auto stream_row_value(const redis_stream_entry& e) -> std::string {
     return out;
 }
 
+/// `write_redis_stream_groups`' sink and `read_redis_stream_groups`'
+/// source over row bytes; the source throws past the end.
+struct stream_groups_out {
+    std::string& _out;
+    auto u32(std::uint32_t v) -> void { put_u32(_out, v); }
+    auto u64(std::uint64_t v) -> void { put_u64(_out, v); }
+    auto bytes(std::string_view v) -> void { _out += v; }
+};
+
+struct stream_groups_in {
+    std::string_view _in;
+    std::size_t _at = 0;
+    auto need(std::size_t n) -> void {
+        if (_in.size() - _at < n) {
+            throw persistent_storage_error("persistent_kv_state_machine: malformed stream row");
+        }
+    }
+    auto u32() -> std::uint32_t {
+        need(4);
+        _at += 4;
+        return get_u32(_in, _at - 4);
+    }
+    auto u64() -> std::uint64_t {
+        need(8);
+        _at += 8;
+        return get_u64(_in, _at - 8);
+    }
+    auto string(std::size_t n) -> std::string {
+        need(n);
+        _at += n;
+        return std::string(_in.substr(_at - n, n));
+    }
+};
+
 /// A stream's metadata row value (redis_kv_detail::put_stream_meta's
-/// layout) and its reader.
-inline auto stream_meta_value(const redis_stream_meta& m) -> std::string {
+/// layout), then its consumer groups (write_redis_stream_groups' layout)
+/// when it has any: a stream without groups keeps the 64-byte row it had
+/// before task 40.
+inline auto stream_meta_value(const redis_stream& s) -> std::string {
+    const auto& m = s.meta();
     std::string out;
     for (const auto v :
          {m._last_id._ms, m._last_id._seq, m._entries_added, m._max_deleted_id._ms,
           m._max_deleted_id._seq, m._first_id._ms, m._first_id._seq, m._next_ordinal}) {
         put_u64(out, v);
+    }
+    if (!s.groups().empty()) {
+        stream_groups_out sink{out};
+        write_redis_stream_groups(s, sink);
     }
     return out;
 }
@@ -428,7 +469,7 @@ public:
                         "persistent_kv_state_machine: a stream without its metadata row");
                 }
                 auto stream = redis_stream::from_entries(*_stream_meta, std::move(_entries));
-                if (!stream) {
+                if (!stream || !stream->set_groups(std::move(_stream_groups))) {
                     throw persistent_storage_error(
                         "persistent_kv_state_machine: a malformed stream");
                 }
@@ -459,8 +500,16 @@ private:
             throw persistent_storage_error("persistent_kv_state_machine: malformed stream row");
         };
         if (suffix == k_list_suffix) {
-            if (value.size() != 64) {
+            if (value.size() < 64) {
                 bad();
+            }
+            if (value.size() > 64) {
+                stream_groups_in in{value, 64};
+                auto groups = read_redis_stream_groups(in);
+                if (!groups || in._at != value.size()) {
+                    bad();
+                }
+                _stream_groups = std::move(*groups);
             }
             redis_stream_meta m;
             m._last_id = {get_u64(value, 0), get_u64(value, 8)};
@@ -500,6 +549,7 @@ private:
 
     collection_header _h;
     std::optional<redis_stream_meta> _stream_meta;
+    redis_stream_groups _stream_groups;
     std::vector<redis_stream_entry> _entries;
     std::vector<std::pair<std::string, std::string>> _pairs;
     std::vector<std::string> _members;
@@ -1542,7 +1592,7 @@ private:
             }
         }
         _batch->put(column_family::data, rk + std::string(persistent_kv_detail::k_list_suffix),
-                    persistent_kv_detail::stream_meta_value(next.meta()));
+                    persistent_kv_detail::stream_meta_value(next));
     }
 
     /// A sorted set's rows: one per member, keyed by the member like a

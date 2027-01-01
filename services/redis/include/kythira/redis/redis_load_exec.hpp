@@ -83,10 +83,16 @@ inline constexpr std::string_view k_redis_load_zset_level_error =
 inline constexpr std::string_view k_redis_load_stream_level_error =
     "ERR streams need format level 9 (KYTHIRA.FORMAT UPGRADE 9)";
 
+/// The same for a stream with consumer groups, below
+/// `k_redis_stream_group_level`.
+inline constexpr std::string_view k_redis_load_stream_group_level_error =
+    "ERR stream consumer groups need format level 10 (KYTHIRA.FORMAT UPGRADE 10)";
+
 /// Sends `items` as one `KYTHIRA.LOAD` batch through `send`, unless the
 /// target group's format `level` is known and too low for some of them:
 /// a sorted set needs `k_redis_zset_level`, a stream
-/// `k_redis_stream_level`. A group's apply refuses such a batch whole (it
+/// `k_redis_stream_level` and one with consumer groups
+/// `k_redis_stream_group_level`. A group's apply refuses such a batch whole (it
 /// cannot hold the record), so one such value would fail every key beside
 /// it; here each is answered its level error
 /// (`k_redis_load_zset_level_error`, `k_redis_load_stream_level_error`)
@@ -105,6 +111,10 @@ auto redis_load_write_at_level(std::optional<std::uint16_t> level,
         }
         if (it._type == "stream" && *level < k_redis_stream_level) {
             return k_redis_load_stream_level_error;
+        }
+        if (it._type == "stream" && *level < k_redis_stream_group_level &&
+            it._elements.size() > 5 && it._elements[5] != "0") {
+            return k_redis_load_stream_group_level_error;
         }
         return std::nullopt;
     };

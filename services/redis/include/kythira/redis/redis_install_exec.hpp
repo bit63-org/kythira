@@ -114,7 +114,25 @@ template<typename Entry>
                 out.push_back(m._max_deleted_id.text());
                 out.push_back(m._first_id.text());
                 out.push_back(std::to_string(m._next_ordinal));
-                out.emplace_back("0");
+                out.push_back(std::to_string(e._stream->groups().size()));
+                for (const auto& [name, g] : e._stream->groups()) {
+                    out.push_back(name);
+                    out.push_back(g->_last_id.text());
+                    out.push_back(std::to_string(g->_entries_read));
+                    out.push_back(std::to_string(g->_consumers.size()));
+                    for (const auto& [consumer, c] : g->_consumers) {
+                        out.push_back(consumer);
+                        out.push_back(std::to_string(c._seen_time));
+                        out.push_back(std::to_string(c._active_time));
+                    }
+                    out.push_back(std::to_string(g->_pel.size()));
+                    for (const auto& [pending, nack] : g->_pel) {
+                        out.push_back(pending.text());
+                        out.push_back(nack._consumer);
+                        out.push_back(std::to_string(nack._delivery_time));
+                        out.push_back(std::to_string(nack._delivery_count));
+                    }
+                }
                 for (const auto& c : e._stream->chunks()) {
                     for (const auto& x : *c) {
                         out.push_back(x._id.text());
@@ -133,8 +151,11 @@ namespace redis_install_detail {
 
 /// A stream's `KYTHIRA.INSTALL` elements: its metadata (last ID, entries
 /// added, largest deleted ID, recorded first ID, next ordinal), the
-/// consumer group count (0 until task 40), then each entry's ID, ordinal,
-/// string count and strings.
+/// consumer group count and each group (its name, last delivered ID,
+/// `entries-read`, consumer count and each consumer's name, seen and
+/// active times, pending count and each pending entry's ID, consumer,
+/// delivery time and count), then each entry's ID, ordinal, string count
+/// and strings.
 template<typename It>
 [[nodiscard]] auto stream_of(It first, It last) -> std::optional<redis_stream> {
     const auto id = [](const std::string& text) {
@@ -153,7 +174,8 @@ template<typename It>
     const auto max_deleted = id(*(first + 2));
     const auto first_id = id(*(first + 3));
     const auto next = number(*(first + 4));
-    if (!last_id || !added || !max_deleted || !first_id || !next || *(first + 5) != "0") {
+    const auto group_count = number(*(first + 5));
+    if (!last_id || !added || !max_deleted || !first_id || !next || !group_count) {
         return std::nullopt;
     }
     m._last_id = *last_id;
@@ -161,8 +183,57 @@ template<typename It>
     m._max_deleted_id = *max_deleted;
     m._first_id = *first_id;
     m._next_ordinal = *next;
+    const auto signed_number = [](const std::string& text) {
+        return redis_string_detail::parse_int64(text);
+    };
+    auto it = first + 6;
+    redis_stream_groups groups;
+    for (std::uint64_t i = 0; i < *group_count; ++i) {
+        if (last - it < 4) {
+            return std::nullopt;
+        }
+        std::string name = *it;
+        const auto group_last = id(*(it + 1));
+        const auto entries_read = signed_number(*(it + 2));
+        const auto consumers = number(*(it + 3));
+        it += 4;
+        if (!group_last || !entries_read || !consumers ||
+            (!groups.empty() && !(groups.rbegin()->first < name)) ||
+            std::cmp_less(last - it, 3 * *consumers + 1)) {
+            return std::nullopt;
+        }
+        redis_stream_group g;
+        g._last_id = *group_last;
+        g._entries_read = *entries_read;
+        for (std::uint64_t j = 0; j < *consumers; ++j, it += 3) {
+            const auto seen = signed_number(*(it + 1));
+            const auto active = signed_number(*(it + 2));
+            if (!seen || !active ||
+                (!g._consumers.empty() && !(g._consumers.rbegin()->first < *it))) {
+                return std::nullopt;
+            }
+            g._consumers.emplace_hint(g._consumers.end(), *it,
+                                      redis_stream_consumer{*seen, *active});
+        }
+        const auto pending = number(*it);
+        ++it;
+        if (!pending || std::cmp_less(last - it, 4 * *pending)) {
+            return std::nullopt;
+        }
+        for (std::uint64_t j = 0; j < *pending; ++j, it += 4) {
+            const auto at = id(*it);
+            const auto time = signed_number(*(it + 2));
+            const auto count = number(*(it + 3));
+            if (!at || !time || !count || (!g._pel.empty() && !(g._pel.rbegin()->first < *at))) {
+                return std::nullopt;
+            }
+            g._pel.emplace_hint(g._pel.end(), *at, redis_stream_nack{*(it + 1), *time, *count});
+        }
+        groups.emplace_hint(groups.end(), std::move(name),
+                            std::make_shared<const redis_stream_group>(std::move(g)));
+    }
     std::vector<redis_stream_entry> entries;
-    for (auto it = first + 6; it != last;) {
+    while (it != last) {
         if (last - it < 3) {
             return std::nullopt;
         }
@@ -177,7 +248,11 @@ template<typename It>
             {*x, *ordinal, std::vector<std::string>(it, it + static_cast<std::ptrdiff_t>(*count))});
         it += static_cast<std::ptrdiff_t>(*count);
     }
-    return redis_stream::from_entries(m, std::move(entries));
+    auto out = redis_stream::from_entries(m, std::move(entries));
+    if (!out || !out->set_groups(std::move(groups))) {
+        return std::nullopt;
+    }
+    return out;
 }
 
 /// The entry a `type element...` run describes, with deadline `expire`;

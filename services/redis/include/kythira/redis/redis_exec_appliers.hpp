@@ -20,6 +20,7 @@
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_set_exec.hpp>
 #include <kythira/redis/redis_stream_exec.hpp>
+#include <kythira/redis/redis_stream_group_exec.hpp>
 #include <kythira/redis/redis_string_exec.hpp>
 #include <kythira/redis/redis_zset_exec.hpp>
 
@@ -57,6 +58,9 @@ auto apply_redis_exec(Store& store, const redis_kv_exec_command& c, std::uint64_
     }
     if (!reply) {
         reply = apply_redis_stream_exec(store, c, t);
+    }
+    if (!reply) {
+        reply = apply_redis_stream_group_exec(store, c, t);
     }
     if (!reply) {
         reply = apply_redis_install_exec(store, c, t);

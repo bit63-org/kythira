@@ -404,7 +404,9 @@ auto gate_cmd() -> std::vector<std::byte> {
 auto exec_cmd(redis_command_id id, std::vector<std::string> args, std::uint64_t now = 1000)
     -> std::vector<std::byte> {
     redis_kv_exec_command c;
-    c._key = args.empty() ? "" : args[0];
+    // The record's first key: XREADGROUP's follow the group and consumer.
+    const auto keys = kythira::redis_exec_keys(id, args);
+    c._key = keys.empty() ? std::string{} : keys.front();
     c._command_id = static_cast<std::uint16_t>(id);
     c._now_ms = now;
     c._args = std::move(args);
@@ -448,6 +450,21 @@ auto describe(const sm_type::entry_handle& h) -> std::string {
                 out += "|";
             }
             out += h->_stream->meta()._last_id.text();
+            // Consumer groups (task 40).
+            for (const auto& [name, g] : h->_stream->groups()) {
+                out +=
+                    "{" + name + ":" + g->_last_id.text() + "/" + std::to_string(g->_entries_read);
+                for (const auto& [consumer, k] : g->_consumers) {
+                    out += "|" + consumer + "@" + std::to_string(k._seen_time) + "/" +
+                           std::to_string(k._active_time);
+                }
+                for (const auto& [id, nack] : g->_pel) {
+                    out += "|" + id.text() + ">" + nack._consumer + "@" +
+                           std::to_string(nack._delivery_time) + "x" +
+                           std::to_string(nack._delivery_count);
+                }
+                out += "}";
+            }
             break;
     }
     return out;
@@ -569,8 +586,10 @@ BOOST_AUTO_TEST_CASE(stream_versions_match_the_single_version_store,
         BOOST_TEST_MESSAGE("this build stops below level 9");
         return;
     }
+    // The highest level this build has, with consumer groups from level 10.
+    const bool groups = k_redis_format_level >= k_redis_stream_group_level;
     const auto level_gate =
-        encode_redis_kv_command(redis_kv_format_gate_command{"", k_redis_stream_level});
+        encode_redis_kv_command(redis_kv_format_gate_command{"", k_redis_format_level});
     for (std::uint64_t seed = 1; seed <= 10; ++seed) {
         std::mt19937_64 rng(seed);
         sm_type sm;
@@ -585,7 +604,27 @@ BOOST_AUTO_TEST_CASE(stream_versions_match_the_single_version_store,
             now += rng() % 3;
             const std::string k = rng() % 2 == 0 ? "a" : "b";
             std::vector<std::byte> cmd;
-            switch (rng() % 6) {
+            switch (rng() % (groups ? 10 : 6)) {
+                case 6:
+                    cmd = exec_cmd(
+                        redis_command_id::xgroup,
+                        {k, "CREATE", "g", "0-0", "1", "-1", k_max_bytes, k_max_count, ""}, now);
+                    break;
+                case 7:
+                    cmd = exec_cmd(redis_command_id::xreadgroup,
+                                   {"g", rng() % 2 == 0 ? "x" : "y", "0", "2", k_max_bytes,
+                                    k_max_count, "1", k, ">"},
+                                   now);
+                    break;
+                case 8:
+                    cmd = exec_cmd(redis_command_id::xautoclaim,
+                                   {k, "g", "z", k_max_bytes, k_max_count, "5", "0-0", "2", "0"},
+                                   now);
+                    break;
+                case 9:
+                    cmd = exec_cmd(redis_command_id::xack,
+                                   {k, "g", "", std::to_string(now - rng() % 40) + "-0"}, now);
+                    break;
                 case 0:
                     cmd = exec_cmd(redis_command_id::xdel,
                                    {k, std::to_string(now - rng() % 40) + "-0"}, now);

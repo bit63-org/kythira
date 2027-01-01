@@ -256,7 +256,8 @@ enum class acl_decision : std::uint8_t {
         std::uint32_t bits;
     };
     constexpr std::uint32_t xinfo_read = c::read | c::stream | c::slow;
-    static constexpr std::array<entry, 25> k_subcommands{{
+    constexpr std::uint32_t xgroup_write = c::write | c::stream | c::slow;
+    static constexpr std::array<entry, 31> k_subcommands{{
         {"CLIENT|KILL", client_admin},
         {"CLIENT|LIST", client_admin},
         {"CLIENT|NO-EVICT", client_admin},
@@ -278,6 +279,12 @@ enum class acl_decision : std::uint8_t {
         {"SLOWLOG|HELP", c::slow},
         {"SLOWLOG|LEN", slowlog_admin},
         {"SLOWLOG|RESET", slowlog_admin},
+        {"XGROUP|CREATE", xgroup_write},
+        {"XGROUP|CREATECONSUMER", xgroup_write},
+        {"XGROUP|DELCONSUMER", xgroup_write},
+        {"XGROUP|DESTROY", xgroup_write},
+        {"XGROUP|HELP", c::stream | c::slow},
+        {"XGROUP|SETID", xgroup_write},
         {"XINFO|CONSUMERS", xinfo_read},
         {"XINFO|GROUPS", xinfo_read},
         {"XINFO|HELP", c::stream | c::slow},

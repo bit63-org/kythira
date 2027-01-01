@@ -129,6 +129,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <ranges>
@@ -195,14 +196,16 @@ struct rdb_stream_entry {
     friend auto operator==(const rdb_stream_entry&, const rdb_stream_entry&) -> bool = default;
 };
 
-/// A stream: its live entries in ID order and the metadata Redis keeps
-/// beside them. Consumer groups are not held yet (task 40).
+/// A stream: its live entries in ID order, the metadata Redis keeps
+/// beside them, and its consumer groups by name (task 40), each pending
+/// entry naming its consumer.
 struct rdb_stream {
     std::vector<rdb_stream_entry> _entries;
     redis_stream_id _last_id;
     redis_stream_id _first_id;
     redis_stream_id _max_deleted_id;
     std::uint64_t _entries_added = 0;
+    std::map<std::string, redis_stream_group> _groups;
     friend auto operator==(const rdb_stream&, const rdb_stream&) -> bool = default;
 };
 
@@ -862,6 +865,99 @@ inline constexpr std::int64_t stream_flag_samefields = 2;
     return key;
 }
 
+/// What Redis counts as a group's entries-read when a type 15 stream,
+/// which does not carry it, loads (streamEstimateDistanceFromFirstEverEntry).
+[[nodiscard]] inline auto stream_estimated_entries_read(const rdb_stream& st, redis_stream_id id)
+    -> std::int64_t {
+    const auto added = static_cast<std::int64_t>(st._entries_added);
+    const auto length = static_cast<std::int64_t>(st._entries.size());
+    if (st._entries_added == 0) {
+        return 0;
+    }
+    if (length == 0 && id <= st._last_id) {
+        return added;
+    }
+    if (!id.zero() && id < st._max_deleted_id) {
+        return redis_stream_group::k_invalid_entries_read;
+    }
+    if (id == st._last_id) {
+        return added;
+    }
+    if (id > st._last_id) {
+        return redis_stream_group::k_invalid_entries_read;
+    }
+    if (st._max_deleted_id.zero() || st._max_deleted_id < st._first_id) {
+        if (id < st._first_id) {
+            return added - length;
+        }
+        if (id == st._first_id) {
+            return added - length + 1;
+        }
+    }
+    return redis_stream_group::k_invalid_entries_read;
+}
+
+/// A stream's consumer groups as rdbLoadObject reads them: per group its
+/// name, last ID, entries-read (from type 19), the group's pending
+/// entries (the raw ID, delivery time and count), then its consumers
+/// (name, seen time, active time from type 21, and the raw IDs of the
+/// pending entries it owns). Every pending entry must have one owner, as
+/// Redis's deep integrity check requires.
+inline void read_stream_groups(rdb_detail::cursor& c, std::size_t payload_size, std::uint64_t max,
+                               std::uint8_t type, rdb_stream& st) {
+    const auto raw_id = [&] {
+        std::string raw;
+        c.bytes(16, &raw);
+        return stream_node_id(raw);
+    };
+    const auto millis = [&] { return static_cast<std::int64_t>(c.le(8)); };
+    for (auto groups = read_count(c, payload_size, 3); groups > 0; --groups) {
+        auto name = read_string(c, max);
+        redis_stream_group g;
+        g._last_id._ms = c.length();
+        g._last_id._seq = c.length();
+        g._entries_read = type == rdb_type::stream_listpacks
+                              ? stream_estimated_entries_read(st, g._last_id)
+                              : static_cast<std::int64_t>(c.length());
+        for (auto n = read_count(c, payload_size, 18); n > 0; --n) {
+            const auto id = raw_id();
+            redis_stream_nack nack;
+            nack._delivery_time = millis();
+            nack._delivery_count = c.length();
+            if (!g._pel.emplace(id, std::move(nack)).second) {
+                corrupt("duplicate pending entry in a stream consumer group");
+            }
+        }
+        for (auto n = read_count(c, payload_size, 10); n > 0; --n) {
+            auto consumer = read_string(c, max);
+            redis_stream_consumer k;
+            k._seen_time = millis();
+            k._active_time = type == rdb_type::stream_listpacks_3 ? millis() : k._seen_time;
+            for (auto owned = read_count(c, payload_size, 16); owned > 0; --owned) {
+                const auto it = g._pel.find(raw_id());
+                if (it == g._pel.end()) {
+                    corrupt("consumer entry not found in the group's pending entries");
+                }
+                if (!it->second._consumer.empty()) {
+                    corrupt("pending entry owned by two consumers");
+                }
+                it->second._consumer = consumer;
+            }
+            if (!g._consumers.emplace(std::move(consumer), k).second) {
+                corrupt("duplicate stream consumer");
+            }
+        }
+        for (const auto& [id, nack] : g._pel) {
+            if (nack._consumer.empty()) {
+                corrupt("pending entry without a consumer");
+            }
+        }
+        if (!st._groups.emplace(std::move(name), std::move(g)).second) {
+            corrupt("duplicate stream consumer group name");
+        }
+    }
+}
+
 /// Appends the live entries of one stream node (a listpack whose master
 /// entry ID is `master`) to `out`, checking the node as Redis's
 /// `streamValidateListpackIntegrity` does in deep mode, and further that
@@ -1213,11 +1309,7 @@ struct rdb_value_limits {
         if (!st._entries.empty() && st._entries.back()._id > st._last_id) {
             corrupt("stream entry above the stream's last ID");
         }
-        if (c.length() != 0) {
-            throw rdb_error(rdb_error_kind::unsupported_type, 0,
-                            "Kythira does not hold consumer groups of " +
-                                std::string(rdb_type_name(f, type)) + " values yet");
-        }
+        read_stream_groups(c, payload.size(), max, type, st);
         v = rdb_value::make_stream(std::move(st));
     } else if (type == module_2 || type == module_pre_ga ||
                (!valkey &&
@@ -1389,8 +1481,40 @@ namespace rdb_value_detail {
     for (const std::uint64_t n :
          {std::uint64_t{st._entries.size()}, st._last_id._ms, st._last_id._seq, st._first_id._ms,
           st._first_id._seq, st._max_deleted_id._ms, st._max_deleted_id._seq, st._entries_added,
-          std::uint64_t{0}}) {
+          std::uint64_t{st._groups.size()}}) {
         rdb_detail::put_length(out._payload, n);
+    }
+    // The consumer groups (rdbSaveObject): in name order, as the radix
+    // tree keeps them, and their pending entries in ID order.
+    const bool active_times = out._type == rdb_type::stream_listpacks_3;
+    const auto millis = [&](std::int64_t t) {
+        rdb_detail::put_le(out._payload, static_cast<std::uint64_t>(t), 8);
+    };
+    for (const auto& [name, g] : st._groups) {
+        rdb_detail::put_string(out._payload, name, opt._compress);
+        rdb_detail::put_length(out._payload, g._last_id._ms);
+        rdb_detail::put_length(out._payload, g._last_id._seq);
+        rdb_detail::put_length(out._payload, static_cast<std::uint64_t>(g._entries_read));
+        rdb_detail::put_length(out._payload, g._pel.size());
+        for (const auto& [id, nack] : g._pel) {
+            out._payload += stream_node_key(id);
+            millis(nack._delivery_time);
+            rdb_detail::put_length(out._payload, nack._delivery_count);
+        }
+        rdb_detail::put_length(out._payload, g._consumers.size());
+        for (const auto& [consumer, k] : g._consumers) {
+            rdb_detail::put_string(out._payload, consumer, opt._compress);
+            millis(k._seen_time);
+            if (active_times) {
+                millis(k._active_time);
+            }
+            rdb_detail::put_length(out._payload, g.pending_of(consumer));
+            for (const auto& [id, nack] : g._pel) {
+                if (nack._consumer == consumer) {
+                    out._payload += stream_node_key(id);
+                }
+            }
+        }
     }
     return out;
 }

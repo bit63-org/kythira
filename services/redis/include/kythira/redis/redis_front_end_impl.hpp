@@ -1696,6 +1696,9 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         if (info->id == static_cast<std::uint16_t>(redis_command_id::xread)) {
             return handle_xread(s, cmd);
         }
+        if (redis_stream_group_detail::is_group_write(static_cast<redis_command_id>(info->id))) {
+            return handle_stream_group(s, *info, cmd);
+        }
         return handle_stream(s, *info, cmd);
     }
     if (const auto* info = find_redis_command(upper);
@@ -3926,9 +3929,11 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
          // Requirement 27.5), where the build accepts it at all.
          // XREAD blocks only with BLOCK, which EXEC ignores.
          ((info->flags & redis_command_flag::blocking) == 0 || _config._blocking ||
-          info->id == static_cast<std::uint16_t>(redis_command_id::xread)) &&
+          info->id == static_cast<std::uint16_t>(redis_command_id::xread) ||
+          info->id == static_cast<std::uint16_t>(redis_command_id::xreadgroup)) &&
          (info->first_key > 0 || (info->flags & redis_command_flag::movablekeys) != 0 ||
-          info->id == static_cast<std::uint16_t>(redis_command_id::xinfo)) &&
+          info->id == static_cast<std::uint16_t>(redis_command_id::xinfo) ||
+          info->id == static_cast<std::uint16_t>(redis_command_id::xgroup)) &&
          !k_string_only_store);
     if (!queueable) {
         return refuse(s._writer.error("ERR " + std::string(upper) +
@@ -6333,9 +6338,18 @@ auto redis_front_end<Host, Logger, Metrics>::propose_exec(
     // format levels (a rolling upgrade's old node). The group cannot have
     // passed the gate, which every replica must answer, so the reply is
     // the one a replica here below the gate gives.
+    // XREADGROUP's hop comes back in RESP2 as it is (below), since its
+    // RESP3 form is a map the generic null rewrite cannot restore.
+    const bool xreadgroup = id == redis_command_id::xreadgroup;
     const auto forwarded = [&](std::string reply) -> std::string {
         if (reply.starts_with("-ERR unknown command 'KYTHIRA.EXEC'")) {
             return s._writer.error(std::string(k_redis_format_gate_error));
+        }
+        if (xreadgroup && s._writer.version() >= 3 && !reply.starts_with('-')) {
+            if (auto tree = parse_resp2_reply(reply)) {
+                redis_stream_detail::resp3_of_resp2(*tree, id, {});
+                return render_redis_reply(*tree, s._writer.version());
+            }
         }
         return reply;
     };
@@ -6372,7 +6386,7 @@ auto redis_front_end<Host, Logger, Metrics>::propose_exec(
         }
         if (node == nullptr) {
             if (forward_to) {
-                if (auto reply = forward(s, hop, *forward_to)) {
+                if (auto reply = forward(s, hop, *forward_to, xreadgroup)) {
                     return forwarded(std::move(*reply));
                 }
             }
@@ -6404,7 +6418,7 @@ auto redis_front_end<Host, Logger, Metrics>::propose_exec(
             return propose_exec(s, cmd, key, id, std::move(args), may_grow, bits, replans + 1);
         }
         if (forward_to) {
-            if (auto reply = forward(s, hop, *forward_to)) {
+            if (auto reply = forward(s, hop, *forward_to, xreadgroup)) {
                 return forwarded(std::move(*reply));
             }
         }
@@ -6441,6 +6455,10 @@ auto redis_front_end<Host, Logger, Metrics>::propose_exec(
     // Sorted-set pops answer member, score pairs: flat in RESP2.
     if (s._writer.version() < 3 && redis_zset_detail::is_zset_write(id)) {
         reply = redis_flatten_pairs(std::move(reply));
+    }
+    // XREADGROUP answers a map of keys in RESP3.
+    if (s._writer.version() >= 3 && id == redis_command_id::xreadgroup) {
+        redis_stream_detail::resp3_of_resp2(reply, id, {});
     }
     return render_redis_reply(reply, s._writer.version());
 }
@@ -6887,6 +6905,10 @@ auto redis_front_end<Host, Logger, Metrics>::cross_group_exec(session& s, redis_
                 coordinator.rollback();
                 return s._writer.error("ERR syntax error");
             }
+            // XREADGROUP answers a map of keys in RESP3.
+            if (s._writer.version() >= 3 && id == redis_command_id::xreadgroup) {
+                redis_stream_detail::resp3_of_resp2(*reply, id, {});
+            }
             if (reply->is_error() || view.writes().empty()) {
                 coordinator.rollback();
                 if (reply->is_error() && reply->_text.rfind("ERR value conflict", 0) == 0) {
@@ -7132,6 +7154,13 @@ auto redis_front_end<Host, Logger, Metrics>::handle_restore(session& s, const re
     if (value._type == "stream") {
         if (auto refused = format_refusal(s, key, k_redis_stream_level)) {
             return *refused;
+        }
+        // And one with consumer groups at level 10: its sixth element is
+        // the group count.
+        if (value._elements.size() > 5 && value._elements[5] != "0") {
+            if (auto refused = format_refusal(s, key, k_redis_stream_group_level)) {
+                return *refused;
+            }
         }
     }
     if (value._type == "string") {
@@ -7824,17 +7853,15 @@ auto redis_front_end<Host, Logger, Metrics>::handle_stream(session& s,
     const auto& key = id == redis_command_id::xinfo ? a[2] : a[1];
     const auto error = [&](std::string_view text) { return s._writer.error(std::string(text)); };
     // A reply relayed from another node in RESP2, in the client's protocol
-    // (stream replies have one shape in both but for a null array, and
-    // `XINFO STREAM`'s map).
-    const bool info_map = id == redis_command_id::xinfo && resp_to_upper(a[1]) == "STREAM";
+    // (stream replies have one shape in both but for a null array and
+    // `XINFO`'s maps).
+    const auto sub = id == redis_command_id::xinfo ? resp_to_upper(a[1]) : std::string{};
     const auto shaped = [&](std::string reply) -> std::string {
         if (version < 3 || reply.starts_with('-')) {
             return reply;
         }
         if (auto tree = parse_resp2_reply(reply)) {
-            if (info_map && tree->_kind == redis_reply_kind::array) {
-                tree->_kind = redis_reply_kind::map;
-            }
+            redis_stream_detail::resp3_of_resp2(*tree, id, sub);
             return render_redis_reply(*tree, version);
         }
         return reply;
@@ -7861,8 +7888,20 @@ auto redis_front_end<Host, Logger, Metrics>::handle_stream(session& s,
     if (auto e = authorize(s, upper, {key})) {
         return *e;
     }
-    // XINFO's: the subcommand, the key and the rest.
-    std::vector<std::string> args(a.begin() + (id == redis_command_id::xinfo ? 1 : 2), a.end());
+    // XINFO's: the subcommand, the key and the rest; XPENDING's: the key,
+    // the group and the rest.
+    std::vector<std::string> args(
+        a.begin() + (id == redis_command_id::xinfo || id == redis_command_id::xpending ? 1 : 2),
+        a.end());
+    if (id == redis_command_id::xpending) {
+        auto parsed = parse_xpending(std::span(args).subspan(1));
+        if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+            return render_redis_reply(*refusal, version);
+        }
+        if (auto refused = format_refusal(s, key, k_redis_stream_group_level)) {
+            return *refused;
+        }
+    }
     if (id == redis_command_id::xrange || id == redis_command_id::xrevrange) {
         auto parsed = parse_range(id == redis_command_id::xrevrange, args);
         if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
@@ -7907,7 +7946,7 @@ auto redis_front_end<Host, Logger, Metrics>::stream_read(session& s,
     }
     const auto id = static_cast<redis_command_id>(info->id);
     // XINFO's key is its third word, and its arguments start at the
-    // subcommand.
+    // subcommand; XPENDING's start at its key.
     const bool xinfo = id == redis_command_id::xinfo;
     const auto& key = argv[xinfo ? 2 : 1];
     auto r = read_local(s, key);
@@ -7916,7 +7955,8 @@ auto redis_front_end<Host, Logger, Metrics>::stream_read(session& s,
                           e._value;
                           e._expire_at_ms;
                       }) {
-            const std::vector<std::string> args(argv.begin() + (xinfo ? 1 : 2), argv.end());
+            const std::vector<std::string> args(
+                argv.begin() + (xinfo || id == redis_command_id::xpending ? 1 : 2), argv.end());
             if (auto reply = evaluate_redis_read(r._entry.get(), id, args, now_ms())) {
                 return std::move(*reply);
             }
@@ -7934,6 +7974,84 @@ auto redis_front_end<Host, Logger, Metrics>::stream_read(session& s,
         }
     }
     return r._error;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_stream_group(session& s,
+                                                                 const redis_command_info& info,
+                                                                 const resp_command& cmd)
+    -> std::string {
+    using namespace redis_stream_group_detail;
+    using c = redis_command_id;
+    const auto id = static_cast<redis_command_id>(info.id);
+    const auto& a = cmd._argv;
+    const auto version = s._writer.version();
+    const auto max_bytes = _config._max_collection_bytes;
+    const auto max_count = _config._max_collection_elements;
+    const auto render = [&](const redis_reply& r) { return render_redis_reply(r, version); };
+    // Proposes `args` for the key at `key`, once the key's group is at the
+    // consumer-group level.
+    const auto propose = [&](const std::string& key, std::vector<std::string> args,
+                             bool may_grow) -> std::string {
+        if (auto refused = format_refusal(s, key, k_redis_stream_group_level)) {
+            return *refused;
+        }
+        return propose_exec(s, cmd, key, id, std::move(args), may_grow);
+    };
+    switch (id) {
+        case c::xgroup: {
+            if (auto answered = xgroup_precheck(a)) {
+                return render(*answered);
+            }
+            if (auto e = authorize(s, "XGROUP|" + resp_to_upper(a[1]), {a[2]})) {
+                return *e;
+            }
+            auto built = xgroup_args(a, max_bytes, max_count);
+            if (auto* refusal = std::get_if<redis_reply>(&built)) {
+                return render(*refusal);
+            }
+            return propose(a[2], std::get<std::vector<std::string>>(std::move(built)), true);
+        }
+        case c::xack:
+            if (auto e = authorize(s, "XACK", {a[1]})) {
+                return *e;
+            }
+            return propose(a[1], xack_args(a), false);
+        case c::xclaim:
+            if (auto e = authorize(s, "XCLAIM", {a[1]})) {
+                return *e;
+            }
+            return propose(a[1], xclaim_args(a, max_bytes, max_count), true);
+        case c::xautoclaim: {
+            if (auto e = authorize(s, "XAUTOCLAIM", {a[1]})) {
+                return *e;
+            }
+            auto built = xautoclaim_args(a, max_bytes, max_count);
+            if (auto* refusal = std::get_if<redis_reply>(&built)) {
+                return render(*refusal);
+            }
+            return propose(a[1], std::get<std::vector<std::string>>(std::move(built)), true);
+        }
+        case c::xreadgroup: {
+            auto parsed = parse_xreadgroup(a);
+            if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+                return render(*refusal);
+            }
+            const auto& q = std::get<xreadgroup_query>(parsed);
+            {
+                // Redis 7.4's key spec for XREADGROUP's keys asks only read
+                // access.
+                std::vector<std::string_view> keys(q._keys.begin(), q._keys.end());
+                if (auto e = authorize(s, "XREADGROUP", keys, redis_key_access::read)) {
+                    return *e;
+                }
+            }
+            // propose_exec answers RESP3's map of keys, relayed or not.
+            return propose(q._keys.front(), xreadgroup_args(q, max_bytes, max_count), true);
+        }
+        default:
+            return s._writer.error("ERR unknown command id " + std::to_string(info.id));
+    }
 }
 
 template<typename Host, typename Logger, typename Metrics>

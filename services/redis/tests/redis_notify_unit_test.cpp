@@ -129,6 +129,28 @@ BOOST_AUTO_TEST_CASE(container_commands, *boost::unit_test::timeout(30)) {
                 std::vector<event>{ev(generic, "del", "d")});
 }
 
+// Task 40: XGROUP's events by record (`key SUB group ...`). A DESTROY or
+// CREATECONSUMER that changed nothing raises none, and DELCONSUMER none
+// at all: its reply cannot tell a consumer with nothing pending from no
+// consumer.
+BOOST_AUTO_TEST_CASE(stream_group_commands, *boost::unit_test::timeout(30)) {
+    using kythira::redis_notify::stream;
+    BOOST_CHECK(events(id::xgroup, {"s", "CREATE", "g", "0-0", "1", "-1", "0", "0", ""}, ok) ==
+                std::vector<event>{ev(stream, "xgroup-create", "s")});
+    BOOST_CHECK(events(id::xgroup, {"s", "SETID", "g", "0-0", "-1", ""}, ok) ==
+                std::vector<event>{ev(stream, "xgroup-setid", "s")});
+    BOOST_CHECK(events(id::xgroup, {"s", "DESTROY", "g"}, one) ==
+                std::vector<event>{ev(stream, "xgroup-destroy", "s")});
+    BOOST_CHECK(events(id::xgroup, {"s", "DESTROY", "g"}, zero).empty());
+    BOOST_CHECK(events(id::xgroup, {"s", "CREATECONSUMER", "g", "c", "0", "0"}, one) ==
+                std::vector<event>{ev(stream, "xgroup-createconsumer", "s")});
+    BOOST_CHECK(events(id::xgroup, {"s", "CREATECONSUMER", "g", "c", "0", "0"}, zero).empty());
+    BOOST_CHECK(events(id::xgroup, {"s", "DELCONSUMER", "g", "c"}, one).empty());
+    BOOST_CHECK(events(id::xgroup, {"s", "CREATE", "g", "0-0", "1", "-1", "0", "0", ""},
+                       redis_reply::error("BUSYGROUP Consumer Group name already exists"))
+                    .empty());
+}
+
 BOOST_AUTO_TEST_CASE(keys_a_write_may_have_emptied, *boost::unit_test::timeout(30)) {
     BOOST_CHECK(may_empty(id::lpop, std::vector<std::string>{"l", "0", "1"},
                           redis_reply::bulk("x")) == std::vector<std::string>{"l"});

@@ -686,7 +686,7 @@ private:
                     return;
                 case redis_value_type::stream:
                     redis_kv_detail::put_stream_meta(out, e._stream->meta());
-                    redis_kv_detail::put_u32(out, 0);
+                    redis_kv_detail::put_stream_groups(out, *e._stream);
                     put_chunks(out, e._stream->chunks(), [&out](const redis_stream_entry& x) {
                         redis_kv_detail::put_u64(out, x._id._ms);
                         redis_kv_detail::put_u64(out, x._id._seq);
@@ -790,10 +790,8 @@ private:
                 }
                 case redis_value_type::stream: {
                     const auto meta = redis_kv_detail::read_stream_meta(in);
-                    if (in.u32() != 0) {
-                        throw redis_kv_codec_error(
-                            "stream consumer groups in a redis kv mvcc state blob");
-                    }
+                    auto groups =
+                        redis_kv_detail::read_stream_groups(in, "a redis kv mvcc state blob");
                     auto stream =
                         redis_stream::from_chunks(meta, read_chunks<redis_stream::chunk>(in, [&in] {
                                                       redis_stream_entry x;
@@ -806,7 +804,7 @@ private:
                                                       }
                                                       return x;
                                                   }));
-                    if (!stream) {
+                    if (!stream || !stream->set_groups(std::move(groups))) {
                         throw redis_kv_codec_error("a bad stream in a redis kv mvcc state blob");
                     }
                     e._type = redis_value_type::stream;

@@ -2466,4 +2466,73 @@ commands:
     path: R
     status: shipped
     task: 39
+  - name: XGROUP
+    id: 269
+    group: stream
+    since: 5.0.0
+    arity: -2
+    flags: []
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: W
+    status: shipped
+    task: 40
+  - name: XREADGROUP
+    id: 270
+    group: stream
+    since: 5.0.0
+    arity: -7
+    flags: [write, blocking, movablekeys]
+    acl: [write, stream, slow, blocking]
+    keys: [0, 0, 0]
+    path: M
+    status: shipped
+    task: 40
+  - name: XACK
+    id: 271
+    group: stream
+    since: 5.0.0
+    arity: -4
+    flags: [write, fast]
+    acl: [write, stream, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 40
+  - name: XPENDING
+    id: 272
+    group: stream
+    since: 5.0.0
+    arity: -3
+    flags: [readonly]
+    acl: [read, stream, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 40
+    tips: [nondeterministic_output]
+  - name: XCLAIM
+    id: 273
+    group: stream
+    since: 5.0.0
+    arity: -6
+    flags: [write, fast]
+    acl: [write, stream, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 40
+    tips: [nondeterministic_output]
+  - name: XAUTOCLAIM
+    id: 274
+    group: stream
+    since: 6.2.0
+    arity: -6
+    flags: [write, fast]
+    acl: [write, stream, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 40
+    tips: [nondeterministic_output]
 retired: []
