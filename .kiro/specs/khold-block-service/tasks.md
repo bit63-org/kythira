@@ -514,12 +514,17 @@ start at once). 30-31 close the spec.
     `AttachmentState::mirroring`), with the controller waiting for every
     initiator to report mirroring before the copy (kythira#1394)
 
-- [ ] 19a. **(antikythera)** Mirror migrations for storage VM attachments
-  - Unowned follow-up of task 19: an attachment served through the
-    storage VM (oar-blk's `StorageRole` path on cardless hosts) does not
-    follow a hold ↔ khold move yet; only `MirrorBackend` attachments do.
-    The storage VM's volume must open the second end, mirror and cut
-    over the same way, and report mirroring
+- [x] 19a. **(antikythera)** Mirror migrations for storage VM attachments
+  - Follow-up of task 19: an attachment served through the storage VM
+    (oar-blk's `StorageRole` path on cardless hosts) follows a hold ↔
+    khold move like a `MirrorBackend` attachment: the storage VM's
+    volume opens the second end, mirrors, cuts over or stops the same
+    way, and reports mirroring
+  - Done (January 1, 2027) in bit63-org/antikythera#398: every storage
+    VM network attachment's AK bdev sits on a `MirrorBackend`, driven by
+    the same `NetworkConfigs::mirror_target` / `mirror_outcome` rules as
+    oar-blk's `BlkRole`; the guest keeps the source's namespace size,
+    trim and controller serial across a cut-over
   - _Requirements: 15.3_
 
 - [x] 20. Migration tests: backends and protocol versions
