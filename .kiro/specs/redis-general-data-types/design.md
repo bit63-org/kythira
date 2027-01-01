@@ -101,7 +101,7 @@ transaction or `-CROSSSLOT`), **F** a front-end fan-out across groups,
 | D9 | `#<sha256>` ACL secrets refused by default | weaker than the stored PBKDF2 format |
 | D10 | `-MOVED` is off by default in cluster mode | every gateway can serve every key |
 | D11 | the immutable-value rule refuses mutations outside mutable prefixes | compile-cache poisoning defence (redis-compatible-kv Req 11) |
-| D12 | `GEOSEARCHSTORE` stores what the front end read, not a log-point result | `libm` trigonometry is not bit-identical across platforms, so it cannot run in `apply()` |
+| D12 | `GEOSEARCHSTORE` (and `GEORADIUS … STORE`) stores what the front end read, not a log-point result; scripts refuse the geo commands that measure distances; members at exactly the same distance may be ordered otherwise after `COUNT` | `libm` trigonometry is not bit-identical across platforms, so it cannot run in `apply()` (where scripts run too); Redis's partial quicksort leaves ties in its own order |
 | D13 | approximate stream trimming (`~`) trims at Kythira's chunk boundaries | Redis trims at its radix-tree node boundaries; both are "at least N" |
 | D14 | `PFCOUNT` never writes its cached cardinality back | a read that writes would need a log entry per count |
 | D15 | `SORT … BY/GET` with patterns across groups needs transactions or answers `-CROSSSLOT` | undeclared keys on other groups |
