@@ -480,10 +480,11 @@ is extended as the rest land.
     score printing (Grisu2, checked on 100,000 doubles), format level 8,
     and `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE`
     `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` (+ legacy ranges)
-    `ZREMRANGEBY*` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER`. Left: `ZRANGESTORE`,
+    `ZREMRANGEBY*` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER`; then `ZRANGESTORE`,
     `ZMPOP`, `ZSCAN`, `ZINTER`/`ZUNION`/`ZDIFF` (+ `STORE`),
-    `ZINTERCARD`, sorted sets in `MULTI` and scripts, the blocking pops,
-    and the differential generator and client-suite shapes.
+    `ZINTERCARD`, and sorted sets in `MULTI` and scripts. Left: the
+    blocking pops, and the differential generator and client-suite
+    shapes.
 
 - [ ] 38. Geo
   - Geohash scores over zsets; reads on the serving node;
