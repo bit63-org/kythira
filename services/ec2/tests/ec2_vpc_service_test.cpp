@@ -273,7 +273,7 @@ BOOST_FIXTURE_TEST_CASE(route_tables_routes_and_associations, fixture) {
                "InvalidInternetGatewayID.NotFound");
     BOOST_TEST(code("Action=CreateRoute&RouteTableId=" + rt +
                     "&DestinationCidrBlock=0.0.0.0/0&NatGatewayId=nat-0123456789abcdef0") ==
-               "UnsupportedOperation");
+               "InvalidNatGatewayID.NotFound");
     // Not attached: a blackhole until task 13 attaches it.
     const auto routes = ok("Action=DescribeRouteTables&RouteTableId.1=" + rt);
     BOOST_TEST(routes.find("<state>blackhole</state>") != std::string::npos);

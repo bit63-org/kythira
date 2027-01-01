@@ -571,3 +571,52 @@ BOOST_AUTO_TEST_CASE(gateways_and_their_routes_reach_the_config) {
     BOOST_TEST(std::ranges::none_of(
         m.entries, [&](const auto& e) { return e.nic_id == igw || e.nic_id == eigw; }));
 }
+
+BOOST_AUTO_TEST_CASE(nat_gateways_reach_the_config_with_their_addresses) {
+    net n;
+    const auto v = n.vpc({ip(10, 0, 0, 0), 16}, v6({0xfd, 0x4b, 0x59, 0, 0, 6, 0}));
+    const auto subnet = n.subnet(v._vpc_id, {ip(10, 0, 1, 0), 24});
+    const auto nic = n.interface(subnet);
+    n.attach(nic, 100, 1);
+    const auto nat = n.id();
+    ec2::create_nat_gateway_command c;
+    c._account = k_account;
+    c._nat_id = nat;
+    c._interface._account = k_account;
+    c._interface._interface_id = n.id();
+    c._interface._subnet_id = subnet;
+    c._interface._ipv4 = {ip(10, 0, 1, 77)};
+    c._interface._ipv6_subnet_default = false;
+    c._interface._enforced = false;
+    n.must(c);
+    ec2::put_route_command route;
+    route._account = k_account;
+    route._table_id = v._main_table_id;
+    route._gateway_kind = ec2::route_target::nat_gateway;
+    route._gateway_id = nat;
+    n.must(route);
+    const auto f = config_of(n, v._vpc_id, 1);
+    const auto* g = f.gateway(nat);
+    BOOST_REQUIRE(g != nullptr);
+    BOOST_TEST((g->kind == p::GatewayKind::nat));
+    BOOST_TEST(g->subnet_id == subnet);
+    BOOST_REQUIRE(g->addresses.size() == 1U);
+    BOOST_TEST((g->addresses.front() == ec2::network_frames_detail::v4(ip(10, 0, 1, 77))));
+    BOOST_TEST(g->blocks.empty());  // the edge group's grants come later
+    const auto kind_to = [&](const p::VpcConfigFrame& frame) {
+        for (const auto& t : frame.tables) {
+            for (const auto& r : t.routes) {
+                if (r.target_nic == nat) {
+                    return r.kind;
+                }
+            }
+        }
+        BOOST_FAIL("no route");
+        return p::RouteKind::local;
+    };
+    BOOST_TEST((kind_to(f) == p::RouteKind::nat));
+    n.must(ec2::delete_nat_gateway_command{k_account, nat});
+    const auto after = config_of(n, v._vpc_id, 1);
+    BOOST_TEST(after.gateway(nat) == nullptr);
+    BOOST_TEST((kind_to(after) == p::RouteKind::nic));
+}

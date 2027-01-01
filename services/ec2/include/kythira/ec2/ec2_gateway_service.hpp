@@ -58,6 +58,9 @@ struct gateway_config {
     /// Elastic IPs an account may hold in a region (EC2's default 5).
     std::uint32_t _addresses = 5;
     std::map<std::string, std::uint32_t, std::less<>> _address_accounts{};
+    /// NAT gateways an account may run in one zone (EC2's default 5).
+    std::uint32_t _nat_gateways = 5;
+    std::map<std::string, std::uint32_t, std::less<>> _nat_accounts{};
     std::int64_t _token_retention_ms = 24LL * 60 * 60 * 1000;
 };
 
@@ -110,6 +113,9 @@ public:
         fe.on("AssociateAddress", bind(&self::prepare_associate, &self::associate));
         fe.on("DisassociateAddress", bind(&self::prepare_disassociate, &self::disassociate));
         fe.on("DescribeAddresses", read(&self::describe_addresses));
+        fe.on("CreateNatGateway", bind(&self::prepare_create_nat, &self::create_nat));
+        fe.on("DeleteNatGateway", bind(&self::prepare_nat, &self::delete_nat));
+        fe.on("DescribeNatGateways", read(&self::describe_nats));
     }
 
     /// Drops the public-address associations of a deleted interface.
@@ -908,6 +914,299 @@ private:
             }
             w.close();
             return w.str();
+        });
+    }
+
+    // ---- NAT gateways ----------------------------------------------------------------------
+
+    [[nodiscard]] static auto now_ms() -> std::int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
+
+    [[nodiscard]] auto nat_limit(std::string_view account) const -> std::uint32_t {
+        const auto it = _config._nat_accounts.find(account);
+        return it == _config._nat_accounts.end() ? _config._nat_gateways : it->second;
+    }
+
+    [[nodiscard]] static auto nat_not_found(std::uint64_t id) -> aws_ec2::error {
+        return aws_ec2::make_error(
+            "NatGatewayNotFound",
+            "The NAT gateway '" + render_id(id_kind::nat_gateway, id) + "' does not exist");
+    }
+
+    [[nodiscard]] auto nat_tags(std::uint64_t id, std::string_view account) const -> tag_map {
+        return read_edge([&](const edge_state_machine& sm) {
+            const auto* n = sm.find_nat_gateway(id, account);
+            return n == nullptr ? tag_map{} : n->_tags;
+        });
+    }
+
+    auto prepare_create_nat(call_context& ctx, const aws_ec2::params& p) -> plan_result {
+        if (const auto t = p.get("ConnectivityType"); t && *t != "public") {
+            return vpc_detail::unsupported("Private NAT gateways are not supported.");
+        }
+        for (const auto* name : {"SecondaryAllocationId.1", "SecondaryPrivateIpAddress.1",
+                                 "SecondaryPrivateIpAddressCount", "AvailabilityMode", "VpcId"}) {
+            if (p.has(name)) {
+                return vpc_detail::unsupported(std::string(name) + " is not supported.");
+            }
+        }
+        auto subnet = vpc_detail::required_id(p, "SubnetId", id_kind::subnet);
+        if (!subnet) {
+            return subnet.err();
+        }
+        if (!p.has("AllocationId")) {
+            return aws_ec2::make_error(aws_ec2::codes::missing_parameter,
+                                       "A public NAT gateway needs an AllocationId.");
+        }
+        auto alloc = vpc_detail::required_id(p, "AllocationId", id_kind::address_allocation);
+        if (!alloc) {
+            return alloc.err();
+        }
+        if (const auto a = p.get("PrivateIpAddress"); a && !vpc_detail::parse4(*a)) {
+            return vpc_detail::invalid("The private address " + std::string(*a) + " is malformed.");
+        }
+        if (const auto t = p.get("ClientToken")) {
+            if (auto e = vpc_detail::check_client_token(*t)) {
+                return *e;
+            }
+        }
+        auto tags = create_tags_of(p, "natgateway");
+        if (!tags) {
+            return tags.err();
+        }
+        authz_plan plan;
+        plan.on("natgateway", "*");
+        check_on(plan, "elastic-ip", render_id(id_kind::address_allocation, *alloc),
+                 address_tags(*alloc, ctx._principal.account));
+        plan.on("subnet", render_id(id_kind::subnet, *subnet));
+        if (!tags->empty()) {
+            plan.tag_on_create(ctx._operation, "natgateway", "*", to_pairs(*tags));
+        }
+        return plan;
+    }
+
+    auto prepare_nat(call_context& ctx, const aws_ec2::params& p) -> plan_result {
+        auto id = vpc_detail::required_id(p, "NatGatewayId", id_kind::nat_gateway);
+        if (!id) {
+            return id.err();
+        }
+        authz_plan plan;
+        check_on(plan, "natgateway", render_id(id_kind::nat_gateway, *id),
+                 nat_tags(*id, ctx._principal.account));
+        return plan;
+    }
+
+    auto write_nat(aws_query::xml_writer& w, const nat_gateway_record& n) const -> void {
+        w.element("createTime", aws_ec2::timestamp(std::chrono::system_clock::time_point(
+                                    std::chrono::milliseconds(n._created_ms))));
+        if (n._state == nat_state::deleted) {
+            w.element("deleteTime", aws_ec2::timestamp(std::chrono::system_clock::time_point(
+                                        std::chrono::milliseconds(n._deleted_ms))));
+        }
+        if (!n._failure_code.empty()) {
+            w.element("failureCode", n._failure_code).element("failureMessage", n._failure_message);
+        }
+        w.open("natGatewayAddressSet")
+            .open("item")
+            .element("allocationId", render_id(id_kind::address_allocation, n._allocation_id));
+        if (n._state != nat_state::failed) {
+            w.element("networkInterfaceId", render_id(id_kind::network_interface, n._interface_id))
+                .element("privateIp", vpc_detail::text4(n._private_ip))
+                .element("publicIp", vpc_detail::text4(n._public_ip))
+                .element("associationId",
+                         render_id(id_kind::address_association, n._association_id));
+        }
+        w.boolean("isPrimary", true)
+            .element("status", n._state == nat_state::failed ? "failed" : "succeeded")
+            .close()
+            .close();
+        w.element("natGatewayId", render_id(id_kind::nat_gateway, n._id))
+            .element("state", nat_state_name(n._state))
+            .element("subnetId", render_id(id_kind::subnet, n._subnet_id))
+            .element("vpcId", render_id(id_kind::vpc, n._vpc_id))
+            .element("connectivityType", "public");
+        aws_ec2::tag_set(w, n._tags);
+    }
+
+    /// CreateNatGateway: the interface in the VPC first, then the regional
+    /// record with the address. Should the edge refuse (the address gone
+    /// or in use, the zone's quota) or find no internet gateway (the
+    /// record goes `failed`, as EC2 shows it), the interface is deleted
+    /// again.
+    auto create_nat(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        if (auto e = ensure_default(ctx)) {
+            return *e;
+        }
+        return run_once(_store, ctx, p, _config._token_retention_ms, [&]() -> result_xml {
+            const auto& account = ctx._principal.account;
+            const auto subnet = *vpc_detail::required_id(p, "SubnetId", id_kind::subnet);
+            const auto alloc =
+                *vpc_detail::required_id(p, "AllocationId", id_kind::address_allocation);
+            // Its zone and VPC, and that the address is free, asked first so
+            // a plain refusal makes no interface.
+            const auto zone = read_network([&](const network_state_machine& sm) {
+                const auto* s = sm.find_subnet(subnet);
+                return s == nullptr || s->_account != account ? std::string{} : s->_zone;
+            });
+            if (zone.empty()) {
+                return aws_ec2::make_error(
+                    "InvalidSubnetID.NotFound",
+                    "The subnet ID '" + render_id(id_kind::subnet, subnet) + "' does not exist");
+            }
+            const auto free = read_edge([&](const edge_state_machine& sm) -> int {
+                const auto* a = sm.find_address(alloc, account);
+                return a == nullptr ? 0 : (a->_association ? 1 : 2);
+            });
+            if (free == 0) {
+                return address_not_found(alloc);
+            }
+            if (free == 1) {
+                return aws_ec2::make_error("Resource.AlreadyAssociated",
+                                           "Elastic IP address [" +
+                                               render_id(id_kind::address_allocation, alloc) +
+                                               "] is already associated");
+            }
+            auto nat = one_id(id_kind::nat_gateway);
+            auto eni = one_id(id_kind::network_interface);
+            auto assoc = one_id(id_kind::address_association);
+            if (!nat || !eni || !assoc) {
+                return vpc_detail::unavailable();
+            }
+            create_nat_gateway_command c;
+            c._account = account;
+            c._nat_id = *nat;
+            c._interface._account = account;
+            c._interface._interface_id = *eni;
+            c._interface._subnet_id = subnet;
+            c._interface._description =
+                "Interface for NAT Gateway " + render_id(id_kind::nat_gateway, *nat);
+            if (const auto a = p.get("PrivateIpAddress")) {
+                c._interface._ipv4 = {*vpc_detail::parse4(*a)};
+            }
+            c._interface._ipv6_subnet_default = false;
+            c._interface._enforced = false;  // EC2's NAT interfaces take no groups
+            auto made = submit(c);
+            if (!made) {
+                return made.err();
+            }
+            const auto vpc = read_network([&](const network_state_machine& sm) {
+                return sm.find_nat_gateway(*nat)->_vpc_id;
+            });
+            create_nat_record_command e;
+            e._account = account;
+            e._nat_id = *nat;
+            e._subnet_id = subnet;
+            e._zone = zone;
+            e._allocation_id = alloc;
+            e._association = address_association{*assoc, *eni, vpc, made->_ipv4.front(), 0};
+            e._created_ms = now_ms();
+            e._tags = *create_tags_of(p, "natgateway");
+            e._limit = nat_limit(account);
+            auto recorded = edge(e);
+            if (!recorded || recorded->_failed) {
+                (void)_store.submit(delete_nat_gateway_command{account, *nat});
+            }
+            if (!recorded) {
+                return recorded.err();
+            }
+            aws_query::xml_writer w;
+            if (const auto t = p.get("ClientToken")) {
+                w.element("clientToken", *t);
+            }
+            w.open("natGateway");
+            read_edge([&](const edge_state_machine& sm) {
+                write_nat(w, *sm.find_nat_gateway(*nat, account));
+                return 0;
+            });
+            w.close();
+            return w.str();
+        });
+    }
+
+    /// DeleteNatGateway: the record goes `deleted` and frees its address,
+    /// then the VPC drops the interface. A retry after a lost answer finds
+    /// the first half done and finishes the second.
+    auto delete_nat(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        if (auto e = ensure_default(ctx)) {
+            return *e;
+        }
+        const auto& account = ctx._principal.account;
+        const auto id = *vpc_detail::required_id(p, "NatGatewayId", id_kind::nat_gateway);
+        if (auto r = edge(delete_nat_record_command{account, id, now_ms()}); !r) {
+            return r.err();
+        }
+        const bool held = read_network(
+            [&](const network_state_machine& sm) { return sm.find_nat_gateway(id) != nullptr; });
+        if (held) {
+            if (auto r = submit(delete_nat_gateway_command{account, id}); !r) {
+                return r.err();
+            }
+        }
+        aws_query::xml_writer w;
+        w.element("natGatewayId", render_id(id_kind::nat_gateway, id));
+        return w.str();
+    }
+
+    auto describe_nats(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        if (auto e = ensure_default(ctx)) {
+            return *e;
+        }
+        const auto& account = ctx._principal.account;
+        const auto fs = filter_set::read(
+            p, {"nat-gateway-id", "state", "subnet-id", "vpc-id", "tag:", "tag-key", "tag-value"});
+        if (!fs) {
+            return fs.err();
+        }
+        auto wanted = vpc_detail::id_list(p, "NatGatewayId", id_kind::nat_gateway);
+        if (!wanted) {
+            return wanted.err();
+        }
+        const auto now = now_ms();
+        return page_out(ctx, p, 1000, "natGatewaySet", [&]() -> items_result {
+            return read_edge([&](const edge_state_machine& sm) -> items_result {
+                const auto shown = [&](const nat_gateway_record& n) {
+                    return n._account == account &&
+                           ((n._state != nat_state::deleted && n._state != nat_state::failed) ||
+                            now - n._deleted_ms <= k_nat_retention_ms);
+                };
+                for (const auto id : *wanted) {
+                    const auto* n = sm.find_nat_gateway(id, account);
+                    if (n == nullptr || !shown(*n)) {
+                        return nat_not_found(id);
+                    }
+                }
+                std::vector<std::pair<std::string, std::string>> items;
+                for (const auto& [id, n] : sm.nat_gateways()) {
+                    if (!shown(n) ||
+                        (!wanted->empty() && std::ranges::find(*wanted, id) == wanted->end())) {
+                        continue;
+                    }
+                    const auto fields = [&](std::string_view name) -> std::vector<std::string> {
+                        if (name == "nat-gateway-id") {
+                            return {render_id(id_kind::nat_gateway, id)};
+                        }
+                        if (name == "state") {
+                            return {std::string(nat_state_name(n._state))};
+                        }
+                        if (name == "subnet-id") {
+                            return {render_id(id_kind::subnet, n._subnet_id)};
+                        }
+                        return {render_id(id_kind::vpc, n._vpc_id)};  // vpc-id
+                    };
+                    if (!fs->matches(fields, n._tags)) {
+                        continue;
+                    }
+                    aws_query::xml_writer x;
+                    x.open("item");
+                    write_nat(x, n);
+                    x.close();
+                    items.emplace_back(render_id(id_kind::nat_gateway, id), x.str());
+                }
+                return items;
+            });
         });
     }
 

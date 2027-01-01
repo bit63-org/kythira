@@ -96,6 +96,59 @@ struct address_record {
     friend auto operator==(const address_record&, const address_record&) -> bool = default;
 };
 
+/// A NAT gateway's life as `DescribeNatGateways` shows it.
+enum class nat_state : std::uint8_t {
+    pending,
+    available,
+    deleting,
+    deleted,
+    failed
+};
+inline constexpr std::uint8_t k_max_nat_state = static_cast<std::uint8_t>(nat_state::failed);
+
+[[nodiscard]] inline auto nat_state_name(nat_state s) -> std::string_view {
+    switch (s) {
+        case nat_state::pending:
+            return "pending";
+        case nat_state::available:
+            return "available";
+        case nat_state::deleting:
+            return "deleting";
+        case nat_state::deleted:
+            return "deleted";
+        case nat_state::failed:
+            return "failed";
+    }
+    return "failed";
+}
+
+/// A public NAT gateway (task 17a, Requirement 19.6). Its interface and
+/// the entry routes name are in its VPC's network group; this record holds
+/// what outlives the VPC's view: its state, its Elastic IP and tags. A
+/// deleted or failed gateway stays visible for an hour, as EC2 shows it.
+struct nat_gateway_record {
+    std::uint64_t _id = 0;  ///< nat-
+    std::string _account{};
+    std::uint64_t _vpc_id = 0;
+    std::uint64_t _subnet_id = 0;
+    std::string _zone{};
+    std::uint64_t _allocation_id = 0;
+    std::uint64_t _association_id = 0;
+    std::uint64_t _interface_id = 0;
+    std::uint32_t _private_ip = 0;
+    std::uint32_t _public_ip = 0;
+    nat_state _state = nat_state::pending;
+    std::string _failure_code{};
+    std::string _failure_message{};
+    std::int64_t _created_ms = 0;
+    std::int64_t _deleted_ms = 0;  ///< when it went deleted or failed
+    tag_map _tags{};
+    friend auto operator==(const nat_gateway_record&, const nat_gateway_record&) -> bool = default;
+};
+
+/// How long a deleted or failed NAT gateway stays in the describes.
+inline constexpr std::int64_t k_nat_retention_ms = 3'600'000;
+
 namespace edge_detail {
 
 inline auto put(codec::writer& w, const address_association& a) -> void {
@@ -168,10 +221,35 @@ struct disassociate_address_command {
     std::uint64_t _interface_id = 0;
 };
 
+/// CreateNatGateway's edge half, after its VPC half made the interface:
+/// the record, and its Elastic IP associated with that interface. Without
+/// the VPC's internet gateway the record is made `failed`
+/// (`Gateway.NotAttached`), as EC2 does, and the caller undoes the VPC
+/// half.
+struct create_nat_record_command {
+    std::string _account{};
+    std::uint64_t _nat_id = 0;
+    std::uint64_t _subnet_id = 0;
+    std::string _zone{};
+    std::uint64_t _allocation_id = 0;
+    address_association _association{};  ///< the gateway's interface
+    std::int64_t _created_ms = 0;
+    tag_map _tags{};
+    std::uint32_t _limit = 5;  ///< NAT gateways an account may run in a zone
+};
+/// DeleteNatGateway's edge half: the record goes `deleted` and its
+/// address is free again (its VPC half runs next).
+struct delete_nat_record_command {
+    std::string _account{};
+    std::uint64_t _nat_id = 0;
+    std::int64_t _now_ms = 0;
+};
+
 using edge_command = std::variant<create_internet_gateway_command, delete_internet_gateway_command,
                                   attach_gateway_to_vpc_command, detach_gateway_from_vpc_command,
                                   allocate_address_command, release_address_command,
-                                  associate_address_command, disassociate_address_command>;
+                                  associate_address_command, disassociate_address_command,
+                                  create_nat_record_command, delete_nat_record_command>;
 
 struct edge_result {
     std::string _code{};
@@ -182,6 +260,8 @@ struct edge_result {
     std::uint32_t _public_ip = 0;
     /// associate_address: the association it replaced, if any.
     std::uint64_t _replaced = 0;
+    /// create_nat_record: the gateway was made `failed`.
+    bool _failed = false;
     friend auto operator==(const edge_result&, const edge_result&) -> bool = default;
 
     [[nodiscard]] auto ok() const -> bool { return _code.empty(); }
@@ -223,8 +303,17 @@ inline constexpr std::uint8_t k_edge_command_version = 1;
                 w.str(v._account).u64(v._allocation_id);
                 edge_detail::put(w, v._association);
                 w.boolean(v._allow_reassociation);
-            } else {
+            } else if constexpr (std::is_same_v<T, disassociate_address_command>) {
                 w.str(v._account).u64(v._association_id).u64(v._interface_id);
+            } else if constexpr (std::is_same_v<T, create_nat_record_command>) {
+                w.str(v._account).u64(v._nat_id).u64(v._subnet_id).str(v._zone);
+                w.u64(v._allocation_id);
+                edge_detail::put(w, v._association);
+                w.i64(v._created_ms);
+                put(w, v._tags);
+                w.u32(v._limit);
+            } else {
+                w.str(v._account).u64(v._nat_id).i64(v._now_ms);
             }
         },
         c);
@@ -308,6 +397,28 @@ inline constexpr std::uint8_t k_edge_command_version = 1;
             out = std::move(c);
             break;
         }
+        case 8: {
+            create_nat_record_command c;
+            c._account = r.str();
+            c._nat_id = r.u64();
+            c._subnet_id = r.u64();
+            c._zone = r.str();
+            c._allocation_id = r.u64();
+            c._association = edge_detail::get_association(r);
+            c._created_ms = r.i64();
+            c._tags = get_tags(r);
+            c._limit = r.u32();
+            out = std::move(c);
+            break;
+        }
+        case 9: {
+            delete_nat_record_command c;
+            c._account = r.str();
+            c._nat_id = r.u64();
+            c._now_ms = r.i64();
+            out = std::move(c);
+            break;
+        }
         default:
             throw ec2_codec_error("ec2 codec: unknown edge command");
     }
@@ -318,7 +429,7 @@ inline constexpr std::uint8_t k_edge_command_version = 1;
 [[nodiscard]] inline auto encode_edge_result(const edge_result& res) -> std::vector<std::byte> {
     codec::writer w;
     w.str(res._code).str(res._message).boolean(res._duplicate).u64(res._sequence);
-    w.u32(res._public_ip).u64(res._replaced);
+    w.u32(res._public_ip).u64(res._replaced).boolean(res._failed);
     return w.take();
 }
 
@@ -331,6 +442,7 @@ inline constexpr std::uint8_t k_edge_command_version = 1;
     out._sequence = r.u64();
     out._public_ip = r.u32();
     out._replaced = r.u64();
+    out._failed = r.boolean();
     r.expect_end("edge result");
     return out;
 }
@@ -371,6 +483,15 @@ public:
                 edge_detail::put(w, *a._association);
             }
         }
+        // Version 3: NAT gateways.
+        w.u32(static_cast<std::uint32_t>(_nats.size()));
+        for (const auto& [_, n] : _nats) {
+            w.u64(n._id).str(n._account).u64(n._vpc_id).u64(n._subnet_id).str(n._zone);
+            w.u64(n._allocation_id).u64(n._association_id).u64(n._interface_id);
+            w.u32(n._private_ip).u32(n._public_ip).u8(static_cast<std::uint8_t>(n._state));
+            w.str(n._failure_code).str(n._failure_message).i64(n._created_ms).i64(n._deleted_ms);
+            put(w, n._tags);
+        }
         return w.take();
     }
 
@@ -405,10 +526,34 @@ public:
                 addresses.emplace(a._id, std::move(a));
             }
         }
+        std::map<std::uint64_t, nat_gateway_record> nats;
+        if (version >= 3) {
+            for (auto n = r.count(60); n > 0; --n) {
+                nat_gateway_record x;
+                x._id = r.u64();
+                x._account = r.str();
+                x._vpc_id = r.u64();
+                x._subnet_id = r.u64();
+                x._zone = r.str();
+                x._allocation_id = r.u64();
+                x._association_id = r.u64();
+                x._interface_id = r.u64();
+                x._private_ip = r.u32();
+                x._public_ip = r.u32();
+                x._state = r.enumeration<nat_state>(k_max_nat_state);
+                x._failure_code = r.str();
+                x._failure_message = r.str();
+                x._created_ms = r.i64();
+                x._deleted_ms = r.i64();
+                x._tags = get_tags(r);
+                nats.emplace(x._id, std::move(x));
+            }
+        }
         r.expect_end("edge snapshot");
         _sequence = sequence;
         _gateways = std::move(gateways);
         _addresses = std::move(addresses);
+        _nats = std::move(nats);
         _last_applied = index;
     }
 
@@ -435,6 +580,24 @@ public:
         const auto it = _addresses.find(id);
         return it == _addresses.end() || it->second._account != account ? nullptr : &it->second;
     }
+    [[nodiscard]] auto nat_gateways() const -> const std::map<std::uint64_t, nat_gateway_record>& {
+        return _nats;
+    }
+    [[nodiscard]] auto find_nat_gateway(std::uint64_t id, std::string_view account) const
+        -> const nat_gateway_record* {
+        const auto it = _nats.find(id);
+        return it == _nats.end() || it->second._account != account ? nullptr : &it->second;
+    }
+    /// The live NAT gateway whose interface `interface_id` is, or nullptr.
+    [[nodiscard]] auto nat_on(std::uint64_t interface_id) const -> const nat_gateway_record* {
+        for (const auto& [_, n] : _nats) {
+            if (n._interface_id == interface_id && n._state != nat_state::deleted &&
+                n._state != nat_state::failed) {
+                return &n;
+            }
+        }
+        return nullptr;
+    }
     /// The address associated with `interface_id`'s `private_ip`, or nullptr.
     [[nodiscard]] auto address_on(std::uint64_t interface_id, std::uint32_t private_ip) const
         -> const address_record* {
@@ -458,11 +621,12 @@ public:
     }
 
 private:
-    /// Version 2 added Elastic IPs.
-    static constexpr std::uint8_t k_snapshot_version = 2;
+    /// Version 2 added Elastic IPs, version 3 NAT gateways.
+    static constexpr std::uint8_t k_snapshot_version = 3;
 
     std::map<std::uint64_t, internet_gateway_record> _gateways{};
     std::map<std::uint64_t, address_record> _addresses{};
+    std::map<std::uint64_t, nat_gateway_record> _nats{};
     std::uint64_t _sequence = 0;
     std::uint64_t _last_applied = 0;
 
@@ -569,6 +733,101 @@ private:
                                                    edge_detail::id_text("vpc-", c._vpc_id));
         }
         g->_vpc_id = 0;
+        return changed();
+    }
+
+    // ---- NAT gateways ---------------------------------------------------------------
+
+    /// Forgets deleted and failed gateways past their hour.
+    auto prune_nats(std::int64_t now_ms) -> void {
+        std::erase_if(_nats, [&](const auto& kv) {
+            const auto& n = kv.second;
+            return (n._state == nat_state::deleted || n._state == nat_state::failed) &&
+                   now_ms - n._deleted_ms > k_nat_retention_ms;
+        });
+    }
+
+    auto apply_one(const create_nat_record_command& c) -> edge_result {
+        if (const auto it = _nats.find(c._nat_id); it != _nats.end()) {
+            auto r = unchanged(true);
+            r._failed = it->second._state == nat_state::failed;
+            return r;
+        }
+        if (c._nat_id == 0 || c._association._id == 0 || c._association._interface_id == 0) {
+            return fail(std::string(aws_ec2::codes::invalid_parameter_value),
+                        "The NAT gateway is missing an ID.");
+        }
+        prune_nats(c._created_ms);
+        const auto live = std::ranges::count_if(_nats, [&](const auto& kv) {
+            const auto& n = kv.second;
+            return n._account == c._account && n._zone == c._zone &&
+                   n._state != nat_state::deleted && n._state != nat_state::failed;
+        });
+        if (static_cast<std::size_t>(live) >= c._limit) {
+            return fail("NatGatewayLimitExceeded",
+                        "The maximum number of NAT gateways in " + c._zone + " has been reached.");
+        }
+        const auto it = _addresses.find(c._allocation_id);
+        if (it == _addresses.end() || it->second._account != c._account) {
+            return address_not_found(c._allocation_id);
+        }
+        auto& a = it->second;
+        if (a._association) {
+            return fail("Resource.AlreadyAssociated",
+                        "Elastic IP address [" +
+                            edge_detail::id_text("eipalloc-", c._allocation_id) +
+                            "] is already associated");
+        }
+        nat_gateway_record n{._id = c._nat_id,
+                             ._account = c._account,
+                             ._vpc_id = c._association._vpc_id,
+                             ._subnet_id = c._subnet_id,
+                             ._zone = c._zone,
+                             ._allocation_id = c._allocation_id,
+                             ._association_id = c._association._id,
+                             ._interface_id = c._association._interface_id,
+                             ._private_ip = c._association._private_ip,
+                             ._public_ip = a._public_ip,
+                             ._created_ms = c._created_ms,
+                             ._tags = c._tags};
+        if (gateway_of_vpc(n._vpc_id) == nullptr) {
+            n._state = nat_state::failed;
+            n._failure_code = "Gateway.NotAttached";
+            n._failure_message = "Network " + edge_detail::id_text("vpc-", n._vpc_id) +
+                                 " has no Internet gateway attached";
+            n._deleted_ms = c._created_ms;
+            _nats.emplace(n._id, std::move(n));
+            auto r = changed();
+            r._failed = true;
+            return r;
+        }
+        // Available at once: the wait for every edge server to apply the
+        // association (edge_applied) joins with the edge table's deltas.
+        n._state = nat_state::available;
+        a._association = c._association;
+        _nats.emplace(n._id, std::move(n));
+        return changed();
+    }
+
+    auto apply_one(const delete_nat_record_command& c) -> edge_result {
+        const auto it = _nats.find(c._nat_id);
+        if (it == _nats.end() || it->second._account != c._account) {
+            return fail(
+                "NatGatewayNotFound",
+                "The NAT gateway '" + edge_detail::id_text("nat-", c._nat_id) + "' does not exist");
+        }
+        auto& n = it->second;
+        if (n._state == nat_state::deleted || n._state == nat_state::failed) {
+            return unchanged(true);
+        }
+        if (const auto a = _addresses.find(n._allocation_id);
+            a != _addresses.end() && a->second._association &&
+            a->second._association->_id == n._association_id) {
+            a->second._association.reset();
+        }
+        n._state = nat_state::deleted;
+        n._deleted_ms = c._now_ms;
+        prune_nats(c._now_ms);
         return changed();
     }
 
@@ -680,6 +939,13 @@ private:
         if (a._association && a._association->_id == want._id) {
             return unchanged(true);  // the retried proposal
         }
+        if (a._association && nat_on(a._association->_interface_id) != nullptr) {
+            return fail(
+                "Resource.AlreadyAssociated",
+                "Address " + edge_detail::id_text("eipalloc-", a._id) +
+                    " is in use by NAT gateway " +
+                    edge_detail::id_text("nat-", nat_on(a._association->_interface_id)->_id) + ".");
+        }
         // An association needs the VPC's internet gateway (Requirement 19.5).
         if (gateway_of_vpc(want._vpc_id) == nullptr) {
             return fail("Gateway.NotAttached", "Network " +
@@ -730,6 +996,12 @@ private:
         for (auto& [_, a] : _addresses) {
             if (a._account == c._account && a._association &&
                 a._association->_id == c._association_id) {
+                if (const auto* n = nat_on(a._association->_interface_id)) {
+                    // Guessed code: it goes when its gateway is deleted.
+                    return fail("OperationNotPermitted", "The association belongs to NAT gateway " +
+                                                             edge_detail::id_text("nat-", n->_id) +
+                                                             ".");
+                }
                 a._association.reset();
                 return changed();
             }

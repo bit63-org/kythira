@@ -226,6 +226,10 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_through_the_codec) {
         ec2::detach_internet_gateway_command{k_account, 1, 30},
         ec2::create_egress_gateway_command{k_account, 1, 31, {{"k", "v"}}},
         ec2::delete_egress_gateway_command{k_account, 31},
+        ec2::create_nat_gateway_command{
+            k_account, 32,
+            ec2::create_interface_command{k_account, 33, 3, 0, "nat", {ip(10, 0, 1, 7)}}},
+        ec2::delete_nat_gateway_command{k_account, 32},
     };
     BOOST_REQUIRE(all.size() == std::variant_size_v<ec2::network_command>);
     // A gateway route carries its target's kind and ID.

@@ -186,9 +186,13 @@ namespace network_frames_detail {
             return sm.route_active(r, v) ? p::RouteKind::igw : p::RouteKind::nic;
         case route_target::egress_only_internet_gateway:
             return sm.route_active(r, v) ? p::RouteKind::eigw : p::RouteKind::nic;
+        case route_target::nat_gateway:
+            return sm.route_active(r, v) ? p::RouteKind::nat : p::RouteKind::nic;
     }
     return p::RouteKind::nic;
 }
+
+static_assert(k_max_vpc_nat_gateways == ak::proto::max_vpc_nat_gateways);
 
 }  // namespace network_frames_detail
 
@@ -261,6 +265,20 @@ namespace network_frames_detail {
     }
     if (v._egress_gateway_id != 0) {
         f.gateways.push_back({.gateway_id = v._egress_gateway_id, .kind = p::GatewayKind::eigw});
+    }
+    // Its NAT gateways, each with its subnet and its interface's private
+    // addresses. This server's port blocks come with the edge group's
+    // grants (a later part of 17a); until then the role holds none and
+    // drops what the gateway would translate.
+    for (const auto& [id, n] : sm.nat_gateways()) {
+        if (n._vpc_id != v._id) {
+            continue;
+        }
+        p::VpcGateway g{.gateway_id = id, .kind = p::GatewayKind::nat, .subnet_id = n._subnet_id};
+        for (const auto a : sm.interfaces().at(n._interface_id)._ipv4) {
+            g.addresses.push_back(d::v4(a));
+        }
+        f.gateways.push_back(std::move(g));
     }
     std::ranges::sort(f.gateways, {}, &p::VpcGateway::gateway_id);
     return f;

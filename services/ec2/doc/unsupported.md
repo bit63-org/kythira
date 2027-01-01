@@ -142,7 +142,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `CreateLocalGatewayVirtualInterfaceGroup` | none (out of scope) | Outposts local gateways have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateMacSystemIntegrityProtectionModificationTask` | none (out of scope) | Mac instances have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateManagedPrefixList` | none (out of scope) | Managed prefix lists have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
-| `CreateNatGateway` | task 13 (refusal) | NAT gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `CreateNetworkAcl` | none (out of scope) | Network ACLs have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `CreateNetworkAclEntry` | none (out of scope) | Network ACLs have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `CreateNetworkInsightsAccessScope` | none (out of scope) | Reachability Analyzer has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -232,7 +231,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DeleteLocalGatewayVirtualInterface` | none (out of scope) | Outposts local gateways have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteLocalGatewayVirtualInterfaceGroup` | none (out of scope) | Outposts local gateways have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteManagedPrefixList` | none (out of scope) | Managed prefix lists have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
-| `DeleteNatGateway` | task 13 (refusal) | NAT gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `DeleteNetworkAcl` | none (out of scope) | Network ACLs have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteNetworkAclEntry` | none (out of scope) | Network ACLs have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteNetworkInsightsAccessScope` | none (out of scope) | Reachability Analyzer has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -391,7 +389,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeMacModificationTasks` | none (out of scope) | Mac instances have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeManagedPrefixLists` | none (out of scope) | Managed prefix lists have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeMovingAddresses` | task 13 (empty list) | Elastic IP addresses have no antikythera backing yet (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeNatGateways` | task 13 (empty list) | NAT gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeNetworkAcls` | none (out of scope) | Network ACLs have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeNetworkInsightsAccessScopeAnalyses` | none (out of scope) | Reachability Analyzer has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeNetworkInsightsAccessScopes` | none (out of scope) | Reachability Analyzer has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
