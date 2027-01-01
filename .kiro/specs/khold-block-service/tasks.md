@@ -759,12 +759,12 @@ start at once). 30-31 close the spec.
     leader; `CloneVolume` prepares a `clone` cut, whose frozen view reads
     chunks unwritten at the cut as zeros (node test
     a_clone_hydrates_from_the_source_cut, khold_block_store_cut_test)
-  - Left: 28d must send a clone's members the source volume's layout and
-    the source's members the clone's; the daemon's fetch_source from its
-    configured stores (waits for
-    KYTHIRA_KHOLD_SNAPSHOT_STORES, #1428); a replica added to a sourced
-    group starts unhydrated and re-fetches what its log never marked (the
-    group snapshot could carry the bitmap)
+  - Done, part 3: khold_node's fetch_source reads snapshot and image
+    sources from the stores in KYTHIRA_KHOLD_SNAPSHOT_STORES
+    (`HydrationSources`); the cross layouts came with 28d
+  - Left: a replica added to a sourced group starts unhydrated and
+    re-fetches what its log never marked (the group snapshot could carry
+    the bitmap)
   - _Requirements: 17.1, 17.2_
 
 - [ ] 28d. Controller restores and clones
@@ -792,7 +792,14 @@ start at once). 30-31 close the spec.
     hydrated or the clone is deleted, and the record goes; the source
     cannot be grown or deleted meanwhile; records encode the clone
     (`khold_controller_snapshot_test`)
-  - Left: the container scenario; snapshots of a volume still hydrating
+  - Done, part 3: the container scenario (`run.sh snapshot`, after 27f's
+    steps): the quiet volume is cloned and snapshot 4 restored while the
+    source is overwritten; both read back the snapshot's pass during and
+    after hydration, and a fast restore attaches only once hydrated. It
+    found `CloneVolume` going out with replica generation 0, which the
+    wire refuses, so no clone could start on a real node (now 1; the
+    snapshot test transport encodes every op)
+  - Left: snapshots of a volume still hydrating
     (EBS allows them: the upload would have to fetch unhydrated chunks
     first); a hydrated clone's layout keeps naming the ended cut, so a
     replica added to it later cannot fetch (drop the source section once

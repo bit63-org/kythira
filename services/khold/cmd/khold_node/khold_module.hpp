@@ -17,7 +17,8 @@
 //     KYTHIRA_KHOLD_OP_DIR every KYTHIRA_KHOLD_OP_SCAN_MS (OpInbox), and
 //     the object stores snapshot columns go to, KYTHIRA_KHOLD_SNAPSHOT_STORES
 //     (ID=FILE,..., snapshot_stores.hpp; without it uploads answer
-//     unsupported). Ops are scanned on their own, shorter period: a cut
+//     unsupported; restores read their snapshot or image sources from the
+//     same stores). Ops are scanned on their own, shorter period: a cut
 //     holds the group's acknowledgements from prepare until commit, so
 //     every millisecond an op waits in the directory is write latency;
 //   - the hold v2 listener (hold_listener.hpp) on KYTHIRA_KHOLD_BIND and
@@ -53,6 +54,7 @@
 #include <kythira/khold/node/peer_https.hpp>
 #include <kythira/khold/node/server.hpp>
 #if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
+#include <kythira/khold/node/hydration_source.hpp>
 #include <kythira/khold/node/snapshot_stores.hpp>
 #endif
 #include <kythira/khold/node/tls_identity.hpp>
@@ -501,6 +503,19 @@ public:
                                std::stop_token stop) {
                 return _stores.upload(store, std::move(job), read, progress, stop);
             };
+            // Restores from snapshots and images read their source from
+            // the same stores (task 28d); clones read from the source's
+            // servers instead, which the server handles itself.
+            _sources = std::make_unique<kn::HydrationSources>(
+                [this](std::uint32_t id) -> std::optional<kn::HydrationSources::Store> {
+                    const auto* s = _stores.find(id);
+                    if (s == nullptr) {
+                        return std::nullopt;
+                    }
+                    return kn::HydrationSources::Store{.store = s->store.get(),
+                                                       .prefix = s->prefix};
+                });
+            so.group.fetch_source = _sources->fetcher();
         }
 #endif
         so.report = [this](ak::proto::ReportBody body) {
@@ -783,6 +798,9 @@ private:
     mutable std::mutex _op_mu;
 #if defined(KYTHIRA_KHOLD_HAS_OBJSTORE)
     kn::SnapshotStores _stores;
+    // After _stores, before _server: the groups' fetches go through it,
+    // and it reads through the stores.
+    std::unique_ptr<kn::HydrationSources> _sources;
 #endif
     std::mutex _out_mu;
     std::unique_ptr<server_type> _server;

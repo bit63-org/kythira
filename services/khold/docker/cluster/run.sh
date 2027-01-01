@@ -74,7 +74,11 @@
 # rest at the pass before, split on a request). Then a fourth of the
 # quiet volume must hold the last pass everywhere, one snapshot is
 # deleted, its manifest must be gone after the sweep, and the others
-# must still read back whole.
+# must still read back whole. Then (task 28d) the quiet volume is cloned
+# and the fourth snapshot restored as new volumes, attached at the same
+# initiator, while a load overwrites the source: both must read back the
+# last pass while they copy and once they have; a fast restore of the
+# same snapshot must attach only once copied.
 #
 # Container rules (CLAUDE.md): the runtime comes from
 # KYTHIRA_CONTAINER_RUNTIME (default docker; rootless podman works the
@@ -347,6 +351,62 @@ if [[ "$mode" == snapshot ]]; then
     for id in 1 3 4; do
         check "${manifest[$id]}"
     done
+    # Task 28d: volumes made from a snapshot and from a volume. Each is
+    # attached at the same initiator as attachment 9 + its ID; its layout
+    # lands at initiator-ID.vlay and its state in status-ID.
+    command() {  # NAME TEXT: written aside, then renamed into place
+        printf '%s\n' "$2" >"$work/commands/.$1"
+        mv "$work/commands/.$1" "$work/commands/$1"
+    }
+    volume_status() { cat "$work/layouts/status-$1" 2>/dev/null || true; }
+    wait_volume() {  # ID PATTERN SECONDS
+        local i
+        for ((i = 0; i < $3 * 5; i++)); do
+            [[ "$(volume_status "$1")" =~ $2 ]] && return 0
+            sleep 0.2
+        done
+        log "volume $1 never matched '$2' in $3 s (it is: $(volume_status "$1"))" >&2
+        return 1
+    }
+    read_volume() {  # ID PASS: every block of volume ID holds pass PASS
+        testctl load --layout "/work/layouts/initiator-$1.vlay" --ca /work/pki/ca.pem \
+            --cert /work/pki/initiator.pem --key /work/pki/initiator.key \
+            --attachment $((attachment + $1)) --generation 1 --blocks "$blocks" \
+            --io-blocks 32 --threads 4 --op-deadline-s 90 --rounds "$2" --mode read
+    }
+    log "step 5: clone the quiet volume, restore snapshot 4, and overwrite the source"
+    command clone-21 "$volume"
+    command restore-22 "4"
+    wait_volume 21 "attached 1" 120
+    wait_volume 22 "attached 1" 120
+    # The source now takes passes 1 and 2 while both new volumes are still
+    # copying: neither may see them, the clone because it reads the
+    # source's frozen cut, the restore because it reads the store.
+    "$runtime" rm "${prefix}-load" >/dev/null
+    "$runtime" run -d --name "${prefix}-load" --network "$net" --user "$uid:$uid" \
+        -v "$bin:/opt/khold:ro,z" -v "$work:/work:z" \
+        "$image" /opt/khold/khold_testctl load "${load_args[@]}" --rounds 2 >/dev/null
+    log "clone: $(volume_status 21); restore: $(volume_status 22)"
+    read_volume 21 "$passes"
+    read_volume 22 "$passes"
+    rc=$("$runtime" wait "${prefix}-load")
+    "$runtime" logs "${prefix}-load" 2>&1
+    "$runtime" rm "${prefix}-load" >/dev/null
+    if [[ "$rc" != 0 ]]; then
+        log "the load on the source during the copies failed ($rc)"
+        exit 1
+    fi
+    log "step 6: both copied in full, and still the moment they were made"
+    wait_volume 21 "hydrated 1" 300
+    wait_volume 22 "hydrated 1" 300
+    read_volume 21 "$passes"
+    read_volume 22 "$passes"
+    log "step 7: a fast restore attaches only once copied"
+    command restore-23 "4 fast"
+    wait_volume 23 "attached 1" 300
+    [[ "$(volume_status 23)" =~ "hydrated 1 creating 0" ]] ||
+        { log "a fast restore attached before it was copied: $(volume_status 23)"; exit 1; }
+    read_volume 23 "$passes"
     touch "$work/commands/stop"
     log "passed ($mode)"
     exit 0

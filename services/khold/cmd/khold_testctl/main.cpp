@@ -22,8 +22,9 @@
 //                attach, replacements of lost or drained servers (task 11),
 //                and snapshots (task 27f): ops written where ak-khold
 //                would put them, manifests assembled and lineages swept
-//                in an S3 store; with --metal-listen it also serves
-//                metal's host link (task 33)
+//                in an S3 store; restores and clones of it (task 28d),
+//                attached at the same initiator; with --metal-listen it
+//                also serves metal's host link (task 33)
 //   metal        metal's registry leader's calls to khold over that link:
 //                join, refresh, drain (polled), absence (task 33)
 //   s3           a stand-in S3 endpoint, in memory (s3_standin.hpp)
@@ -475,7 +476,12 @@ public:
         std::filesystem::create_directories(dir);
         write_atomic(dir / name, *frame);
         if (l.server_id == _compute) {
-            write_atomic(_out / "initiator.vlay", *frame);
+            // The first volume's at initiator.vlay, as before; restored
+            // and cloned ones at initiator-<volume>.vlay.
+            write_atomic(_out / (l.volume_id == _volume
+                                     ? std::string("initiator.vlay")
+                                     : "initiator-" + std::to_string(l.volume_id) + ".vlay"),
+                         *frame);
         }
         std::cout << "controller: layout epoch " << l.epoch << " to " << l.server_id << "\n"
                   << std::flush;
@@ -595,6 +601,8 @@ auto state_name(kc::SnapshotState s) -> const char* {
             return "completed";
         case kc::SnapshotState::deleting:
             return "deleting";
+        case kc::SnapshotState::cloning:
+            return "cloning";
     }
     return "?";
 }
@@ -722,6 +730,25 @@ auto cmd_controller(const Args& a) -> int {
     std::string last_status;
     std::string last_snapshots;
     std::set<std::uint64_t> asked;  // snapshot IDs a command named
+    // Volumes a restore or clone command created (task 28d), each attached
+    // at the same initiator as attachment `attachment + volume`, and the
+    // status line written to <out>/status-<volume>.
+    struct Made {
+        bool attach_asked{false};
+        bool attached{false};
+        std::string last;
+    };
+    std::map<std::uint64_t, Made> made;
+    const auto make_volume = [&](std::uint64_t id, const kc::VolumeSource& source) {
+        kc::VolumeSpec v = spec;
+        v.volume_id = id;
+        v.source = source;
+        auto r = c.create_volume(v, now());
+        if (r) {
+            made.emplace(id, Made{});
+        }
+        return r;
+    };
     while (std::chrono::steady_clock::now() - t0 < limit) {
         // Reports, with what ak-khold's self-test adds to capacity.
         for (const auto id : servers) {
@@ -755,6 +782,10 @@ auto cmd_controller(const Args& a) -> int {
         // Operator commands.
         for (const auto& e : std::filesystem::directory_iterator(commands)) {
             const auto name = e.path().filename().string();
+            if (name.starts_with(".")) {
+                continue;  // being written; run.sh renames it into place
+            }
+            const auto body = read_file(e.path());
             std::filesystem::remove(e.path());
             if (name == "stop") {
                 std::cout << "controller: stop\n";
@@ -781,6 +812,25 @@ auto cmd_controller(const Args& a) -> int {
                 }
             } else if (verb == "unsnapshot") {
                 r = c.delete_snapshot(id, now());
+            } else if (verb == "restore" || verb == "clone") {
+                // restore-VOLUME holds "SNAPSHOT [fast]", clone-VOLUME
+                // holds "SOURCE": the new volume's source. Its lineage is
+                // the first volume's, so a restore reads with its key.
+                std::istringstream in(
+                    std::string(reinterpret_cast<const char*>(body.data()), body.size()));
+                std::uint64_t from = 0;
+                std::string flag;
+                in >> from >> flag;
+                kc::VolumeSource src;
+                if (verb == "restore") {
+                    src.kind = kc::VolumeSource::Kind::snapshot;
+                    src.snapshot_id = from;
+                    src.fast = flag == "fast";
+                } else {
+                    src.kind = kc::VolumeSource::Kind::clone;
+                    src.source_volume = from;
+                }
+                r = make_volume(id, src);
             } else {
                 continue;
             }
@@ -827,6 +877,30 @@ auto cmd_controller(const Args& a) -> int {
             }
         }
         attached = attached || c.attached(volume, attachment);
+        for (auto& [id, m] : made) {
+            if (!m.attach_asked) {
+                if (auto g = c.attach(id, attachment + id, compute, proto::AttachMode::rw, now())) {
+                    m.attach_asked = true;
+                    std::cout << "controller: attach " << (attachment + id) << " to volume " << id
+                              << " generation " << *g << "\n"
+                              << std::flush;
+                    t.commit(c, now());
+                }
+            }
+            m.attached = m.attached || c.attached(id, attachment + id);
+            const auto h = c.volume_health(id);
+            const auto line = !h ? std::string("gone")
+                                 : "attached " + std::string(m.attached ? "1" : "0") +
+                                       " hydrated " + (h->hydrated ? "1" : "0") + " creating " +
+                                       (h->creating ? "1" : "0") + " unhydrated " +
+                                       std::to_string(h->unhydrated_chunks);
+            if (line != m.last) {
+                m.last = line;
+                write_atomic(out / ("status-" + std::to_string(id)),
+                             std::as_bytes(std::span{line.data(), line.size()}));
+                std::cout << "controller: volume " << id << " " << line << "\n" << std::flush;
+            }
+        }
         // The status line run.sh waits on.
         const auto* rec = c.volume(volume);
         std::set<std::uint64_t> members;
@@ -1795,7 +1869,9 @@ auto usage() -> const char* {
            "            [--metal-listen PORT (--metal-plaintext 1 | --metal-cert PEM\n"
            "             --metal-key PEM --metal-ca PEM)]   runs the controller library for\n"
            "            one volume; commands snapshot-ID and unsnapshot-ID, states in\n"
-           "            DIR/snapshots; also serves metal's host link\n"
+           "            DIR/snapshots; restore-VOLUME (\"SNAPSHOT [fast]\") and\n"
+           "            clone-VOLUME (\"SOURCE\"), states in DIR/status-VOLUME; also\n"
+           "            serves metal's host link\n"
            "  metal     --url http(s)://HOST:PORT [--cert PEM --key PEM --ca PEM] --host ID\n"
            "            --call join|refresh|drain|absence [--state in_service] [--force 0|1]\n"
            "            [--rack R --spine S --power-domain P] [--until done|refused|pending]\n"
