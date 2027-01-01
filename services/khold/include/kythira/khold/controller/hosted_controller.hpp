@@ -205,6 +205,16 @@ public:
         if (auto ok = _inventory->set_server(live); !ok) {
             return std::unexpected(HostedFailure::refused(ok.error()));
         }
+        // What is committed is what the inventory kept: a registration
+        // without a host or failure domains (a restarted helm's, see
+        // Inventory::set_server) keeps the known ones in the records too,
+        // or the next controller leader would rebuild with the host blank.
+        if (const auto* kept = _inventory->server(registered.server_id)) {
+            registered.host_id = kept->host_id;
+            registered.rack = kept->rack;
+            registered.spine = kept->spine;
+            registered.power = kept->power;
+        }
         _servers[registered.server_id] = registered;
         if (!settle(now)) {
             return std::unexpected(failed());
