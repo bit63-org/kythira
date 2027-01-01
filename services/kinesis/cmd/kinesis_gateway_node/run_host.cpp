@@ -16,17 +16,24 @@
 #include "kinesis_module_factory.hpp"
 #include "stop_signal.hpp"
 
+#include <kythira/kinesis/kinesis_layer_rules.hpp>
+
 #include <raft/beast_http_transport_impl.hpp>
 #include <raft/cbor_serializer.hpp>
+#include <raft/console_logger.hpp>
+#include <raft/layer_revocation.hpp>
 #include <raft/metrics.hpp>
 #include <raft/node_core.hpp>
 #include <raft/node_host.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -36,6 +43,8 @@
 #include <vector>
 
 namespace kythira::kinesis_node {
+
+namespace kinesis = kythira::kinesis;
 
 namespace {
 
@@ -53,10 +62,13 @@ struct beast_stack {
           _client(std::in_place, *_ioc,
                   std::unordered_map<kythira::host_node_id, std::string>{opt._peers.begin(),
                                                                          opt._peers.end()},
-                  kythira::boost_beast_client_config{}, kythira::noop_metrics{}, _ioc) {
+                  raft_client_config(opt), kythira::noop_metrics{}, _ioc) {
         // A peer that speaks to this node has told the Raft client where it
         // is, for names that do not resolve yet (bounded_resolver.hpp).
         _server.set_peer_seen_handler(_client->peer_seen_handler());
+        if (opt._raft_tls) {
+            bind_layer_identities(opt);
+        }
         const auto threads = std::max(2U, std::thread::hardware_concurrency() / 2);
         for (unsigned i = 0; i < threads; ++i) {
             _io_threads.emplace_back([this] { _ioc->run(); });
@@ -76,7 +88,64 @@ struct beast_stack {
         constexpr std::size_t framing = std::size_t{1024} * 1024;
         c.max_request_body_size = std::max<std::size_t>(std::size_t{10} * 1024 * 1024,
                                                         opt._max_body_bytes / 3 * 4 + framing);
+        if (opt._raft_tls) {
+            c.enable_ssl = true;
+            c.ssl_cert_path = opt._tls_cert_path;
+            c.ssl_key_path = opt._tls_key_path;
+            c.ca_cert_path = opt._peer_ca_path;
+            c.require_client_cert = true;
+        }
         return c;
+    }
+
+    static auto raft_client_config(const node_options& opt) -> kythira::boost_beast_client_config {
+        kythira::boost_beast_client_config c;
+        if (opt._raft_tls) {
+            c.ca_cert_path = opt._peer_ca_path;
+            c.client_cert_path = opt._tls_cert_path;
+            c.client_key_path = opt._tls_key_path;
+        }
+        return c;
+    }
+
+    /// Raft under the layer identity (kinesis-independent-layers task 3,
+    /// Requirement 7.1's second half): the listener takes an RPC only from
+    /// the data node its certificate names as the RPC's sender, and the
+    /// client talks only to the data node it dialled, in place of matching
+    /// the certificate to the URL's host (compose service names need no
+    /// DNS SAN). A revoked identity is refused on both sides from the next
+    /// request, and a certificate replaced on disk is served and presented
+    /// from the next connection (Requirement 7.5).
+    void bind_layer_identities(const node_options& opt) {
+        std::shared_ptr<const kythira::layers::revocation_list> crl;
+        if (!opt._layer_crl_path.empty()) {
+            std::ifstream in(opt._peer_ca_path, std::ios::binary);
+            std::ostringstream ca;
+            ca << in.rdbuf();
+            crl = std::make_shared<const kythira::layers::revocation_list>(
+                opt._layer_crl_path, ca.str(), std::chrono::seconds{1},
+                [level = opt._log_level](const std::string& m) {
+                    kythira::console_logger{level}.log(kythira::log_level::warning,
+                                                       "kinesis raft: " + m, {});
+                });
+        }
+        const auto revoked = [crl](X509* cert) { return crl && crl->revoked(cert); };
+        _server.set_peer_binding([cluster = opt._layer_cluster, revoked](
+                                     X509* presented, const kythira::host_node_id& sender) {
+            return kinesis::raft_peer_allowed(presented, cluster,
+                                              kythira::host_node_id_text(sender), revoked);
+        });
+        _client->set_peer_check([cluster = opt._layer_cluster, revoked](
+                                    X509* presented, const kythira::host_node_id& target) {
+            return kinesis::raft_peer_allowed(presented, cluster,
+                                              kythira::host_node_id_text(target), revoked);
+        });
+        if (opt._tls_reload.count() > 0) {
+            const auto every = std::chrono::seconds{std::max<std::int64_t>(
+                1, std::chrono::ceil<std::chrono::seconds>(opt._tls_reload).count())};
+            _server.enable_auto_reload(every);
+            _client->enable_auto_reload(every);
+        }
     }
 
     void shutdown() {

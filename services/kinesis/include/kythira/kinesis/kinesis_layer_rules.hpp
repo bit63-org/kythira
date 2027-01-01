@@ -25,6 +25,7 @@
 #include <raft/layer_identity.hpp>
 #include <raft/layer_roles.hpp>
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -86,6 +87,29 @@ inline constexpr std::string_view k_layer_service = "kinesis";
                ", not all of KINESIS_ROLES=" + roles.to_string();
     }
     return std::nullopt;
+}
+
+/// Whether a Raft peer's certificate may speak for data node `node_id`
+/// (task 3, Requirement 7.1's second half): it names exactly one Kinesis
+/// identity in `cluster`, for that node, holding the `data` role, and
+/// `revoked` (when set) does not list it. The Raft listener asks it of the
+/// sender every request names (`set_peer_binding`), and the Raft client of
+/// the node it dialled (`set_peer_check`), so a gateway or front end
+/// certificate chained to the same CA is no Raft member, and no data node
+/// can vote or append as another.
+[[nodiscard]] inline auto raft_peer_allowed(X509* cert, std::string_view cluster,
+                                            std::string_view node_id,
+                                            const std::function<bool(X509*)>& revoked = {})
+    -> bool {
+    if (cert == nullptr) {
+        return false;
+    }
+    const auto id =
+        layers::find_identity(layers::certificate_uri_sans(cert), k_layer_service, cluster);
+    if (!id || id->node_id != node_id || !id->roles.has(layers::role::data)) {
+        return false;
+    }
+    return !revoked || !revoked(cert);
 }
 
 }  // namespace kythira::kinesis

@@ -98,6 +98,25 @@ struct node_options {
     /// (kinesis_layer_rules.hpp). Required over TLS for any role set but
     /// all four.
     std::string _layer_cluster;
+    /// Whether the daemon's Raft RPC speaks mutual TLS with the layer
+    /// identity (task 3, Requirement 7.1's second half): on whenever
+    /// `KINESIS_LAYER_CLUSTER` is set. The Raft listener and client then
+    /// use `KINESIS_TLS_CERT` and `_KEY`, trust `KINESIS_PEER_CA`, and let
+    /// through only a peer whose identity is the data node it speaks for;
+    /// `KYTHIRA_PEERS` must name `https://` URLs. In kythira_node, Raft is
+    /// the node's shared listener and its own mutual TLS instead.
+    bool _raft_tls{false};
+    /// `KINESIS_LAYER_CRL`: a file of PEM CRLs, each signed by a
+    /// certificate in `KINESIS_PEER_CA`, whose serials no listener (API,
+    /// internal, segment node, Raft) accepts as a layer identity
+    /// (Requirement 7.5, `raft/layer_revocation.hpp`). Re-read when it
+    /// changes. Needs `KINESIS_LAYER_CLUSTER`.
+    std::string _layer_crl_path;
+    /// `KINESIS_TLS_RELOAD_MS`: how often the node looks for a new
+    /// `KINESIS_TLS_CERT`/`_KEY` on disk and, finding one, serves and
+    /// presents it from the next handshake on, without a restart
+    /// (Requirement 7.5). 30 s by default; 0 reads them only at start.
+    std::chrono::milliseconds _tls_reload{30000};
     /// Raft state under `raft/<group>`, record segments under `segments/`.
     std::filesystem::path _data_dir;
     /// `KINESIS_COMPAT`: cluster compatibility settings, `k=v,k=v`
