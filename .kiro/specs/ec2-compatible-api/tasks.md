@@ -735,10 +735,24 @@ is one PR unless noted.
     every server's frame bounds and the 1,000 rules a direction across an
     interface's groups checked before the commit, with `policy_fits` for
     placement. The catalog gains the `sg-`, `sgr-`, `igw-`, `eigw-`,
-    `eipalloc-`, `eipassoc-` and `nat-` kinds (snapshot version 5). Still
-    open: the operations themselves, `SecurityPolicy` frames and the
-    enforcement bit in `MapUpdate`, the per-account group count, the
-    conntrack allowance per instance type, and metering.
+    `eipalloc-`, `eipassoc-` and `nat-` kinds (snapshot version 5).
+  - Part done (January 1, 2027): the operations
+    (`ec2_security_group_service.hpp`, owned and registered by the VPC
+    service): `CreateSecurityGroup`, `DeleteSecurityGroup` (by ID, or by
+    name in the default VPC), `DescribeSecurityGroups` (permissions
+    grouped by protocol and ports as EC2 shows them, with its filters),
+    `DescribeSecurityGroupRules`, authorize and revoke in both directions
+    (`IpPermissions` with CIDR and same-account group peers, the old
+    top-level form, revoke by `sgr-` ID), `ModifySecurityGroupRules`, the
+    two description updates, and `ModifyNetworkInterfaceAttribute`
+    (groups, tracking, source/destination check, description);
+    `SecurityGroupId.N` and `ConnectionTrackingSpecification` on
+    `CreateNetworkInterface`, `groupSet` and the `group-id` /
+    `group-name` filters on interfaces, and the per-account count of
+    2,500 groups a region. Prefix lists, peers in other accounts and rule
+    tags answer `UnsupportedOperation`. Still open: `RunInstances`'
+    groups (task 13), `SecurityPolicy` frames and the enforcement bit in
+    `MapUpdate`, the conntrack allowance per instance type, and metering.
 
 - [ ] 18. Client suites in CI
   - CLI, boto3, the Java, Go and JavaScript SDKs, Terraform's AWS
