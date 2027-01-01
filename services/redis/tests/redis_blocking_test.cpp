@@ -459,6 +459,65 @@ BOOST_AUTO_TEST_CASE(blmove_brpoplpush_and_blmpop_wake_on_a_push, *boost::unit_t
     }
 }
 
+// Sorted sets need format level 8 on both groups: a peer gate on each
+// group's leader, through a key it owns ("a" in group 1, "q" in group 2).
+BOOST_AUTO_TEST_CASE(sorted_set_pops_wake_on_a_write, *boost::unit_test::timeout(120)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_zset_level) {
+        return;
+    }
+    cluster c;
+    c.ready();
+    const auto level = std::to_string(gateway_type::k_node_format_level);
+    for (const auto& [group, key] : {std::pair<group_id_type, std::string>{1, "a"}, {2, "q"}}) {
+        resp_client peer(c.port(c.leader_of(group)));
+        BOOST_REQUIRE_EQUAL(peer.call({"AUTH", "kythira-internal", "internal-secret"}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(peer.call({"KYTHIRA.FORMAT", "GATE", level, key}), "+OK\r\n");
+    }
+    for (node_id_t n = 1; n <= k_nodes; ++n) {
+        auto r = c.client(n);
+        for (const std::string key : {"a", "q"}) {
+            BOOST_REQUIRE(c.await([&] { return r->call({"ZCARD", key}) == ":0\r\n"; }, 10s));
+        }
+    }
+    auto w = c.client(3);
+    {
+        // "ka" in group 1, "qz" in group 2.
+        blocked_call b(c, 1, {"BZPOPMIN", "ka", "qz", "0"});
+        BOOST_REQUIRE(c.await([&] { return c.blocked(1) == 1; }, 5s));
+        std::this_thread::sleep_for(200ms);
+        BOOST_TEST(!b.ready());
+        BOOST_TEST(push(*w, {"ZADD", "qz", "2", "m2", "1", "m1"}) == ":2\r\n");
+        BOOST_TEST(b.get() == arr({bulk("qz"), bulk("m1"), bulk("1")}));
+        BOOST_TEST(w->call({"ZRANGE", "qz", "0", "-1"}) == arr({bulk("m2")}));
+    }
+    // A member already there answers at once, from the first key holding
+    // one.
+    BOOST_TEST(w->call({"BZPOPMAX", "ka", "qz", "0"}) == arr({bulk("qz"), bulk("m2"), bulk("2")}));
+    {
+        blocked_call b(c, 2, {"BZMPOP", "0", "2", "qa", "qb", "MAX", "COUNT", "2"});
+        BOOST_REQUIRE(c.await([&] { return c.blocked(2) == 1; }, 5s));
+        BOOST_TEST(push(*w, {"ZADD", "qb", "1", "a", "2", "b", "3", "c"}) == ":3\r\n");
+        BOOST_TEST(b.get() == arr({bulk("qb"), arr({arr({bulk("c"), bulk("3")}),
+                                                    arr({bulk("b"), bulk("2")})})}));
+    }
+    // Timeouts answer null; waiting does not change a type error.
+    auto cl = c.client(1);
+    BOOST_TEST(cl->call({"BZPOPMIN", "empty", "0.1"}) == "*-1\r\n");
+    BOOST_TEST(cl->call({"BZMPOP", "0.1", "1", "empty", "MIN"}) == "*-1\r\n");
+    BOOST_TEST(cl->call({"SET", "str", "v"}) == "+OK\r\n");
+    BOOST_TEST(cl->call({"BZPOPMIN", "str", "0"}).rfind("-WRONGTYPE", 0) == 0);
+    BOOST_TEST(cl->call({"BZMPOP", "0", "0", "k", "MIN"}) ==
+               "-ERR numkeys should be greater than 0\r\n");
+    BOOST_TEST(cl->call({"BZPOPMAX", "k", "-1"}) == "-ERR timeout is negative\r\n");
+    // RESP3: the score as a double, and RESP3's null.
+    auto r3 = std::make_unique<resp_client>(c.port(1));
+    BOOST_TEST(r3->call({"HELLO", "3", "AUTH", "farm", "farm-secret"}).rfind('%', 0) == 0);
+    BOOST_TEST(r3->call({"BZPOPMIN", "empty", "0.1"}) == "_\r\n");
+    BOOST_TEST(push(*w, {"ZADD", "ka", "1.5", "x"}) == ":1\r\n");
+    BOOST_TEST(r3->call({"BZPOPMIN", "ka", "0"}) == "*3\r\n$2\r\nka\r\n$1\r\nx\r\n,1.5\r\n");
+    BOOST_TEST(c.blocked(1) == 0);
+}
+
 BOOST_AUTO_TEST_CASE(a_client_that_disconnects_while_blocked_takes_nothing,
                      *boost::unit_test::timeout(120)) {
     cluster c;

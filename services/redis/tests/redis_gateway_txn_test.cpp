@@ -1323,4 +1323,20 @@ BOOST_AUTO_TEST_CASE(sorted_sets_in_multi_across_groups_and_in_scripts,
     // A random answer would differ between replicas.
     BOOST_CHECK(r.call({"EVAL", "return redis.call('ZRANDMEMBER', KEYS[1])", "1", "a/e"})
                     .starts_with("-ERR ZRANDMEMBER is not allowed in a script"));
+    // The blocking pops never block in a script, as in Redis 7.4.
+    BOOST_CHECK_EQUAL(r.call({"EVAL", "return redis.call('BZPOPMIN', KEYS[1], 0)", "1", "a/e"}),
+                      "*3\r\n$3\r\na/e\r\n$1\r\nn\r\n$3\r\n6.5\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EVAL", "return redis.call('BZPOPMAX', KEYS[1], 0)", "1", "a/e"}),
+                      "$-1\r\n");
+    BOOST_CHECK_EQUAL(
+        r.call({"EVAL", "return redis.call('BZMPOP', 0, 1, KEYS[1], 'MIN')", "1", "a/e"}),
+        "$-1\r\n");
+    // A store's keys are its destination and its sources: each must be
+    // declared.
+    BOOST_CHECK(
+        r.call({"EVAL", "return redis.call('ZUNIONSTORE', KEYS[1], 1, 'a/other')", "1", "a/d"})
+            .find("non local key") != std::string::npos);
+    BOOST_CHECK(
+        r.call({"EVAL", "return redis.call('ZINTERSTORE', 'a/other', 1, KEYS[1])", "1", "a/e"})
+            .find("non local key") != std::string::npos);
 }

@@ -120,11 +120,44 @@ BOOST_AUTO_TEST_CASE(blmpop_hands_its_arguments_to_lmpop) {
                       "ERR timeout is negative");
 }
 
+BOOST_AUTO_TEST_CASE(sorted_set_pops_try_their_non_blocking_forms) {
+    auto r = parsed(redis_command_id::bzpopmin, {"BZPOPMIN", "a", "b", "0.25"});
+    BOOST_CHECK_EQUAL(r._timeout.count(), 250);
+    BOOST_CHECK(r._null_array);
+    BOOST_CHECK(r._wrap_key && r._splice);
+    BOOST_CHECK_EQUAL(r._length, "ZCARD");
+    BOOST_CHECK(
+        (r._attempts == std::vector<std::vector<std::string>>{{"ZPOPMIN", "a"}, {"ZPOPMIN", "b"}}));
+    BOOST_CHECK((r._keys == std::vector<std::string>{"a", "b"}));
+    auto mx = parsed(redis_command_id::bzpopmax, {"BZPOPMAX", "a", "0"});
+    BOOST_CHECK((mx._attempts[0] == std::vector<std::string>{"ZPOPMAX", "a"}));
+    BOOST_CHECK_EQUAL(refusal(redis_command_id::bzpopmin, {"BZPOPMIN", "a"}),
+                      "ERR wrong number of arguments for 'bzpopmin' command");
+    BOOST_CHECK_EQUAL(refusal(redis_command_id::bzpopmax, {"BZPOPMAX", "a", "x"}),
+                      "ERR timeout is not a float or out of range");
+
+    auto m = parsed(redis_command_id::bzmpop, {"BZMPOP", "1", "2", "a", "b", "MAX", "COUNT", "2"});
+    BOOST_CHECK_EQUAL(m._timeout.count(), 1000);
+    BOOST_CHECK(!m._wrap_key && !m._splice);
+    BOOST_CHECK_EQUAL(m._length, "ZCARD");
+    BOOST_CHECK(
+        (m._attempts[0] == std::vector<std::string>{"ZMPOP", "2", "a", "b", "MAX", "COUNT", "2"}));
+    BOOST_CHECK((m._keys == std::vector<std::string>{"a", "b"}));
+    BOOST_CHECK_EQUAL(refusal(redis_command_id::bzmpop, {"BZMPOP", "0", "1", "a"}),
+                      "ERR wrong number of arguments for 'bzmpop' command");
+    BOOST_CHECK_EQUAL(refusal(redis_command_id::bzmpop, {"BZMPOP", "-1", "1", "a", "MIN"}),
+                      "ERR timeout is negative");
+    BOOST_CHECK(rb::is_blocking(redis_command_id::bzmpop));
+    BOOST_CHECK(!rb::is_blocking(redis_command_id::zmpop));
+}
+
 BOOST_AUTO_TEST_CASE(attempt_replies_are_classified) {
     using rb::attempt_result;
     BOOST_CHECK(rb::classify("$-1\r\n") == attempt_result::empty);
     BOOST_CHECK(rb::classify("*-1\r\n") == attempt_result::empty);
     BOOST_CHECK(rb::classify("_\r\n") == attempt_result::empty);
+    // ZPOPMIN on a missing key.
+    BOOST_CHECK(rb::classify("*0\r\n") == attempt_result::empty);
     BOOST_CHECK(rb::classify("$1\r\nx\r\n") == attempt_result::served);
     BOOST_CHECK(rb::classify("*2\r\n$1\r\na\r\n*1\r\n$1\r\nx\r\n") == attempt_result::served);
     BOOST_CHECK(

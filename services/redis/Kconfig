@@ -98,16 +98,17 @@ config REDIS_GATEWAY_ENGINE
 	  task 7 and doc/persistent_state_machines.md.
 
 config REDIS_GATEWAY_BLOCKING
-	bool "Blocking list commands in redis_gateway_node (BLPOP, BRPOP, BLMOVE, ...)"
+	bool "Blocking pops in redis_gateway_node (BLPOP, BRPOP, BZPOPMIN, ...)"
 	default y
 	depends on REDIS_GATEWAY
 	help
-	  Accepts BLPOP, BRPOP, BLMOVE, BRPOPLPUSH and BLMPOP: a client
-	  that finds its lists empty is parked until a push or its timeout,
+	  Accepts BLPOP, BRPOP, BLMOVE, BRPOPLPUSH and BLMPOP, and the
+	  sorted-set BZPOPMIN, BZPOPMAX and BZMPOP: a client that finds its
+	  keys empty is parked until a write or its timeout,
 	  woken through a key watch it registers with each key's group
 	  leader. Nothing changes on disk or in the log; off, the commands
 	  answer as unknown. See .kiro/specs/redis-general-data-types/
-	  task 24 and doc/redis-gateway.md.
+	  tasks 24 and 37 and doc/redis-gateway.md.
 
 config REDIS_GATEWAY_SCRIPTING
 	bool "Lua scripts in redis_gateway_node (EVAL, EVALSHA, SCRIPT, ...)"

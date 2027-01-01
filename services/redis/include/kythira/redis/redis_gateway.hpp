@@ -476,9 +476,10 @@ struct redis_gateway_config {
     /// for a node still running an older binary.
     std::uint16_t _reported_format_level = 0;
 
-    /// The blocking list commands (redis-general-data-types task 24,
+    /// The blocking commands (redis-general-data-types tasks 24 and 37,
     /// `CONFIG_REDIS_GATEWAY_BLOCKING`): `BLPOP`, `BRPOP`, `BLMOVE`,
-    /// `BRPOPLPUSH` and `BLMPOP`. Off, they answer as unknown commands.
+    /// `BRPOPLPUSH`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX` and `BZMPOP`. Off,
+    /// they answer as unknown commands.
     bool _blocking = false;
     /// How long a group leader keeps a front end's key watch; the front end
     /// renews every third of it (redis_blocking.hpp).
@@ -1848,7 +1849,8 @@ protected:
 
     // ---- blocking list commands (redis-general-data-types task 24) ------
 
-    /// `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`: one try of the
+    /// `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP` and the sorted-set
+    /// `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`: one try of the
     /// non-blocking form, then (on a client connection, outside `MULTI`)
     /// `s._block`, which parks the connection.
     auto handle_blocking(session& s, redis_command_id id, const resp_command& cmd) -> std::string;

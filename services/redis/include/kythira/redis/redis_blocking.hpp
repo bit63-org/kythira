@@ -4,14 +4,15 @@
 #pragma once
 
 /// @file redis_blocking.hpp
-/// @brief The pieces of the blocking list commands that need no gateway
-///        (.kiro/specs/redis-general-data-types/ task 24, design
-///        Component 12, Requirement 27).
+/// @brief The pieces of the blocking list and sorted-set commands that
+///        need no gateway (.kiro/specs/redis-general-data-types/ tasks 24
+///        and 37, design Component 12, Requirement 27).
 ///
 /// A blocked client is served in four steps:
 ///
 ///  1. The front end tries the command's non-blocking form (`LPOP`, `RPOP`,
-///     `LMOVE`, `LMPOP`). An element answers at once.
+///     `LMOVE`, `LMPOP`, `ZPOPMIN`, `ZPOPMAX`, `ZMPOP`). An element answers
+///     at once.
 ///  2. Otherwise the gateway **parks** the connection: it stops running the
 ///     connection's commands until the front end hands it a reply, and its
 ///     idle timeout does not close it meanwhile.
@@ -72,6 +73,12 @@ struct request {
     /// `BLPOP`/`BRPOP`: an attempt's reply is the element alone, and the
     /// client gets `[key, element]`.
     bool _wrap_key = false;
+    /// `BZPOPMIN`/`BZPOPMAX`: an attempt's reply is `[member, score]`, and
+    /// the client gets `[key, member, score]` (with `_wrap_key`).
+    bool _splice = false;
+    /// The read that says a key holds nothing to pop (`LLEN` or `ZCARD`),
+    /// asked before a retry pops.
+    std::string _length = "LLEN";
     /// The keys whose writes wake it: every key it pops from (a `BLMOVE`
     /// waits on its source only).
     std::vector<std::string> _keys;
@@ -122,7 +129,7 @@ namespace detail {
 }
 }  // namespace detail
 
-/// Whether `id` is one of the blocking list commands.
+/// Whether `id` is one of the blocking list or sorted-set commands.
 [[nodiscard]] inline auto is_blocking(redis_command_id id) noexcept -> bool {
     switch (id) {
         case redis_command_id::blpop:
@@ -130,6 +137,9 @@ namespace detail {
         case redis_command_id::blmove:
         case redis_command_id::brpoplpush:
         case redis_command_id::blmpop:
+        case redis_command_id::bzpopmin:
+        case redis_command_id::bzpopmax:
+        case redis_command_id::bzmpop:
             return true;
         default:
             return false;
@@ -170,6 +180,24 @@ namespace detail {
             r._wrap_key = true;
             return r;
         }
+        case redis_command_id::bzpopmin:
+        case redis_command_id::bzpopmax: {
+            if (n < 3) {
+                break;
+            }
+            if (auto e = timeout_at(n - 1)) {
+                return *e;
+            }
+            const char* pop = id == redis_command_id::bzpopmin ? "ZPOPMIN" : "ZPOPMAX";
+            for (std::size_t i = 1; i + 1 < n; ++i) {
+                r._attempts.push_back({pop, argv[i]});
+                r._keys.push_back(argv[i]);
+            }
+            r._wrap_key = true;
+            r._splice = true;
+            r._length = "ZCARD";
+            return r;
+        }
         case redis_command_id::brpoplpush: {
             if (n != 4) {
                 break;
@@ -199,17 +227,24 @@ namespace detail {
             r._null_array = false;
             return r;
         }
-        case redis_command_id::blmpop: {
-            // BLMPOP timeout numkeys key [key ...] LEFT|RIGHT [COUNT count]
+        case redis_command_id::blmpop:
+        case redis_command_id::bzmpop: {
+            // BLMPOP timeout numkeys key [key ...] LEFT|RIGHT [COUNT count],
+            // BZMPOP timeout numkeys key [key ...] MIN|MAX [COUNT count]
             if (n < 5) {
                 break;
             }
             if (auto e = timeout_at(1)) {
                 return *e;
             }
-            std::vector<std::string> pop{"LMPOP"};
+            const bool zset = id == redis_command_id::bzmpop;
+            if (zset) {
+                r._length = "ZCARD";
+            }
+            std::vector<std::string> pop{zset ? "ZMPOP" : "LMPOP"};
             pop.insert(pop.end(), argv.begin() + 2, argv.end());
-            // The keys, when numkeys is sane; LMPOP itself answers when not.
+            // The keys, when numkeys is sane; the pop itself answers when
+            // not.
             char* end = nullptr;
             const auto numkeys = std::strtoll(argv[2].c_str(), &end, 10);
             if (end == argv[2].c_str() + argv[2].size() && numkeys > 0 &&
@@ -248,7 +283,8 @@ enum class attempt_result : std::uint8_t {
 };
 
 [[nodiscard]] inline auto classify(std::string_view reply) noexcept -> attempt_result {
-    if (reply == "$-1\r\n" || reply == "*-1\r\n" || reply == "_\r\n") {
+    // `*0` is `ZPOPMIN key` on a missing key; no list attempt answers it.
+    if (reply == "$-1\r\n" || reply == "*-1\r\n" || reply == "_\r\n" || reply == "*0\r\n") {
         return attempt_result::empty;
     }
     if (reply.empty() || reply.front() != '-') {

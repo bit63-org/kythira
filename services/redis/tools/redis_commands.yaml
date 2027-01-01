@@ -2231,7 +2231,7 @@ commands:
     acl: [write, sortedset, fast, blocking]
     keys: [1, -2, 1]
     path: W
-    status: planned
+    status: shipped
     task: 37
   - name: BZPOPMAX
     id: 248
@@ -2242,7 +2242,7 @@ commands:
     acl: [write, sortedset, fast, blocking]
     keys: [1, -2, 1]
     path: W
-    status: planned
+    status: shipped
     task: 37
   - name: BZMPOP
     id: 249
@@ -2253,6 +2253,6 @@ commands:
     acl: [write, sortedset, slow, blocking]
     keys: [0, 0, 0]
     path: W
-    status: planned
+    status: shipped
     task: 37
 retired: []

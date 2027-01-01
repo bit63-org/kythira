@@ -358,7 +358,8 @@ enum class acl_decision : std::uint8_t {
     if (upper_name == "EXISTS" || upper_name == "TYPE" || upper_name == "TOUCH" ||
         upper_name == "OBJECT" || upper_name == "MEMORY" || upper_name == "STRLEN" ||
         upper_name == "WATCH" || upper_name == "HLEN" || upper_name == "HEXISTS" ||
-        upper_name == "HSTRLEN" || upper_name == "SCARD" || upper_name == "LLEN") {
+        upper_name == "HSTRLEN" || upper_name == "SCARD" || upper_name == "LLEN" ||
+        upper_name == "ZCARD") {
         return none;
     }
     if (upper_name == "GETSET" || upper_name == "GETDEL" || upper_name == "GETEX" ||
@@ -368,7 +369,10 @@ enum class acl_decision : std::uint8_t {
         upper_name == "SPOP" || upper_name == "LPOP" || upper_name == "RPOP" ||
         upper_name == "LMOVE" || upper_name == "RPOPLPUSH" || upper_name == "LMPOP" ||
         upper_name == "BLPOP" || upper_name == "BRPOP" || upper_name == "BLMOVE" ||
-        upper_name == "BRPOPLPUSH" || upper_name == "BLMPOP" || upper_name == "MIGRATE") {
+        upper_name == "BRPOPLPUSH" || upper_name == "BLMPOP" || upper_name == "MIGRATE" ||
+        upper_name == "ZINCRBY" || upper_name == "ZPOPMIN" || upper_name == "ZPOPMAX" ||
+        upper_name == "ZMPOP" || upper_name == "BZPOPMIN" || upper_name == "BZPOPMAX" ||
+        upper_name == "BZMPOP") {
         return read | write;
     }
     const auto* info = find_redis_command(upper_name);
@@ -400,7 +404,9 @@ enum class acl_decision : std::uint8_t {
         upper_name == "SMOVE") {
         return index == 0 ? read | write : write;
     }
-    if (upper_name == "SINTERSTORE" || upper_name == "SUNIONSTORE" || upper_name == "SDIFFSTORE") {
+    if (upper_name == "SINTERSTORE" || upper_name == "SUNIONSTORE" || upper_name == "SDIFFSTORE" ||
+        upper_name == "ZINTERSTORE" || upper_name == "ZUNIONSTORE" || upper_name == "ZDIFFSTORE" ||
+        upper_name == "ZRANGESTORE") {
         return index == 0 ? write : read;
     }
     return redis_command_key_access(upper_name);

@@ -499,4 +499,26 @@ BOOST_AUTO_TEST_CASE(subcommand_categories_and_key_positions, *boost::unit_test:
     const auto both = only_user("none on ~a: %W~b: +@all");
     BOOST_CHECK(redis_acl::authorize(both, "LMOVE", {"a:1", "b:1"}) == acl_decision::allow);
     BOOST_CHECK(redis_acl::authorize(both, "LMOVE", {"b:1", "a:1"}) == acl_decision::deny_key);
+
+    // Sorted sets, by Redis 7.4's key specs: a store writes its
+    // destination and reads its sources; a pop and ZINCRBY read what they
+    // change; ZADD only writes; ZCARD looks at metadata, as SCARD does.
+    BOOST_CHECK(redis_acl::authorize(split, "ZUNIONSTORE", {"a:1", "d:1", "e:1"}) ==
+                acl_decision::allow);
+    BOOST_CHECK(redis_acl::authorize(split, "ZUNIONSTORE", {"d:1", "a:1"}) ==
+                acl_decision::deny_key);
+    BOOST_CHECK(redis_acl::authorize(split, "ZRANGESTORE", {"a:1", "d:1"}) == acl_decision::allow);
+    BOOST_CHECK(redis_acl::authorize(split, "ZRANGESTORE", {"d:1", "a:1"}) ==
+                acl_decision::deny_key);
+    const auto writer = only_user("none on %W~a: +@all");
+    BOOST_CHECK(redis_acl::authorize(writer, "ZADD", {"a:1"}) == acl_decision::allow);
+    BOOST_CHECK(redis_acl::authorize(writer, "ZREM", {"a:1"}) == acl_decision::allow);
+    for (const char* reads :
+         {"ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP", "BZPOPMIN", "BZPOPMAX", "BZMPOP", "ZSCORE"}) {
+        BOOST_TEST_CONTEXT(reads) {
+            BOOST_CHECK(redis_acl::authorize(writer, reads, {"a:1"}) == acl_decision::deny_key);
+        }
+    }
+    BOOST_CHECK(redis_acl::authorize(writer, "ZCARD", {"a:1"}) ==
+                redis_acl::authorize(writer, "SCARD", {"a:1"}));
 }
