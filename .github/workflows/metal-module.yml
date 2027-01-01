@@ -49,6 +49,7 @@ on:
       - "cmake/Kconfig.cmake"
       - "scripts/check_module_boundaries.py"
       - "scripts/tests/test_check_module_boundaries.py"
+      - "scripts/fetch-linux-source.sh"
       - "configs/ci_full_defconfig"
       - "configs/ci_no_metal_defconfig"
       - "configs/ci_no_cardless_defconfig"
@@ -66,6 +67,7 @@ on:
       - "cmake/Kconfig.cmake"
       - "scripts/check_module_boundaries.py"
       - "scripts/tests/test_check_module_boundaries.py"
+      - "scripts/fetch-linux-source.sh"
       - "configs/ci_full_defconfig"
       - "configs/ci_no_metal_defconfig"
       - "configs/ci_no_cardless_defconfig"
@@ -98,6 +100,46 @@ jobs:
         run: python3 scripts/tests/test_check_module_boundaries.py -v
       - name: services/metal uses only Kythira's public surface
         run: python3 scripts/check_module_boundaries.py
+
+  kernel-source:
+    # Ubuntu 24.04's linux-source-6.8.0 for the QEMU jobs' kernels, fetched
+    # once per run and handed on as an artifact. Each job used to
+    # apt-get install the 359 MB package itself; on 2027-01-01 the
+    # runners' Azure mirror served it so slowly that every install timed
+    # out, on main and on every pull request. The kernel cache does not
+    # save that download either: the jobs installed the package before
+    # looking at the cache, and the repository's cache budget evicts the
+    # kernel within minutes, so only jobs of the same run hit it.
+    # scripts/fetch-linux-source.sh tries more than one mirror, bounded.
+    # The package version is the kernel cache key's, so a new Ubuntu
+    # kernel source builds a new kernel rather than reusing an old one.
+    name: Metal kernel source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.fetch.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch linux-source-6.8.0
+        id: fetch
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          version="$(scripts/fetch-linux-source.sh "$RUNNER_TEMP/linux-source")"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Hand the source to the QEMU jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-source
+          path: ${{ runner.temp }}/linux-source/
+          retention-days: 1
+          # Already bzip2: compressing it again only costs time.
+          compression-level: 0
+          if-no-files-found: error
 
   build:
     name: Metal module on and off (clang++-18, x64)
@@ -524,8 +566,9 @@ jobs:
     # QEMU with OVMF's Secure Boot build and swtpm network-boots it from a
     # boot node played over HTTPS, and the report must name the VM
     # (tests/tools/discovery_boot_check.py). Needs nothing of the build
-    # job, so it runs beside it.
+    # job, so it runs beside it; only the kernel source comes first.
     name: Metal discovery image boots under Secure Boot (QEMU)
+    needs: kernel-source
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -540,7 +583,7 @@ jobs:
           for attempt in 1 2 3; do
             if timeout 300 sudo apt-get update -q \
                  && timeout 900 sudo apt-get install -y --no-install-recommends \
-                 linux-source-6.8.0 flex bison bc libelf-dev libssl-dev build-essential \
+                 flex bison bc libelf-dev libssl-dev build-essential \
                  g++-13 libboost-json-dev liblzma-dev \
                  systemd-ukify systemd-boot-efi sbsigntool zstd \
                  qemu-system-x86 ovmf swtpm swtpm-tools tpm2-tools python3-virt-firmware; then
@@ -567,13 +610,20 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/metal-kernel/arch/x86/boot/bzImage
-          key: metal-kernel-${{ hashFiles('services/metal/images/kernel/**') }}-${{ runner.os }}-linux-source-6.8.0
+          key: metal-kernel-${{ hashFiles('services/metal/images/kernel/**') }}-${{ runner.os }}-linux-source-${{ needs.kernel-source.outputs.version }}
+
+      - name: Fetch the kernel source
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-source
+          path: ${{ runner.temp }}/linux-source
 
       - name: Build the kernel
         if: steps.kernel-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/linux"
-          tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
+          tar -xjf "$RUNNER_TEMP/linux-source/linux-source-6.8.0.tar.bz2" \
             -C "$RUNNER_TEMP/linux" --strip-components=1
           services/metal/images/kernel/build.sh --src "$RUNNER_TEMP/linux" \
             --out "$RUNNER_TEMP/metal-kernel" --build
@@ -618,7 +668,7 @@ jobs:
     # and the copy, answered, enrolls again in place (task 10a) and the
     # host is still in service.
     name: Metal host lifecycle in QEMU
-    needs: build
+    needs: [build, kernel-source]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -639,7 +689,7 @@ jobs:
           for attempt in 1 2 3; do
             if timeout 300 sudo apt-get update -q \
                  && timeout 900 sudo apt-get install -y --no-install-recommends \
-                 linux-source-6.8.0 flex bison bc libelf-dev libssl-dev build-essential \
+                 flex bison bc libelf-dev libssl-dev build-essential \
                  g++-13 libboost-json-dev liblzma-dev libatomic1 \
                  systemd-ukify systemd-boot-efi sbsigntool zstd \
                  qemu-system-x86 ovmf swtpm swtpm-tools tpm2-tools python3-virt-firmware dosfstools; then
@@ -664,13 +714,20 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/metal-kernel/arch/x86/boot/bzImage
-          key: metal-kernel-${{ hashFiles('services/metal/images/kernel/**') }}-${{ runner.os }}-linux-source-6.8.0
+          key: metal-kernel-${{ hashFiles('services/metal/images/kernel/**') }}-${{ runner.os }}-linux-source-${{ needs.kernel-source.outputs.version }}
+
+      - name: Fetch the kernel source
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-source
+          path: ${{ runner.temp }}/linux-source
 
       - name: Build the kernel
         if: steps.kernel-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/linux"
-          tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
+          tar -xjf "$RUNNER_TEMP/linux-source/linux-source-6.8.0.tar.bz2" \
             -C "$RUNNER_TEMP/linux" --strip-components=1
           services/metal/images/kernel/build.sh --src "$RUNNER_TEMP/linux" \
             --out "$RUNNER_TEMP/metal-kernel" --build
@@ -716,7 +773,7 @@ jobs:
     # (vm_host, Intel IOMMU) netboot through it together and go from
     # discovery to retirement (tests/tools/network_boot_check.py).
     name: Metal boot network in QEMU
-    needs: build
+    needs: [build, kernel-source]
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -737,7 +794,7 @@ jobs:
           for attempt in 1 2 3; do
             if timeout 300 sudo apt-get update -q \
                  && timeout 900 sudo apt-get install -y --no-install-recommends \
-                 linux-source-6.8.0 flex bison bc libelf-dev libssl-dev build-essential \
+                 flex bison bc libelf-dev libssl-dev build-essential \
                  g++-13 libboost-json-dev liblzma-dev libatomic1 \
                  systemd-ukify systemd-boot-efi sbsigntool zstd dnsmasq-base iproute2 \
                  qemu-system-x86 ovmf swtpm swtpm-tools tpm2-tools python3-virt-firmware; then
@@ -762,13 +819,20 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/metal-kernel/arch/x86/boot/bzImage
-          key: metal-kernel-${{ hashFiles('services/metal/images/kernel/**') }}-${{ runner.os }}-linux-source-6.8.0
+          key: metal-kernel-${{ hashFiles('services/metal/images/kernel/**') }}-${{ runner.os }}-linux-source-${{ needs.kernel-source.outputs.version }}
+
+      - name: Fetch the kernel source
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-source
+          path: ${{ runner.temp }}/linux-source
 
       - name: Build the kernel
         if: steps.kernel-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/linux"
-          tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
+          tar -xjf "$RUNNER_TEMP/linux-source/linux-source-6.8.0.tar.bz2" \
             -C "$RUNNER_TEMP/linux" --strip-components=1
           services/metal/images/kernel/build.sh --src "$RUNNER_TEMP/linux" \
             --out "$RUNNER_TEMP/metal-kernel" --build
@@ -820,7 +884,7 @@ jobs:
     # certificate (tests/tools/service_vm_boot_check.py). The node is the
     # build job's khold_node; the S3 storage node is not built there.
     name: Metal service VM in QEMU
-    needs: build
+    needs: [build, kernel-source]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -841,7 +905,7 @@ jobs:
           for attempt in 1 2 3; do
             if timeout 300 sudo apt-get update -q \
                  && timeout 900 sudo apt-get install -y --no-install-recommends \
-                 linux-source-6.8.0 flex bison bc libelf-dev libssl-dev build-essential \
+                 flex bison bc libelf-dev libssl-dev build-essential \
                  g++-13 libboost-json-dev liblzma-dev libatomic1 zstd \
                  qemu-system-x86 swtpm swtpm-tools tpm2-tools; then
               exit 0
@@ -860,10 +924,16 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
 
+      - name: Fetch the kernel source
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-source
+          path: ${{ runner.temp }}/linux-source
+
       - name: Unpack the kernel source
         run: |
           mkdir -p "$RUNNER_TEMP/linux"
-          tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
+          tar -xjf "$RUNNER_TEMP/linux-source/linux-source-6.8.0.tar.bz2" \
             -C "$RUNNER_TEMP/linux" --strip-components=1
 
       - name: Build the image's init
@@ -910,7 +980,7 @@ jobs:
     # ak-khold keeps (tests/tools/khold_vm_boot_check.py). helm's
     # enrollment itself is harbor's (antikythera hull task 12f).
     name: Metal khold service VM in QEMU
-    needs: build
+    needs: [build, kernel-source]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -948,7 +1018,7 @@ jobs:
           for attempt in 1 2 3; do
             if timeout 300 sudo apt-get update -q \
                  && timeout 900 sudo apt-get install -y --no-install-recommends \
-                 linux-source-6.8.0 flex bison bc libelf-dev libssl-dev build-essential \
+                 flex bison bc libelf-dev libssl-dev build-essential \
                  g++-13 g++-14 cmake ninja-build libboost-json-dev liblzma-dev libatomic1 \
                  zstd qemu-system-x86; then
               exit 0
@@ -971,10 +1041,16 @@ jobs:
           sudo chmod 0666 /dev/vhost-vsock
           ls -l /dev/vhost-vsock
 
+      - name: Fetch the kernel source
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-source
+          path: ${{ runner.temp }}/linux-source
+
       - name: Unpack the kernel source
         run: |
           mkdir -p "$RUNNER_TEMP/linux"
-          tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
+          tar -xjf "$RUNNER_TEMP/linux-source/linux-source-6.8.0.tar.bz2" \
             -C "$RUNNER_TEMP/linux" --strip-components=1
 
       - name: Build the image's init
