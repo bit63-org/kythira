@@ -3010,9 +3010,11 @@ private:
         switch (kind) {
             case proto::VolumeOpKind::snapshot_prepare:
                 if (r.clone) {
+                    // khold has no replica generations; the wire needs a
+                    // non-zero one, so the clone's is the first, 1.
                     op.args = proto::CloneVolume{.cut_id = r.cut_id,
                                                  .new_volume_id = r.clone->layout.volume_id,
-                                                 .new_replica_gen = 0};
+                                                 .new_replica_gen = 1};
                     break;
                 }
                 op.args = proto::SnapshotPrepare{

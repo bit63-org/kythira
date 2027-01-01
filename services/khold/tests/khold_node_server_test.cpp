@@ -1183,7 +1183,7 @@ BOOST_AUTO_TEST_CASE(a_clone_hydrates_from_the_source_cut) {
     c.servers[leader]->accept_volume_op(snapshot_op(
         leader, 1,
         proto::CloneVolume{
-            .cut_id = 7, .new_volume_id = khold_test::volume_id + 1, .new_replica_gen = 0}));
+            .cut_id = 7, .new_volume_id = khold_test::volume_id + 1, .new_replica_gen = 1}));
     const auto prepared = outcome(c, 1);
     BOOST_REQUIRE(prepared.has_value());
     BOOST_REQUIRE((prepared->status == proto::OpStatus::ok));
