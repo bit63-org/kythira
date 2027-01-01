@@ -425,7 +425,7 @@ BOOST_AUTO_TEST_CASE(duplicates_empties_and_trailing_bytes_are_refused) {
 }
 
 BOOST_AUTO_TEST_CASE(types_kythira_does_not_hold_are_refused_by_name) {
-    for (const std::uint8_t t : {rdb_type::stream_listpacks_3, rdb_type::module_2}) {
+    for (const std::uint8_t t : {rdb_type::module_2}) {
         try {
             (void)rdb_decode_value(redis72, t, "");
             BOOST_ERROR("decoded type " << int{t});
@@ -476,4 +476,142 @@ BOOST_AUTO_TEST_CASE(dump_envelope_checks_crc_and_version) {
     // Kythira writes RDB 10-12 and 80 only.
     expect_error(rdb_error_kind::unsupported_version,
                  [&] { (void)rdb_encode_value(v, {rdb_magic::redis, 9}); });
+}
+
+namespace {
+
+/// A stream node's listpack from its elements, as Redis lays them out.
+auto stream_node(const std::vector<std::string>& elements) -> std::string {
+    rdb_value_detail::listpack_builder lp;
+    for (const auto& e : elements) {
+        lp.append(e);
+    }
+    return std::move(lp).finish();
+}
+
+/// A stream payload: the nodes (master ID, listpack), then `meta` as RDB
+/// lengths (length, last ID, then for types 19+ first ID, largest deleted
+/// ID and entries-added, then the consumer group count).
+auto stream_payload(const std::vector<std::pair<redis_stream_id, std::string>>& nodes,
+                    const std::vector<std::uint64_t>& meta) -> std::string {
+    std::string out;
+    rdb_detail::put_length(out, nodes.size());
+    for (const auto& [id, lp] : nodes) {
+        rdb_detail::put_string(out, rdb_value_detail::stream_node_key(id), false);
+        rdb_detail::put_string(out, lp, false);
+    }
+    for (const auto n : meta) {
+        rdb_detail::put_length(out, n);
+    }
+    return out;
+}
+
+}  // namespace
+
+// Two entries in one node: the first with the master's fields (SAMEFIELDS),
+// the second with its own, and a deleted one between them that decoding
+// drops. Type 15 gets Redis's load-time metadata; 19 carries its own.
+BOOST_AUTO_TEST_CASE(streams_decode_their_nodes) {
+    const auto node = stream_node({"2", "1", "1", "f",  "0",                        // master
+                                   "2", "0", "0", "v1", "4",                        // 5-1 f v1
+                                   "3", "0", "1", "v2", "4",                        // 5-2 deleted
+                                   "0", "2", "0", "2",  "a", "1", "b", "2", "8"});  // 7-1
+    rdb_stream want;
+    want._entries = {{{5, 1}, {"f", "v1"}}, {{7, 1}, {"a", "1", "b", "2"}}};
+    want._last_id = {9, 0};
+    want._first_id = {5, 1};
+    want._entries_added = 2;
+    const auto v15 = rdb_decode_value(rdb_format{rdb_magic::redis, 9}, rdb_type::stream_listpacks,
+                                      stream_payload({{{5, 1}, node}}, {2, 9, 0, 0}));
+    BOOST_TEST((v15._kind == rdb_value_kind::stream));
+    BOOST_TEST((v15._stream == want));
+    want._first_id = {4, 0};
+    want._max_deleted_id = {5, 2};
+    want._entries_added = 3;
+    const auto v19 =
+        rdb_decode_value(redis72, rdb_type::stream_listpacks_2,
+                         stream_payload({{{5, 1}, node}}, {2, 9, 0, 4, 0, 5, 2, 3, 0}));
+    BOOST_TEST((v19._stream == want));
+    // Encoding writes no tombstone and decodes back to the same stream,
+    // type 19 for RDB 10 and 21 after it.
+    for (const auto f : {rdb_format{rdb_magic::redis, 10}, redis72}) {
+        const auto enc = rdb_encode_value(v19, f);
+        BOOST_TEST(enc._type == (f._version == 10 ? rdb_type::stream_listpacks_2
+                                                  : rdb_type::stream_listpacks_3));
+        BOOST_TEST((rdb_decode_value(f, enc._type, enc._payload) == v19));
+    }
+    // An empty stream is a key with no nodes.
+    rdb_stream empty;
+    empty._last_id = {1, 1};
+    empty._entries_added = 1;
+    const auto e = rdb_encode_value(rdb_value::make_stream(empty), redis72);
+    BOOST_TEST((rdb_decode_value(redis72, e._type, e._payload)._stream == empty));
+}
+
+BOOST_AUTO_TEST_CASE(damaged_streams_are_refused) {
+    const auto one = [](std::vector<std::string> lp) {
+        return stream_payload({{{5, 0}, stream_node(lp)}}, {1, 5, 0, 5, 0, 0, 0, 1, 0});
+    };
+    const std::vector<std::string> good{"1", "0", "1", "f", "0", "2", "0", "0", "v", "4"};
+    BOOST_TEST((rdb_decode_value(redis72, rdb_type::stream_listpacks_3, one(good))._kind ==
+                rdb_value_kind::stream));
+    const auto corrupt = [&](const std::string& payload) {
+        expect_error(rdb_error_kind::corrupt, [&] {
+            (void)rdb_decode_value(redis72, rdb_type::stream_listpacks_3, payload);
+        });
+    };
+    auto bad = good;
+    bad.back() = "5";  // lp-count
+    corrupt(one(bad));
+    bad = good;
+    bad[0] = "2";  // live count
+    corrupt(one(bad));
+    bad = good;
+    bad[5] = "8";  // unknown flags
+    corrupt(one(bad));
+    bad = good;
+    bad[4] = "1";  // master terminator
+    corrupt(one(bad));
+    bad = good;
+    bad.emplace_back("x");  // bytes after the entries
+    corrupt(one(bad));
+    // A node key that is not 16 bytes.
+    std::string short_key;
+    rdb_detail::put_length(short_key, 1);
+    rdb_detail::put_string(short_key, "12345678", false);
+    rdb_detail::put_string(short_key, stream_node(good), false);
+    corrupt(short_key);
+    // An empty listpack, the length, an entry above the last ID, nodes and
+    // entries out of order.
+    corrupt(stream_payload({{{5, 0}, stream_node({})}}, {0, 5, 0, 0, 0, 0, 0, 0, 0}));
+    corrupt(stream_payload({{{5, 0}, stream_node(good)}}, {2, 5, 0, 5, 0, 0, 0, 1, 0}));
+    corrupt(stream_payload({{{5, 0}, stream_node(good)}}, {1, 4, 0, 5, 0, 0, 0, 1, 0}));
+    corrupt(stream_payload({{{5, 0}, stream_node(good)}, {{5, 0}, stream_node(good)}},
+                           {2, 5, 0, 5, 0, 0, 0, 2, 0}));
+    corrupt(stream_payload({{{5, 0},
+                             stream_node({"2", "0", "1", "f", "0", "2", "1", "0", "v", "4", "2",
+                                          "0", "0", "v", "4"})}},
+                           {2, 6, 0, 5, 0, 0, 0, 2, 0}));
+    // Consumer groups are refused by type, not as damage.
+    std::string grouped = one(good);
+    grouped.back() = '\x01';
+    try {
+        (void)rdb_decode_value(redis72, rdb_type::stream_listpacks_3, grouped);
+        BOOST_ERROR("a stream with consumer groups decoded");
+    } catch (const rdb_error& e) {
+        BOOST_TEST((e.kind() == rdb_error_kind::unsupported_type));
+        BOOST_TEST(std::string(e.what()).find(std::string(
+                       rdb_type_name(redis72, rdb_type::stream_listpacks_3))) != std::string::npos);
+    }
+    // The encoder refuses what Redis could not hold.
+    rdb_stream unordered;
+    unordered._entries = {{{5, 1}, {"f", "v"}}, {{5, 0}, {"f", "v"}}};
+    unordered._last_id = {9, 9};
+    expect_error(rdb_error_kind::corrupt,
+                 [&] { (void)rdb_encode_value(rdb_value::make_stream(unordered), redis72); });
+    rdb_stream fieldless;
+    fieldless._entries = {{{5, 1}, {}}};
+    fieldless._last_id = {9, 9};
+    expect_error(rdb_error_kind::corrupt,
+                 [&] { (void)rdb_encode_value(rdb_value::make_stream(fieldless), redis72); });
 }

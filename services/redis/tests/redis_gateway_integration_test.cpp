@@ -3500,6 +3500,82 @@ auto bulk_body(const std::string& reply) -> std::string {
 }
 }  // namespace
 
+// Task 39c: DUMP writes a stream as Redis does and RESTORE takes back a
+// stream Redis 7.4.12 dumped; both need format level 9, and a stream with
+// consumer groups is refused until task 40.
+BOOST_AUTO_TEST_CASE(stream_dump_and_restore, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_stream_level) {
+        return;
+    }
+    using kythira::rdb_stream;
+    auto c = typed_cluster();
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+    const auto unhex = [](std::string_view h) {
+        std::string out;
+        for (std::size_t i = 0; i + 1 < h.size(); i += 2) {
+            out.push_back(static_cast<char>(std::stoi(std::string(h.substr(i, 2)), nullptr, 16)));
+        }
+        return out;
+    };
+    // XADD s 1798778575798-0..2 f v0..2 g 0..2 on Redis 7.4.12.
+    const auto redis_small = unhex(
+        "150110000001a2cf8edbb600000000000000003f3f0000001800030100010201816602816702000102010"
+        "0010001827630030001050102010001010182763103010105010201000102018276320302010501ff0381"
+        "000001a2cf8edbb60281000001a2cf8edbb600000003000c00d3249cfc0a2e9cf6");
+    const std::string gate = "-" + std::string(kythira::k_redis_format_gate_error) + "\r\n";
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/s", "0", redis_small}), gate);
+
+    raise_both_groups(*c);
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/s", "0", redis_small}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"XRANGE", "sccache/s", "-", "+", "COUNT", "1"}),
+                      "*1\r\n*2\r\n$15\r\n1798778575798-0\r\n*4\r\n$1\r\nf\r\n$2\r\nv0\r\n$"
+                      "1\r\ng\r\n$1\r\n0\r\n");
+    BOOST_CHECK_EQUAL(call({"XLEN", "sccache/s"}), ":3\r\n");
+    // Kythira's DUMP of it is Redis 7.2's encoding of the same stream.
+    const auto ours = bulk_body(call({"DUMP", "sccache/s"}));
+    BOOST_CHECK((kythira::rdb_restore_value(ours) == kythira::rdb_restore_value(redis_small)));
+    BOOST_CHECK_EQUAL(ours, kythira::rdb_dump_value(kythira::rdb_restore_value(redis_small)));
+
+    // A stream with deletions and XSETID keeps its metadata through DUMP,
+    // DEL and RESTORE.
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/m", "1-1", "a", "1"}), "$3\r\n1-1\r\n");
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/m", "2-1", "a", "2", "b", "3"}), "$3\r\n2-1\r\n");
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/m", "3-1", "a", "4"}), "$3\r\n3-1\r\n");
+    BOOST_CHECK_EQUAL(call({"XDEL", "sccache/m", "2-1"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"XSETID", "sccache/m", "9-9", "ENTRIESADDED", "7"}), "+OK\r\n");
+    const auto dump = bulk_body(call({"DUMP", "sccache/m"}));
+    rdb_stream want;
+    want._entries = {{{1, 1}, {"a", "1"}}, {{3, 1}, {"a", "4"}}};
+    want._last_id = {9, 9};
+    want._first_id = {1, 1};
+    want._max_deleted_id = {2, 1};
+    want._entries_added = 7;
+    BOOST_CHECK((kythira::rdb_restore_value(dump)._stream == want));
+    const auto info = call({"XINFO", "STREAM", "sccache/m"});
+    BOOST_CHECK_EQUAL(call({"DEL", "sccache/m"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/m", "0", dump}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(bulk_body(call({"DUMP", "sccache/m"})), dump);
+    BOOST_CHECK_EQUAL(call({"XINFO", "STREAM", "sccache/m"}), info);
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/m", "*", "z", "1"}).substr(0, 1), "$");
+
+    // An emptied stream stays a key through the round trip.
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/e", "5-5", "a", "1"}), "$3\r\n5-5\r\n");
+    BOOST_CHECK_EQUAL(call({"XDEL", "sccache/e", "5-5"}), ":1\r\n");
+    const auto empty = bulk_body(call({"DUMP", "sccache/e"}));
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/e2", "0", empty}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"TYPE", "sccache/e2"}), "+stream\r\n");
+    BOOST_CHECK_EQUAL(call({"XLEN", "sccache/e2"}), ":0\r\n");
+
+    // XGROUP CREATE s g 0 on Redis 7.4.12, after XADD s 1-1 a 1.
+    const auto grouped = unhex(
+        "150110000000000000000100000000000000011c1c0000000a00010100010101816102000102010001000"
+        "101010401ff01010101010000010103677270000081ffffffffffffffff00000c00dd4be77fd3151776");
+    BOOST_CHECK(call({"RESTORE", "sccache/g", "0", grouped})
+                    .starts_with("-ERR Bad data format: Kythira does not hold consumer groups"));
+}
+
 // Task 43 (Requirement 44): DUMP serializes every type as Redis does,
 // RESTORE takes it back (and the reference servers' own payloads), MIGRATE
 // moves keys to another Redis-protocol server by DUMP + RESTORE and refuses

@@ -14,7 +14,8 @@
 ///   wrote, field expirations included (Redis 7.4+ types 24/25, Valkey 9
 ///   type 22); the keys built from the generator's seeded random words
 ///   decode to the same value on every server;
-/// - streams and module values are refused as
+/// - `st:empty` decodes to the stream XDEL emptied; `st`, which has
+///   consumer groups (task 40), and module values are refused as
 ///   `unsupported_type`, naming the type;
 /// - every decoded value encodes at the server's format and decodes back
 ///   equal, and the encoding is pinned in `kythira-<server>.keys` (same
@@ -133,6 +134,9 @@ auto field_map(const rdb_value& v) -> std::map<std::string, std::pair<std::strin
 
 /// Kinds the generator's keys hold, by name prefix; `nullopt`: refused.
 auto expected_kind(std::string_view key) -> std::optional<rdb_value_kind> {
+    if (key == "st:empty") {
+        return rdb_value_kind::stream;
+    }
     if (key.starts_with("st") || key.starts_with("m:")) {
         return std::nullopt;
     }
@@ -201,6 +205,14 @@ void check_known_value(const std::string& key, const rdb_value& v) {
             BOOST_TEST(c._scored[i]._member == "zm" + std::to_string(i));
             BOOST_TEST(c._scored[i]._score == static_cast<double>(i) * 1.25);
         }
+    }
+    if (key == "st:empty") {
+        // XADD 1-1 then XDEL 1-1: no entries, but the stream remembers them.
+        rdb_stream want;
+        want._last_id = {1, 1};
+        want._max_deleted_id = {1, 1};
+        want._entries_added = 1;
+        BOOST_TEST((v._stream == want));
     }
     if (key == "s:lzf") {
         std::string want;
@@ -324,11 +336,11 @@ BOOST_AUTO_TEST_CASE(every_server_dump_decodes_to_the_generated_values) {
                     }
                 }
             }
-            // 27 keys of the five kinds everywhere, plus hx:* where the server
+            // 28 keys of the six kinds everywhere, plus hx:* where the server
             // has field expiry.
             const bool field_ttls = name.starts_with("redis-7.4") || name.starts_with("redis-8") ||
                                     name == "valkey-9.0";
-            BOOST_TEST(decoded == (field_ttls ? 30U : 27U));
+            BOOST_TEST(decoded == (field_ttls ? 31U : 28U));
         }
     }
 }
@@ -365,6 +377,62 @@ BOOST_AUTO_TEST_CASE(every_decoded_value_encodes_back_and_is_pinned) {
             BOOST_TEST((pinned.str() == read_file(path)), "encoder output differs from " << path);
         }
     }
+}
+
+// streams.dumps (generate_rdb_goldens.py --streams): every server writes
+// these payloads alike, with rdbcompression off. Kythira's encoder must
+// write the same bytes for every stream without deleted entries (Redis
+// keeps those as tombstones, Kythira does not), and every stream must
+// decode, encode at each format and decode back to itself.
+BOOST_AUTO_TEST_CASE(streams_encode_as_every_server_does) {
+    std::istringstream in(read_file(golden_dir + "/streams.dumps"));
+    std::string line;
+    std::size_t checked = 0;
+    std::size_t same_bytes = 0;
+    while (std::getline(in, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        std::istringstream f(line);
+        std::string name;
+        int deleted = 0;
+        std::string dump_hex;
+        f >> name >> deleted >> dump_hex;
+        BOOST_TEST_CONTEXT("stream " << name) {
+            const std::string dump = unhex(dump_hex);
+            const auto parts = rdb_dump_unwrap(dump);
+            if (name == "group") {
+                try {
+                    (void)rdb_decode_value(parts._format, parts._type, parts._payload);
+                    BOOST_ERROR("a stream with consumer groups decoded");
+                } catch (const rdb_error& e) {
+                    BOOST_TEST((e.kind() == rdb_error_kind::unsupported_type));
+                }
+                continue;
+            }
+            const auto v = rdb_decode_value(parts._format, parts._type, parts._payload);
+            BOOST_TEST((v._kind == rdb_value_kind::stream));
+            rdb_encode_options plain;
+            plain._compress = false;
+            const auto ours = rdb_encode_value(v, parts._format, plain);
+            if (deleted == 0) {
+                BOOST_TEST(ours._type == parts._type);
+                BOOST_TEST(hex(ours._payload) == hex(parts._payload));
+                ++same_bytes;
+            }
+            for (const auto format : {rdb_format{rdb_magic::redis, 10}, parts._format,
+                                      rdb_format{rdb_magic::valkey, rdb_valkey_version}}) {
+                const std::string again = rdb_dump_value(v, format);
+                const auto back = rdb_dump_unwrap(again);
+                BOOST_TEST(back._type == (format._version == 10 ? rdb_type::stream_listpacks_2
+                                                                : rdb_type::stream_listpacks_3));
+                BOOST_TEST((rdb_decode_value(back._format, back._type, back._payload) == v));
+            }
+            ++checked;
+        }
+    }
+    BOOST_TEST(checked == 20U);
+    BOOST_TEST(same_bytes >= 10U);
 }
 
 BOOST_AUTO_TEST_CASE(every_key_in_every_golden_file_decodes_or_is_refused_by_type) {

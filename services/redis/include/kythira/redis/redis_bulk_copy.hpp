@@ -576,7 +576,10 @@ struct redis_redirect {
 
 /// The writes that build `value` under `name` type by type, at most `chunk`
 /// elements a command (hash field expiries are not carried: `HPEXPIREAT`
-/// is Redis 7.4 and later).
+/// is Redis 7.4 and later). A stream is one `XADD` per entry with its own
+/// ID, then `XSETID` for its last ID, entries-added and largest deleted
+/// ID (Redis 7.0 and later); an empty one starts as an `XADD MAXLEN 0`,
+/// which makes the key and keeps no entry.
 [[nodiscard]] inline auto redis_copy_fallback_writes(const std::string& name,
                                                      const rdb_value& value, std::size_t chunk)
     -> std::vector<std::vector<std::string>> {
@@ -619,6 +622,21 @@ struct redis_redirect {
                 out.push_back(std::move(c));
             }
             break;
+        case rdb_value_kind::stream: {
+            const auto& st = value._stream;
+            if (st._entries.empty()) {
+                out.push_back({"XADD", name, "MAXLEN", "0", "0-1", "f", "v"});
+            }
+            for (const auto& e : st._entries) {
+                std::vector<std::string> c{"XADD", name, e._id.text()};
+                c.insert(c.end(), e._fields.begin(), e._fields.end());
+                out.push_back(std::move(c));
+            }
+            out.push_back({"XSETID", name, st._last_id.text(), "ENTRIESADDED",
+                           std::to_string(st._entries_added), "MAXDELETEDID",
+                           st._max_deleted_id.text()});
+            break;
+        }
     }
     return out;
 }

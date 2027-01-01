@@ -23,6 +23,12 @@ function that writes the value into dump.rdb. The codec test checks that
 each key it reads from <name>.rdb carries exactly that type byte and
 payload, so the listing pins the reader against the server's own encoder.
 
+With --streams it writes streams.dumps instead (task 39c): one line per
+stream, `<key> <has deleted entries 0/1> <DUMP hex>`, for streams of every
+node shape built with rdbcompression off, so the listing pins the listpack
+layout itself. Every server writes the same payloads, which the run
+checks; the file holds the first server's replies.
+
 Only the container runtime is needed: $KYTHIRA_CONTAINER_RUNTIME (default
 docker; rootless podman works, the server port is published on 127.0.0.1).
 $KYTHIRA_RDB_IMAGE_PREFIX replaces "docker.io/" in the image names (for
@@ -305,6 +311,95 @@ def generate(name, image, flavour):
         stop(cname)
 
 
+def populate_streams(r):
+    """Streams of every node shape (task 39c), built with rdbcompression
+    off so the DUMP bytes pin the listpack layout and not LZF. Returns
+    (name, has-deleted-entries) per key; a stream with deleted entries
+    keeps tombstones Kythira does not, so only its contents can match."""
+    r.call("CONFIG", "SET", "rdbcompression", "no")
+    keys = []
+
+    def add(name, deleted=False):
+        keys.append((name, deleted))
+
+    for i in range(3):
+        r.call("XADD", "small", f"1700000000000-{i}", "f", f"v{i}", "g", i)
+    add("small")
+    for i in range(250):  # splits by stream-node-max-entries
+        r.call("XADD", "count-split", f"{1000 + i // 7}-{i % 7}", "name", "x" * (i % 5),
+               "n", i * 1234567)
+    add("count-split")
+    for i in range(40):  # field names differ from the node's first entry
+        fields = []
+        for j in range(i % 4 + 1):
+            fields += [f"f{j}", f"v{i * j}"]
+        r.call("XADD", "mixed-fields", f"{i + 1}-0", *fields)
+    add("mixed-fields")
+    for i in range(30):  # splits by stream-node-max-bytes
+        r.call("XADD", "byte-split", f"{i + 1}-1", "blob", random.Random(i).randbytes(900))
+    add("byte-split")
+    r.call("XADD", "big-ids", "5-1", "1", "-7")
+    r.call("XADD", "big-ids", "4294967296000-3", "a", "b")
+    r.call("XADD", "big-ids", "18446744073709551614-18446744073709551614",
+           "12345678901234567890", "-9223372036854775808")
+    add("big-ids")
+    for i in range(120):
+        r.call("XADD", "deleted", f"{i + 1}-1", "k", i)
+    for i in range(0, 120, 3):
+        r.call("XDEL", "deleted", f"{i + 1}-1")
+    add("deleted", True)
+    r.call("XADD", "emptied", "1-1", "a", "1")
+    r.call("XDEL", "emptied", "1-1")
+    add("emptied", True)
+    r.call("XADD", "setid", "7-7", "a", "1")
+    r.call("XSETID", "setid", "9-9", "ENTRIESADDED", 42, "MAXDELETEDID", "8-0")
+    add("setid")
+    rnd = random.Random(7)
+    for k in range(12):
+        name = f"random{k}"
+        ms = rnd.randrange(1, 10**6)
+        for _ in range(rnd.randrange(1, 200)):
+            ms += rnd.choice([0, 0, 1, 1000, 2**33])
+            fields = []
+            for j in range(rnd.choice([1, 1, 2, 3])):
+                fields += [rnd.choice(["a", "b", "12", "-3", f"field{j}"]),
+                           rnd.choice(["", "1", "-1", "127", "128", "4096",
+                                       "v" * rnd.randrange(0, 80),
+                                       str(rnd.randrange(-2**63, 2**63))])]
+            r.call("XADD", name, f"{ms}-*", *fields)
+        deleted = rnd.random() < 0.3
+        if deleted:
+            ids = [e[0] for e in r.call("XRANGE", name, "-", "+")]
+            for x in rnd.sample(ids, len(ids) // 4):
+                r.call("XDEL", name, x)
+        add(name, deleted)
+    r.call("XADD", "group", "1-1", "a", "1")
+    r.call("XGROUP", "CREATE", "group", "g", "0")
+    add("group", True)
+    return [f"{n} {int(d)} {r.call('DUMP', n).hex()}" for n, d in keys]
+
+
+def generate_streams(servers):
+    """Every server writes the same stream payloads (only the DUMP footer's
+    version differs), so one listing, streams.dumps from the first server,
+    stands for all of them; this checks that they still agree."""
+    first = None
+    for name, image, _ in servers:
+        cname, port = start(image, name)
+        try:
+            lines = populate_streams(Resp(port))
+        finally:
+            stop(cname)
+        # Drop the footer (2-byte version, 8-byte CRC) to compare payloads.
+        payloads = [l[:-20] for l in lines]
+        if first is None:
+            first = payloads
+            (HERE / "streams.dumps").write_text("\n".join(lines) + "\n")
+        elif payloads != first:
+            raise RuntimeError(f"{name} writes streams differently from {servers[0][0]}")
+        print(f"{name}: {len(lines)} streams")
+
+
 def load_check(path, name):
     image = next(i for n, i, _ in SERVERS if n == name)
     tmp = Path(tempfile.mkdtemp())
@@ -401,6 +496,8 @@ def main():
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--load-check", nargs=2, metavar=("FILE", "NAME"))
     ap.add_argument("--restore-check", nargs=2, metavar=("FILE", "NAME"))
+    ap.add_argument("--streams", action="store_true",
+                    help="write streams.dumps instead (task 39c)")
     a = ap.parse_args()
     if a.restore_check:
         restore_check(a.restore_check[0], a.restore_check[1])
@@ -411,7 +508,10 @@ def main():
     for name, image, flavour in SERVERS:
         if a.only and name not in a.only:
             continue
-        generate(name, image, flavour)
+        if not a.streams:
+            generate(name, image, flavour)
+    if a.streams:
+        generate_streams([s for s in SERVERS if not a.only or s[0] in a.only])
 
 
 if __name__ == "__main__":
