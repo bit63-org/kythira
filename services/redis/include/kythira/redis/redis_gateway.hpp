@@ -1254,6 +1254,19 @@ protected:
     /// form of redis_zset_exec.hpp, reads evaluated on the entry handle.
     auto handle_zset(session& s, const redis_command_info& info, const resp_command& cmd)
         -> std::string;
+    /// The sorted-set commands naming several keys: `ZUNION`, `ZINTER`,
+    /// `ZDIFF` and `ZINTERCARD` read each key where it lives and combine
+    /// here; their `STORE` forms, `ZRANGESTORE` and `ZMPOP` are `exec`
+    /// records planned over every key they name.
+    auto handle_zset_multi_key(session& s, const redis_command_info& info, const resp_command& cmd)
+        -> std::string;
+    /// The members and scores of `key` for a set operation: a sorted set,
+    /// a set (scored 1), or nothing; or the encoded error that stops it.
+    struct zset_input {
+        std::shared_ptr<const redis_zset> _zset;
+        std::shared_ptr<const redis_set> _set;
+    };
+    auto zset_input_of(session& s, const std::string& key) -> std::variant<zset_input, std::string>;
     /// The list writes (task 9) in normal form; `nullopt` for any other
     /// command.
     auto handle_list_command(session& s, const redis_command_info& info, const resp_command& cmd)

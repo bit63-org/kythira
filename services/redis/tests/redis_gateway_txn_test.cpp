@@ -47,6 +47,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
@@ -1255,4 +1256,71 @@ BOOST_AUTO_TEST_CASE(a_gateway_apart_holds_the_connection_state, *boost::unit_te
     BOOST_CHECK_EQUAL(peer.call({"MGET", "a/p", "z/p"}), "*2\r\n" + bulk("1") + bulk("2"));
     BOOST_CHECK_EQUAL(apart.stats()._front_end_repins.load(), 1u);
     BOOST_CHECK_EQUAL(apart.stats()._front_end_lost.load(), 0u);
+}
+
+/// Sorted sets (task 37) inside MULTI, across groups as a transaction, and
+/// in scripts, with Redis 7.4's replies. This cluster has no catalog
+/// group, which UPGRADE needs past level 4, so the peers' gate hop raises
+/// each group to level 8 on its leader.
+BOOST_AUTO_TEST_CASE(sorted_sets_in_multi_across_groups_and_in_scripts,
+                     *boost::unit_test::timeout(180)) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_zset_level) {
+        return;
+    }
+    redis_gateway_config cfg;
+    cfg._immutable_values = false;
+    cfg._scripting = true;
+    cluster c(cfg);
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    resp_client r(c.port(1));
+    BOOST_REQUIRE_EQUAL(r.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(r.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
+    const auto level = std::to_string(kythira::k_redis_zset_level);
+    for (const auto& [group, key] : {std::pair<group_id_type, std::string>{1, "a/g"}, {2, "z/g"}}) {
+        resp_client peer(c.port(c.leader_of(group)));
+        BOOST_REQUIRE_EQUAL(peer.call({"AUTH", "kythira-internal", "internal-secret"}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(peer.call({"KYTHIRA.FORMAT", "GATE", level, key}), "+OK\r\n");
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    for (const std::string key : {"a/g", "z/g"}) {
+        while (r.call({"ZCARD", key}) != ":0\r\n" && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+    }
+
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    for (const std::vector<std::string>& queued :
+         {std::vector<std::string>{"ZADD", "a/z", "1", "x", "2", "y"},
+          {"ZADD", "z/z", "3", "y", "4", "w"},
+          {"ZUNIONSTORE", "a/u", "2", "a/z", "z/z"},
+          {"ZRANGE", "a/u", "0", "-1", "WITHSCORES"},
+          {"ZMPOP", "2", "a/none", "z/z", "MAX"},
+          {"ZINTER", "2", "a/z", "z/z", "WITHSCORES"}}) {
+        BOOST_CHECK_EQUAL(r.call(queued), "+QUEUED\r\n");
+    }
+    BOOST_CHECK_EQUAL(r.call({"EXEC"}),
+                      "*6\r\n:2\r\n:2\r\n:3\r\n*6\r\n$1\r\nx\r\n$1\r\n1\r\n$1\r\nw\r\n$1\r\n4\r\n$1"
+                      "\r\ny\r\n$1\r\n5\r\n*2\r\n$3\r\nz/z\r\n*1\r\n*2\r\n$1\r\nw\r\n$1\r\n4\r\n*2"
+                      "\r\n$1\r\ny\r\n$1\r\n5\r\n");
+    // Outside MULTI a store over two groups commits as a transaction.
+    BOOST_CHECK_EQUAL(r.call({"ZINTERSTORE", "z/i", "2", "a/z", "a/u"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(r.call({"ZRANGE", "z/i", "0", "-1", "WITHSCORES"}),
+                      "*4\r\n$1\r\nx\r\n$1\r\n2\r\n$1\r\ny\r\n$1\r\n7\r\n");
+
+    // Scripts see Redis's RESP2 shapes: flat pairs, ZMPOP nested.
+    BOOST_CHECK_EQUAL(r.call({"EVAL",
+                              "redis.call('ZADD', KEYS[1], 5, 'm', 6.5, 'n') return "
+                              "redis.call('ZRANGE', KEYS[1], 0, -1, 'WITHSCORES')",
+                              "1", "a/e"}),
+                      "*4\r\n$1\r\nm\r\n$1\r\n5\r\n$1\r\nn\r\n$3\r\n6.5\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EVAL", "return redis.call('ZMPOP', 1, KEYS[1], 'MIN')", "1", "a/e"}),
+                      "*2\r\n$3\r\na/e\r\n*1\r\n*2\r\n$1\r\nm\r\n$1\r\n5\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EVAL", "return redis.call('ZSCORE', KEYS[1], 'n')", "1", "a/e"}),
+                      "$3\r\n6.5\r\n");
+    BOOST_CHECK_EQUAL(
+        r.call({"EVAL", "return redis.call('ZUNION', 1, KEYS[1], 'WITHSCORES')", "1", "a/e"}),
+        "*2\r\n$1\r\nn\r\n$3\r\n6.5\r\n");
+    // A random answer would differ between replicas.
+    BOOST_CHECK(r.call({"EVAL", "return redis.call('ZRANDMEMBER', KEYS[1])", "1", "a/e"})
+                    .starts_with("-ERR ZRANDMEMBER is not allowed in a script"));
 }

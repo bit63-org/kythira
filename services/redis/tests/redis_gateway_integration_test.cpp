@@ -3094,6 +3094,100 @@ BOOST_AUTO_TEST_CASE(sorted_set_commands, *boost::unit_test::timeout(120)) {
                       "*1\r\n*2\r\n$1\r\na\r\n,3.5\r\n");
 }
 
+// Task 37, second part: the multi-key sorted-set commands from a follower
+// with Redis 7.4's bytes. Reads cross groups key by key; stores and ZMPOP
+// over two groups answer -CROSSSLOT here (no transactions in this build;
+// redis_gateway_txn_test covers them with transactions).
+BOOST_AUTO_TEST_CASE(sorted_set_multi_key_commands, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_zset_level) {
+        return;
+    }
+    auto c = typed_cluster();
+    raise_both_groups(*c);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+    const std::string crossslot = "-CROSSSLOT Keys in request don't hash to the same slot\r\n";
+
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/a", "1", "x", "2", "y", "3", "z"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(call({"ZADD", "sccache/b", "4", "y", "5", "z", "6", "w"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(call({"SADD", "sccache/s", "y", "q"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(call({"ZUNIONSTORE", "sccache/d", "2", "sccache/a", "sccache/b"}), ":4\r\n");
+    BOOST_CHECK_EQUAL(call({"ZRANGE", "sccache/d", "0", "-1", "WITHSCORES"}),
+                      "*8\r\n$1\r\nx\r\n$1\r\n1\r\n$1\r\nw\r\n$1\r\n6\r\n$1\r\ny\r\n$1\r\n6\r\n$"
+                      "1\r\nz\r\n$1\r\n8\r\n");
+    BOOST_CHECK_EQUAL(call({"ZINTERSTORE", "sccache/d", "3", "sccache/a", "sccache/b", "sccache/s",
+                            "WEIGHTS", "1", "1", "2"}),
+                      ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"ZRANGE", "sccache/d", "0", "-1", "WITHSCORES"}),
+                      "*2\r\n$1\r\ny\r\n$1\r\n8\r\n");
+    BOOST_CHECK_EQUAL(call({"ZDIFFSTORE", "sccache/d", "2", "sccache/a", "sccache/b"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"ZRANGESTORE", "sccache/r", "sccache/b", "(4", "+inf", "BYSCORE"}),
+                      ":2\r\n");
+    BOOST_CHECK_EQUAL(call({"ZRANGE", "sccache/r", "0", "-1", "WITHSCORES"}),
+                      "*4\r\n$1\r\nz\r\n$1\r\n5\r\n$1\r\nw\r\n$1\r\n6\r\n");
+    BOOST_CHECK_EQUAL(call({"ZADD", "a/k", "10", "x"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"SADD", "a/t", "q"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"ZUNION", "2", "sccache/a", "a/k", "WITHSCORES"}),
+                      "*6\r\n$1\r\ny\r\n$1\r\n2\r\n$1\r\nz\r\n$1\r\n3\r\n$1\r\nx\r\n$2\r\n11\r\n");
+    BOOST_CHECK_EQUAL(call({"ZINTER", "2", "sccache/a", "a/k"}), "*1\r\n$1\r\nx\r\n");
+    BOOST_CHECK_EQUAL(call({"ZINTERCARD", "2", "sccache/a", "a/k"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"ZDIFF", "2", "sccache/a", "a/k", "WITHSCORES"}),
+                      "*4\r\n$1\r\ny\r\n$1\r\n2\r\n$1\r\nz\r\n$1\r\n3\r\n");
+    BOOST_CHECK_EQUAL(call({"ZUNION", "2", "sccache/s", "a/t", "WITHSCORES"}),
+                      "*4\r\n$1\r\ny\r\n$1\r\n1\r\n$1\r\nq\r\n$1\r\n2\r\n");
+    BOOST_CHECK_EQUAL(call({"ZSCAN", "sccache/b", "0"}),
+                      "*2\r\n$1\r\n0\r\n*6\r\n$1\r\ny\r\n$1\r\n4\r\n$1\r\nz\r\n$1\r\n5\r\n$"
+                      "1\r\nw\r\n$1\r\n6\r\n");
+    BOOST_CHECK_EQUAL(call({"ZSCAN", "sccache/b", "0", "MATCH", "[yz]"}),
+                      "*2\r\n$1\r\n0\r\n*4\r\n$1\r\ny\r\n$1\r\n4\r\n$1\r\nz\r\n$1\r\n5\r\n");
+    BOOST_CHECK_EQUAL(call({"ZSCAN", "sccache/b", "x"}), "-ERR invalid cursor\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"ZMPOP", "2", "sccache/none", "sccache/a", "MIN", "COUNT", "2"}),
+        "*2\r\n$9\r\nsccache/a\r\n*2\r\n*2\r\n$1\r\nx\r\n$1\r\n1\r\n*2\r\n$1\r\ny\r\n$1\r\n2\r\n");
+    BOOST_CHECK(call({"HELLO", "3"}).starts_with("%"));
+    BOOST_CHECK_EQUAL(call({"ZUNION", "2", "sccache/b", "a/k", "WITHSCORES"}),
+                      "*4\r\n*2\r\n$1\r\ny\r\n,4\r\n*2\r\n$1\r\nz\r\n,5\r\n*2\r\n$1\r\nw\r\n,6\r\n*"
+                      "2\r\n$1\r\nx\r\n,10\r\n");
+    BOOST_CHECK_EQUAL(call({"ZMPOP", "1", "sccache/b", "MAX"}),
+                      "*2\r\n$9\r\nsccache/b\r\n*1\r\n*2\r\n$1\r\nw\r\n,6\r\n");
+    BOOST_CHECK_EQUAL(call({"ZMPOP", "1", "sccache/none", "MIN"}), "_\r\n");
+    BOOST_CHECK_EQUAL(call({"ZSCAN", "sccache/b", "0"}),
+                      "*2\r\n$1\r\n0\r\n*4\r\n$1\r\ny\r\n$1\r\n4\r\n$1\r\nz\r\n$1\r\n5\r\n");
+    BOOST_CHECK_EQUAL(call({"ZINTERCARD", "1", "sccache/b"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(call({"ZRANGESTORE", "sccache/r2", "sccache/b", "0", "0"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"ZUNIONSTORE", "a/w", "2", "a/k", "sccache/b"}), crossslot);
+    BOOST_CHECK_EQUAL(call({"ZMPOP", "2", "a/k", "sccache/b", "MIN"}), crossslot);
+    BOOST_CHECK_EQUAL(call({"ZRANGESTORE", "a/w", "sccache/b", "0", "-1"}), crossslot);
+
+    // A set too big for a listpack is walked in score order, a page at a
+    // time, every member once.
+    std::vector<std::string> zadd{"ZADD", "sccache/big"};
+    for (int i = 0; i < 300; ++i) {
+        zadd.push_back(std::to_string(i % 7));
+        zadd.push_back("m" + std::to_string(i));
+    }
+    BOOST_CHECK_EQUAL(call(zadd), ":300\r\n");
+    BOOST_CHECK_EQUAL(call({"HELLO", "2"}).substr(0, 1), "*");
+    std::set<std::string> seen;
+    std::string cursor = "0";
+    for (int page = 0; page < 100; ++page) {
+        auto tree =
+            kythira::parse_resp2_reply(call({"ZSCAN", "sccache/big", cursor, "COUNT", "50"}));
+        BOOST_REQUIRE(tree && tree->_elements.size() == 2);
+        cursor = tree->_elements[0]._text;
+        const auto& items = tree->_elements[1]._elements;
+        for (std::size_t i = 0; i + 1 < items.size(); i += 2) {
+            BOOST_CHECK(seen.insert(items[i]._text).second);
+        }
+        if (cursor == "0") {
+            break;
+        }
+    }
+    BOOST_CHECK_EQUAL(cursor, "0");
+    BOOST_CHECK_EQUAL(seen.size(), 300U);
+}
+
 // Task 9: lists end to end from a follower; the blocking forms stay
 // unknown until phase 2.
 

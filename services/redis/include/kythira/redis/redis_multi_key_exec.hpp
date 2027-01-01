@@ -79,7 +79,8 @@ namespace kythira {
                 out.push_back(i);
             }
             break;
-        case redis_command_id::lmpop: {
+        case redis_command_id::lmpop:
+        case redis_command_id::zmpop: {
             // numkeys key [key ...] LEFT|RIGHT count
             const auto n = args.empty() ? std::nullopt : redis_string_detail::parse_u64(args[0]);
             for (std::size_t i = 1; n && i <= *n && i < args.size(); ++i) {
@@ -95,6 +96,26 @@ namespace kythira {
                 out.push_back(0);
             }
             for (std::size_t i = 3; i < args.size(); ++i) {
+                out.push_back(i);
+            }
+            break;
+        case redis_command_id::zunionstore:
+        case redis_command_id::zinterstore:
+        case redis_command_id::zdiffstore: {
+            // dst max-bytes max-count aggregate numkeys key... weight...
+            if (args.empty()) {
+                break;
+            }
+            out.push_back(0);
+            const auto n = args.size() < 5 ? std::nullopt : redis_string_detail::parse_u64(args[4]);
+            for (std::size_t i = 5; n && i < 5 + *n && i < args.size(); ++i) {
+                out.push_back(i);
+            }
+            break;
+        }
+        case redis_command_id::zrangestore:
+            // dst src max-bytes max-count range...
+            for (std::size_t i = 0; i < 2 && i < args.size(); ++i) {
                 out.push_back(i);
             }
             break;

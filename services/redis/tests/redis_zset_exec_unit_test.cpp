@@ -17,6 +17,8 @@
 #include <kythira/redis/redis_kv_state_machine.hpp>
 #include <kythira/redis/redis_zset_exec.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -427,6 +429,268 @@ BOOST_FIXTURE_TEST_CASE(zsets_round_trip_through_snapshots_and_splits, fixture) 
     BOOST_CHECK(left.get_state() == whole);
     BOOST_CHECK(left.evaluate_read(redis_command_id::zscore, "z", std::vector<std::string>{"x"},
                                    1000) == score("1.25"));
+}
+
+// ---- the multi-key commands (task 37, second part) -----------------------
+
+namespace {
+
+/// Builds a client command's record as the gateway does and applies it.
+auto client_write(fixture& f, std::vector<std::string> argv) -> redis_reply {
+    const auto* info = find_redis_command(resp_to_upper(argv[0]));
+    BOOST_REQUIRE(info != nullptr);
+    const auto id = static_cast<redis_command_id>(info->id);
+    std::string lower = argv[0];
+    std::ranges::transform(lower, lower.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    auto built = redis_zset_detail::is_zset_write(id)
+                     ? redis_zset_detail::write_args(id, argv, 1000000, 1000)
+                     : redis_zset_detail::multi_key_write_args(id, argv, lower, 1000000, 1000);
+    if (auto* refusal = std::get_if<redis_reply>(&built)) {
+        return *refusal;
+    }
+    return f.exec(id, std::get<std::vector<std::string>>(std::move(built)));
+}
+
+/// `ZUNION`, `ZINTER`, `ZDIFF` or `ZINTERCARD` over the fixture's keys, as
+/// the gateway combines what it read.
+auto client_combine(fixture& f, std::vector<std::string> argv) -> redis_reply {
+    using namespace redis_zset_detail;
+    const auto* info = find_redis_command(resp_to_upper(argv[0]));
+    BOOST_REQUIRE(info != nullptr);
+    const auto id = static_cast<redis_command_id>(info->id);
+    std::string lower = argv[0];
+    std::ranges::transform(lower, lower.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    auto parsed = parse_combine(id, std::span<const std::string>(argv).subspan(1), lower);
+    if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+        return *refusal;
+    }
+    const auto& q = std::get<combine_query>(parsed);
+    std::vector<sm_type::entry_handle> held;
+    std::vector<zset_operand> src;
+    for (std::size_t k = 0; k < q._keys.size(); ++k) {
+        auto e = f.sm.lookup(q._keys[k]);
+        zset_operand o;
+        o._weight = q._weights[k];
+        if (e) {
+            if (e->_type == redis_value_type::zset) {
+                o._zset = e->_zset.get();
+            } else if (e->_type == redis_value_type::set) {
+                o._set = e->_set.get();
+            } else {
+                return redis_reply::error(std::string(k_redis_wrongtype));
+            }
+        }
+        held.push_back(std::move(e));
+        src.push_back(o);
+    }
+    return combine_reply(q, id, zset_combine(q._op, std::move(src), q._how, q._limit));
+}
+
+auto pairs_of(std::initializer_list<std::pair<const char*, const char*>> items) -> redis_reply {
+    std::vector<redis_reply> out;
+    for (const auto& [m, s] : items) {
+        out.push_back(pair(m, s));
+    }
+    return redis_reply::array(std::move(out));
+}
+
+auto whole(fixture& f, const std::string& key) -> redis_reply {
+    return f.read(redis_command_id::zrange, key, {"0", "-1", "WITHSCORES"});
+}
+
+const redis_reply k_wrongtype = redis_reply::error(std::string(k_redis_wrongtype));
+
+}  // namespace
+
+BOOST_FIXTURE_TEST_CASE(store_operations_as_redis_computes_them, fixture) {
+    BOOST_CHECK(client_write(*this, {"ZADD", "a", "1", "x", "2", "y", "3", "z"}) ==
+                redis_reply::integer(3));
+    BOOST_CHECK(client_write(*this, {"ZADD", "b", "4", "y", "5", "z", "6", "w"}) ==
+                redis_reply::integer(3));
+    BOOST_CHECK(exec(redis_command_id::sadd, {"s", k_max_bytes, k_max_count, "y", "q"}) ==
+                redis_reply::integer(2));
+    BOOST_CHECK(exec(redis_command_id::rpush, {"l", k_max_bytes, k_max_count, "v"}) ==
+                redis_reply::integer(1));
+
+    BOOST_CHECK(client_write(*this, {"ZUNIONSTORE", "d", "2", "a", "b"}) ==
+                redis_reply::integer(4));
+    BOOST_CHECK(whole(*this, "d") == pairs_of({{"x", "1"}, {"w", "6"}, {"y", "6"}, {"z", "8"}}));
+    BOOST_CHECK(client_write(*this, {"ZUNIONSTORE", "d", "2", "a", "b", "WEIGHTS", "2", "3",
+                                     "AGGREGATE", "MAX"}) == redis_reply::integer(4));
+    BOOST_CHECK(whole(*this, "d") == pairs_of({{"x", "2"}, {"y", "12"}, {"z", "15"}, {"w", "18"}}));
+    // A plain set takes part with every member scored 1.
+    BOOST_CHECK(client_write(*this, {"ZINTERSTORE", "d", "3", "a", "b", "s"}) ==
+                redis_reply::integer(1));
+    BOOST_CHECK(whole(*this, "d") == pairs_of({{"y", "7"}}));
+    BOOST_CHECK(client_write(*this, {"ZINTERSTORE", "d", "2", "a", "b", "AGGREGATE", "MIN"}) ==
+                redis_reply::integer(2));
+    BOOST_CHECK(whole(*this, "d") == pairs_of({{"y", "2"}, {"z", "3"}}));
+    BOOST_CHECK(client_write(*this, {"ZDIFFSTORE", "d", "2", "a", "b"}) == redis_reply::integer(1));
+    BOOST_CHECK(whole(*this, "d") == pairs_of({{"x", "1"}}));
+    BOOST_CHECK(client_write(*this, {"ZDIFFSTORE", "d", "2", "a", "nosuch"}) ==
+                redis_reply::integer(3));
+    // An empty result deletes the destination.
+    BOOST_CHECK(client_write(*this, {"ZDIFFSTORE", "d", "2", "nosuch", "a"}) ==
+                redis_reply::integer(0));
+    BOOST_CHECK(sm.lookup("d") == nullptr);
+    // The destination is replaced whatever it held; a source must not be
+    // another type.
+    BOOST_CHECK(client_write(*this, {"ZUNIONSTORE", "l", "1", "a"}) == redis_reply::integer(3));
+    BOOST_CHECK(sm.lookup("l")->_type == redis_value_type::zset);
+    BOOST_CHECK(exec(redis_command_id::rpush, {"l2", k_max_bytes, k_max_count, "v"}) ==
+                redis_reply::integer(1));
+    BOOST_CHECK(client_write(*this, {"ZUNIONSTORE", "d", "2", "a", "l2"}) == k_wrongtype);
+    // -0 weights: stored as 0 in a listpack-sized result.
+    BOOST_CHECK(client_write(*this, {"ZUNIONSTORE", "nz", "1", "a", "WEIGHTS", "-0"}) ==
+                redis_reply::integer(3));
+    BOOST_CHECK(whole(*this, "nz") == pairs_of({{"x", "0"}, {"y", "0"}, {"z", "0"}}));
+    // A source may be the destination.
+    BOOST_CHECK(client_write(*this, {"ZUNIONSTORE", "a", "2", "a", "a"}) ==
+                redis_reply::integer(3));
+    BOOST_CHECK(whole(*this, "a") == pairs_of({{"x", "2"}, {"y", "4"}, {"z", "6"}}));
+}
+
+BOOST_FIXTURE_TEST_CASE(set_operation_arguments_are_checked_as_redis_orders_them, fixture) {
+    const auto syntax = error("ERR syntax error");
+    BOOST_CHECK(client_write(*this, {"ZUNIONSTORE", "d", "0", "a"}) ==
+                error("ERR at least 1 input key is needed for 'zunionstore' command"));
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "0", "a"}) ==
+                error("ERR at least 1 input key is needed for 'zunion' command"));
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "-1", "a"}) ==
+                error("ERR at least 1 input key is needed for 'zunion' command"));
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "3", "a", "b"}) == syntax);
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "x", "a"}) ==
+                error("ERR value is not an integer or out of range"));
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "2", "a", "b", "WEIGHTS", "1"}) == syntax);
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "2", "a", "b", "WEIGHTS", "1", "x"}) ==
+                error("ERR weight value is not a float"));
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "1", "a", "WEIGHTS", "nan"}) ==
+                error("ERR weight value is not a float"));
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "1", "a", "WEIGHTS", "1e999"}) ==
+                error("ERR weight value is not a float"));
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "2", "a", "b", "AGGREGATE", "foo"}) == syntax);
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "1", "a", "WEIGHTS"}) == syntax);
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "1", "a", "AGGREGATE"}) == syntax);
+    BOOST_CHECK(client_write(*this, {"ZUNIONSTORE", "d", "2", "a", "b", "WITHSCORES"}) == syntax);
+    BOOST_CHECK(client_write(*this, {"ZDIFFSTORE", "d", "1", "a", "WITHSCORES"}) == syntax);
+    BOOST_CHECK(client_combine(*this, {"ZDIFF", "2", "a", "b", "WEIGHTS", "1", "2"}) == syntax);
+    BOOST_CHECK(client_combine(*this, {"ZDIFF", "2", "a", "b", "AGGREGATE", "MAX"}) == syntax);
+    BOOST_CHECK(client_combine(*this, {"ZINTERCARD", "0", "a"}) ==
+                error("ERR at least 1 input key is needed for 'zintercard' command"));
+    BOOST_CHECK(client_combine(*this, {"ZINTERCARD", "x", "a"}) ==
+                error("ERR value is not an integer or out of range"));
+    BOOST_CHECK(client_combine(*this, {"ZINTERCARD", "3", "a", "b"}) == syntax);
+    BOOST_CHECK(client_combine(*this, {"ZINTERCARD", "2", "a", "b", "LIMIT", "-1"}) ==
+                error("ERR LIMIT can't be negative"));
+    BOOST_CHECK(client_combine(*this, {"ZINTERCARD", "1", "a", "LIMIT", "x"}) ==
+                error("ERR LIMIT can't be negative"));
+    BOOST_CHECK(client_combine(*this, {"ZINTERCARD", "1", "a", "LIMIT"}) == syntax);
+    BOOST_CHECK(client_combine(*this, {"ZINTERCARD", "1", "a", "FOO"}) == syntax);
+    BOOST_CHECK(client_write(*this, {"ZRANGESTORE", "d", "b", "0", "-1", "WITHSCORES"}) == syntax);
+    BOOST_CHECK(client_write(*this, {"ZRANGESTORE", "d", "b", "0", "-1", "LIMIT", "1", "1"}) ==
+                error("ERR syntax error, LIMIT is only supported in combination with either "
+                      "BYSCORE or BYLEX"));
+    BOOST_CHECK(client_write(*this, {"ZMPOP", "0", "a", "MIN"}) ==
+                error("ERR numkeys should be greater than 0"));
+    BOOST_CHECK(client_write(*this, {"ZMPOP", "x", "a", "MIN"}) ==
+                error("ERR numkeys should be greater than 0"));
+    BOOST_CHECK(client_write(*this, {"ZMPOP", "2", "a", "MIN"}) == syntax);
+    BOOST_CHECK(client_write(*this, {"ZMPOP", "1", "a", "FOO"}) == syntax);
+    for (const char* bad : {"0", "-1", "x"}) {
+        BOOST_CHECK(client_write(*this, {"ZMPOP", "1", "a", "MIN", "COUNT", bad}) ==
+                    error("ERR count should be greater than 0"));
+    }
+    BOOST_CHECK(client_write(*this, {"ZMPOP", "1", "a", "MIN", "COUNT", "1", "COUNT", "2"}) ==
+                syntax);
+}
+
+BOOST_FIXTURE_TEST_CASE(set_operation_reads_and_their_scores, fixture) {
+    BOOST_CHECK(client_write(*this, {"ZADD", "a", "1", "x", "2", "y", "3", "z"}) ==
+                redis_reply::integer(3));
+    BOOST_CHECK(client_write(*this, {"ZADD", "b", "4", "y", "5", "z", "6", "w"}) ==
+                redis_reply::integer(3));
+    BOOST_CHECK(exec(redis_command_id::rpush, {"l", k_max_bytes, k_max_count, "v"}) ==
+                redis_reply::integer(1));
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "2", "a", "b", "WITHSCORES"}) ==
+                pairs_of({{"x", "1"}, {"w", "6"}, {"y", "6"}, {"z", "8"}}));
+    BOOST_CHECK(client_combine(*this, {"ZINTER", "2", "a", "b"}) ==
+                redis_reply::array(bulks({"y", "z"})));
+    BOOST_CHECK(client_combine(*this, {"ZDIFF", "2", "a", "b", "WITHSCORES"}) ==
+                pairs_of({{"x", "1"}}));
+    BOOST_CHECK(client_combine(*this, {"ZDIFF", "1", "a", "WITHSCORES", "WITHSCORES"}) ==
+                pairs_of({{"x", "1"}, {"y", "2"}, {"z", "3"}}));
+    BOOST_CHECK(
+        client_combine(*this, {"ZUNION", "1", "a", "WEIGHTS", "2", "WEIGHTS", "3", "WITHSCORES"}) ==
+        pairs_of({{"x", "3"}, {"y", "6"}, {"z", "9"}}));
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "2", "a", "l"}) == k_wrongtype);
+    BOOST_CHECK(client_combine(*this, {"ZINTER", "2", "a", "nosuch"}) == redis_reply::array({}));
+    BOOST_CHECK(client_combine(*this, {"ZINTERCARD", "2", "a", "b"}) == redis_reply::integer(2));
+    BOOST_CHECK(client_combine(*this, {"ZINTERCARD", "2", "a", "b", "LIMIT", "1"}) ==
+                redis_reply::integer(1));
+    BOOST_CHECK(client_combine(*this, {"ZINTERCARD", "1", "a", "LIMIT", "1", "LIMIT", "0"}) ==
+                redis_reply::integer(3));
+    // Infinity times 0 counts 0; opposite infinities sum to 0; -0 prints.
+    BOOST_CHECK(
+        client_combine(*this, {"ZUNION", "2", "a", "b", "WEIGHTS", "inf", "-inf", "WITHSCORES"}) ==
+        pairs_of({{"w", "-inf"}, {"y", "0"}, {"z", "0"}, {"x", "inf"}}));
+    BOOST_CHECK(
+        client_combine(*this, {"ZUNION", "2", "a", "b", "WEIGHTS", "inf", "0", "WITHSCORES"}) ==
+        pairs_of({{"w", "0"}, {"x", "inf"}, {"y", "inf"}, {"z", "inf"}}));
+    BOOST_CHECK(client_combine(*this, {"ZUNION", "1", "a", "WEIGHTS", "-0", "WITHSCORES"}) ==
+                pairs_of({{"x", "-0"}, {"y", "-0"}, {"z", "-0"}}));
+    // Inputs are taken smallest first, which decides the floating-point
+    // sum: (1e16 + -1e16) + 1, whatever order the keys are named in.
+    BOOST_CHECK(client_write(*this, {"ZADD", "A", "1e16", "m"}) == redis_reply::integer(1));
+    BOOST_CHECK(client_write(*this, {"ZADD", "B", "1", "m", "2", "p", "3", "q"}) ==
+                redis_reply::integer(3));
+    BOOST_CHECK(client_write(*this, {"ZADD", "C", "-1e16", "m", "5", "r"}) ==
+                redis_reply::integer(2));
+    for (const auto& order : {std::vector<std::string>{"A", "B", "C"}, {"B", "A", "C"}}) {
+        std::vector<std::string> argv{"ZINTER", "3"};
+        argv.insert(argv.end(), order.begin(), order.end());
+        argv.emplace_back("WITHSCORES");
+        BOOST_CHECK(client_combine(*this, argv) == pairs_of({{"m", "1"}}));
+        argv[0] = "ZUNION";
+        BOOST_CHECK(client_combine(*this, argv) ==
+                    pairs_of({{"m", "1"}, {"p", "2"}, {"q", "3"}, {"r", "5"}}));
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(range_store_and_multi_pop, fixture) {
+    BOOST_CHECK(client_write(*this, {"ZADD", "b", "1", "m", "2", "p", "3", "q"}) ==
+                redis_reply::integer(3));
+    BOOST_CHECK(exec(redis_command_id::sadd, {"s", k_max_bytes, k_max_count, "x"}) ==
+                redis_reply::integer(1));
+    BOOST_CHECK(client_write(*this, {"ZRANGESTORE", "dst", "b", "0", "-1"}) ==
+                redis_reply::integer(3));
+    BOOST_CHECK(whole(*this, "dst") == pairs_of({{"m", "1"}, {"p", "2"}, {"q", "3"}}));
+    BOOST_CHECK(client_write(*this, {"ZRANGESTORE", "dst", "b", "1", "2", "BYSCORE", "REV"}) ==
+                redis_reply::integer(0));
+    BOOST_CHECK(client_write(*this, {"ZRANGESTORE", "dst", "b", "2", "1", "BYSCORE", "REV"}) ==
+                redis_reply::integer(2));
+    BOOST_CHECK(whole(*this, "dst") == pairs_of({{"m", "1"}, {"p", "2"}}));
+    BOOST_CHECK(client_write(*this, {"ZRANGESTORE", "dst", "nosuch", "0", "-1"}) ==
+                redis_reply::integer(0));
+    BOOST_CHECK(sm.lookup("dst") == nullptr);
+    BOOST_CHECK(client_write(*this, {"ZRANGESTORE", "dst", "s", "0", "-1"}) == k_wrongtype);
+    BOOST_CHECK(client_write(*this, {"ZRANGESTORE", "dst", "b", "[a", "[z", "BYLEX", "LIMIT", "1",
+                                     "1"}) == redis_reply::integer(1));
+    BOOST_CHECK(whole(*this, "dst") == pairs_of({{"p", "2"}}));
+    BOOST_CHECK(client_write(*this, {"ZRANGESTORE", "dst", "b", "(1", "+inf", "BYSCORE"}) ==
+                redis_reply::integer(2));
+    BOOST_CHECK(whole(*this, "dst") == pairs_of({{"p", "2"}, {"q", "3"}}));
+
+    BOOST_CHECK(client_write(*this, {"ZADD", "a", "1", "x", "2", "y", "3", "z"}) ==
+                redis_reply::integer(3));
+    BOOST_CHECK(client_write(*this, {"ZMPOP", "2", "nosuch", "a", "MIN"}) ==
+                redis_reply::array({redis_reply::bulk("a"), pairs_of({{"x", "1"}})}));
+    BOOST_CHECK(client_write(*this, {"ZMPOP", "2", "nosuch", "a", "MAX", "COUNT", "5"}) ==
+                redis_reply::array({redis_reply::bulk("a"), pairs_of({{"z", "3"}, {"y", "2"}})}));
+    BOOST_CHECK(sm.lookup("a") == nullptr);
+    BOOST_CHECK(client_write(*this, {"ZMPOP", "1", "nosuch", "MIN"}) == redis_reply::null_array());
+    BOOST_CHECK(client_write(*this, {"ZMPOP", "1", "s", "MIN"}) == k_wrongtype);
 }
 
 BOOST_AUTO_TEST_CASE(two_replicas_agree_with_a_model, *boost::unit_test::timeout(120)) {
