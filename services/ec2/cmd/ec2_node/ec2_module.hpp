@@ -955,7 +955,8 @@ private:
             ._add_storage_server =
                 [this](const e::ak_master::StorageServer& s, e::volume_backend_kind backend) {
                     return add_storage_server(s, backend);
-                }};
+                },
+            ._cell = _options._cell};
         auto a = e::serve_admin(ac, req.body());
         return json_reply(a._status, std::move(a._body), req.version());
     }

@@ -26,10 +26,12 @@ for live update; 16-17 for lifecycle; 18 closes.
     cell 0's group IDs are unchanged, and `manages_server`. Server
     records already carry `cell` in their failure domain, and
     antikythera's provisioning frame v2 already carries `cell_id`.
-  - Left for the wiring PR (after the data layer PRs move
-    `ec2_module.hpp`): `KYTHIRA_EC2_ROLES` and `EC2_CELL_ID` in ec2_node
-    (draft kept with the PR), hosting only the placement's groups,
-    `RegisterServer` refusing another cell's server.
+  - Wired (ec2_node, part 1): `EC2_CELL_ID` and `KYTHIRA_EC2_ROLES` in
+    `ec2_node_options.hpp`, and `RegisterServer` answering 409
+    `WrongCell` for another cell's server. Either role set alone is
+    refused for now: it needs the cells' internal listener.
+  - Left: hosting only the placement's groups under cell-scoped IDs, and
+    the split role sets with the internal listener (task 2).
 
 - [ ] 2. Regional layer split: regional and cell role sets for the EC2
   module (independent-layers style, `KYTHIRA_EC2_ROLES`), ID blocks

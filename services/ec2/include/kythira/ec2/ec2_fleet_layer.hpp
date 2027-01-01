@@ -37,7 +37,10 @@
 ///
 /// - `RegisterServer` `{Server, Cell, Spine, Rack, StorageAddresses,
 ///   NicSlot, NicFunctions}`: registers (or updates) a server; reports from
-///   a server nobody registered close its link.
+///   a server nobody registered close its link. A node with `EC2_CELL_ID`
+///   refuses a server whose `Cell` is another (409 `WrongCell`), so a
+///   server is only ever managed by its own cell (fleet-cells Requirement
+///   1.5).
 /// - `DeclareLost` / `Reinstate` `{Server}`: the operator's loss decision
 ///   (Requirement 5.6).
 /// - `DescribeServers` `{}`: every server's registration, link and counts.
@@ -90,6 +93,7 @@
 ///
 /// Built only under `KYTHIRA_EC2_FLEET`.
 
+#include <kythira/ec2/ec2_cells.hpp>
 #include <kythira/ec2/ec2_data_groups.hpp>
 #include <kythira/ec2/ec2_ed25519.hpp>
 #include <kythira/ec2/ec2_enrollment.hpp>
@@ -340,6 +344,10 @@ struct admin_context {
     /// volume master or khold's controller), wherever it runs (tasks
     /// 12a-3c, 12a-3d); unset: AddStorageServer answers Unavailable.
     storage_server_fn _add_storage_server;
+    /// This node's cell (`EC2_CELL_ID`, fleet-cells task 1): RegisterServer
+    /// refuses a server of another cell. Unset, the one-cell layout, every
+    /// server is this node's.
+    std::optional<cell_id> _cell{};
 };
 
 namespace admin_detail {
@@ -530,6 +538,12 @@ namespace json = boost::json;
         c._domain = {._cell = static_cast<std::uint32_t>(*cell),
                      ._spine = static_cast<std::uint32_t>(*spine),
                      ._rack = static_cast<std::uint32_t>(*rack)};
+        if (!manages_server(ctx._cell, c._domain._cell)) {
+            return error(409, "WrongCell",
+                         "server " + std::to_string(*server) + " is in cell " +
+                             std::to_string(c._domain._cell) + "; this node manages cell " +
+                             std::to_string(ctx._cell.value_or(k_default_cell)));
+        }
         if (const auto* a = o.if_contains("StorageAddresses")) {
             if (!a->is_array()) {
                 return error(400, "InvalidRequest", "StorageAddresses must be a list");
