@@ -35,6 +35,7 @@
 #include <vector>
 
 namespace kh = kythira::khold;
+namespace proto = ak::proto;
 
 namespace {
 
@@ -272,9 +273,102 @@ BOOST_AUTO_TEST_CASE(group_snapshots_carry_the_base_and_open_cuts, *boost::unit_
 
     // A snapshot from before phase 2 (no trailer) still installs.
     auto old = snap;
-    old.resize(old.size() - (8 + 32 + 4 + 17));
+    old.resize(old.size() - (8 + 32 + 4 + 17 + 1));
     kh::StripeGroup w2{khold_test::first_group_id, bs};
     w2.restore_snapshot(old, leader.next - 1);
     BOOST_TEST(w2.open_cuts().empty());
     BOOST_TEST((w2.cut_base() == kh::StripeGroup::CutBase{}));
+}
+
+// Task 28: a replica that joins a sourced volume mid-copy takes the
+// sender's hydration bitmap from the group snapshot. Left with every
+// chunk unhydrated, as leader it would fetch chunk 0 from the source
+// again, and that hydrate would refill, on every replica, the blocks the
+// guest zeroed after the chunk was hydrated.
+namespace {
+
+auto sourced_layout_cmd() -> std::vector<std::byte> {
+    // Epoch 2: Replica applied an unsourced epoch 1 (same chunk size).
+    auto l = khold_test::layout(2, vol_blocks, bs, su, width);
+    l.source = proto::LayoutSource{.kind = proto::LayoutSourceKind::snapshot,
+                                   .chunk_shift = 16,  // 64 KiB: one stripe unit, 16 blocks
+                                   .store_id = 1,
+                                   .hydrate_mib_per_s = 64};
+    l.source->manifest_name.fill(std::byte{0x5A});
+    l.flags |= proto::layout_flags::sourced;
+    kh::GroupCommand c;
+    c.kind = kh::CommandKind::layout;
+    c.epoch = 2;
+    c.payload = khold_test::frame(l);
+    return kh::encode_command(c);
+}
+
+auto hydrate_cmd(std::uint64_t lba, std::size_t n) -> std::vector<std::byte> {
+    auto c = kh::decode_command(write_cmd(lba, n, 7), bs).value();
+    c.kind = kh::CommandKind::hydrate;
+    c.attachment_id = 0;
+    c.generation = 0;
+    return kh::encode_command(c);
+}
+
+auto hydrated_cmd(std::uint64_t lba, std::uint32_t n) -> std::vector<std::byte> {
+    kh::GroupCommand c;
+    c.kind = kh::CommandKind::hydrated;
+    c.lba = lba;
+    c.blocks = n;
+    return kh::encode_command(c);
+}
+
+auto zero_cmd(std::uint64_t lba, std::uint32_t n) -> std::vector<std::byte> {
+    kh::GroupCommand c;
+    c.kind = kh::CommandKind::zero;
+    c.lba = lba;
+    c.blocks = n;
+    c.epoch = 1;
+    c.attachment_id = khold_test::attachment_id;
+    c.generation = khold_test::generation;
+    return kh::encode_command(c);
+}
+
+struct SourcedReplica : Replica {
+    SourcedReplica() { commit(sourced_layout_cmd()); }
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_replica_joining_mid_copy_takes_the_hydrated_chunks,
+                     *boost::unit_test::timeout(30)) {
+    SourcedReplica leader;
+    BOOST_REQUIRE(leader.group->hydrating());
+    leader.commit(hydrate_cmd(0, 16));
+    leader.commit(hydrated_cmd(0, 16));
+    leader.commit(zero_cmd(0, 4));  // the guest zeroes part of chunk 0 after
+    BOOST_REQUIRE(leader.group->hydrated(0));
+    BOOST_REQUIRE(!leader.group->hydrated(1));
+    const auto snap = leader.group->snapshot_state();
+
+    SourcedReplica joiner;
+    BOOST_REQUIRE(!joiner.group->hydrated(0));
+    joiner.group->restore_snapshot(snap, leader.next - 1);
+    BOOST_TEST(joiner.group->hydrated(0));
+    BOOST_TEST(!joiner.group->hydrated(1));
+    BOOST_TEST(joiner.group->unhydrated_chunks() == leader.group->unhydrated_chunks());
+    // Chunk 0's blocks are suspect until the leader rebuilds them, so the
+    // bit never stands for content this replica does not hold.
+    BOOST_TEST(joiner.group->rebuilding_blocks() > 0U);
+
+    // Durable: the bit survives a restart.
+    joiner.group->sync();
+    joiner.reopen();
+    BOOST_TEST(joiner.group->hydrated(0));
+    BOOST_TEST(!joiner.group->hydrated(1));
+
+    // A snapshot from before the bitmap (no trailing byte) still installs,
+    // with nothing marked.
+    auto old = snap;
+    // (The column is 256 blocks: 16 chunks, a 2-byte bitmap.)
+    old.resize(old.size() - (1 + 1 + 4 + 2));
+    SourcedReplica late;
+    late.group->restore_snapshot(old, leader.next - 1);
+    BOOST_TEST(!late.group->hydrated(0));
 }

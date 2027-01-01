@@ -65,6 +65,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <functional>
 #include <limits>
@@ -873,6 +874,19 @@ public:
             w.le64(cut.index);
             w.u8(static_cast<std::uint8_t>(cut.kind));
         }
+        // Task 28: the hydration bitmap, so that a replica joining a
+        // sourced volume mid-copy knows which chunks the group has
+        // already hydrated (see restore_snapshot). 0, or 1, the chunk
+        // shift and the bitmap.
+        if (_store && _store->hydrating()) {
+            const auto bits = _store->hydration_bitmap();
+            w.u8(1);
+            w.u8(_store->hydration_chunk_shift());
+            w.le32(static_cast<std::uint32_t>(bits.size()));
+            w.bytes(std::as_bytes(bits));
+        } else {
+            w.u8(0);
+        }
         return out;
     }
 
@@ -942,9 +956,32 @@ public:
                 }
                 open[*id] = {*at, static_cast<CutCommandKind>(*kind)};
             }
-            if (r.remaining() != 0) {
+        }
+        // Snapshots from before task 28's bitmap end here.
+        std::optional<std::uint8_t> hydrated_shift;
+        std::vector<std::uint8_t> hydrated_bits;
+        if (r.remaining() != 0) {
+            const auto present = r.u8();
+            if (!present || *present > 1) {
                 throw StripeGroupError("khold: bad group snapshot");
             }
+            if (*present == 1) {
+                const auto shift = r.u8();
+                const auto n = r.le32();
+                if (!shift || !n) {
+                    throw StripeGroupError("khold: bad group snapshot");
+                }
+                const auto bits = r.bytes(*n);
+                if (!bits) {
+                    throw StripeGroupError("khold: bad group snapshot");
+                }
+                hydrated_shift = *shift;
+                hydrated_bits.resize(bits->size());
+                std::memcpy(hydrated_bits.data(), bits->data(), bits->size());
+            }
+        }
+        if (r.remaining() != 0) {
+            throw StripeGroupError("khold: bad group snapshot");
         }
         // Compared with the group commands the snapshot covers, not with
         // its Raft index: entries the state machine never sees (lagging
@@ -1019,6 +1056,34 @@ public:
         for (const auto& r : suspect) {
             if (!_store->mark_changed(r.lba, r.blocks)) {
                 throw StripeGroupError("khold: marking changed chunks failed");
+            }
+        }
+        // A replica joining a sourced volume starts with every chunk
+        // unhydrated (apply_layout). Left so, as leader it would fetch the
+        // source again for chunks the group finished long ago, and the
+        // hydrate it proposed would refill, on every replica, blocks the
+        // guest has zeroed since. So it takes the sender's bitmap: every
+        // chunk hydrated there holds its content in the regions just
+        // marked suspect, which the leader rebuilds here before anything
+        // reads them, and the suspect ranges reach the disk before the
+        // bits do (sync() writes the bitmap last). Bits only ever get set,
+        // and this member applied less than the sender, so its own bits
+        // are a subset: or-ing is taking the sender's.
+        if (hydrated_shift && _store->hydrating() &&
+            *hydrated_shift == _store->hydration_chunk_shift()) {
+            const auto chunk = std::uint64_t{1} << *hydrated_shift;
+            const auto chunks = snapshot_format::chunk_count(capacity, *hydrated_shift);
+            if (hydrated_bits.size() != snapshot_format::bitmap_bytes(chunks)) {
+                throw StripeGroupError("khold: bad group snapshot");
+            }
+            for (std::uint64_t c = 0; c < chunks; ++c) {
+                if (!snapshot_format::bit(hydrated_bits, c) || _store->hydrated(c)) {
+                    continue;
+                }
+                const auto lba = c * chunk;
+                if (!_store->mark_hydrated(lba, std::min(chunk, capacity - lba))) {
+                    throw StripeGroupError("khold: marking hydrated chunks failed");
+                }
             }
         }
         _store->set_apply_mark(_applied);
@@ -1849,9 +1914,11 @@ private:
         if (_store && l->source && !_store->hydrating()) {
             // Task 28c: a sourced volume's replica starts with every chunk
             // unhydrated. The leader proposes `hydrated` entries for the
-            // source's holes as it finds them; a replica added later
-            // starts the same way and re-fetches what its own log never
-            // marked (harmless: hydrate never overwrites a written block).
+            // source's holes as it finds them. A replica added later starts
+            // the same way, then takes the chunks already hydrated from the
+            // group snapshot it installs (restore_snapshot): re-fetching
+            // them is not harmless, since hydrate fills blocks the guest
+            // zeroed after the chunk was hydrated.
             // Chunks wholly past the column (a store larger than its
             // column) hold nothing to fetch and start hydrated.
             const auto chunks = snapshot_format::chunk_count(
