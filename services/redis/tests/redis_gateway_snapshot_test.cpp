@@ -535,6 +535,16 @@ BOOST_AUTO_TEST_CASE(watch_covers_typed_values, *boost::unit_test::timeout(180))
     BOOST_CHECK(status.find("gate=2") == std::string::npos);
     BOOST_CHECK(status.find("group:1:gate=3") != std::string::npos);
     BOOST_REQUIRE_EQUAL(client.call({"HSET", "a/h", "n", "1"}), ":1\r\n");
+    // A collection is nil to MGET, as in Redis, in both isolation levels
+    // (the differential replay found an empty string instead).
+    BOOST_REQUIRE_EQUAL(client.call({"HSET", "a/mh", "f", "v"}), ":1\r\n");
+    BOOST_REQUIRE_EQUAL(client.call({"RPUSH", "z/ml", "x"}), ":1\r\n");
+    BOOST_REQUIRE_EQUAL(client.call({"SET", "a/ms", "1"}), "+OK\r\n");
+    for (const char* level : {"serializable", "snapshot"}) {
+        BOOST_CHECK_EQUAL(client.call({"KYTHIRA.ISOLATION", level}), "+OK\r\n");
+        BOOST_CHECK_EQUAL(client.call({"MGET", "a/mh", "z/ml", "a/ms"}),
+                          "*3\r\n$-1\r\n$-1\r\n" + bulk("1"));
+    }
 
     // A field changed after the WATCH: a null array, nothing applied.
     BOOST_CHECK_EQUAL(client.call({"WATCH", "a/h"}), "+OK\r\n");

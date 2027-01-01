@@ -3826,8 +3826,12 @@ auto redis_front_end<Host, Logger, Metrics>::handle_mget(session& s, const resp_
             auto values = coordinator.get_many(names);
             std::vector<std::string> out;
             out.reserve(keys.size());
-            for (auto& value : values) {
-                if (value) {
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                auto& value = values[i];
+                // A collection answers nil, as Redis's MGET does for every
+                // value that is not a string (its bytes here are empty).
+                const auto entry = client.entry_of(names[i]);
+                if (value && (!entry || redis_entry_type(*entry) == redis_value_type::string)) {
                     ++_stats._hits;
                     out.push_back(s._writer.bulk(std::span<const std::byte>(*value)));
                 } else {
