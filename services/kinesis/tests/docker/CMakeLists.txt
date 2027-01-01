@@ -24,6 +24,14 @@ add_docker_chaos_scenario_test(kinesis_node_scenario_test
 set_target_properties(kinesis_node_scenario_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/docker_chaos")
 
+# The stateless-layer scaling case (kinesis-independent-layers tasks 11
+# and 12): front ends created and removed by the membership group's leader
+# through the container API, from capacity-compose.yml.
+add_docker_chaos_scenario_test(kinesis_capacity_scenario_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/kinesis_capacity_scenario_test.cpp")
+set_target_properties(kinesis_capacity_scenario_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/docker_chaos")
+
 set(_KINESIS_DOCKER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../docker")
 set(_KINESIS_NODE_DOCKERFILE "${_KINESIS_DOCKER_DIR}/kinesis_gateway_node/Dockerfile")
 set(_KINESIS_NODE_DIST "${_KINESIS_DOCKER_DIR}/kinesis_gateway_node/dist")
@@ -117,9 +125,26 @@ if(_RUNTIME_EXE)
         COMMENT "Running the Kinesis cluster container scenario (runtime: ${CONTAINER_RUNTIME})"
         WORKING_DIRECTORY "${KYTHIRA_IMAGE_CONTEXT}"
     )
-    message(STATUS "Container runtime: docker-kinesis-node-image, docker-kinesis-node-tests targets available")
+    # The node image with the test keys in it (capacity/Dockerfile): the
+    # front ends the loop creates get no bind mount through
+    # container-api-proxy.
+    add_custom_target(docker-kinesis-capacity-tests
+        COMMAND ${_RUNTIME_EXE} build ${_IMAGE_FORMAT_ARGS}
+                --file "${CMAKE_CURRENT_SOURCE_DIR}/capacity/Dockerfile"
+                --tag kythira-kinesis-capacity:dev
+                "${KYTHIRA_IMAGE_CONTEXT}"
+        COMMAND ${CMAKE_COMMAND} -E env
+                ${_RT_ENV}
+                KYTHIRA_KINESIS_CAPACITY_COMPOSE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/capacity-compose.yml
+                $<TARGET_FILE:kinesis_capacity_scenario_test>
+                --log_level=message
+        DEPENDS docker-kinesis-node-image kinesis_capacity_scenario_test
+        COMMENT "Running the Kinesis front-end scaling container scenario (runtime: ${CONTAINER_RUNTIME})"
+        WORKING_DIRECTORY "${KYTHIRA_IMAGE_CONTEXT}"
+    )
+    message(STATUS "Container runtime: docker-kinesis-node-image, docker-kinesis-node-tests, docker-kinesis-capacity-tests targets available")
 else()
-    foreach(_t docker-kinesis-node-image docker-kinesis-node-tests)
+    foreach(_t docker-kinesis-node-image docker-kinesis-node-tests docker-kinesis-capacity-tests)
         add_custom_target(${_t}
             COMMAND ${CMAKE_COMMAND} -E echo "'${_t}' requires docker or podman on PATH"
             COMMAND ${CMAKE_COMMAND} -E false

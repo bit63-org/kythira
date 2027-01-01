@@ -83,6 +83,53 @@ TLS, keys, `KINESIS_FORWARD_SECRET`, and so on). Splitting adds these:
 `kythira_node` runs the same module with the same variables. Its
 `KYTHIRA_NODE_*` settings fill in `KYTHIRA_PEERS` and `KINESIS_DATA_DIR`.
 
+## Membership and scaling
+
+With `KINESIS_MEMBERSHIP` set on every node, the layers find each other
+instead of being listed:
+
+- `KINESIS_MEMBERSHIP`: `id=host:port,...`, the layer membership group's
+  voters: one, three or five data nodes, with their internal listeners
+  (the API listener when there is none). Each voter holds a replica, on its
+  Raft transport, with the last group id of the module's space. The group
+  holds no stream data, and its log is in memory: a group that lost its
+  state learns every member again from their next round.
+- Every node (gateway, front end and data node) announces itself, its
+  roles and `KINESIS_ADVERTISE` (default: its host name and its internal,
+  else API, port), and reports its load each
+  `KINESIS_MEMBERSHIP_INTERVAL_MS` (default 1000): requests per second,
+  open event streams, CPU.
+- A gateway without a front end routes over the front ends the group lists
+  as serving and fresh (reported within three rounds and two seconds). A
+  front end without data takes the data nodes the group lists as the seeds
+  of its route cache. `KINESIS_FRONT_ENDS` and `KINESIS_DATA_NODES` become
+  optional, and are used until the group lists any.
+- The members route (`/_kythira/kinesis/members/v1/`) admits a call signed
+  with the forwarding secret, or one made under a layer identity of any
+  role, so membership needs one of the two.
+- `KINESIS_PLACEMENT_GROUP` (default `default`): the placement group a node
+  counts in.
+
+**Scaling a stateless layer.** `KINESIS_CAPACITY_LAYER=gateway` or
+`front_end` on the voters runs the elastic capacity loop over that layer.
+Each voter builds it, and only the group's leader acts, fenced by its Raft
+term. It adds a member through the Docker quorum manager when requests
+(`_REQUESTS_HIGH`, default 2000 per member per second), streams
+(`_STREAMS_HIGH`) or CPU (`_OVERLOAD_CPU`, default 0.85) stay high for
+`_SUSTAINED_MS`. It removes one when the layer stays under the low marks
+for `_SCALE_IN_SUSTAINED_MS`, never below `_MIN_MEMBERS` (default 2) or
+above `_MAX_MEMBERS`. A member is removed only after it drained: the
+leader marks it draining in the group, gateways stop choosing it, it
+refuses new calls as not executed (so gateways take them elsewhere),
+finishes what it has, and marks itself drained. It starts with
+`KINESIS_CAPACITY_DRY_RUN=true` (decide and log, provision nothing). The
+provider settings are `_DOCKER_URL`, `_DOCKER_IMAGE`, `_DOCKER_NETWORK`,
+`_DOCKER_CLUSTER` and `_NODE_PORT`, and `_JOIN_ENV` holds a new member's
+settings as `KEY=VALUE;...`. Point `_DOCKER_URL` at
+`docker/container_api_proxy/`, not at the daemon's socket. The Docker
+quorum manager counts every container labelled `kythira.cluster=<cluster>`
+as a member of the layer, so label only that layer's containers.
+
 ## Identity between layers
 
 Every internal call is signed with `KINESIS_FORWARD_SECRET`, an HMAC over
@@ -247,7 +294,8 @@ co-located. Co-located stays the default, and no layout requires a split.
   - `GET node` shows this data node's roles, groups held and led, segments
     and health.
   - `GET cluster` shows every data node, each segment node with its free
-    space, and the volume assignments.
+    space, the volume assignments and, with the membership group, every
+    member of every layer with its drain state and load.
   - `GET volume` shows this node's volume and the catalog's records.
 
 ## Migration runbook

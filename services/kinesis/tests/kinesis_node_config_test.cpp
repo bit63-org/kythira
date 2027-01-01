@@ -1057,3 +1057,95 @@ BOOST_AUTO_TEST_CASE(the_crl_and_the_reload_interval_are_read) {
     vars["KYTHIRA_ALLOW_PLAINTEXT_RAFT"] = "true";
     BOOST_TEST(refused_naming(vars, "KINESIS_LAYER_CRL lists revoked layer identities"));
 }
+
+// Tasks 11 and 12 (Requirements 10.1-10.5): the layer membership group's
+// voters are data nodes named with their internal listeners; with them, a
+// gateway alone and a front end without data need no list of the layer
+// below, and the capacity loop over a stateless layer needs the group.
+BOOST_AUTO_TEST_CASE(the_membership_group_replaces_the_layer_lists) {
+    const std::string voters = "1=kin-1:4568,2=kin-2:4568,3=kin-3:4568";
+    auto gw = gateway_vars();
+    gw.erase("KINESIS_FRONT_ENDS");
+    BOOST_TEST(refused_naming(gw, "KINESIS_FRONT_ENDS, which is not set"));
+    gw["KINESIS_MEMBERSHIP"] = voters;
+    auto o = kn::from_env(lookup(gw));
+    BOOST_REQUIRE_EQUAL(o._membership.size(), 3U);
+    BOOST_TEST(o._membership[1].second == "kin-2:4568");
+    BOOST_TEST(o._membership_interval.count() == 1000);
+    BOOST_TEST(o._placement_group == "default");
+    BOOST_TEST(kn::describe(o).find("membership_voter 2=kin-2:4568") != std::string::npos);
+
+    auto fe = front_end_vars();
+    fe.erase("KINESIS_DATA_NODES");
+    fe["KINESIS_MEMBERSHIP"] = voters;
+    fe["KINESIS_ADVERTISE"] = "fe-21:4567";
+    fe["KINESIS_PLACEMENT_GROUP"] = "zone-a";
+    o = kn::from_env(lookup(fe));
+    BOOST_TEST(o._advertise == "fe-21:4567");
+    BOOST_TEST(o._placement_group == "zone-a");
+
+    // A voter holds a replica on its Raft transport: a data node, with every
+    // voter in its KYTHIRA_PEERS.
+    auto dn = raft_tls_vars();
+    dn["KINESIS_MEMBERSHIP"] = voters;
+    BOOST_TEST(kn::from_env(lookup(dn))._membership.size() == 3U);
+    dn["KINESIS_MEMBERSHIP"] = "1=kin-1:4568,2=kin-2:4568,4=kin-4:4568";
+    BOOST_TEST(refused_naming(dn, "which KYTHIRA_PEERS does not list"));
+    gw["KINESIS_MEMBERSHIP"] = "31=gw:4567";
+    BOOST_TEST(refused_naming(gw, "only a node with the data role runs"));
+    gw["KINESIS_MEMBERSHIP"] = "1=kin-1:4568,2=kin-2:4568";
+    BOOST_TEST(refused_naming(gw, "odd number of voters"));
+    gw["KINESIS_MEMBERSHIP"] = "1=kin-1:4568,1=kin-2:4568,3=kin-3:4568";
+    BOOST_TEST(refused_naming(gw, "lists 1 twice"));
+    gw["KINESIS_MEMBERSHIP"] = "1=kin-1";
+    BOOST_TEST(refused_naming(gw, "expects id=host:port"));
+    gw["KINESIS_MEMBERSHIP"] = voters;
+    gw["KINESIS_MEMBERSHIP_INTERVAL_MS"] = "0";
+    BOOST_TEST(refused_naming(gw, "KINESIS_MEMBERSHIP_INTERVAL_MS must be above 0"));
+}
+
+BOOST_AUTO_TEST_CASE(the_capacity_loop_needs_the_group_and_a_provider) {
+    auto dn = raft_tls_vars();
+    dn["KINESIS_CAPACITY_LAYER"] = "front_end";
+#ifdef KYTHIRA_KINESIS_LAYER_CAPACITY
+    BOOST_TEST(refused_naming(dn, "needs the layer membership group"));
+    dn["KINESIS_MEMBERSHIP"] = "1=kin-1:4568,2=kin-2:4568,3=kin-3:4568";
+    BOOST_TEST(refused_naming(dn, "_DOCKER_NETWORK and _DOCKER_CLUSTER"));
+    dn["KINESIS_CAPACITY_DOCKER_IMAGE"] = "kythira/kinesis:test";
+    dn["KINESIS_CAPACITY_DOCKER_NETWORK"] = "kin";
+    dn["KINESIS_CAPACITY_DOCKER_CLUSTER"] = "cap";
+    dn["KINESIS_CAPACITY_JOIN_ENV"] =
+        "KINESIS_ROLES=front_end;KINESIS_MEMBERSHIP=1=kin-1:4568,2=kin-2:4568,3=kin-3:4568";
+    auto o = kn::from_env(lookup(dn));
+    BOOST_TEST(o._capacity._layer == "front_end");
+    BOOST_TEST(o._capacity._loop.dry_run);
+    BOOST_TEST(o._capacity._loop.min_members == 2U);
+    BOOST_TEST(o._capacity._node_port == 4567);
+    BOOST_REQUIRE_EQUAL(o._capacity._join_env.size(), 2U);
+    BOOST_TEST(o._capacity._join_env[1] ==
+               "KINESIS_MEMBERSHIP=1=kin-1:4568,2=kin-2:4568,3=kin-3:4568");
+    BOOST_TEST(kn::describe(o).find("capacity_layer=front_end (dry run)") != std::string::npos);
+    dn["KINESIS_CAPACITY_DRY_RUN"] = "false";
+    dn["KINESIS_CAPACITY_REQUESTS_HIGH"] = "50.5";
+    dn["KINESIS_CAPACITY_REQUESTS_LOW"] = "10";
+    o = kn::from_env(lookup(dn));
+    BOOST_TEST(!o._capacity._loop.dry_run);
+    BOOST_TEST(o._capacity._loop.requests_high == 50.5);
+    dn["KINESIS_CAPACITY_REQUESTS_LOW"] = "60";
+    BOOST_TEST(refused_naming(dn, "REQUESTS_LOW must be below"));
+    dn["KINESIS_CAPACITY_REQUESTS_LOW"] = "ten";
+    BOOST_TEST(refused_naming(dn, "must be a non-negative number"));
+    dn["KINESIS_CAPACITY_REQUESTS_LOW"] = "10";
+    dn["KINESIS_CAPACITY_JOIN_ENV"] = "KYTHIRA_NODE_ID=9";
+    BOOST_TEST(refused_naming(dn, "KYTHIRA_NODE_ID is the provider's to set"));
+    dn.erase("KINESIS_CAPACITY_JOIN_ENV");
+    dn["KINESIS_CAPACITY_MIN_MEMBERS"] = "3";
+    dn["KINESIS_CAPACITY_MAX_MEMBERS"] = "2";
+    BOOST_TEST(refused_naming(dn, "at most KINESIS_CAPACITY_MAX_MEMBERS"));
+    dn.erase("KINESIS_CAPACITY_MAX_MEMBERS");
+    dn["KINESIS_CAPACITY_LAYER"] = "data";
+    BOOST_TEST(refused_naming(dn, "must be gateway or front_end"));
+#else
+    BOOST_TEST(refused_naming(dn, "needs a build with cpp-httplib"));
+#endif
+}

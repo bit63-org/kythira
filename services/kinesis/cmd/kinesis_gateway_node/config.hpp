@@ -14,6 +14,7 @@
 /// a malformed one is an `std::invalid_argument` naming it.
 
 #include <raft/host_node_id.hpp>
+#include <raft/layer_capacity_options.hpp>
 #include <raft/layer_roles.hpp>
 #include <raft/logger.hpp>
 #include <raft/segment_volume_placement.hpp>
@@ -170,6 +171,42 @@ struct node_options {
     /// flight finish after it stops accepting connections (Requirement
     /// 4.7).
     std::chrono::milliseconds _drain_timeout{10000};
+    /// `KINESIS_MEMBERSHIP`: the layer membership group's voters
+    /// (kinesis-independent-layers task 11), comma-separated
+    /// `id=host:port` of their internal listeners. One, three or five data
+    /// nodes; each listed id that is this node holds a replica, on its Raft
+    /// transport (so every voter is in KYTHIRA_PEERS and has `data`). Every
+    /// node announces itself there, and a gateway learns its front ends and
+    /// a front end its data nodes from it; `KINESIS_FRONT_ENDS` and
+    /// `KINESIS_DATA_NODES` become optional, the seeds until it lists any.
+    std::vector<std::pair<kythira::host_node_id, std::string>> _membership;
+    /// `KINESIS_MEMBERSHIP_INTERVAL_MS` (default 1000): how often a member
+    /// announces, reports its load and reads the member list.
+    std::chrono::milliseconds _membership_interval{1000};
+    /// `KINESIS_ADVERTISE`: host:port others reach this node's internal
+    /// routes on; default this host's name and the internal (else API)
+    /// listener's port.
+    std::string _advertise;
+    /// `KINESIS_PLACEMENT_GROUP`: the capacity placement group this node
+    /// counts in (default "default").
+    std::string _placement_group{"default"};
+    /// `KINESIS_CAPACITY_*` (task 12): the elastic capacity loop the
+    /// membership group's leader runs over one stateless layer.
+    struct capacity_settings {
+        /// `KINESIS_CAPACITY_LAYER`: gateway or front_end; empty: no loop.
+        std::string _layer;
+        kythira::layers::layer_capacity_loop_options _loop;
+        std::string _docker_url{"unix:///var/run/docker.sock"};
+        std::string _docker_image;
+        std::string _docker_network;
+        std::string _docker_cluster;
+        /// The port a new member's API listener takes (its Raft port is not
+        /// used: the layer holds no replica).
+        std::uint16_t _node_port{4567};
+        /// `KINESIS_CAPACITY_JOIN_ENV`: `;`-separated KEY=VALUE a new member
+        /// starts with (its node id is the provider's).
+        std::vector<std::string> _join_env;
+    } _capacity;
     /// `KINESIS_VOTERS`: the ids that voted in each group when the cluster
     /// was first formed (kinesis-independent-layers task 13). Defaults to
     /// every KYTHIRA_PEERS id. A data node not in it joins: it creates no

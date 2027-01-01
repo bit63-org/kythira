@@ -46,9 +46,21 @@ target_compile_features(kythira_kinesis_node_common PUBLIC cxx_std_23)
 # daemon and into kythira_kinesis_module's archive. Pooled: it is the
 # whole Kinesis stack.
 add_library(kythira_kinesis_module_stack OBJECT
-    kinesis_gateway_node/kinesis_module_kythira_node.cpp)
+    kinesis_gateway_node/kinesis_module_kythira_node.cpp
+    # The layer membership group's host (independent layers task 11), in
+    # a unit of its own.
+    kinesis_gateway_node/kinesis_membership_group_node.cpp)
 target_link_libraries(kythira_kinesis_module_stack PRIVATE kythira_kinesis_node_common)
 set_target_properties(kythira_kinesis_module_stack PROPERTIES JOB_POOL_COMPILE heavy_tu)
+# The capacity loop over a stateless layer (task 12) provisions through the
+# Docker quorum manager, which speaks to the daemon with cpp-httplib:
+# without it the node refuses KINESIS_CAPACITY_LAYER at start.
+if(httplib_FOUND)
+    target_sources(kythira_kinesis_module_stack PRIVATE
+        kinesis_gateway_node/kinesis_layer_capacity_docker.cpp)
+    target_link_libraries(kythira_kinesis_module_stack PRIVATE httplib::httplib)
+    target_compile_definitions(kythira_kinesis_node_common PUBLIC KYTHIRA_KINESIS_LAYER_CAPACITY)
+endif()
 
 # run_host.cpp holds the daemon's node and runner, main.cpp the options.
 add_executable(kinesis_gateway_node

@@ -290,20 +290,25 @@ every role (7, 8, 10).
     stopped
   - _Requirements: 9.4, 9.5, 9.8, 9.9, 10.6, 13.4_
 
-- [ ] 11. Layer membership group
+- [x] 11. Layer membership group
   - `include/raft/layer_membership.hpp`: single Raft group, fixed voters,
     every other stateless node a learner; members, roles, drain state,
     load reports, shared settings version
   - Affinity and data-node discovery from it, or from configuration and
     DNS discovery when it is off
-  - Status: the core is on `main` (`include/raft/layer_membership.hpp`:
-    the state machine, `member_directory` with its configuration and
-    replicated forms, and a three-voter-plus-learner group test); running
-    the group inside the gateway and front-end processes lands with tasks 7
-    and 8, which consume the directory
+  - Status: done. `KINESIS_MEMBERSHIP` names the voters (data nodes, a
+    replica each on the node's Raft transport with the space's last group
+    id); every other node reaches the group through a voter's members
+    route (`kinesis_membership.hpp`), so stateless nodes are members
+    without a replica rather than learners. Each node's round announces
+    it, reports its load and follows its drain state; a gateway routes
+    over the live front ends and a front end seeds its route cache with
+    the live data nodes, with `KINESIS_FRONT_ENDS` and
+    `KINESIS_DATA_NODES` as the fallback. `GET cluster` lists every
+    member. Tests: kinesis_membership_test, kinesis_node_config_test.
   - _Requirements: 10.1-10.3_
 
-- [ ] 12. Stateless-layer scaling through `quorum_manager`
+- [x] 12. Stateless-layer scaling through `quorum_manager`
   - A `capacity_policy` over layer load signals, run by the membership
     group's leader with elastic shard capacity's control loop, bounds,
     budget, kill switch and ledger; drain before `decommission_node`
@@ -314,9 +319,13 @@ every role (7, 8, 10).
     `layer_capacity_snapshot`, `layer_capacity_policy` and
     `layer_drain_hooks`. It also adds `capacity_drain_hooks` to the
     controller, so a member that holds no replica is decommissioned only
-    after its own work drains. Running the controller on the membership
-    group's leader, and the Docker test, land with task 7, which is the
-    first task with front-end-only nodes to scale.
+    after its own work drains. Done: core's `layer_capacity_loop.hpp` runs
+    the controller on every voter, acting only on the group's leader, over
+    the Docker quorum manager (`KINESIS_CAPACITY_*`). The container case
+    `kinesis_capacity_scenario_test` (capacity-compose.yml, Docker and
+    rootless Podman through container-api-proxy) scales front ends from
+    two to three under a steady load and back to two once it drops, with
+    every call made once and none failing.
 
 - [x] 13. Live migration operations
   - `evacuate` admin call over the placement operators; refuse to start

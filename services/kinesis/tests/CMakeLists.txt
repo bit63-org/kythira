@@ -229,6 +229,11 @@ target_link_libraries(kinesis_layouts_test PRIVATE kythira_kinesis_layouts kythi
 # drain); kinesis_layouts_test covers the gateway role's migration paths.
 kythira_kinesis_test(kinesis_gateway_apart_test kinesis_gateway_apart_test.cpp)
 target_link_libraries(kinesis_gateway_apart_test PRIVATE kythira_test_support)
+# Independent layers tasks 11 and 12: the layer membership group's route,
+# a member's client and round (announce, load, the live lists, drain), and
+# core's capacity loop on the group's leader over a scripted quorum manager.
+kythira_kinesis_test(kinesis_membership_test kinesis_membership_test.cpp)
+target_link_libraries(kinesis_membership_test PRIVATE kythira_test_support)
 # Independent layers task 3: which layer may call each internal route,
 # and a node's check of its own layer identity at start (certificates from
 # the test CA).

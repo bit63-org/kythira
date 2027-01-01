@@ -240,8 +240,25 @@ public:
         _addresses.erase(std::unique(_addresses.begin(), _addresses.end()), _addresses.end());
     }
 
-    [[nodiscard]] auto addresses() const noexcept -> const std::vector<std::string>& {
+    [[nodiscard]] auto addresses() const -> std::vector<std::string> {
+        const std::scoped_lock lock(_mu);
         return _addresses;
+    }
+
+    /// Replaces the front ends (the layer membership group's live list,
+    /// task 11). Suspect marks of front ends still listed stay. An empty
+    /// list is ignored: a layer is never emptied by a round that saw none.
+    void replace(std::vector<std::string> addresses) {
+        if (addresses.empty()) {
+            return;
+        }
+        std::sort(addresses.begin(), addresses.end());
+        addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+        const std::scoped_lock lock(_mu);
+        _addresses = std::move(addresses);
+        std::erase_if(_suspect_until, [this](const auto& kv) {
+            return !std::binary_search(_addresses.begin(), _addresses.end(), kv.first);
+        });
     }
 
     /// Every front end, in the order to try them for `key`: by rendezvous
@@ -249,6 +266,8 @@ public:
     /// moved to the back in the same relative order.
     [[nodiscard]] auto order_for(const affinity_key& key) -> std::vector<std::string> {
         std::vector<std::size_t> order;
+        const auto now = _options._clock();
+        const std::scoped_lock lock(_mu);
         if (key._kind == affinity_kind::any) {
             const auto n = _addresses.size();
             const auto start = n == 0 ? 0 : _turn.fetch_add(1, std::memory_order_relaxed) % n;
@@ -260,8 +279,6 @@ public:
         }
         std::vector<std::string> live;
         std::vector<std::string> suspect;
-        const auto now = _options._clock();
-        const std::scoped_lock lock(_mu);
         for (const auto i : order) {
             const auto it = _suspect_until.find(_addresses[i]);
             if (it != _suspect_until.end() && it->second > now) {

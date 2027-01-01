@@ -570,6 +570,11 @@ jobs:
       - name: docker-kinesis-node-tests
         run: cmake --build build --target docker-kinesis-node-tests -j"$(nproc)"
 
+      # Front ends scaled up and down under load by the membership group's
+      # leader, through container-api-proxy (independent layers task 12).
+      - name: docker-kinesis-capacity-tests
+        run: cmake --build build --target docker-kinesis-capacity-tests -j"$(nproc)"
+
       - name: Podman service log
         if: always() && matrix.runtime == 'podman'
         run: tail -n 200 "$RUNNER_TEMP/podman-service.log" || true
