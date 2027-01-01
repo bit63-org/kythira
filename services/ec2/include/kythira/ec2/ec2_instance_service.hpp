@@ -200,6 +200,23 @@ public:
         (void)_instances.submit(purge_instances_command{now_ms});
     }
 
+    /// The `<item>`s of an `instancesSet` for `records`, as
+    /// DescribeInstances shows them (RunInstances answers with them).
+    [[nodiscard]] auto instance_items(const std::vector<instance_record>& records) const
+        -> std::string {
+        std::string out;
+        _network.read([&](const network_state_machine& sm) {
+            for (const auto& i : records) {
+                aws_query::xml_writer w;
+                w.open("item");
+                write_instance(w, sm, i);
+                w.close();
+                out += w.str();
+            }
+        });
+        return out;
+    }
+
 private:
     instance_store& _instances;
     network_store& _network;

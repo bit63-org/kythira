@@ -2959,7 +2959,7 @@ endif()
 # is analysed as usual.
 if(NOT KYTHIRA_EC2_FLEET)
     list(FILTER TIDY_SOURCES EXCLUDE REGEX
-        "/services/ec2/tests/ec2_(proto_vectors|fleet|link_listener|signer|helm_relay|workflow|volume_master|network_frames|network_publisher|data_groups|fleet_layer|module|batch_signer|vpc_stream|stream_refs|credentials|usage_stream|scale_harness|storage_policy|volume_link|cell_keys)_test\\.cpp$")
+        "/services/ec2/tests/ec2_(proto_vectors|fleet|link_listener|signer|helm_relay|workflow|volume_master|network_frames|network_publisher|data_groups|fleet_layer|module|batch_signer|vpc_stream|stream_refs|credentials|usage_stream|scale_harness|storage_policy|volume_link|cell_keys|instance_lifecycle)_test\\.cpp$")
     list(FILTER TIDY_SOURCES EXCLUDE REGEX
         "/services/ec2/cmd/[^/]+/ec2_module_kythira_node\\.cpp$")
 endif()

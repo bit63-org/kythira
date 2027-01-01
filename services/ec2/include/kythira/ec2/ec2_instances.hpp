@@ -54,6 +54,7 @@
 
 #include <kythira/ec2/ec2_codec.hpp>
 #include <kythira/ec2/ec2_tags.hpp>
+#include <kythira/ec2/ec2_workflows.hpp>
 
 #include "proto/ec2_id.hpp"
 
@@ -741,6 +742,14 @@ public:
     /// Runs `f` over a consistent view of every instance group.
     virtual auto read(const std::function<void(const instance_state_machine&)>& f) const
         -> void = 0;
+    /// Proposes an encoded workflow command to the instance group that
+    /// holds the workflow's instance (design "Partitioning": an instance's
+    /// workflows live in its group); the state machine's answer.
+    virtual auto propose_workflow(std::vector<std::byte> command)
+        -> std::optional<std::vector<std::byte>> = 0;
+    /// Runs `f` over the instance groups' workflows.
+    virtual auto read_workflows(const std::function<void(const workflow_state_machine&)>& f) const
+        -> void = 0;
 };
 
 /// The in-process store: one state machine behind a mutex, through the
@@ -755,11 +764,26 @@ public:
         const std::scoped_lock lock(_mutex);
         f(_sm);
     }
+    auto propose_workflow(std::vector<std::byte> command)
+        -> std::optional<std::vector<std::byte>> override {
+        const std::scoped_lock lock(_mutex);
+        return _workflows.apply(command, ++_workflow_index);
+    }
+    auto read_workflows(const std::function<void(const workflow_state_machine&)>& f) const
+        -> void override {
+        const std::scoped_lock lock(_mutex);
+        f(_workflows);
+    }
+    /// The workflow group, for a worker in the same process (unlocked:
+    /// the worker reads between its own proposals).
+    [[nodiscard]] auto workflows() const -> const workflow_state_machine* { return &_workflows; }
 
 private:
     mutable std::mutex _mutex;
     instance_state_machine _sm;
     std::uint64_t _index = 0;
+    workflow_state_machine _workflows;
+    std::uint64_t _workflow_index = 0;
 };
 
 }  // namespace kythira::ec2
