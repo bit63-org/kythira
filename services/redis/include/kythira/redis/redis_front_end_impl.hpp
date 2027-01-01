@@ -8374,15 +8374,20 @@ auto redis_front_end<Host, Logger, Metrics>::handle_hll(session& s, const redis_
             }
         }
     }
+    // The operands borrow: a value's bytes can be a view into its entry,
+    // which only the read's handle keeps alive (a remote read's entry has
+    // no other owner), so every read is kept until the count is made.
+    std::vector<read_result> reads;
     std::vector<std::optional<redis_gateway_value_bytes>> held;
     std::vector<std::string> fetched;
     std::vector<std::optional<redis_pfcount_operand>> operands;
+    reads.reserve(keys.size());
     held.reserve(keys.size());
     fetched.reserve(keys.size());
     operands.reserve(keys.size());
     for (std::size_t i = 1; i < a.size(); ++i) {
         const auto& key = a[i];
-        auto r = read_local(s, key);
+        auto& r = reads.emplace_back(read_local(s, key));
         if (r._error.empty()) {
             if (!r._entry || is_expired(*r._entry)) {
                 operands.emplace_back();
