@@ -345,58 +345,84 @@ tests/test_commands.py::TestRedisCommands::test_sort_ro
 tests/test_commands.py::TestRedisCommands::test_sort_issue_924
 tests/test_commands.py::TestRedisCommands::test_hgetex_zero_expiry_options_are_mutually_exclusive
 tests/test_commands.py::TestRedisCommands::test_hsetex_zero_expiry_options_are_mutually_exclusive
+tests/test_commands.py::TestRedisCommands::test_config_get
+tests/test_commands.py::TestRedisCommands::test_config_get_multi_params
+tests/test_commands.py::TestRedisCommands::test_config_resetstat
+tests/test_commands.py::TestRedisCommands::test_debug_segfault
+tests/test_commands.py::TestRedisCommands::test_failover
+tests/test_commands.py::TestRedisCommands::test_latency_doctor_not_implemented
+tests/test_commands.py::TestRedisCommands::test_latency_graph_not_implemented
+tests/test_commands.py::TestRedisCommands::test_latency_histogram_not_implemented
+tests/test_commands.py::TestRedisCommands::test_latency_history
+tests/test_commands.py::TestRedisCommands::test_latency_latest
+tests/test_commands.py::TestRedisCommands::test_latency_reset
+tests/test_commands.py::TestRedisCommands::test_lolwut
+tests/test_commands.py::TestRedisCommands::test_lolwut_v8_and_higher
+tests/test_commands.py::TestRedisCommands::test_memory_malloc_stats
+tests/test_commands.py::TestRedisCommands::test_memory_stats
+tests/test_commands.py::TestRedisCommands::test_shutdown
+tests/test_commands.py::TestRedisCommands::test_shutdown_with_params
+tests/test_commands.py::TestRedisCommands::test_time
+tests/test_commands.py::TestRedisCommands::test_role
+tests/test_commands.py::TestRedisCommands::test_expireat_datetime
+tests/test_commands.py::TestRedisCommands::test_expireat_no_key
+tests/test_commands.py::TestRedisCommands::test_expireat_option_gt
+tests/test_commands.py::TestRedisCommands::test_expireat_option_lt
+tests/test_commands.py::TestRedisCommands::test_expireat_option_nx
+tests/test_commands.py::TestRedisCommands::test_expireat_option_xx
+tests/test_commands.py::TestRedisCommands::test_expireat_unixtime
+tests/test_commands.py::TestRedisCommands::test_getex
+tests/test_commands.py::TestRedisCommands::test_pexpireat_datetime
+tests/test_commands.py::TestRedisCommands::test_pexpireat_no_key
+tests/test_commands.py::TestRedisCommands::test_pexpireat_option_gt
+tests/test_commands.py::TestRedisCommands::test_pexpireat_option_lt
+tests/test_commands.py::TestRedisCommands::test_pexpireat_option_nx
+tests/test_commands.py::TestRedisCommands::test_pexpireat_option_xx
+tests/test_commands.py::TestRedisCommands::test_pexpireat_unixtime
+tests/test_commands.py::TestRedisCommands::test_set_exat_timedelta
+tests/test_commands.py::TestRedisCommands::test_set_pxat_timedelta
+tests/test_commands.py::TestRedisCommands::test_command_getkeys
+tests/test_commands.py::TestRedisCommands::test_client_getredir
+tests/test_commands.py::TestRedisCommands::test_client_info
+tests/test_commands.py::TestRedisCommands::test_client_kill
+tests/test_commands.py::TestRedisCommands::test_client_kill_filter_by_addr
+tests/test_commands.py::TestRedisCommands::test_client_kill_filter_by_id
+tests/test_commands.py::TestRedisCommands::test_client_kill_filter_by_laddr
+tests/test_commands.py::TestRedisCommands::test_client_list
+tests/test_commands.py::TestRedisCommands::test_client_list_after_client_setname
+tests/test_commands.py::TestRedisCommands::test_client_list_client_id
+tests/test_commands.py::TestRedisCommands::test_client_list_replica
+tests/test_commands.py::TestRedisCommands::test_client_list_types_not_replica
+tests/test_commands.py::TestRedisCommands::test_client_no_evict
+tests/test_commands.py::TestRedisCommands::test_client_reply
+tests/test_commands.py::TestRedisCommands::test_client_trackinginfo
+tests/test_commands.py::TestRedisCommands::test_client_unblock
+tests/test_commands.py::TestRedisCommands::test_config_set
+tests/test_commands.py::TestRedisCommands::test_config_set_multi_params
+tests/test_commands.py::TestRedisCommands::test_client_pause
+tests/test_commands.py::TestRedisCommands::test_client_pause_all
+tests/test_commands.py::TestRedisCommands::test_client_unpause
+tests/test_commands.py::TestRedisCommands::test_slowlog_get
+tests/test_commands.py::TestRedisCommands::test_slowlog_get_limit
+tests/test_commands.py::TestRedisCommands::test_slowlog_length
+tests/test_pipeline.py::TestPipeline::test_watch_exec_no_unwatch
+tests/test_pipeline.py::TestPipeline::test_watch_reset_unwatch
+tests/test_monitor.py::TestMonitor::test_wait_command_not_found
+tests/test_monitor.py::TestMonitor::test_response_values
+tests/test_monitor.py::TestMonitor::test_command_with_quoted_key
+tests/test_monitor.py::TestMonitor::test_command_with_binary_data
+tests/test_monitor.py::TestMonitor::test_command_with_escaped_data
 
 # Left out:
-# tests/test_commands.py::TestRedisCommands::test_auth: needs CONFIG GET/SET, which Kythira does not offer
-# tests/test_commands.py::TestRedisCommands::test_client_getredir: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_info: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_kill: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_kill_filter_by_addr: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_kill_filter_by_id: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_kill_filter_by_laddr: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_kill_filter_by_user: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_list: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_list_after_client_setname: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_list_client_id: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_list_replica: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_list_types_not_replica: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_no_evict: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_pause: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_pause_all: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_reply: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_tracking: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_trackinginfo: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_unblock: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_client_unpause: CLIENT LIST, INFO, KILL, PAUSE, UNPAUSE, REPLY, TRACKING, TRACKINGINFO, UNBLOCK, GETREDIR and NO-EVICT are not offered (CLIENT ID, GETNAME, SETNAME and SETINFO are)
-# tests/test_commands.py::TestRedisCommands::test_command_getkeys: COMMAND GETKEYS and GETKEYSANDFLAGS are not offered
-# tests/test_commands.py::TestRedisCommands::test_command_getkeysandflags: COMMAND GETKEYS and GETKEYSANDFLAGS are not offered
+# tests/test_commands.py::TestRedisCommands::test_auth: sets requirepass with CONFIG SET, which Kythira keeps immutable (users come from the ACL)
+# tests/test_commands.py::TestRedisCommands::test_client_kill_filter_by_user: creates a user with ACL SETUSER, which needs KYTHIRA_REDIS_ACL_MODE=catalog; this run reads an ACL file
+# tests/test_commands.py::TestRedisCommands::test_client_tracking: CLIENT TRACKING comes with client-side caching (task 46)
+# tests/test_commands.py::TestRedisCommands::test_command_getkeysandflags: expects Redis's per-key flags (access, delete, insert); Kythira's key flags follow the command's read or write access
 # tests/test_commands.py::TestRedisCommands::test_command_list: expects more than 300 commands; Kythira lists only what it ships
 # tests/test_commands.py::TestRedisCommands::test_copy_to_another_database: Kythira has only database 0
-# tests/test_commands.py::TestRedisCommands::test_expireat_datetime: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_expireat_no_key: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_expireat_option_gt: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_expireat_option_lt: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_expireat_option_nx: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_expireat_option_xx: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_expireat_unixtime: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_getex: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_memory_malloc_stats: MEMORY STATS and MALLOC-STATS are not offered (MEMORY USAGE is)
-# tests/test_commands.py::TestRedisCommands::test_memory_stats: MEMORY STATS and MALLOC-STATS are not offered (MEMORY USAGE is)
 # tests/test_commands.py::TestRedisCommands::test_mset_on_cluster_multiple_slots: checks a cluster client refusal; this run is a standalone client
 # tests/test_commands.py::TestRedisCommands::test_object: OBJECT REFCOUNT is not offered (ENCODING is)
-# tests/test_commands.py::TestRedisCommands::test_pexpireat_datetime: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_pexpireat_no_key: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_pexpireat_option_gt: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_pexpireat_option_lt: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_pexpireat_option_nx: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_pexpireat_option_xx: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_pexpireat_unixtime: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
 # tests/test_commands.py::TestRedisCommands::test_select: Kythira has only database 0
-# tests/test_commands.py::TestRedisCommands::test_set_exat_timedelta: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_set_pxat_timedelta: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_pipeline.py::TestPipeline::test_watch_exec_no_unwatch: needs MONITOR, which Kythira does not offer
-# tests/test_pipeline.py::TestPipeline::test_watch_reset_unwatch: needs MONITOR, which Kythira does not offer
-# tests/test_commands.py::TestRedisCommands::test_slowlog_get: needs CONFIG GET/SET, which Kythira does not offer
-# tests/test_commands.py::TestRedisCommands::test_slowlog_get_limit: needs CONFIG GET/SET, which Kythira does not offer
-# tests/test_commands.py::TestRedisCommands::test_slowlog_length: needs CONFIG GET/SET, which Kythira does not offer
 # tests/test_hash.py (HEXPIRE to HSETEX): redis-py skips them below Redis 7.3.240, and Kythira announces 7.0.0; with 8.0.0 announced all pass locally but the three that read TIME (test_hgetex_expiration_configs, test_hsetex_expiration_pxat_and_fnx, test_hsetex_expiration_exat_and_fxx)
+# tests/test_commands.py::TestRedisCommands::test_lastsave: LASTSAVE comes with the persistence commands (task 48)
+# tests/test_monitor.py::TestMonitor::test_lua_script: the script reads a key it does not declare, which a Kythira script cannot (its keys pick the group it runs on)

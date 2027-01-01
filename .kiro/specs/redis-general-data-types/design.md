@@ -882,6 +882,18 @@ follows D19 with a table of Redis 7.4's subcommands, each served, inert
 or refused (redis_debug.hpp); `OBJECT` builds Redis's line from
 `OBJECT ENCODING`, `OBJECT IDLETIME` and `DUMP`'s length.
 
+As built (task 45, last part): the three client libraries' own tests of
+these commands run in the client-suite job, and what they found is
+fixed. `SLOWLOG` logs itself and keeps a container command's subcommand
+(`CONFIG SET`), as Redis does; values stay redacted. `COMMAND LIST`
+takes `FILTERBY`. `INFO`, `TIME`, `COMMAND`, `LOLWUT` and `CONFIG GET`
+read only the node's own state, so they queue in `MULTI` and answer at
+`EXEC`. Left out, with reasons in the lists: `CLIENT TRACKING` (task
+46), `LASTSAVE` (task 48), tests that create users (the run reads an
+ACL file), `WAITAOF` with no replicas (D18 counts Raft followers), and
+`COMMAND GETKEYSANDFLAGS`'s per-key flags, which follow the command's
+read or write access rather than Redis's key specifications.
+
 ### Component 22: Redis 8 types
 
 Each type is a command family registered in the command registry with its

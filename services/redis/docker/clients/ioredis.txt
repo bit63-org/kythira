@@ -3,7 +3,7 @@
 
 # ioredis's own functional tests that the client-suite run selects
 # (.kiro/specs/redis-general-data-types Requirement 23.3): the tests in
-# test/functional/{transaction,pipeline,watch-exec,hgetall,scan_stream,string_numbers,send_command,autopipelining,connection,duplicate,lazy_connect,ready_check,transformer}.ts
+# test/functional/{transaction,pipeline,watch-exec,hgetall,scan_stream,string_numbers,send_command,autopipelining,connection,duplicate,lazy_connect,ready_check,transformer,monitor,client_info}.ts
 # that exercise what Kythira ships, at the ioredis release
 # services/redis/docker/clients/Dockerfile pins. One mocha full title
 # per line; kythira-setup.ts skips every test not listed. The whole of
@@ -152,14 +152,26 @@ httl should return -2 for non-existing field
 httl should return -1 for field without expiry
 httl should return ttl in seconds for field with expiry
 httl should return ttl, -1, and -2 for mixed fields
+monitor should receive commands
+monitor should reject processing commands
+monitor should report being in 'monitor' mode
+monitor should continue monitoring after reconnection
+monitor should wait for the ready event before monitoring
+clientInfo Redis should send client info by default
+clientInfo Redis should not send client info when disableClientInfo is true
+clientInfo Redis should append tag to library name when clientInfoTag is set
+clientInfo Redis should send client info after reconnection
+clientInfo Error handling should handle server that doesn't support CLIENT SETINFO
+clientInfo Cluster should send client info by default
+clientInfo Cluster should propagate disableClientInfo to child nodes
+transaction #exec should batch all commands before ready event
+pipeline exec should batch all commands before ready event
+pipeline exec should check and load uniq scripts only
 
 # Left out:
-# transaction #exec should batch all commands before ready event: queues CONFIG GET in the MULTI; CONFIG is not offered
 # pipeline custom commands should work: defineCommand runs Lua (EVALSHA/EVAL); scripting is not shipped
 # pipeline custom commands should support callbacks: defineCommand runs Lua; scripting is not shipped
 # pipeline custom commands should be supported in transaction blocks: defineCommand runs Lua; scripting is not shipped
-# pipeline exec should batch all commands before ready event: needs CONFIG GET, which Kythira does not offer
-# pipeline exec should check and load uniq scripts only: needs Lua scripting and MONITOR
 # pipeline exec should support parallel script execution: defineCommand runs Lua; scripting is not shipped
 # pipeline exec should reload scripts on redis restart (reconnect): defineCommand runs Lua; scripting is not shipped
 # *scanStream hscanStream should recognize `NOVALUES`: HSCAN NOVALUES is Redis 7.4; Kythira answers as Redis 7.2 does
@@ -171,3 +183,4 @@ httl should return ttl, -1, and -2 for mixed fields
 # duplicate clone the options: asserts the default port 6379; the run points ioredis's defaults at the cluster instead
 # connection readOnly should send readonly command before other commands: talks to a MockServer on localhost:30001; the run points ioredis's default host at the cluster, so the client never reaches the mock
 # hgetdel, hgetex and hsetex (test/functional/commands, 18 tests): they skip themselves below Redis 8.0, and Kythira announces 7.0.0; with 8.0.0 announced all 18 pass locally
+# monitor rejects when monitor is disabled: creates a user with ACL SETUSER, which needs KYTHIRA_REDIS_ACL_MODE=catalog; this run reads an ACL file

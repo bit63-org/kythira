@@ -128,7 +128,7 @@ run_ioredis() {
     cd /opt/ioredis || return 1
     files=""
     for f in transaction pipeline watch-exec hgetall scan_stream string_numbers send_command \
-             autopipelining connection duplicate lazy_connect ready_check transformer \
+             autopipelining connection duplicate lazy_connect ready_check transformer monitor client_info \
              hexpire commands/hexpireat commands/hexpiretime commands/hpersist \
              commands/hpttl commands/httl; do
         files="$files test/functional/$f.ts"

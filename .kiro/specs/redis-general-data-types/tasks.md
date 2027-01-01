@@ -572,7 +572,7 @@ is extended as the rest land.
     DB`, `SWAPDB` as one catalog entry, per-db `FLUSHDB`, ACL and `INFO`
   - _Requirements: 43.1-43.4_
 
-- [ ] 45. Server and client surface
+- [x] 45. Server and client surface
   - `CONFIG` with the parameter table (mapped, emulated, inert), `CLIENT`
     subcommands with cluster-wide `LIST`/`KILL`/`PAUSE`, `MONITOR`, `WAIT`
     and `WAITAOF` (D18), `LATENCY`, `MEMORY`, full `INFO`, `ROLE`, `TIME`,
