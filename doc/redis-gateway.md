@@ -1211,6 +1211,11 @@ errors in the same order, limits, deadlines and immutable-value rule as
 the other collections. They need format level 8 (`KYTHIRA.FORMAT UPGRADE
 8`), and a build without Lua does not have them.
 
+- Lex ranges (`BYLEX`, `ZRANGEBYLEX`, `ZLEXCOUNT`, `ZREMRANGEBYLEX`)
+  assume every member has the same score. Redis calls the answer for a set
+  with several scores undefined; Kythira walks the set the way Redis walks
+  a set of up to 128 members, so such sets answer exactly as Redis does,
+  and a larger one answers the same on every replica.
 - A sorted set is stored in chunks of at most 128 members in (score,
   member) order, with an index by member, so a write copies the chunks it
   touches and the index, never the whole set. The engine store keeps one

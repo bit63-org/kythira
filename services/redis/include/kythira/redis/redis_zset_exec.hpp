@@ -296,16 +296,106 @@ struct lex_bound {
     return {first, std::max(first, last)};
 }
 
-/// The ranks `[first, last)` of the elements inside a lex range. As in
-/// Redis, lex ranges assume every element has the same score; the answer
-/// for a set with several scores is whatever the walk finds.
+/// Whether the lex range `min..max` can hold nothing whatever the set
+/// holds (Redis's sdscmplex test in zslIsInLexRange): `-` and `+` count as
+/// exclusive, so `- -` and `+ +` are empty too.
+[[nodiscard]] inline auto lex_range_is_empty(const lex_bound& min, const lex_bound& max) -> bool {
+    using k = lex_bound::kind;
+    const auto rank = [](const lex_bound& b) {
+        return b._kind == k::min ? 0 : b._kind == k::max ? 2 : 1;
+    };
+    int cmp = rank(min) - rank(max);
+    if (cmp == 0 && min._kind == k::value) {
+        cmp = min._value.compare(max._value);
+    }
+    const bool exclusive =
+        min._kind != k::value || max._kind != k::value || min._exclusive || max._exclusive;
+    return cmp > 0 || (cmp == 0 && exclusive);
+}
+
+/// The ranks `[first, last)` of the elements inside a lex range. Lex
+/// ranges assume every element has the same score. When they do, a binary
+/// search finds the range. When they don't, Redis leaves the answer
+/// undefined; this walks the set the way Redis walks a listpack
+/// (zzlFirstInLexRange), so small sets answer exactly as Redis does and
+/// every replica reaches the same answer: nothing unless the first element
+/// is at most `max` and the last at least `min`, then from the first
+/// element at least `min` while elements stay at most `max`.
 [[nodiscard]] inline auto lex_span(const redis_zset& z, const lex_bound& min, const lex_bound& max)
     -> std::pair<std::size_t, std::size_t> {
-    const auto first =
-        z.partition([&](const redis_zset_entry& e) { return !above_min(min, e._member); });
-    const auto last =
-        z.partition([&](const redis_zset_entry& e) { return below_max(max, e._member); });
-    return {first, std::max(first, last)};
+    if (z.empty() || lex_range_is_empty(min, max)) {
+        return {0, 0};
+    }
+    const auto n = z.size();
+    // Equal as doubles, so -0 and 0 count as one score, as in Redis.
+    if (z.at(0)._score == z.at(n - 1)._score) {
+        const auto first =
+            z.partition([&](const redis_zset_entry& e) { return !above_min(min, e._member); });
+        const auto last =
+            z.partition([&](const redis_zset_entry& e) { return below_max(max, e._member); });
+        return {first, std::max(first, last)};
+    }
+    if (!above_min(min, z.at(n - 1)._member) || !below_max(max, z.at(0)._member)) {
+        return {0, 0};
+    }
+    std::size_t first = n;
+    z.visit(0, n - 1, [&](std::size_t rank, const redis_zset_entry& e) {
+        if (above_min(min, e._member)) {
+            first = rank;
+            return false;
+        }
+        return true;
+    });
+    std::size_t end = first;
+    if (first < n) {
+        z.visit(first, n - 1, [&](std::size_t rank, const redis_zset_entry& e) {
+            if (!below_max(max, e._member)) {
+                return false;
+            }
+            end = rank + 1;
+            return true;
+        });
+    }
+    return {first, end};
+}
+
+/// The ranks `[first, last)` a reversed lex range walks, the mirror of
+/// `lex_span` (zzlLastInLexRange): from the last element at most `max`
+/// back while elements stay at least `min`. The same as `lex_span` when
+/// every score is equal.
+[[nodiscard]] inline auto lex_span_reversed(const redis_zset& z, const lex_bound& min,
+                                            const lex_bound& max)
+    -> std::pair<std::size_t, std::size_t> {
+    if (z.empty() || lex_range_is_empty(min, max)) {
+        return {0, 0};
+    }
+    const auto n = z.size();
+    if (z.at(0)._score == z.at(n - 1)._score) {
+        return lex_span(z, min, max);
+    }
+    if (!above_min(min, z.at(n - 1)._member) || !below_max(max, z.at(0)._member)) {
+        return {0, 0};
+    }
+    std::optional<std::size_t> top;
+    z.visit_backwards(n - 1, 0, [&](std::size_t rank, const redis_zset_entry& e) {
+        if (below_max(max, e._member)) {
+            top = rank;
+            return false;
+        }
+        return true;
+    });
+    if (!top) {
+        return {0, 0};
+    }
+    std::size_t first = *top + 1;
+    z.visit_backwards(*top, 0, [&](std::size_t rank, const redis_zset_entry& e) {
+        if (!above_min(min, e._member)) {
+            return false;
+        }
+        first = rank;
+        return true;
+    });
+    return {first, *top + 1};
 }
 
 /// Redis's rank window: negative indexes from the end, clamped. Empty when
@@ -591,7 +681,8 @@ inline auto range_entries(const redis_zset& z, const read_query& q)
     }
     const auto [first, end] = q._kind == read_query::kind::score
                                   ? score_span(z, q._score_min, q._score_max)
-                                  : lex_span(z, q._lex_min, q._lex_max);
+                              : q._reverse ? lex_span_reversed(z, q._lex_min, q._lex_max)
+                                           : lex_span(z, q._lex_min, q._lex_max);
     // A negative offset skips everything (Redis's `while (offset--)`), and
     // an offset past the end finds nothing; a negative limit is no limit.
     if (q._offset < 0 || first >= end || static_cast<std::uint64_t>(q._offset) >= end - first) {
