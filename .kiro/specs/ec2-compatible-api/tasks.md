@@ -701,9 +701,21 @@ is one PR unless noted.
     route to a gone gateway goes as an interface route to the gateway's
     ID, which no interface holds, so it keeps dropping what it matches.
     `DescribeRouteTables` shows `gatewayId` / `egressOnlyInternetGatewayId`
-    and filters by them. Still open: the regional edge group with the
-    internet gateway records and the gateway operations, public pools,
-    Elastic IPs, NAT gateways, edge peers in `TunnelPeers`, metering.
+    and filters by them.
+  - Part done (January 1, 2027): the regional `edge` group's state
+    machine (`ec2_edge_group.hpp`) with internet gateways and the
+    edge-table sequence, hosted in process by `local_network_store`, and
+    the eight gateway operations (`ec2_gateway_service.hpp`): attach
+    commits in the edge group and then in the VPC's network group
+    (undoing the first if the second refuses), detach the other way, a
+    route's `GatewayId` checked against the regional record
+    (`InvalidInternetGatewayID.NotFound`), 5 internet gateways an account
+    by default, and `CreateEgressOnlyInternetGateway` with ClientToken.
+    Still open: the default VPC's internet gateway and route (EC2 makes
+    both; they matter once public addresses exist), public pools,
+    Elastic IPs, NAT gateways, the edge table's deltas and snapshots to
+    edge servers with `edge_applied`, edge peers in `TunnelPeers`,
+    hosting the edge group in `ec2_node`'s replicated layer, metering.
 
 - [ ] 17b. Security groups
   - Group and rule model in the VPC's network group: `CreateSecurityGroup`,

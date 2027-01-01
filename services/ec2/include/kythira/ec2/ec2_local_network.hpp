@@ -4,9 +4,10 @@
 #pragma once
 
 /// @file ec2_local_network.hpp
-/// @brief The in-process `network_store`: one catalog and one network
-///        state machine behind a mutex, so a single `ec2_node` serves the
-///        VPC operations without a cluster (task 10).
+/// @brief The in-process `network_store`: one catalog, one network and
+///        one edge state machine behind a mutex, so a single `ec2_node`
+///        serves the VPC and gateway operations without a cluster (tasks
+///        10 and 17a).
 ///
 /// Commands go through the state machines' byte encodings, exactly as a
 /// Raft group would apply them, so the local mode exercises the same codec
@@ -26,7 +27,7 @@
 
 namespace kythira::ec2 {
 
-class local_network_store final : public network_store {
+class local_network_store final : public network_store, public edge_store {
 public:
     local_network_store() = default;
 
@@ -59,12 +60,28 @@ public:
         read(_network);
     }
 
+    // The region's edge group (task 17a), in process like the others.
+    auto edge_group() -> edge_store* override { return this; }
+
+    auto edge(const edge_command& c) -> std::optional<edge_result> override {
+        const std::scoped_lock lock(_mutex);
+        return decode_edge_result(_edge.apply(encode_command(c), ++_edge_index));
+    }
+
+    auto read_edge(const std::function<void(const edge_state_machine&)>& read) const
+        -> void override {
+        const std::scoped_lock lock(_mutex);
+        read(_edge);
+    }
+
 private:
     mutable std::mutex _mutex;
     catalog_state_machine _catalog;
     network_state_machine _network;
+    edge_state_machine _edge;
     std::uint64_t _catalog_index = 0;
     std::uint64_t _network_index = 0;
+    std::uint64_t _edge_index = 0;
 };
 
 }  // namespace kythira::ec2

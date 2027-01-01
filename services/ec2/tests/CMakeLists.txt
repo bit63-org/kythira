@@ -146,6 +146,11 @@ kythira_ec2_test(ec2_security_groups_test ec2_security_groups_test.cpp)
 # the account quotas). Needs no antikythera types.
 kythira_ec2_test(ec2_security_group_service_test ec2_security_group_service_test.cpp)
 
+# Task 17a, Requirements 19.3 and 19.4: the regional edge group's internet
+# gateways and the gateway operations through the front end (attach,
+# detach, routes that go blackhole, quotas). Needs no antikythera types.
+kythira_ec2_test(ec2_gateway_service_test ec2_gateway_service_test.cpp)
+
 # The tests below use antikythera's link codecs, which need std::expected:
 # only where the top level set KYTHIRA_EC2_FLEET (GCC 13+, Clang 19+).
 if(KYTHIRA_EC2_FLEET)

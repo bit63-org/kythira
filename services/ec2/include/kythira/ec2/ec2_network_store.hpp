@@ -14,6 +14,7 @@
 #include <kythira/ec2/ec2_client_token.hpp>
 #include <kythira/ec2/ec2_front_end.hpp>
 #include <kythira/ec2/ec2_ids.hpp>
+#include <kythira/ec2/ec2_edge_group.hpp>
 #include <kythira/ec2/ec2_network_group.hpp>
 
 #include <raft/aws_ec2_protocol.hpp>
@@ -47,6 +48,9 @@ public:
     /// Runs `read` over a consistent view of every network group.
     virtual auto read(const std::function<void(const network_state_machine&)>& read) const
         -> void = 0;
+    /// The region's edge group (task 17a), or nullptr where it is not
+    /// hosted yet; the gateway operations are then not served.
+    virtual auto edge_group() -> edge_store* { return nullptr; }
 };
 
 namespace vpc_detail {

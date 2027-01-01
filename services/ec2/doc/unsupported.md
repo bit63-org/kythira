@@ -77,7 +77,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `AssociateTrunkInterface` | none (out of scope) | Trunk interfaces have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `AttachClassicLinkVpc` | none (out of scope) | EC2-Classic is retired on AWS and has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `AttachImageWatermark` | none (out of scope) | Image watermarks are not in the spec. | `UnsupportedOperation`, HTTP 400 |
-| `AttachInternetGateway` | task 13 (refusal) | Internet gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `AttachNetworkInterface` | task 13 | Needs instances; task 10 built the network group's attach and detach, which task 13 drives with the frame workflow. | `UnsupportedOperation`, HTTP 400 |
 | `AttachVerifiedAccessTrustProvider` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `AttachVolume` | task 13 | Needs instances; the volume master's attach and detach are built, task 13 drives them. | `UnsupportedOperation`, HTTP 400 |
@@ -116,7 +115,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `CreateCustomerGateway` | none (out of scope) | Site-to-site VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateDelegateMacVolumeOwnershipTask` | none (out of scope) | Mac instances have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateDhcpOptions` | none (out of scope) | DHCP option sets have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
-| `CreateEgressOnlyInternetGateway` | task 13 (refusal) | Egress-only internet gateways have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `CreateFleet` | none (out of scope) | EC2 Fleet has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateFlowLogs` | none (out of scope) | Flow logs have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `CreateFpgaImage` | none (out of scope) | FPGA images have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -125,7 +123,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `CreateInstanceConnectEndpoint` | none (out of scope) | EC2 Instance Connect endpoints have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateInstanceEventWindow` | none (out of scope) | Scheduled-event windows have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateInstanceExportTask` | none (out of scope) | Export tasks have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `CreateInternetGateway` | task 13 (refusal) | Internet gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `CreateInterruptibleCapacityReservationAllocation` | none (out of scope) | Capacity reservations have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateIpam` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateIpamExternalResourceVerificationToken` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -212,14 +209,12 @@ The `Planned` column says which task of the spec takes the operation:
 | `DeleteCoipPool` | none (out of scope) | Outposts customer-owned IP pools have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteCustomerGateway` | none (out of scope) | Site-to-site VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteDhcpOptions` | none (out of scope) | DHCP option sets have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
-| `DeleteEgressOnlyInternetGateway` | task 13 (refusal) | Egress-only internet gateways have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `DeleteFleets` | none (out of scope) | EC2 Fleet has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteFlowLogs` | none (out of scope) | Flow logs have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteFpgaImage` | none (out of scope) | FPGA images have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteImageUsageReport` | none (out of scope) | Image usage reports are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteInstanceConnectEndpoint` | none (out of scope) | EC2 Instance Connect endpoints have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteInstanceEventWindow` | none (out of scope) | Scheduled-event windows have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DeleteInternetGateway` | task 13 (refusal) | Internet gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `DeleteIpam` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteIpamExternalResourceVerificationToken` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteIpamInternetRegistryAssociation` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -337,7 +332,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeCustomerGateways` | none (out of scope) | Site-to-site VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeDeclarativePoliciesReports` | none (out of scope) | AWS Organizations declarative policies have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeDhcpOptions` | none (out of scope) | DHCP option sets have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeEgressOnlyInternetGateways` | task 13 (empty list) | Egress-only internet gateways have no antikythera backing yet (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeElasticGpus` | none (out of scope) | Elastic Graphics is retired on AWS. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeExportImageTasks` | none (out of scope) | Export tasks have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeExportTasks` | none (out of scope) | Export tasks have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -374,7 +368,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeInstanceTopology` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeInstanceTypeOfferings` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeInstances` | task 13 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeInternetGateways` | task 13 (empty list) | Internet gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeIpamByoasn` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeIpamExternalResourceVerificationTokens` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeIpamInternetRegistryAssociations` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -486,7 +479,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeVpnGateways` | none (out of scope) | Site-to-site VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DetachClassicLinkVpc` | none (out of scope) | EC2-Classic is retired on AWS and has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DetachImageWatermark` | none (out of scope) | Image watermarks are not in the spec. | `UnsupportedOperation`, HTTP 400 |
-| `DetachInternetGateway` | task 13 (refusal) | Internet gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `DetachNetworkInterface` | task 13 | Needs instances; task 10 built the network group's attach and detach, which task 13 drives with the frame workflow. | `UnsupportedOperation`, HTTP 400 |
 | `DetachVerifiedAccessTrustProvider` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DetachVolume` | task 13 | Needs instances; the volume master's attach and detach are built, task 13 drives them. | `UnsupportedOperation`, HTTP 400 |
