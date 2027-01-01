@@ -40,6 +40,8 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -72,6 +74,46 @@ struct internet_gateway_record {
         -> bool = default;
 };
 
+/// An Elastic IP address's association with one private address of one
+/// interface.
+struct address_association {
+    std::uint64_t _id = 0;  ///< eipassoc-
+    std::uint64_t _interface_id = 0;
+    std::uint64_t _vpc_id = 0;
+    std::uint32_t _private_ip = 0;
+    std::uint64_t _instance_id = 0;  ///< the interface's instance when made, for display
+    friend auto operator==(const address_association&, const address_association&)
+        -> bool = default;
+};
+
+/// An Elastic IP address (domain `vpc`) from the region's public pool.
+struct address_record {
+    std::uint64_t _id = 0;  ///< eipalloc-
+    std::string _account{};
+    std::uint32_t _public_ip = 0;
+    tag_map _tags{};
+    std::optional<address_association> _association{};
+    friend auto operator==(const address_record&, const address_record&) -> bool = default;
+};
+
+namespace edge_detail {
+
+inline auto put(codec::writer& w, const address_association& a) -> void {
+    w.u64(a._id).u64(a._interface_id).u64(a._vpc_id).u32(a._private_ip).u64(a._instance_id);
+}
+
+inline auto get_association(codec::reader& r) -> address_association {
+    address_association a;
+    a._id = r.u64();
+    a._interface_id = r.u64();
+    a._vpc_id = r.u64();
+    a._private_ip = r.u32();
+    a._instance_id = r.u64();
+    return a;
+}
+
+}  // namespace edge_detail
+
 // ---- commands ---------------------------------------------------------------
 
 struct create_internet_gateway_command {
@@ -95,14 +137,51 @@ struct detach_gateway_from_vpc_command {
     std::uint64_t _vpc_id = 0;
 };
 
+/// AllocateAddress: the lowest free address of the pools (region
+/// configuration, carried in the command so every replica picks the
+/// same one), or `_address` when the caller asks for one.
+struct allocate_address_command {
+    std::string _account{};
+    std::uint64_t _allocation_id = 0;
+    std::vector<ipv4_cidr> _pools{};
+    std::uint32_t _address = 0;  ///< 0: any
+    tag_map _tags{};
+    std::uint32_t _limit = 5;  ///< the account's Elastic IPs a region
+};
+struct release_address_command {
+    std::string _account{};
+    std::uint64_t _allocation_id = 0;
+};
+/// AssociateAddress: the interface, its VPC and private address as the
+/// VPC's network group holds them (the caller reads them first).
+struct associate_address_command {
+    std::string _account{};
+    std::uint64_t _allocation_id = 0;
+    address_association _association{};
+    bool _allow_reassociation = false;
+};
+/// DisassociateAddress, by association ID; `_interface_id` non-zero drops
+/// every association of that interface instead (its deletion).
+struct disassociate_address_command {
+    std::string _account{};
+    std::uint64_t _association_id = 0;
+    std::uint64_t _interface_id = 0;
+};
+
 using edge_command = std::variant<create_internet_gateway_command, delete_internet_gateway_command,
-                                  attach_gateway_to_vpc_command, detach_gateway_from_vpc_command>;
+                                  attach_gateway_to_vpc_command, detach_gateway_from_vpc_command,
+                                  allocate_address_command, release_address_command,
+                                  associate_address_command, disassociate_address_command>;
 
 struct edge_result {
     std::string _code{};
     std::string _message{};
     bool _duplicate = false;      ///< a retried proposal: nothing changed
     std::uint64_t _sequence = 0;  ///< the edge-table sequence after the command
+    /// allocate_address: the public address given out.
+    std::uint32_t _public_ip = 0;
+    /// associate_address: the association it replaced, if any.
+    std::uint64_t _replaced = 0;
     friend auto operator==(const edge_result&, const edge_result&) -> bool = default;
 
     [[nodiscard]] auto ok() const -> bool { return _code.empty(); }
@@ -126,8 +205,26 @@ inline constexpr std::uint8_t k_edge_command_version = 1;
                 w.u32(v._limit);
             } else if constexpr (std::is_same_v<T, delete_internet_gateway_command>) {
                 w.str(v._account).u64(v._gateway_id);
-            } else {
+            } else if constexpr (std::is_same_v<T, attach_gateway_to_vpc_command> ||
+                                 std::is_same_v<T, detach_gateway_from_vpc_command>) {
                 w.str(v._account).u64(v._gateway_id).u64(v._vpc_id);
+            } else if constexpr (std::is_same_v<T, allocate_address_command>) {
+                w.str(v._account).u64(v._allocation_id);
+                w.u32(static_cast<std::uint32_t>(v._pools.size()));
+                for (const auto& c : v._pools) {
+                    put(w, c);
+                }
+                w.u32(v._address);
+                put(w, v._tags);
+                w.u32(v._limit);
+            } else if constexpr (std::is_same_v<T, release_address_command>) {
+                w.str(v._account).u64(v._allocation_id);
+            } else if constexpr (std::is_same_v<T, associate_address_command>) {
+                w.str(v._account).u64(v._allocation_id);
+                edge_detail::put(w, v._association);
+                w.boolean(v._allow_reassociation);
+            } else {
+                w.str(v._account).u64(v._association_id).u64(v._interface_id);
             }
         },
         c);
@@ -174,6 +271,43 @@ inline constexpr std::uint8_t k_edge_command_version = 1;
             out = std::move(c);
             break;
         }
+        case 4: {
+            allocate_address_command c;
+            c._account = r.str();
+            c._allocation_id = r.u64();
+            for (auto n = r.count(5); n > 0; --n) {
+                c._pools.push_back(get4(r));
+            }
+            c._address = r.u32();
+            c._tags = get_tags(r);
+            c._limit = r.u32();
+            out = std::move(c);
+            break;
+        }
+        case 5: {
+            release_address_command c;
+            c._account = r.str();
+            c._allocation_id = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 6: {
+            associate_address_command c;
+            c._account = r.str();
+            c._allocation_id = r.u64();
+            c._association = edge_detail::get_association(r);
+            c._allow_reassociation = r.boolean();
+            out = std::move(c);
+            break;
+        }
+        case 7: {
+            disassociate_address_command c;
+            c._account = r.str();
+            c._association_id = r.u64();
+            c._interface_id = r.u64();
+            out = std::move(c);
+            break;
+        }
         default:
             throw ec2_codec_error("ec2 codec: unknown edge command");
     }
@@ -184,6 +318,7 @@ inline constexpr std::uint8_t k_edge_command_version = 1;
 [[nodiscard]] inline auto encode_edge_result(const edge_result& res) -> std::vector<std::byte> {
     codec::writer w;
     w.str(res._code).str(res._message).boolean(res._duplicate).u64(res._sequence);
+    w.u32(res._public_ip).u64(res._replaced);
     return w.take();
 }
 
@@ -194,6 +329,8 @@ inline constexpr std::uint8_t k_edge_command_version = 1;
     out._message = r.str();
     out._duplicate = r.boolean();
     out._sequence = r.u64();
+    out._public_ip = r.u32();
+    out._replaced = r.u64();
     r.expect_end("edge result");
     return out;
 }
@@ -224,13 +361,24 @@ public:
             w.str(g._account).u64(g._id).u64(g._vpc_id);
             put(w, g._tags);
         }
+        // Version 2: Elastic IPs.
+        w.u32(static_cast<std::uint32_t>(_addresses.size()));
+        for (const auto& [_, a] : _addresses) {
+            w.str(a._account).u64(a._id).u32(a._public_ip);
+            put(w, a._tags);
+            w.boolean(a._association.has_value());
+            if (a._association) {
+                edge_detail::put(w, *a._association);
+            }
+        }
         return w.take();
     }
 
     auto restore_from_snapshot(const std::vector<std::byte>& data, std::uint64_t index) -> void {
         using namespace network_codec;
         codec::reader r(data);
-        if (r.u8() != k_snapshot_version) {
+        const auto version = r.u8();
+        if (version < 1 || version > k_snapshot_version) {
             throw ec2_codec_error("ec2 codec: unknown edge snapshot version");
         }
         const auto sequence = r.u64();
@@ -243,9 +391,24 @@ public:
             g._tags = get_tags(r);
             gateways.emplace(g._id, std::move(g));
         }
+        std::map<std::uint64_t, address_record> addresses;
+        if (version >= 2) {
+            for (auto n = r.count(25); n > 0; --n) {
+                address_record a;
+                a._account = r.str();
+                a._id = r.u64();
+                a._public_ip = r.u32();
+                a._tags = get_tags(r);
+                if (r.boolean()) {
+                    a._association = edge_detail::get_association(r);
+                }
+                addresses.emplace(a._id, std::move(a));
+            }
+        }
         r.expect_end("edge snapshot");
         _sequence = sequence;
         _gateways = std::move(gateways);
+        _addresses = std::move(addresses);
         _last_applied = index;
     }
 
@@ -264,6 +427,25 @@ public:
         const auto it = _gateways.find(id);
         return it == _gateways.end() || it->second._account != account ? nullptr : &it->second;
     }
+    [[nodiscard]] auto addresses() const -> const std::map<std::uint64_t, address_record>& {
+        return _addresses;
+    }
+    [[nodiscard]] auto find_address(std::uint64_t id, std::string_view account) const
+        -> const address_record* {
+        const auto it = _addresses.find(id);
+        return it == _addresses.end() || it->second._account != account ? nullptr : &it->second;
+    }
+    /// The address associated with `interface_id`'s `private_ip`, or nullptr.
+    [[nodiscard]] auto address_on(std::uint64_t interface_id, std::uint32_t private_ip) const
+        -> const address_record* {
+        for (const auto& [_, a] : _addresses) {
+            if (a._association && a._association->_interface_id == interface_id &&
+                a._association->_private_ip == private_ip) {
+                return &a;
+            }
+        }
+        return nullptr;
+    }
     /// The gateway attached to `vpc_id`, or nullptr.
     [[nodiscard]] auto gateway_of_vpc(std::uint64_t vpc_id) const
         -> const internet_gateway_record* {
@@ -276,9 +458,11 @@ public:
     }
 
 private:
-    static constexpr std::uint8_t k_snapshot_version = 1;
+    /// Version 2 added Elastic IPs.
+    static constexpr std::uint8_t k_snapshot_version = 2;
 
     std::map<std::uint64_t, internet_gateway_record> _gateways{};
+    std::map<std::uint64_t, address_record> _addresses{};
     std::uint64_t _sequence = 0;
     std::uint64_t _last_applied = 0;
 
@@ -369,6 +553,16 @@ private:
         if (g == nullptr) {
             return not_found(c._gateway_id);
         }
+        if (c._vpc_id != 0 && g->_vpc_id == c._vpc_id &&
+            std::ranges::any_of(_addresses, [&](const auto& kv) {
+                return kv.second._association && kv.second._association->_vpc_id == c._vpc_id;
+            })) {
+            // Requirement 19.3: not while the VPC has public addresses.
+            return fail("DependencyViolation",
+                        "Network " + edge_detail::id_text("vpc-", c._vpc_id) +
+                            " has some mapped public address(es). Please unmap those public "
+                            "address(es) before detaching the gateway.");
+        }
         if (c._vpc_id == 0 || g->_vpc_id != c._vpc_id) {
             return fail("Gateway.NotAttached", "resource " + edge_detail::id_text("igw-", g->_id) +
                                                    " is not attached to network " +
@@ -376,6 +570,173 @@ private:
         }
         g->_vpc_id = 0;
         return changed();
+    }
+
+    // ---- Elastic IPs ----------------------------------------------------------------
+
+    [[nodiscard]] static auto address_not_found(std::uint64_t id) -> edge_result {
+        return fail(
+            "InvalidAllocationID.NotFound",
+            "The allocation ID '" + edge_detail::id_text("eipalloc-", id) + "' does not exist");
+    }
+
+    [[nodiscard]] auto address_taken(std::uint32_t a) const -> bool {
+        return std::ranges::any_of(_addresses,
+                                   [a](const auto& kv) { return kv.second._public_ip == a; });
+    }
+
+    auto apply_one(const allocate_address_command& c) -> edge_result {
+        if (const auto it = _addresses.find(c._allocation_id); it != _addresses.end()) {
+            auto r = unchanged(true);
+            r._public_ip = it->second._public_ip;
+            return r;
+        }
+        if (c._allocation_id == 0) {
+            return fail(std::string(aws_ec2::codes::invalid_parameter_value),
+                        "The address is missing an ID.");
+        }
+        const auto held = std::ranges::count_if(
+            _addresses, [&](const auto& kv) { return kv.second._account == c._account; });
+        if (static_cast<std::size_t>(held) >= c._limit) {
+            return fail("AddressLimitExceeded",
+                        "The maximum number of addresses has been reached.");
+        }
+        // Each pool's usable addresses skip the network and broadcast ones
+        // of blocks shorter than /31.
+        const auto usable = [](const ipv4_cidr& pool) {
+            const std::uint64_t size = std::uint64_t{1} << (32U - pool._length);
+            const std::uint64_t skip = size > 2 ? 1 : 0;
+            return std::pair{std::uint64_t{pool._prefix} + skip,
+                             std::uint64_t{pool._prefix} + size - skip};
+        };
+        std::uint32_t chosen = 0;
+        if (c._address != 0) {
+            const bool in_pool = std::ranges::any_of(c._pools, [&](const ipv4_cidr& pool) {
+                const auto [lo, hi] = usable(pool);
+                return c._address >= lo && c._address < hi;
+            });
+            if (!in_pool) {
+                return fail("InvalidAddress.NotFound",
+                            "The address is not in the region's public pool.");
+            }
+            if (address_taken(c._address)) {
+                return fail("InvalidIPAddress.InUse", "The address is already allocated.");
+            }
+            chosen = c._address;
+        } else {
+            std::set<std::uint32_t> used;
+            for (const auto& [_, a] : _addresses) {
+                used.insert(a._public_ip);
+            }
+            for (const auto& pool : c._pools) {
+                const auto [lo, hi] = usable(pool);
+                for (auto a = lo; a < hi && chosen == 0; ++a) {
+                    if (!used.contains(static_cast<std::uint32_t>(a))) {
+                        chosen = static_cast<std::uint32_t>(a);
+                    }
+                }
+                if (chosen != 0) {
+                    break;
+                }
+            }
+        }
+        if (chosen == 0) {
+            return fail("AddressLimitExceeded",
+                        c._pools.empty() ? "The region has no public address pool."
+                                         : "The region's public address pool is exhausted.");
+        }
+        _addresses.emplace(c._allocation_id,
+                           address_record{c._allocation_id, c._account, chosen, c._tags, {}});
+        auto r = changed();
+        r._public_ip = chosen;
+        return r;
+    }
+
+    auto apply_one(const release_address_command& c) -> edge_result {
+        const auto it = _addresses.find(c._allocation_id);
+        if (it == _addresses.end() || it->second._account != c._account) {
+            return address_not_found(c._allocation_id);
+        }
+        if (it->second._association) {
+            return fail(
+                "InvalidIPAddress.InUse",
+                "Address " + edge_detail::id_text("eipalloc-", c._allocation_id) + " is in use.");
+        }
+        _addresses.erase(it);
+        return changed();
+    }
+
+    auto apply_one(const associate_address_command& c) -> edge_result {
+        const auto it = _addresses.find(c._allocation_id);
+        if (it == _addresses.end() || it->second._account != c._account) {
+            return address_not_found(c._allocation_id);
+        }
+        auto& a = it->second;
+        const auto& want = c._association;
+        if (want._id == 0 || want._interface_id == 0 || want._vpc_id == 0) {
+            return fail(std::string(aws_ec2::codes::invalid_parameter_value),
+                        "The association is missing an ID.");
+        }
+        if (a._association && a._association->_id == want._id) {
+            return unchanged(true);  // the retried proposal
+        }
+        // An association needs the VPC's internet gateway (Requirement 19.5).
+        if (gateway_of_vpc(want._vpc_id) == nullptr) {
+            return fail("Gateway.NotAttached", "Network " +
+                                                   edge_detail::id_text("vpc-", want._vpc_id) +
+                                                   " is not attached to any internet gateway");
+        }
+        address_record* other = nullptr;
+        for (auto& [_, x] : _addresses) {
+            if (x._association && x._association->_interface_id == want._interface_id &&
+                x._association->_private_ip == want._private_ip) {
+                other = &x;
+            }
+        }
+        if (!c._allow_reassociation && (a._association || (other != nullptr && other != &a))) {
+            return fail(
+                "Resource.AlreadyAssociated",
+                "resource " + edge_detail::id_text("eipalloc-", a._id) +
+                    " is already associated with associate-id " +
+                    edge_detail::id_text("eipassoc-", a._association ? a._association->_id
+                                                                     : other->_association->_id));
+        }
+        std::uint64_t replaced = 0;
+        if (a._association) {
+            replaced = a._association->_id;
+        }
+        if (other != nullptr && other != &a) {
+            replaced = replaced == 0 ? other->_association->_id : replaced;
+            other->_association.reset();
+        }
+        a._association = want;
+        auto r = changed();
+        r._replaced = replaced;
+        return r;
+    }
+
+    auto apply_one(const disassociate_address_command& c) -> edge_result {
+        if (c._interface_id != 0) {
+            bool any = false;
+            for (auto& [_, a] : _addresses) {
+                if (a._account == c._account && a._association &&
+                    a._association->_interface_id == c._interface_id) {
+                    a._association.reset();
+                    any = true;
+                }
+            }
+            return any ? changed() : unchanged(false);
+        }
+        for (auto& [_, a] : _addresses) {
+            if (a._account == c._account && a._association &&
+                a._association->_id == c._association_id) {
+                a._association.reset();
+                return changed();
+            }
+        }
+        return fail("InvalidAssociationID.NotFound",
+                    "The association ID '" + edge_detail::id_text("eipassoc-", c._association_id) +
+                        "' does not exist");
     }
 };
 

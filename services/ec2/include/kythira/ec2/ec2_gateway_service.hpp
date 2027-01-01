@@ -52,20 +52,33 @@ struct gateway_config {
     /// Internet gateways an account may hold in a region (EC2's default 5).
     std::uint32_t _internet_gateways = 5;
     std::map<std::string, std::uint32_t, std::less<>> _accounts{};
+    /// The region's public IPv4 pools (Requirement 19.1), as CIDRs. Without
+    /// one, AllocateAddress answers AddressLimitExceeded.
+    std::vector<std::string> _public_ipv4_pools{};
+    /// Elastic IPs an account may hold in a region (EC2's default 5).
+    std::uint32_t _addresses = 5;
+    std::map<std::string, std::uint32_t, std::less<>> _address_accounts{};
     std::int64_t _token_retention_ms = 24LL * 60 * 60 * 1000;
 };
 
 class gateway_service {
 public:
-    gateway_service(network_store& store, edge_store& edge,
+    gateway_service(network_store& store, edge_store& edge, std::string region,
                     std::shared_ptr<const aws_query::marker_sealer> sealer,
                     std::function<aws_ec2::result<std::uint64_t>(std::string_view)> default_vpc,
                     gateway_config config = {})
         : _store(store),
           _edge(edge),
+          _region(std::move(region)),
           _sealer(std::move(sealer)),
           _default_vpc(std::move(default_vpc)),
-          _config(std::move(config)) {}
+          _config(std::move(config)) {
+        for (const auto& text : _config._public_ipv4_pools) {
+            if (const auto c = vpc_detail::parse_cidr4(text)) {
+                _pools.push_back(*c);
+            }
+        }
+    }
 
     template<class FrontEnd> void register_with(FrontEnd& fe) {
         const auto bind = [this](auto prep, auto exec) -> operation_handler {
@@ -92,12 +105,39 @@ public:
               bind(&self::prepare_create_eigw, &self::create_eigw));
         fe.on("DeleteEgressOnlyInternetGateway", bind(&self::prepare_eigw, &self::delete_eigw));
         fe.on("DescribeEgressOnlyInternetGateways", read(&self::describe_eigws));
+        fe.on("AllocateAddress", bind(&self::prepare_allocate, &self::allocate));
+        fe.on("ReleaseAddress", bind(&self::prepare_address, &self::release));
+        fe.on("AssociateAddress", bind(&self::prepare_associate, &self::associate));
+        fe.on("DisassociateAddress", bind(&self::prepare_disassociate, &self::disassociate));
+        fe.on("DescribeAddresses", read(&self::describe_addresses));
+    }
+
+    /// Drops the public-address associations of a deleted interface.
+    auto interface_deleted(std::string_view account, std::uint64_t interface_id) -> void {
+        (void)edge(disassociate_address_command{std::string(account), 0, interface_id});
+    }
+
+    /// The public address associated with each private address of
+    /// `interface_id`, for the interface describes.
+    [[nodiscard]] auto public_addresses(std::uint64_t interface_id) const
+        -> std::map<std::uint32_t, const address_record*> {
+        std::map<std::uint32_t, const address_record*> out;
+        _edge.read_edge([&](const edge_state_machine& sm) {
+            for (const auto& [_, a] : sm.addresses()) {
+                if (a._association && a._association->_interface_id == interface_id) {
+                    out.emplace(a._association->_private_ip, &a);
+                }
+            }
+        });
+        return out;
     }
 
 private:
     network_store& _store;
     edge_store& _edge;
+    std::string _region;
     std::shared_ptr<const aws_query::marker_sealer> _sealer;
+    std::vector<ipv4_cidr> _pools;
     std::function<aws_ec2::result<std::uint64_t>(std::string_view)> _default_vpc;
     gateway_config _config;
 
@@ -400,12 +440,30 @@ private:
             const auto* v = sm.find_vpc(vpc);
             return v != nullptr && v->_internet_gateway_id == id;
         });
+        // Not while the VPC has public addresses (Requirement 19.3): asked
+        // of the edge before the VPC lets go. Should one be associated in
+        // between, the edge refuses and the VPC takes the gateway back.
+        const bool mapped = read_edge([&](const edge_state_machine& sm) {
+            return std::ranges::any_of(sm.addresses(), [&](const auto& kv) {
+                return kv.second._association && kv.second._association->_vpc_id == vpc;
+            });
+        });
+        if (mapped) {
+            return aws_ec2::make_error("DependencyViolation",
+                                       "Network " + render_id(id_kind::vpc, vpc) +
+                                           " has some mapped public address(es). Please unmap "
+                                           "those public address(es) before detaching the "
+                                           "gateway.");
+        }
         if (held) {
             if (auto r = submit(detach_internet_gateway_command{account, vpc, id}); !r) {
                 return r.err();
             }
         }
         if (auto r = edge(detach_gateway_from_vpc_command{account, id, vpc}); !r) {
+            if (held) {
+                (void)_store.submit(attach_internet_gateway_command{account, vpc, id});
+            }
             return r.err();
         }
         return std::string(aws_ec2::return_true);
@@ -491,6 +549,365 @@ private:
                 }
                 return items;
             });
+        });
+    }
+
+    // ---- Elastic IPs ---------------------------------------------------------------------
+
+    [[nodiscard]] auto address_limit(std::string_view account) const -> std::uint32_t {
+        const auto it = _config._address_accounts.find(account);
+        return it == _config._address_accounts.end() ? _config._addresses : it->second;
+    }
+
+    [[nodiscard]] auto address_tags(std::uint64_t id, std::string_view account) const -> tag_map {
+        return read_edge([&](const edge_state_machine& sm) {
+            const auto* a = sm.find_address(id, account);
+            return a == nullptr ? tag_map{} : a->_tags;
+        });
+    }
+
+    [[nodiscard]] static auto address_not_found(std::uint64_t id) -> aws_ec2::error {
+        return aws_ec2::make_error("InvalidAllocationID.NotFound",
+                                   "The allocation ID '" +
+                                       render_id(id_kind::address_allocation, id) +
+                                       "' does not exist");
+    }
+
+    auto prepare_allocate(call_context& ctx, const aws_ec2::params& p) -> plan_result {
+        if (const auto d = p.get("Domain"); d && *d != "vpc") {
+            return vpc_detail::unsupported("Only Elastic IP addresses of domain vpc exist here.");
+        }
+        for (const auto* name : {"CustomerOwnedIpv4Pool", "IpamPoolId"}) {
+            if (p.has(name)) {
+                return vpc_detail::unsupported(std::string(name) + " is not supported.");
+            }
+        }
+        if (const auto pool = p.get("PublicIpv4Pool"); pool && *pool != "amazon") {
+            return vpc_detail::unsupported("Only the region's own pool (amazon) is supported.");
+        }
+        if (const auto g = p.get("NetworkBorderGroup"); g && *g != _region) {
+            return vpc_detail::invalid("The network border group " + std::string(*g) +
+                                       " is not in this region.");
+        }
+        if (const auto a = p.get("Address"); a && !vpc_detail::parse4(*a)) {
+            return aws_ec2::make_error("InvalidAddress.Malformed",
+                                       "The address " + std::string(*a) + " is malformed.");
+        }
+        auto tags = create_tags_of(p, "elastic-ip");
+        if (!tags) {
+            return tags.err();
+        }
+        authz_plan plan;
+        plan.on("elastic-ip", "*");
+        if (!tags->empty()) {
+            plan.tag_on_create(ctx._operation, "elastic-ip", "*", to_pairs(*tags));
+        }
+        return plan;
+    }
+
+    auto prepare_address(call_context& ctx, const aws_ec2::params& p) -> plan_result {
+        if (!p.has("AllocationId")) {
+            if (p.has("PublicIp")) {
+                return vpc_detail::unsupported(
+                    "EC2-Classic addresses do not exist; name the AllocationId.");
+            }
+            return aws_ec2::make_error(aws_ec2::codes::missing_parameter,
+                                       "The request must contain the parameter AllocationId");
+        }
+        auto id = vpc_detail::required_id(p, "AllocationId", id_kind::address_allocation);
+        if (!id) {
+            return id.err();
+        }
+        authz_plan plan;
+        check_on(plan, "elastic-ip", render_id(id_kind::address_allocation, *id),
+                 address_tags(*id, ctx._principal.account));
+        return plan;
+    }
+
+    auto prepare_associate(call_context& ctx, const aws_ec2::params& p) -> plan_result {
+        auto plan = prepare_address(ctx, p);
+        if (!plan) {
+            return plan;
+        }
+        const auto nic = p.get("NetworkInterfaceId");
+        const auto inst = p.get("InstanceId");
+        if (nic.has_value() == inst.has_value()) {
+            return aws_ec2::make_error(aws_ec2::codes::invalid_parameter_combination,
+                                       "Exactly one of NetworkInterfaceId and InstanceId must "
+                                       "be given.");
+        }
+        auto out = *plan;
+        if (nic) {
+            auto id = vpc_detail::required_id(p, "NetworkInterfaceId", id_kind::network_interface);
+            if (!id) {
+                return id.err();
+            }
+            out.on("network-interface", render_id(id_kind::network_interface, *id));
+        } else {
+            auto id = vpc_detail::required_id(p, "InstanceId", id_kind::instance);
+            if (!id) {
+                return id.err();
+            }
+            out.on("instance", render_id(id_kind::instance, *id));
+        }
+        if (const auto a = p.get("PrivateIpAddress"); a && !vpc_detail::parse4(*a)) {
+            return vpc_detail::invalid("The private address " + std::string(*a) + " is malformed.");
+        }
+        if (auto b = p.boolean("AllowReassociation"); !b) {
+            return b.err();
+        }
+        return out;
+    }
+
+    auto prepare_disassociate(call_context&, const aws_ec2::params& p) -> plan_result {
+        if (!p.has("AssociationId")) {
+            return aws_ec2::make_error(aws_ec2::codes::missing_parameter,
+                                       "The request must contain the parameter AssociationId");
+        }
+        auto id = vpc_detail::required_id(p, "AssociationId", id_kind::address_association);
+        if (!id) {
+            return id.err();
+        }
+        authz_plan plan;
+        plan.on("elastic-ip", "*");
+        return plan;
+    }
+
+    auto allocate(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        if (auto e = ensure_default(ctx)) {
+            return *e;
+        }
+        auto id = one_id(id_kind::address_allocation);
+        if (!id) {
+            return id.err();
+        }
+        allocate_address_command c;
+        c._account = ctx._principal.account;
+        c._allocation_id = *id;
+        c._pools = _pools;
+        if (const auto a = p.get("Address")) {
+            c._address = *vpc_detail::parse4(*a);
+        }
+        c._tags = *create_tags_of(p, "elastic-ip");
+        c._limit = address_limit(c._account);
+        auto r = edge(c);
+        if (!r) {
+            return r.err();
+        }
+        aws_query::xml_writer w;
+        w.element("publicIp", vpc_detail::text4(r->_public_ip))
+            .element("allocationId", render_id(id_kind::address_allocation, *id))
+            .element("domain", "vpc")
+            .element("publicIpv4Pool", "amazon")
+            .element("networkBorderGroup", _region);
+        aws_ec2::tag_set(w, c._tags);
+        return w.str();
+    }
+
+    auto release(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        if (auto e = ensure_default(ctx)) {
+            return *e;
+        }
+        const auto id = *vpc_detail::required_id(p, "AllocationId", id_kind::address_allocation);
+        if (auto r = edge(release_address_command{ctx._principal.account, id}); !r) {
+            return r.err();
+        }
+        return std::string(aws_ec2::return_true);
+    }
+
+    auto associate(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        if (auto e = ensure_default(ctx)) {
+            return *e;
+        }
+        const auto& account = ctx._principal.account;
+        const auto id = *vpc_detail::required_id(p, "AllocationId", id_kind::address_allocation);
+        const auto allow = p.boolean("AllowReassociation")->value_or(false);
+        std::optional<std::uint32_t> wanted_ip;
+        if (const auto a = p.get("PrivateIpAddress")) {
+            wanted_ip = vpc_detail::parse4(*a);
+        }
+        // The interface as the VPC's network group holds it now.
+        address_association assoc;
+        std::optional<aws_ec2::error> problem;
+        if (p.has("NetworkInterfaceId")) {
+            const auto nic =
+                *vpc_detail::required_id(p, "NetworkInterfaceId", id_kind::network_interface);
+            _store.read([&](const network_state_machine& sm) {
+                const auto* i = sm.find_interface(nic);
+                if (i == nullptr || i->_account != account) {
+                    problem = aws_ec2::make_error("InvalidNetworkInterfaceID.NotFound",
+                                                  "The networkInterface ID '" +
+                                                      render_id(id_kind::network_interface, nic) +
+                                                      "' does not exist");
+                    return;
+                }
+                assoc._interface_id = i->_id;
+                assoc._vpc_id = i->_vpc_id;
+                assoc._private_ip = i->_ipv4.front();
+                assoc._instance_id = i->_attachment ? i->_attachment->_instance_id : 0;
+                if (wanted_ip) {
+                    if (std::ranges::find(i->_ipv4, *wanted_ip) == i->_ipv4.end()) {
+                        problem = vpc_detail::invalid(
+                            "The private address is not on the network interface.");
+                    }
+                    assoc._private_ip = *wanted_ip;
+                }
+            });
+        } else {
+            const auto instance = *vpc_detail::required_id(p, "InstanceId", id_kind::instance);
+            _store.read([&](const network_state_machine& sm) {
+                for (const auto& [_, i] : sm.interfaces()) {
+                    if (i._account == account && i._attachment &&
+                        i._attachment->_instance_id == instance &&
+                        i._attachment->_device_index == 0) {
+                        assoc._interface_id = i._id;
+                        assoc._vpc_id = i._vpc_id;
+                        assoc._private_ip = wanted_ip.value_or(i._ipv4.front());
+                        assoc._instance_id = instance;
+                    }
+                }
+            });
+            if (assoc._interface_id == 0) {
+                problem = aws_ec2::make_error("InvalidInstanceID.NotFound",
+                                              "The instance ID '" +
+                                                  render_id(id_kind::instance, instance) +
+                                                  "' does not exist");
+            }
+        }
+        if (problem) {
+            return *problem;
+        }
+        auto aid = one_id(id_kind::address_association);
+        if (!aid) {
+            return aid.err();
+        }
+        assoc._id = *aid;
+        if (auto r = edge(associate_address_command{account, id, assoc, allow}); !r) {
+            return r.err();
+        }
+        aws_query::xml_writer w;
+        w.element("return", "true")
+            .element("associationId", render_id(id_kind::address_association, *aid));
+        return w.str();
+    }
+
+    auto disassociate(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        if (auto e = ensure_default(ctx)) {
+            return *e;
+        }
+        const auto id = *vpc_detail::required_id(p, "AssociationId", id_kind::address_association);
+        if (auto r = edge(disassociate_address_command{ctx._principal.account, id, 0}); !r) {
+            return r.err();
+        }
+        return std::string(aws_ec2::return_true);
+    }
+
+    auto describe_addresses(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        if (auto e = ensure_default(ctx)) {
+            return *e;
+        }
+        const auto& account = ctx._principal.account;
+        const auto fs = filter_set::read(
+            p, {"allocation-id", "association-id", "domain", "instance-id", "network-border-group",
+                "network-interface-id", "network-interface-owner-id", "private-ip-address",
+                "public-ip", "tag:", "tag-key", "tag-value"});
+        if (!fs) {
+            return fs.err();
+        }
+        auto ids = vpc_detail::id_list(p, "AllocationId", id_kind::address_allocation);
+        if (!ids) {
+            return ids.err();
+        }
+        auto ips = p.list("PublicIp");
+        if (!ips) {
+            return ips.err();
+        }
+        return read_edge([&](const edge_state_machine& sm) -> result_xml {
+            for (const auto id : *ids) {
+                if (sm.find_address(id, account) == nullptr) {
+                    return address_not_found(id);
+                }
+            }
+            for (const auto& ip : *ips) {
+                const auto a = vpc_detail::parse4(ip);
+                const bool mine =
+                    a && std::ranges::any_of(sm.addresses(), [&](const auto& kv) {
+                        return kv.second._account == account && kv.second._public_ip == *a;
+                    });
+                if (!mine) {
+                    return aws_ec2::make_error("InvalidAddress.NotFound",
+                                               "Address '" + ip + "' not found.");
+                }
+            }
+            aws_query::xml_writer w;
+            w.open("addressesSet");
+            for (const auto& [id, a] : sm.addresses()) {
+                if (a._account != account) {
+                    continue;
+                }
+                const bool named =
+                    std::ranges::find(*ids, id) != ids->end() ||
+                    std::ranges::find(*ips, vpc_detail::text4(a._public_ip)) != ips->end();
+                if ((!ids->empty() || !ips->empty()) && !named) {
+                    continue;
+                }
+                const auto fields = [&](std::string_view n) -> std::vector<std::string> {
+                    if (n == "allocation-id") {
+                        return {render_id(id_kind::address_allocation, id)};
+                    }
+                    if (n == "domain") {
+                        return {"vpc"};
+                    }
+                    if (n == "network-border-group") {
+                        return {_region};
+                    }
+                    if (n == "public-ip") {
+                        return {vpc_detail::text4(a._public_ip)};
+                    }
+                    if (!a._association) {
+                        return {};
+                    }
+                    const auto& s = *a._association;
+                    if (n == "association-id") {
+                        return {render_id(id_kind::address_association, s._id)};
+                    }
+                    if (n == "instance-id") {
+                        return s._instance_id == 0
+                                   ? std::vector<std::string>{}
+                                   : std::vector{render_id(id_kind::instance, s._instance_id)};
+                    }
+                    if (n == "network-interface-id") {
+                        return {render_id(id_kind::network_interface, s._interface_id)};
+                    }
+                    if (n == "network-interface-owner-id") {
+                        return {a._account};
+                    }
+                    return {vpc_detail::text4(s._private_ip)};  // private-ip-address
+                };
+                if (!fs->matches(fields, a._tags)) {
+                    continue;
+                }
+                w.open("item")
+                    .element("publicIp", vpc_detail::text4(a._public_ip))
+                    .element("allocationId", render_id(id_kind::address_allocation, id))
+                    .element("domain", "vpc");
+                if (a._association) {
+                    const auto& s = *a._association;
+                    w.element("associationId", render_id(id_kind::address_association, s._id));
+                    if (s._instance_id != 0) {
+                        w.element("instanceId", render_id(id_kind::instance, s._instance_id));
+                    }
+                    w.element("networkInterfaceId",
+                              render_id(id_kind::network_interface, s._interface_id))
+                        .element("networkInterfaceOwnerId", a._account)
+                        .element("privateIpAddress", vpc_detail::text4(s._private_ip));
+                }
+                aws_ec2::tag_set(w, a._tags);
+                w.element("publicIpv4Pool", "amazon").element("networkBorderGroup", _region);
+                w.close();
+            }
+            w.close();
+            return w.str();
         });
     }
 
