@@ -72,9 +72,19 @@ for live update; 16-17 for lifecycle; 18 closes.
     and back; `ec2_cell_keys_test`.
   - Left: the registry as a catalog group part with link records 40 and
     41 sent to helm, and the cell signer signing with its certified key
-    (both wait for the EC2 data layer in `ec2_node`); the CA half
-    (Requirement 6: per-cell intermediates, leaf lifetimes, storage role
-    key rotation).
+    (both wait for the EC2 data layer in `ec2_node`).
+  - Built (CA half, library): `ec2_cell_ca.hpp`, an intermediate per
+    cell and purpose (server mTLS, storage role, network role, VTEP)
+    under the regional root; every intermediate and leaf carries
+    `<arc>.<purpose>` and `<arc>.<purpose>.<cell>` policies and a
+    `urn:kythira:ec2:cell:<cell>:<purpose>` URI; `verify_cell_peer`
+    requires the verifier's own cell for server mTLS and storage roles
+    and any cell for network roles and VTEPs; lifetimes 7 d / 3 d / 24 h,
+    renewal at a third left, storage role keys replaced on the renewal
+    at or after 30 days; `ec2_cell_ca_test`.
+  - Left (CA half): issuing from the cells' own CA instances and the
+    holders (helm, the storage and network roles) renewing with
+    `plan_leaf_renewal`, which wait for cells in `ec2_node`.
 
 - [ ] 5. Cell router: `CellSummary` publishing, scoring, ordered
   candidates with hand-back, ClientToken binding, placement-group rules,
