@@ -23,6 +23,7 @@
 /// between the first `{` and the next `}` when that is not empty.
 
 #include <kythira/redis/redis_command_types.hpp>
+#include <kythira/redis/redis_geo.hpp>
 #include <kythira/redis/redis_key_order.hpp>
 
 #include <openssl/evp.h>
@@ -62,7 +63,8 @@ template<typename Range>
 /// functions (`EVAL script numkeys key...`), `BLMPOP`/`BZMPOP timeout
 /// numkeys key...`, `LMPOP`/`SINTERCARD` and the sorted-set `ZMPOP`,
 /// `ZUNION`, `ZINTER`, `ZDIFF` and `ZINTERCARD numkeys key...`, and the
-/// `Z*STORE destination numkeys key...` forms. Another movable
+/// `Z*STORE destination numkeys key...` forms, and `GEORADIUS` and
+/// `GEORADIUSBYMEMBER` (the source and any `STORE` key). Another movable
 /// command names no keys here. A malformed count names none either: the
 /// command's own parser refuses it.
 [[nodiscard]] inline auto command_keys(const redis_command_info& info,
@@ -70,6 +72,16 @@ template<typename Range>
     -> std::vector<std::string_view> {
     std::vector<std::string_view> keys;
     const auto args = static_cast<std::int64_t>(argv.size());
+    // The source, then a STORE or STOREDIST destination (task 38).
+    if (info.name == "GEORADIUS" || info.name == "GEORADIUSBYMEMBER") {
+        if (args > 1) {
+            keys.emplace_back(argv[1]);
+        }
+        if (const auto at = redis_geo::radius_store_key(argv)) {
+            keys.emplace_back(argv[*at]);
+        }
+        return keys;
+    }
     if ((info.flags & redis_command_flag::movablekeys) != 0) {
         std::int64_t at = 0;
         const bool store =

@@ -406,14 +406,18 @@ enum class acl_decision : std::uint8_t {
     }
     if (upper_name == "SINTERSTORE" || upper_name == "SUNIONSTORE" || upper_name == "SDIFFSTORE" ||
         upper_name == "ZINTERSTORE" || upper_name == "ZUNIONSTORE" || upper_name == "ZDIFFSTORE" ||
-        upper_name == "ZRANGESTORE") {
+        upper_name == "ZRANGESTORE" || upper_name == "GEOSEARCHSTORE") {
         return index == 0 ? write : read;
+    }
+    // The source, then a STORE or STOREDIST destination (task 38).
+    if (upper_name == "GEORADIUS" || upper_name == "GEORADIUSBYMEMBER") {
+        return index == 0 ? read : write;
     }
     return redis_command_key_access(upper_name);
 }
 
 /// The `redis_acl_category` bit of a category name (without the `@`).
-/// Redis categories with no command in this build yet (`geo`,
+/// Redis categories with no command in this build yet (`bitmap`,
 /// `stream`, ...) are accepted and match nothing; `all` is every bit.
 [[nodiscard]] inline auto parse_redis_acl_category(std::string_view name)
     -> std::optional<std::uint32_t> {
@@ -441,7 +445,7 @@ enum class acl_decision : std::uint8_t {
         {"sortedset", c::sortedset},
         {"bitmap", 0},
         {"hyperloglog", 0},
-        {"geo", 0},
+        {"geo", c::geo},
         {"stream", 0},
         {"pubsub", c::pubsub},
         {"scripting", 0},

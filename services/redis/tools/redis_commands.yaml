@@ -2255,4 +2255,114 @@ commands:
     path: W
     status: shipped
     task: 37
+  - name: GEOADD
+    id: 250
+    group: geo
+    since: 3.2.0
+    arity: -5
+    flags: [write, denyoom]
+    acl: [write, geo, slow]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 38
+  - name: GEODIST
+    id: 251
+    group: geo
+    since: 3.2.0
+    arity: -4
+    flags: [readonly]
+    acl: [read, geo, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 38
+  - name: GEOHASH
+    id: 252
+    group: geo
+    since: 3.2.0
+    arity: -2
+    flags: [readonly]
+    acl: [read, geo, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 38
+  - name: GEOPOS
+    id: 253
+    group: geo
+    since: 3.2.0
+    arity: -2
+    flags: [readonly]
+    acl: [read, geo, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 38
+  - name: GEORADIUS
+    id: 254
+    group: geo
+    since: 3.2.0
+    arity: -6
+    flags: [write, denyoom, movablekeys]
+    acl: [write, geo, slow]
+    keys: [1, 1, 1]
+    path: M
+    status: shipped
+    task: 38
+  - name: GEORADIUSBYMEMBER
+    id: 255
+    group: geo
+    since: 3.2.0
+    arity: -5
+    flags: [write, denyoom, movablekeys]
+    acl: [write, geo, slow]
+    keys: [1, 1, 1]
+    path: M
+    status: shipped
+    task: 38
+  - name: GEORADIUS_RO
+    id: 256
+    group: geo
+    since: 3.2.10
+    arity: -6
+    flags: [readonly]
+    acl: [read, geo, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 38
+  - name: GEORADIUSBYMEMBER_RO
+    id: 257
+    group: geo
+    since: 3.2.10
+    arity: -5
+    flags: [readonly]
+    acl: [read, geo, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 38
+  - name: GEOSEARCH
+    id: 258
+    group: geo
+    since: 6.2.0
+    arity: -7
+    flags: [readonly]
+    acl: [read, geo, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 38
+  - name: GEOSEARCHSTORE
+    id: 259
+    group: geo
+    since: 6.2.0
+    arity: -8
+    flags: [write, denyoom]
+    acl: [write, geo, slow]
+    keys: [1, 2, 1]
+    path: M
+    status: shipped
+    task: 38
 retired: []

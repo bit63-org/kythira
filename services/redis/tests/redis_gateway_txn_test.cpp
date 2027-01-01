@@ -1339,4 +1339,32 @@ BOOST_AUTO_TEST_CASE(sorted_sets_in_multi_across_groups_and_in_scripts,
     BOOST_CHECK(
         r.call({"EVAL", "return redis.call('ZINTERSTORE', 'a/other', 1, KEYS[1])", "1", "a/e"})
             .find("non local key") != std::string::npos);
+    // Geo (task 38): in MULTI against the transaction's view, a store whose
+    // source is on the other group, and in scripts the commands that need
+    // no trigonometry.
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    for (const std::vector<std::string>& queued :
+         {std::vector<std::string>{"GEOADD", "a/geo", "13.361389", "38.115556", "Palermo"},
+          {"GEOSEARCH", "a/geo", "FROMLONLAT", "13", "38", "BYRADIUS", "100", "km"},
+          {"GEOSEARCHSTORE", "z/gs", "a/geo", "FROMLONLAT", "13", "38", "BYRADIUS", "100", "km"}}) {
+        BOOST_CHECK_EQUAL(r.call(queued), "+QUEUED\r\n");
+    }
+    BOOST_CHECK_EQUAL(r.call({"EXEC"}), "*3\r\n:1\r\n*1\r\n$7\r\nPalermo\r\n:1\r\n");
+    BOOST_CHECK_EQUAL(r.call({"ZSCORE", "z/gs", "Palermo"}), "$16\r\n3479099956230698\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EVAL",
+                              "redis.call('GEOADD', KEYS[1], '15.087269', '37.502669', 'Catania') "
+                              "return redis.call('GEOPOS', KEYS[1], 'Catania')",
+                              "1", "a/geo"}),
+                      "*1\r\n*2\r\n$20\r\n15.08726745843887329\r\n$20\r\n37.50266842333162032\r\n");
+    BOOST_CHECK_EQUAL(
+        r.call({"EVAL", "return redis.call('GEOHASH', KEYS[1], 'Catania')", "1", "a/geo"}),
+        "*1\r\n$11\r\nsqdtr74hyu0\r\n");
+    BOOST_CHECK(r.call({"EVAL", "return redis.call('GEODIST', KEYS[1], 'Palermo', 'Catania')", "1",
+                        "a/geo"})
+                    .starts_with("-ERR GEODIST is not allowed in a script"));
+    BOOST_CHECK(r.call({"EVAL",
+                        "return redis.call('GEORADIUS', KEYS[1], 15, 37, 1, 'km', 'STORE', "
+                        "'a/undeclared')",
+                        "1", "a/geo"})
+                    .find("non local key") != std::string::npos);
 }

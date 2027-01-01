@@ -3188,6 +3188,97 @@ BOOST_AUTO_TEST_CASE(sorted_set_multi_key_commands, *boost::unit_test::timeout(1
     BOOST_CHECK_EQUAL(seen.size(), 300U);
 }
 
+// Task 38: geo commands from a follower, with Redis 7.4's bytes. Reads
+// and searches run on the front end (deviation D12); a store is proposed
+// as the members it found. The source and destination may sit on
+// different groups, since only the destination is written; cluster mode
+// (off here) answers -CROSSSLOT for that, as Redis would.
+BOOST_AUTO_TEST_CASE(geo_commands, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_zset_level) {
+        return;
+    }
+    auto c = typed_cluster();
+    raise_both_groups(*c);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+    const std::string wrongtype =
+        "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    BOOST_CHECK_EQUAL(call({"GEOADD", "sccache/g", "13.361389", "38.115556", "Palermo", "15.087269",
+                            "37.502669", "Catania"}),
+                      ":2\r\n");
+    BOOST_CHECK_EQUAL(call({"GEOADD", "sccache/g", "13.583333", "37.316667", "Agrigento"}),
+                      ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"GEOADD", "sccache/g", "XX", "CH", "15.087269", "37.502669", "Catania",
+                            "1", "1", "new"}),
+                      ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"GEOADD", "sccache/g", "200", "10", "x"}),
+                      "-ERR invalid longitude,latitude pair 200.000000,10.000000\r\n");
+    BOOST_CHECK_EQUAL(call({"GEOADD", "sccache/g", "NX", "XX", "10", "10", "x"}),
+                      "-ERR syntax error\r\n");
+    BOOST_CHECK_EQUAL(call({"GEOADD", "sccache/g", "10", "10"}),
+                      "-ERR wrong number of arguments for 'geoadd' command\r\n");
+    // A geo set is a sorted set.
+    BOOST_CHECK_EQUAL(call({"ZSCORE", "sccache/g", "Palermo"}), "$16\r\n3479099956230698\r\n");
+    BOOST_CHECK_EQUAL(call({"TYPE", "sccache/g"}), "+zset\r\n");
+    BOOST_CHECK_EQUAL(call({"GEODIST", "sccache/g", "Palermo", "Catania", "km"}),
+                      "$8\r\n166.2742\r\n");
+    BOOST_CHECK_EQUAL(call({"GEODIST", "sccache/g", "Palermo", "Nope"}), "$-1\r\n");
+    BOOST_CHECK_EQUAL(call({"GEOHASH", "sccache/g", "Palermo", "Nope"}),
+                      "*2\r\n$11\r\nsqc8b49rny0\r\n$-1\r\n");
+    BOOST_CHECK_EQUAL(call({"GEOPOS", "sccache/g", "Palermo"}),
+                      "*1\r\n*2\r\n$20\r\n13.36138933897018433\r\n$20\r\n38.11555639549629859\r\n");
+    BOOST_CHECK_EQUAL(call({"GEORADIUS", "sccache/g", "15", "37", "200", "km", "ASC"}),
+                      "*3\r\n$7\r\nCatania\r\n$9\r\nAgrigento\r\n$7\r\nPalermo\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"GEOSEARCH", "sccache/g", "FROMMEMBER", "Palermo", "BYRADIUS", "100", "km",
+              "WITHDIST"}),
+        "*2\r\n*2\r\n$9\r\nAgrigento\r\n$7\r\n90.9778\r\n*2\r\n$7\r\nPalermo\r\n$6\r\n"
+        "0.0000\r\n");
+    BOOST_CHECK_EQUAL(call({"GEOSEARCH", "sccache/none", "FROMMEMBER", "x", "BYRADIUS", "1", "km"}),
+                      "*0\r\n");
+
+    // Stores: on the same group and on the other one.
+    BOOST_CHECK_EQUAL(call({"GEOSEARCHSTORE", "sccache/d", "sccache/g", "FROMLONLAT", "15", "37",
+                            "BYBOX", "400", "400", "km", "STOREDIST"}),
+                      ":3\r\n");
+    BOOST_CHECK_EQUAL(call({"ZRANGE", "sccache/d", "0", "-1", "WITHSCORES"}),
+                      "*6\r\n$7\r\nCatania\r\n$16\r\n56.4412578701582\r\n$9\r\nAgrigento\r\n$18\r\n"
+                      "130.42348706714702\r\n$7\r\nPalermo\r\n$18\r\n190.44242984775784\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"GEORADIUS", "sccache/g", "15", "37", "200", "km", "COUNT", "1", "STORE", "a/d"}),
+        ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"ZRANGE", "a/d", "0", "-1", "WITHSCORES"}),
+                      "*2\r\n$7\r\nCatania\r\n$16\r\n3479447370796909\r\n");
+    BOOST_CHECK_EQUAL(call({"GEOSEARCHSTORE", "sccache/d", "sccache/g", "FROMLONLAT", "0", "0",
+                            "BYRADIUS", "1", "m"}),
+                      ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"EXISTS", "sccache/d"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"GEORADIUS_RO", "sccache/g", "15", "37", "200", "km", "STORE", "x"}),
+                      "-ERR syntax error\r\n");
+    BOOST_CHECK_EQUAL(call({"COMMAND", "GETKEYS", "GEORADIUS", "sccache/g", "15", "37", "200", "km",
+                            "STORE", "a/d"}),
+                      "*2\r\n$9\r\nsccache/g\r\n$3\r\na/d\r\n");
+
+    // The type check comes before the arguments; GEODIST's unit before both.
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/s", "v"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"SADD", "sccache/set", "v"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"GEOSEARCH", "sccache/s", "FROMLONLAT", "1", "1", "BYRADIUS", "x", "km"}), wrongtype);
+    BOOST_CHECK_EQUAL(call({"GEOPOS", "sccache/set", "v"}), wrongtype);
+    BOOST_CHECK_EQUAL(call({"GEODIST", "sccache/s", "a", "b", "xx"}),
+                      "-ERR unsupported unit provided. please use M, KM, FT, MI\r\n");
+
+    BOOST_CHECK(call({"HELLO", "3"}).starts_with("%"));
+    BOOST_CHECK_EQUAL(call({"GEOPOS", "sccache/g", "Palermo", "Nope"}),
+                      "*2\r\n*2\r\n,13.36138933897018433\r\n,38.11555639549629859\r\n_\r\n");
+    BOOST_CHECK_EQUAL(call({"GEOSEARCH", "sccache/g", "FROMLONLAT", "15", "37", "BYRADIUS", "60",
+                            "km", "WITHCOORD"}),
+                      "*1\r\n*2\r\n$7\r\nCatania\r\n*2\r\n,15.08726745843887329\r\n,"
+                      "37.50266842333162032\r\n");
+}
+
 // Task 9: lists end to end from a follower; the blocking forms stay
 // unknown until phase 2.
 

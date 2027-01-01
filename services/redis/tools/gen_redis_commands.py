@@ -39,7 +39,7 @@ FLAGS = [
 CATEGORIES = [
     "keyspace", "read", "write", "set", "list", "hash", "string", "admin",
     "fast", "slow", "blocking", "dangerous", "connection", "transaction",
-    "pubsub", "sortedset",
+    "pubsub", "sortedset", "geo",
 ]
 PATHS = {"R": "read", "W": "write", "M": "multi_key", "F": "fan_out",
          "A": "admin", "L": "local"}
@@ -151,7 +151,11 @@ def validate(sections):
         first, last, step = (to_int(k, where, -2, 127) for k in keys)
         if (first, last, step) != (0, 0, 0) and (first < 1 or step < 1):
             raise RegistryError(f"{where}: keys must be all zero or start at 1 with step >= 1")
-        if "movablekeys" in e["flags"] and (first, last, step) != (0, 0, 0):
+        # A movable command names no keys here, except where Redis's own
+        # COMMAND INFO gives its first key (GEORADIUS: the source, with the
+        # STORE key found by command_keys).
+        if ("movablekeys" in e["flags"] and (first, last, step) != (0, 0, 0)
+                and not e["name"].startswith("GEORADIUS")):
             raise RegistryError(f"{where}: a movablekeys command has keys [0, 0, 0] here")
         if e["path"] not in PATHS:
             raise RegistryError(f"{where}: path must be one of {sorted(PATHS)}")

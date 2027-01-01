@@ -962,6 +962,14 @@ struct combine_query {
     }
 }
 
+/// The geo stores (`GEOSEARCHSTORE`, `GEORADIUS … STORE|STOREDIST`,
+/// task 38): an explicit store of what the front end found (deviation
+/// D12), applied by `apply_redis_zset_store_exec`.
+[[nodiscard]] inline auto is_geo_store(redis_command_id id) noexcept -> bool {
+    return id == redis_command_id::geosearchstore || id == redis_command_id::georadius ||
+           id == redis_command_id::georadiusbymember;
+}
+
 /// The normal-form `exec` arguments of a single-key sorted-set write from
 /// a client's `argv` (the name first), or the error Redis answers before
 /// it looks at the key. The gateway and scripts both build records here.
@@ -1483,6 +1491,10 @@ auto apply_redis_zset_exec(Store& store, const redis_kv_exec_command& c, std::ui
 /// | members stored | | `ZMPOP`        | numkeys key... MIN\|MAX count                         |
 /// nil, or key and pairs |
 ///
+/// The geo stores (`GEOSEARCHSTORE`, `GEORADIUS`, `GEORADIUSBYMEMBER`) carry
+/// `dst max-bytes max-count (score member)...`: what the front end found,
+/// stored as it is; they answer the count stored.
+///
 /// Every key is in this group: the front end plans the record as one
 /// group's, or as a multi-Raft transaction whose view this store is. A
 /// destination is replaced whatever it held and loses its deadline, and
@@ -1494,7 +1506,7 @@ auto apply_redis_zset_store_exec(Store& store, const redis_kv_exec_command& c, s
     using namespace redis_string_detail;
     using namespace redis_zset_detail;
     const auto id = static_cast<redis_command_id>(c._command_id);
-    if (!is_zset_multi_key_write(id)) {
+    if (!is_zset_multi_key_write(id) && !is_geo_store(id)) {
         return std::nullopt;
     }
     const auto& a = c._args;
@@ -1678,6 +1690,33 @@ auto apply_redis_zset_store_exec(Store& store, const redis_kv_exec_command& c, s
                         {redis_reply::bulk(key), redis_reply::array(std::move(pairs))});
                 }
                 return redis_reply::null_array();
+            }
+            case redis_command_id::geosearchstore:
+            case redis_command_id::georadius:
+            case redis_command_id::georadiusbymember: {
+                // The members and scores the front end found: the search's
+                // trigonometry never runs here (deviation D12).
+                if (a.size() < 3 || a.size() % 2 != 1) {
+                    return syntax();
+                }
+                const auto max_bytes = parse_u64(a[1]);
+                const auto max_count = parse_u64(a[2]);
+                if (!max_bytes || !max_count) {
+                    return syntax();
+                }
+                std::vector<redis_zset_entry> result;
+                result.reserve((a.size() - 3) / 2);
+                for (std::size_t i = 3; i + 1 < a.size(); i += 2) {
+                    const auto score = parse_score_arg(a[i]);
+                    if (!score) {
+                        return syntax();
+                    }
+                    result.push_back({*score, a[i + 1]});
+                }
+                std::ranges::sort(result, [](const redis_zset_entry& x, const redis_zset_entry& y) {
+                    return redis_zset_less(x._score, x._member, y._score, y._member);
+                });
+                return store_result(a[0], std::move(result), *max_bytes, *max_count);
             }
             default:
                 return std::nullopt;

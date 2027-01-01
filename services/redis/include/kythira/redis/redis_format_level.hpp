@@ -178,9 +178,10 @@ inline auto require_redis_record_level(std::span<const std::byte> record) -> voi
 
 /// Whether an `exec` record of command `id` can make or change a sorted
 /// set, so needs `k_redis_zset_level` (registry ids 215-249, the
-/// sortedset group of redis_commands.yaml).
+/// sortedset group of redis_commands.yaml, and 250-259, the geo group,
+/// whose sets are sorted sets).
 [[nodiscard]] constexpr auto redis_command_needs_zset_level(std::uint16_t id) noexcept -> bool {
-    return id >= 215 && id <= 249;
+    return id >= 215 && id <= 259;
 }
 
 /// Whether an `exec` record installs a whole sorted set, which needs

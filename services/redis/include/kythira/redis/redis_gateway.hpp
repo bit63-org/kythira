@@ -1255,6 +1255,12 @@ protected:
     /// form of redis_zset_exec.hpp, reads evaluated on the entry handle.
     auto handle_zset(session& s, const redis_command_info& info, const resp_command& cmd)
         -> std::string;
+    /// The geo commands (task 38, Requirement 39): `GEOADD` as the `ZADD`
+    /// of its geohash scores; reads and searches computed here on the set
+    /// as this front end reads it; the stores proposed as an explicit store
+    /// of what the search found (deviation D12).
+    auto handle_geo(session& s, const redis_command_info& info, const resp_command& cmd)
+        -> std::string;
     /// The sorted-set commands naming several keys: `ZUNION`, `ZINTER`,
     /// `ZDIFF` and `ZINTERCARD` read each key where it lives and combine
     /// here; their `STORE` forms, `ZRANGESTORE` and `ZMPOP` are `exec`
