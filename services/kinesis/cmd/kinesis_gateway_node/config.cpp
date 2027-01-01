@@ -222,6 +222,170 @@ void read_layer_identity(const reader& r, node_options& o) {
     o._layer_crl_path = r.opt("KINESIS_LAYER_CRL", "");
 }
 
+/// A non-negative decimal, such as a rate or a CPU share.
+auto read_double(const reader& r, const char* name, const char* def) -> double {
+    const auto v = r.opt(name, def);
+    try {
+        std::size_t used = 0;
+        const auto d = std::stod(v, &used);
+        if (used == v.size() && d >= 0.0) {
+            return d;
+        }
+    } catch (const std::exception&) {
+    }
+    fail(std::string(name) + " must be a non-negative number, got '" + v + "'");
+}
+
+/// The layer membership group and the capacity loop (tasks 11 and 12).
+void read_membership(const reader& r, node_options& o) {
+    using kythira::layers::role;
+    o._membership.clear();
+    for (const auto& item : split_list(r.opt("KINESIS_MEMBERSHIP", ""))) {
+        const auto eq = item.find('=');
+        if (eq == std::string::npos || eq == 0 || !kinesis::split_host_port(item.substr(eq + 1))) {
+            fail("KINESIS_MEMBERSHIP expects id=host:port[,id=host:port...], got '" + item + "'");
+        }
+        const auto id = to_peer_id("KINESIS_MEMBERSHIP", item.substr(0, eq));
+        for (const auto& [seen, addr] : o._membership) {
+            if (seen == id) {
+                fail("KINESIS_MEMBERSHIP lists " + item.substr(0, eq) + " twice");
+            }
+        }
+        o._membership.emplace_back(id, item.substr(eq + 1));
+    }
+    if (!o._membership.empty()) {
+        if (o._membership.size() % 2 == 0) {
+            fail("KINESIS_MEMBERSHIP needs an odd number of voters (1, 3 or 5)");
+        }
+        for (const auto& [id, addr] : o._membership) {
+            if (id != o._node_id) {
+                continue;
+            }
+            // A voter's replica runs on its Raft transport, which only a
+            // data node has.
+            if (!o._roles.has(role::data)) {
+                fail("KINESIS_MEMBERSHIP names this node (" + kythira::host_node_id_text(id) +
+                     ") as a voter, and a voter holds a replica on its Raft transport, which "
+                     "only a node with the data role runs; name data nodes there");
+            }
+            for (const auto& [other, a] : o._membership) {
+                if (!o._peers.contains(other)) {
+                    fail("KINESIS_MEMBERSHIP names node " + kythira::host_node_id_text(other) +
+                         ", which KYTHIRA_PEERS does not list: a voter reaches the others "
+                         "over Raft");
+                }
+            }
+        }
+        if (o._forward_secret.size() < 16 && o._layer_cluster.empty()) {
+            fail(
+                "KINESIS_MEMBERSHIP needs KINESIS_FORWARD_SECRET (or _FILE) of at least 16 bytes "
+                "or KINESIS_LAYER_CLUSTER: the members route admits a signed call or a layer "
+                "identity");
+        }
+    }
+    o._membership_interval = r.ms("KINESIS_MEMBERSHIP_INTERVAL_MS", "1000");
+    if (o._membership_interval.count() == 0) {
+        fail("KINESIS_MEMBERSHIP_INTERVAL_MS must be above 0");
+    }
+    o._advertise = r.opt("KINESIS_ADVERTISE", "");
+    if (!o._advertise.empty() && !kinesis::split_host_port(o._advertise)) {
+        fail("KINESIS_ADVERTISE must be host:port, got '" + o._advertise + "'");
+    }
+    o._placement_group = r.opt("KINESIS_PLACEMENT_GROUP", "default");
+    if (o._placement_group.empty()) {
+        fail("KINESIS_PLACEMENT_GROUP is empty");
+    }
+
+    auto& c = o._capacity;
+    c._layer = r.opt("KINESIS_CAPACITY_LAYER", "");
+    if (c._layer.empty()) {
+        return;
+    }
+    if (c._layer != "gateway" && c._layer != "front_end") {
+        fail("KINESIS_CAPACITY_LAYER must be gateway or front_end, got '" + c._layer + "'");
+    }
+#ifdef KYTHIRA_KINESIS_LAYER_CAPACITY
+    constexpr bool k_built = true;
+#else
+    constexpr bool k_built = false;
+#endif
+    if (!k_built) {
+        fail(
+            "KINESIS_CAPACITY_LAYER needs a build with cpp-httplib, which the Docker quorum "
+            "manager speaks to the daemon with");
+    }
+    if (o._membership.empty()) {
+        fail(
+            "KINESIS_CAPACITY_LAYER needs the layer membership group (KINESIS_MEMBERSHIP): "
+            "its leader runs the loop, on the load the members report to it");
+    }
+    auto& l = c._loop;
+    l.dry_run = r.flag("KINESIS_CAPACITY_DRY_RUN", "true");
+    l.scale_in = r.flag("KINESIS_CAPACITY_SCALE_IN", "true");
+    l.min_members = r.u64("KINESIS_CAPACITY_MIN_MEMBERS", "2");
+    l.max_members = r.u64("KINESIS_CAPACITY_MAX_MEMBERS", "0");
+    l.requests_high = read_double(r, "KINESIS_CAPACITY_REQUESTS_HIGH", "2000");
+    l.requests_low = read_double(r, "KINESIS_CAPACITY_REQUESTS_LOW", "600");
+    l.streams_high = read_double(r, "KINESIS_CAPACITY_STREAMS_HIGH", "0");
+    l.streams_low = read_double(r, "KINESIS_CAPACITY_STREAMS_LOW", "0");
+    l.overload_cpu = read_double(r, "KINESIS_CAPACITY_OVERLOAD_CPU", "0.85");
+    l.sustained = r.ms("KINESIS_CAPACITY_SUSTAINED_MS", "120000");
+    l.scale_in_sustained = r.ms("KINESIS_CAPACITY_SCALE_IN_SUSTAINED_MS", "900000");
+    l.cooldown = r.ms("KINESIS_CAPACITY_COOLDOWN_MS", "300000");
+    l.drain_deadline = r.ms("KINESIS_CAPACITY_DRAIN_DEADLINE_MS", "600000");
+    l.interval = r.ms("KINESIS_CAPACITY_INTERVAL_MS", "5000");
+    c._docker_url = r.opt("KINESIS_CAPACITY_DOCKER_URL", "unix:///var/run/docker.sock");
+    c._docker_image = r.opt("KINESIS_CAPACITY_DOCKER_IMAGE", "");
+    c._docker_network = r.opt("KINESIS_CAPACITY_DOCKER_NETWORK", "");
+    c._docker_cluster = r.opt("KINESIS_CAPACITY_DOCKER_CLUSTER", "");
+    const auto port = r.u64("KINESIS_CAPACITY_NODE_PORT", "4567");
+    if (port == 0 || port > 65535) {
+        fail("KINESIS_CAPACITY_NODE_PORT must be a port");
+    }
+    c._node_port = static_cast<std::uint16_t>(port);
+    c._join_env.clear();
+    // `;`-separated, since a value (a list of front ends) holds commas.
+    const auto env = r.opt("KINESIS_CAPACITY_JOIN_ENV", "");
+    for (std::size_t start = 0; start < env.size();) {
+        const auto semi = std::min(env.find(';', start), env.size());
+        const auto item = env.substr(start, semi - start);
+        if (!item.empty()) {
+            if (item.find('=') == std::string::npos || item.starts_with("KYTHIRA_NODE_ID=")) {
+                fail(
+                    "KINESIS_CAPACITY_JOIN_ENV entries are KEY=VALUE, and KYTHIRA_NODE_ID is "
+                    "the provider's to set (got '" +
+                    item + "')");
+            }
+            c._join_env.push_back(item);
+        }
+        start = semi + 1;
+    }
+    if (c._docker_image.empty() || c._docker_network.empty() || c._docker_cluster.empty()) {
+        fail(
+            "the docker capacity provider needs KINESIS_CAPACITY_DOCKER_IMAGE, _DOCKER_NETWORK "
+            "and _DOCKER_CLUSTER");
+    }
+    if (l.min_members == 0 || (l.max_members != 0 && l.max_members < l.min_members)) {
+        fail(
+            "KINESIS_CAPACITY_MIN_MEMBERS must be at least 1 and at most "
+            "KINESIS_CAPACITY_MAX_MEMBERS");
+    }
+    if (l.requests_high == 0.0 && l.streams_high == 0.0 && l.overload_cpu == 0.0) {
+        fail(
+            "the capacity loop needs at least one signal: KINESIS_CAPACITY_REQUESTS_HIGH, "
+            "_STREAMS_HIGH or _OVERLOAD_CPU");
+    }
+    if (l.requests_high != 0.0 && l.requests_low >= l.requests_high) {
+        fail("KINESIS_CAPACITY_REQUESTS_LOW must be below KINESIS_CAPACITY_REQUESTS_HIGH");
+    }
+    if (l.streams_high != 0.0 && l.streams_low >= l.streams_high) {
+        fail("KINESIS_CAPACITY_STREAMS_LOW must be below KINESIS_CAPACITY_STREAMS_HIGH");
+    }
+    if (l.interval.count() == 0) {
+        fail("KINESIS_CAPACITY_INTERVAL_MS must be above 0");
+    }
+}
+
 void read_segment_layer(const reader& r, node_options& o) {
     try {
         o._segment_nodes = kythira::parse_segment_nodes(r.opt("KINESIS_SEGMENT_NODES", ""));
@@ -249,8 +413,12 @@ void read_segment_layer(const reader& r, node_options& o) {
             fail("KINESIS_FRONT_ENDS: '" + n + "' is not host:port");
         }
     }
-    if (const auto gap = unserved_roles(o._roles, !o._segment_nodes.empty(), !o._data_nodes.empty(),
-                                        !o._front_ends.empty())) {
+    // With the membership group, the front ends and data nodes announce
+    // themselves there, and the lists are only seeds.
+    const bool members = !o._membership.empty();
+    if (const auto gap =
+            unserved_roles(o._roles, !o._segment_nodes.empty(), members || !o._data_nodes.empty(),
+                           members || !o._front_ends.empty())) {
         fail("KINESIS_ROLES=" + text + ": " + *gap);
     }
     using kythira::layers::role;
@@ -568,6 +736,7 @@ void read_kinesis_side(const reader& r, node_options& o) {
 
     o._disk_floor_bytes = r.u64("KINESIS_DISK_FLOOR_BYTES", "1073741824");
     o._metrics = r.flag("KINESIS_METRICS", "false");
+    read_membership(r, o);
     read_segment_layer(r, o);
     o._kms = r.opt("KINESIS_KMS", "off");
     o._kms_set = r.set("KINESIS_KMS");
@@ -968,6 +1137,22 @@ auto describe(const node_options& o) -> std::string {
         out << "front_end " << n << '\n';
     }
     out << "drain_timeout_ms=" << o._drain_timeout.count() << '\n';
+    for (const auto& [id, addr] : o._membership) {
+        out << "membership_voter " << kythira::host_node_id_text(id) << '=' << addr << '\n';
+    }
+    if (!o._membership.empty()) {
+        out << "membership_interval_ms=" << o._membership_interval.count() << '\n'
+            << "advertise=" << (o._advertise.empty() ? std::string("(host name)") : o._advertise)
+            << '\n'
+            << "placement_group=" << o._placement_group << '\n';
+    }
+    if (!o._capacity._layer.empty()) {
+        const auto& l = o._capacity._loop;
+        out << "capacity_layer=" << o._capacity._layer << (l.dry_run ? " (dry run)" : "")
+            << " members=" << l.min_members << ".."
+            << (l.max_members == 0 ? std::string("auto") : std::to_string(l.max_members))
+            << " image=" << o._capacity._docker_image << '\n';
+    }
     for (const auto& n : o._segment_nodes) {
         out << "segment_node " << n._id << '=' << n._endpoint
             << (n._placement_group.empty() ? std::string() : " group=" + n._placement_group)
@@ -1111,6 +1296,24 @@ auto usage() -> std::string {
            "                                   their listeners\n"
            "  KINESIS_DRAIN_TIMEOUT_MS         how long a stopping gateway lets calls in\n"
            "                                   flight finish (10000)\n"
+           "  KINESIS_MEMBERSHIP               the layer membership group's voters (data\n"
+           "                                   nodes): id=host:port,... of their internal\n"
+           "                                   listeners; makes KINESIS_FRONT_ENDS and\n"
+           "                                   KINESIS_DATA_NODES optional seeds\n"
+           "  KINESIS_MEMBERSHIP_INTERVAL_MS   how often a member announces and reports (1000)\n"
+           "  KINESIS_ADVERTISE                host:port others reach this node on (host\n"
+           "                                   name and the internal, else API, port)\n"
+           "  KINESIS_PLACEMENT_GROUP          the capacity placement group (default)\n"
+           "  KINESIS_CAPACITY_LAYER           gateway or front_end: the membership leader\n"
+           "                                   scales it through Docker (needs\n"
+           "                                   KINESIS_MEMBERSHIP and _DOCKER_IMAGE,\n"
+           "                                   _DOCKER_NETWORK, _DOCKER_CLUSTER; _DRY_RUN\n"
+           "                                   true, _MIN_MEMBERS 2, _MAX_MEMBERS, \n"
+           "                                   _REQUESTS_HIGH/_LOW 2000/600, _STREAMS_HIGH/\n"
+           "                                   _LOW, _OVERLOAD_CPU 0.85, _SUSTAINED_MS,\n"
+           "                                   _SCALE_IN_SUSTAINED_MS, _COOLDOWN_MS,\n"
+           "                                   _DRAIN_DEADLINE_MS, _INTERVAL_MS, _NODE_PORT,\n"
+           "                                   _JOIN_ENV KEY=VALUE;...)\n"
            "  KINESIS_VOTERS                   ids that formed the groups (every KYTHIRA_PEERS\n"
            "                                   id); a data node not listed joins as an\n"
            "                                   evacuation target\n"

@@ -38,6 +38,8 @@
 // client calls with LayerNotServed and serves only the internal routes.
 
 #include "config.hpp"
+#include "kinesis_layer_capacity.hpp"
+#include "kinesis_membership_group.hpp"
 #include "migration_admin.hpp"
 #ifdef KYTHIRA_KINESIS_GATEWAY_IAM
 #include "iam_auth.hpp"
@@ -80,6 +82,7 @@
 #include <raft/future_default.hpp>
 #include <raft/json_serializer.hpp>
 #include <raft/kms_https_client.hpp>
+#include <raft/layer_load_meter.hpp>
 #include <raft/layer_revocation.hpp>
 #include <raft/metrics.hpp>
 #include <raft/module_interfaces.hpp>
@@ -101,10 +104,12 @@
 #include <raft/txn_state_machine.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -120,6 +125,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 namespace kythira::kinesis_node {
 
@@ -377,6 +384,15 @@ public:
         _joining = std::find(_voters.begin(), _voters.end(), _opt._node_id) == _voters.end() ||
                    std::filesystem::exists(kinesis::left_marker(_opt._data_dir), left_ec);
         _raft = std::make_unique<raft_host>(make_raft_config(host, space));
+        // A voter of the layer membership group (task 11) holds its replica
+        // on a host of its own, on the space's last group id.
+        if (membership_voter()) {
+            const auto id = membership_group_id(space);
+            _member_group = make_membership_group<Host>(_opt, host, id, host.mux().view(id, id));
+#ifdef KYTHIRA_KINESIS_LAYER_CAPACITY
+            _capacity_runner = make_layer_capacity_runner(_opt, *_member_group);
+#endif
+        }
 
         // Initial tiling: cuts sorted and deduplicated, one group per range.
         auto cuts = _opt._shard_cuts;
@@ -456,6 +472,14 @@ public:
         if (_raft) {
             _raft->start();
         }
+        if (_member_group) {
+            _member_group->start();
+            _member_hooks._propose = [this](std::vector<std::byte> c) {
+                return _member_group->propose(std::move(c));
+            };
+            _member_hooks._read = [this] { return _member_group->read(); };
+            _gateway->set_membership_replica(&_member_hooks);
+        }
 
         https::server_config hc;
         hc.bind_address = _opt._listen_host;
@@ -484,6 +508,7 @@ public:
                 return _gateway->stream(req, ctx);
             });
         _server->start();
+        start_membership();
         if (!_raft) {
             // A front end or a gateway without data: no data-layer routes to
             // serve (it holds no replica and no segments), no Raft to drive,
@@ -526,6 +551,9 @@ public:
             auto next_shed = std::chrono::steady_clock::now();
             while (_driving.load(std::memory_order_acquire)) {
                 (void)_raft->tick();
+                if (_member_group) {
+                    _member_group->tick();
+                }
                 // Once a second, not on the maintenance interval (a minute
                 // by default): a leader whose volume is gone fails every
                 // write until it hands leadership over.
@@ -620,6 +648,7 @@ public:
                          std::to_string(_gateway->in_flight()) + " call(s) in flight");
             }
         }
+        stop_membership();
         if (_producer) {
             _producer->close();
         }
@@ -655,6 +684,9 @@ public:
         }
         if (_migration) {
             _migration->stop();
+        }
+        if (_member_group) {
+            _member_group->stop();
         }
         if (_raft) {
             _raft->stop();
@@ -996,7 +1028,11 @@ private:
         raft_config cfg{
             .node_id = _opt._node_id,
             .network_client = typename types::network_client_type{host.client()},
-            .network_server = host.server_for(space),
+            // With the membership group, its id (the space's last) is not
+            // the stream host's.
+            .network_server = _opt._membership.empty()
+                                  ? host.server_for(space)
+                                  : host.mux().view(space.first(), membership_group_id(space) - 1),
             .store_factory =
                 [raft_dir, log_options](const std::uint64_t& group) {
                     return typename types::persistence_engine_type{raft_dir / std::to_string(group),
@@ -1364,6 +1400,131 @@ private:
         wire_layers(
             [this](const kinesis::authenticated_call& c) { return _remote_leases->execute(c); },
             [this] { return _remote_service->metrics_text(); });
+    }
+
+    /// Whether this node holds a replica of the layer membership group.
+    [[nodiscard]] auto membership_voter() const -> bool {
+        return std::any_of(_opt._membership.begin(), _opt._membership.end(),
+                           [this](const auto& v) { return v.first == _opt._node_id; });
+    }
+
+    /// Where the other layers reach this node: KINESIS_ADVERTISE, else this
+    /// host's name and the internal (else API) listener's port.
+    [[nodiscard]] auto advertised_address() const -> std::string {
+        if (!_opt._advertise.empty()) {
+            return _opt._advertise;
+        }
+        std::array<char, 256> name{};
+        if (::gethostname(name.data(), name.size() - 1) != 0 || name[0] == '\0') {
+            std::snprintf(name.data(), name.size(), "localhost");
+        }
+        const auto port = _opt._internal_port != 0 ? _opt._internal_port : _opt._listen_port;
+        return std::string(name.data()) + ':' + std::to_string(port);
+    }
+
+    /// The layer membership group (tasks 11 and 12): every node announces
+    /// itself, reports its load and follows its drain state each
+    /// KINESIS_MEMBERSHIP_INTERVAL_MS, and a gateway without a front end
+    /// and a front end without data route over the live lists. A voter
+    /// also runs the capacity loop, which acts only while its replica
+    /// leads.
+    void start_membership() {
+        if (_opt._membership.empty()) {
+            return;
+        }
+        std::vector<std::string> voters;
+        for (const auto& [id, address] : _opt._membership) {
+            voters.push_back(address);
+        }
+        _member_remote = std::make_unique<kinesis::membership::remote_group>(
+            std::move(voters), kinesis::membership::http_transport(*_peers, _opt._forward_secret));
+        kythira::layers::layer_member self;
+        self.id = kythira::host_node_id_text(_opt._node_id);
+        self.roles = _opt._roles;
+        self.address = advertised_address();
+        self.placement_group = _opt._placement_group;
+        kinesis::membership::round_hooks h;
+        h._propose = [this](std::vector<std::byte> c) {
+            return _member_remote->propose(std::move(c));
+        };
+        h._list = [this]() -> std::optional<std::vector<kythira::layers::layer_member>> {
+            if (_member_group) {
+                return _member_group->read();
+            }
+            return _member_remote->list();
+        };
+        h._counters = [this] {
+            kythira::layers::load_meter::counters c;
+            c.open_streams = _gateway->stats()._open_streams.load();
+            c.requests = _gateway->stats()._requests.load();
+            c.cpu_seconds = kythira::layers::process_cpu_seconds();
+            return c;
+        };
+        if (_remote_fe) {
+            h._front_ends = [this](std::vector<std::string> v) {
+                _remote_fe->front_ends().replace(std::move(v));
+            };
+        }
+        if (_remote_data) {
+            h._data_nodes = [this](std::vector<std::string> v) {
+                _remote_data->routes().set_seeds(std::move(v));
+            };
+        }
+        h._begin_drain = [this] {
+            // Gateways stop choosing this node once they read the list; a
+            // call that reaches it meanwhile is refused as not executed, so
+            // they take it elsewhere.
+            _gateway->begin_drain();
+            if (_fe_server) {
+                _fe_server->drain();
+            }
+        };
+        h._busy = [this] {
+            return _gateway->in_flight() > 0 || _gateway->stats()._open_streams.load() > 0;
+        };
+        h._log = [this](const std::string& m) { log_info(m); };
+        _member_round = std::make_unique<kinesis::membership::member_round>(
+            std::move(self), _opt._membership_interval, _opt._drain_timeout, std::move(h));
+        _member_running = true;
+        _member_thread = std::thread([this] {
+            std::unique_lock lock(_member_mu);
+            while (_member_running) {
+                lock.unlock();
+                try {
+                    _member_round->tick(std::chrono::steady_clock::now(), wall_ms());
+                    const std::scoped_lock seen(_member_seen_mu);
+                    _member_seen = _member_round->members();
+                } catch (const std::exception& e) {
+                    log_warning(std::string("kinesis membership: round failed: ") + e.what());
+                }
+                lock.lock();
+                _member_cv.wait_for(lock, _opt._membership_interval,
+                                    [this] { return !_member_running; });
+            }
+        });
+        if (_capacity_runner) {
+            _capacity_runner->start();
+        }
+    }
+
+    void stop_membership() {
+        if (_capacity_runner) {
+            _capacity_runner->stop();
+        }
+        {
+            const std::scoped_lock lock(_member_mu);
+            _member_running = false;
+        }
+        _member_cv.notify_all();
+        if (_member_thread.joinable()) {
+            _member_thread.join();
+        }
+    }
+
+    /// The member list the last round read, for the admin listing.
+    [[nodiscard]] auto member_list() const -> std::vector<kythira::layers::layer_member> {
+        const std::scoped_lock lock(_member_seen_mu);
+        return _member_seen;
     }
 
     /// A front end without data learns the routes and looks up every data
@@ -1974,9 +2135,16 @@ private:
                                                          {"epoch", a._epoch}});
             }
         }
+        // Every layer's members as the membership group lists them (task
+        // 11): gateways and front ends too, with their drain state and load.
+        boost::json::array members;
+        for (const auto& m : member_list()) {
+            members.push_back(kythira::layers::layer_membership_core::member_to_json(m));
+        }
         return boost::json::object{{"nodes", std::move(nodes)},
                                    {"segment_nodes", std::move(segments)},
-                                   {"volumes", std::move(volumes)}};
+                                   {"volumes", std::move(volumes)},
+                                   {"members", std::move(members)}};
     }
 
     /// `GET admin/volume`: where this node's record segments are, what its
@@ -2360,6 +2528,18 @@ private:
     std::condition_variable _warm_cv;
     bool _warming = false;
     std::thread _warmer;
+    // ── the layer membership group (tasks 11 and 12) ──
+    std::unique_ptr<membership_group> _member_group;
+    std::unique_ptr<layer_capacity_runner> _capacity_runner;
+    kinesis::membership::replica_hooks _member_hooks;
+    std::unique_ptr<kinesis::membership::remote_group> _member_remote;
+    std::unique_ptr<kinesis::membership::member_round> _member_round;
+    std::mutex _member_mu;
+    mutable std::mutex _member_seen_mu;
+    std::vector<kythira::layers::layer_member> _member_seen;
+    std::condition_variable _member_cv;
+    bool _member_running = false;
+    std::thread _member_thread;
     std::atomic<bool> _started{false};
 };
 

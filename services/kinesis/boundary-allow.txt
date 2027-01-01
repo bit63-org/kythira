@@ -8,6 +8,7 @@
 #
 # file                                         allowed core *_impl.hpp       why
 cmd/kinesis_gateway_node/kinesis_module.hpp  multi_raft_impl.hpp           instantiates the module's multi-raft host
+cmd/kinesis_gateway_node/kinesis_membership_group_impl.hpp  multi_raft_impl.hpp  instantiates the layer membership group's host
 cmd/kinesis_gateway_node/run_host.cpp        beast_http_transport_impl.hpp instantiates the stand-alone daemon's Beast transport
 
 # The composition root wiring in another module's adapter to a core concept

@@ -767,6 +767,51 @@ def tables_check(args):
     )
 
 
+def steady_load(args):
+    """PutRecord at a fixed rate for a while, with no SDK retries, so every
+    failed call is counted: the stateless-layer scaling case (independent
+    layers task 12) checks none failed while front ends came and went."""
+    import threading
+
+    strict = Config(retries={"max_attempts": 1}, connect_timeout=5, read_timeout=20)
+    lock = threading.Lock()
+    ok, failed, errors = [0], [0], []
+    end = time.time() + args.seconds
+    per_thread = args.rate / args.threads
+
+    def run(n):
+        c = boto3.client(
+            "kinesis", endpoint_url=args.endpoint, region_name="us-east-1", config=strict
+        )
+        i = 0
+        start = time.time()
+        while time.time() < end:
+            due = start + i / per_thread
+            if due > time.time():
+                time.sleep(due - time.time())
+            try:
+                c.put_record(
+                    StreamName=args.stream,
+                    Data=f"{args.tag}-{n}-{i}".encode(),
+                    PartitionKey=f"pk-{n}-{i % 64}",
+                )
+                with lock:
+                    ok[0] += 1
+            except Exception as e:  # every failure counts, whatever it is
+                with lock:
+                    failed[0] += 1
+                    if len(errors) < 10:
+                        errors.append(f"{time.strftime('%H:%M:%S')} {e}")
+            i += 1
+
+    threads = [threading.Thread(target=run, args=(n,)) for n in range(args.threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print(json.dumps({"ok": ok[0], "failed": failed[0], "errors": errors}))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="command", required=True)
@@ -831,6 +876,13 @@ def main():
         if name == "tables-check":
             t.add_argument("--count", type=int, required=True)
             t.add_argument("--tag", required=True)
+    sl = sub.add_parser("steady-load")
+    sl.add_argument("--endpoint", required=True)
+    sl.add_argument("--stream", required=True)
+    sl.add_argument("--rate", type=float, required=True)
+    sl.add_argument("--seconds", type=int, required=True)
+    sl.add_argument("--threads", type=int, default=4)
+    sl.add_argument("--tag", required=True)
     args = p.parse_args()
     {
         "create": create,
@@ -845,6 +897,7 @@ def main():
         "channel-check": channel_check,
         "tables-create": tables_create,
         "tables-check": tables_check,
+        "steady-load": steady_load,
     }[args.command](args)
 
 

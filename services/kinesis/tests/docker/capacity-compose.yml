@@ -1,0 +1,176 @@
+# Copyright (c) 2027 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Front ends scaled up and down under load by the layer membership group's
+# leader (.kiro/specs/kinesis-independent-layers/ tasks 11 and 12), driven
+# by kinesis_capacity_scenario_test.
+#
+# kin-1..kin-3 hold the data (data,segments) and the membership group
+# (KINESIS_MEMBERSHIP), and each runs the capacity loop over the front-end
+# layer, which acts only on the group's leader. Two front ends start here
+# (ids 11 and 12) and gw, a gateway alone, hands every call to one of them:
+# none of the three names the others, they learn each other from the group.
+# Under a sustained load the leader creates a third front end through the
+# container API; once the load is gone it drains one through the group and
+# then removes its container.
+#
+# CLAUDE.md's container rules, and how each is met:
+#
+#   * **No static IPs.** Every node is reached by name. The front ends are
+#     named as docker_quorum_manager names the containers it creates,
+#     `kythira-<cluster>-<id>`, with their host name the same, so a front
+#     end's default advertised address (its host name and listener port)
+#     resolves on both Docker's embedded DNS and Podman's aardvark-dns.
+#   * **No hardcoded runtime.** The harness picks it with
+#     `container_runtime()` and `compose_prefix()`; the container API the
+#     loop calls is whatever socket CONTAINER_SOCKET names (the rootless
+#     Podman socket under Podman), served to the nodes only through
+#     container-api-proxy.
+#   * **No privileges.** No `privileged`, no `cap_add`, no host networking,
+#     and no node mounts the API socket: container-api-proxy forwards only
+#     the calls docker_quorum_manager makes, for this cluster's containers
+#     and this image, with no HostConfig (docker/container_api_proxy/).
+#
+# Only the front ends carry the kythira.cluster label: the quorum manager
+# counts a labelled container as a machine of the layer it scales, and
+# picks a new front end's id above the highest label.
+#
+# The network has an explicit `name:` because the loop attaches the
+# containers it creates to it by that name.
+
+x-node: &node
+  image: kythira-kinesis-capacity:dev
+  networks:
+    - capacity_net
+
+x-env: &env
+  KYTHIRA_PEERS: "1=http://kin-1:7100,2=http://kin-2:7100,3=http://kin-3:7100"
+  KYTHIRA_RAFT_BIND: 0.0.0.0
+  KYTHIRA_RAFT_PORT: "7100"
+  KYTHIRA_ALLOW_PLAINTEXT_RAFT: "true"
+  KYTHIRA_ELECTION_TIMEOUT_MIN_MS: "1000"
+  KYTHIRA_ELECTION_TIMEOUT_MAX_MS: "2000"
+  KYTHIRA_LOG_LEVEL: info
+  KINESIS_LISTEN: 0.0.0.0:4567
+  KINESIS_ALLOW_PLAINTEXT: "true"
+  KINESIS_STATIC_KEYS_FILE: /etc/kinesis/keys
+  KINESIS_DATA_DIR: /var/lib/kinesis
+  KINESIS_FORWARD_SECRET: kinesis-capacity-forward-secret
+  KINESIS_MEMBERSHIP: "1=kin-1:4567,2=kin-2:4567,3=kin-3:4567"
+  KINESIS_MEMBERSHIP_INTERVAL_MS: "1000"
+
+x-data: &data
+  <<: *env
+  KINESIS_ROLES: data,segments
+  # The loop over the front ends (task 12): up to three, never below two,
+  # on requests per second per front end. Seconds, not minutes, so the case
+  # runs in a few minutes.
+  KINESIS_CAPACITY_LAYER: front_end
+  KINESIS_CAPACITY_DRY_RUN: "false"
+  KINESIS_CAPACITY_MIN_MEMBERS: "2"
+  KINESIS_CAPACITY_MAX_MEMBERS: "3"
+  KINESIS_CAPACITY_REQUESTS_HIGH: "20"
+  KINESIS_CAPACITY_REQUESTS_LOW: "6"
+  KINESIS_CAPACITY_OVERLOAD_CPU: "0"
+  KINESIS_CAPACITY_SUSTAINED_MS: "6000"
+  KINESIS_CAPACITY_SCALE_IN_SUSTAINED_MS: "12000"
+  KINESIS_CAPACITY_COOLDOWN_MS: "10000"
+  KINESIS_CAPACITY_DRAIN_DEADLINE_MS: "120000"
+  KINESIS_CAPACITY_INTERVAL_MS: "2000"
+  KINESIS_CAPACITY_DOCKER_URL: "http://container-api-proxy:2375"
+  KINESIS_CAPACITY_DOCKER_IMAGE: kythira-kinesis-capacity:dev
+  KINESIS_CAPACITY_DOCKER_NETWORK: "kythira-${CAPACITY_CLUSTER:?set CAPACITY_CLUSTER}-net"
+  KINESIS_CAPACITY_DOCKER_CLUSTER: "${CAPACITY_CLUSTER}"
+  KINESIS_CAPACITY_NODE_PORT: "4567"
+  # A new front end's settings: what fe-11 and fe-12 have below, with the
+  # id the quorum manager gives it.
+  KINESIS_CAPACITY_JOIN_ENV: "KINESIS_ROLES=front_end;KINESIS_LISTEN=0.0.0.0:4567;KINESIS_ALLOW_PLAINTEXT=true;KINESIS_STATIC_KEYS_FILE=/etc/kinesis/keys;KINESIS_DATA_DIR=/var/lib/kinesis;KINESIS_FORWARD_SECRET=kinesis-capacity-forward-secret;KINESIS_MEMBERSHIP=1=kin-1:4567,2=kin-2:4567,3=kin-3:4567;KINESIS_MEMBERSHIP_INTERVAL_MS=1000;KYTHIRA_RAFT_BIND=0.0.0.0;KYTHIRA_LOG_LEVEL=info"
+
+x-front-end: &front_end
+  <<: *env
+  KINESIS_ROLES: front_end
+
+services:
+  kin-1:
+    <<: *node
+    environment:
+      <<: *data
+      KYTHIRA_NODE_ID: "1"
+      KINESIS_ADVERTISE: kin-1:4567
+    depends_on:
+      - container-api-proxy
+  kin-2:
+    <<: *node
+    environment:
+      <<: *data
+      KYTHIRA_NODE_ID: "2"
+      KINESIS_ADVERTISE: kin-2:4567
+    depends_on:
+      - container-api-proxy
+  kin-3:
+    <<: *node
+    environment:
+      <<: *data
+      KYTHIRA_NODE_ID: "3"
+      KINESIS_ADVERTISE: kin-3:4567
+    depends_on:
+      - container-api-proxy
+
+  fe-11:
+    <<: *node
+    container_name: kythira-${CAPACITY_CLUSTER}-11
+    hostname: kythira-${CAPACITY_CLUSTER}-11
+    labels:
+      kythira.cluster: "${CAPACITY_CLUSTER}"
+      kythira.node_id: "11"
+    environment:
+      <<: *front_end
+      KYTHIRA_NODE_ID: "11"
+  fe-12:
+    <<: *node
+    container_name: kythira-${CAPACITY_CLUSTER}-12
+    hostname: kythira-${CAPACITY_CLUSTER}-12
+    labels:
+      kythira.cluster: "${CAPACITY_CLUSTER}"
+      kythira.node_id: "12"
+    environment:
+      <<: *front_end
+      KYTHIRA_NODE_ID: "12"
+
+  gw:
+    <<: *node
+    environment:
+      <<: *env
+      KYTHIRA_NODE_ID: "31"
+      KINESIS_ROLES: gateway
+      KINESIS_ADVERTISE: gw:4567
+
+  container-api-proxy:
+    image: kythira-container-api-proxy:dev
+    build:
+      context: ../../../../docker/container_api_proxy
+    environment:
+      PROXY_CLUSTER: "${CAPACITY_CLUSTER}"
+      PROXY_IMAGE: kythira-kinesis-capacity:dev
+      PROXY_NETWORK: "kythira-${CAPACITY_CLUSTER}-net"
+    volumes:
+      - ${CONTAINER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+    networks:
+      - capacity_net
+
+  # The load (kinesis_e2e.py steady-load), run by the scenario with
+  # `compose --profile clients run --rm`.
+  load:
+    image: kythira-kinesis-clients:dev
+    profiles: ["clients"]
+    networks:
+      - capacity_net
+    environment:
+      AWS_EC2_METADATA_DISABLED: "true"
+      AWS_ACCESS_KEY_ID: AKIDKINESISADMIN001
+      AWS_SECRET_ACCESS_KEY: kinesis-scenario-admin-secret
+
+networks:
+  capacity_net:
+    name: kythira-${CAPACITY_CLUSTER}-net
+    driver: bridge

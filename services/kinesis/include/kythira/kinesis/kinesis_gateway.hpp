@@ -86,6 +86,7 @@
 #include <kythira/kinesis/kinesis_front_end.hpp>
 #include <kythira/kinesis/kinesis_lease_api.hpp>
 #include <kythira/kinesis/kinesis_leases.hpp>
+#include <kythira/kinesis/kinesis_membership.hpp>
 #include <kythira/kinesis/kinesis_admin_client.hpp>
 #include <kythira/kinesis/kinesis_migration.hpp>
 #include <kythira/kinesis/kinesis_peer_client.hpp>
@@ -352,6 +353,10 @@ struct gateway_stats {
     std::atomic<std::uint64_t> _forward_refused{0};
     std::atomic<std::uint64_t> _segments_served{0};
     std::atomic<std::uint64_t> _data_api_served{0};
+    /// Every request either listener answered, and the event streams open
+    /// now: the load a member reports to the membership group (task 12).
+    std::atomic<std::uint64_t> _requests{0};
+    std::atomic<std::uint64_t> _open_streams{0};
 };
 
 template<typename FrontEnd> class gateway {
@@ -377,6 +382,7 @@ public:
         -> https::response {
         namespace http = boost::beast::http;
         const in_flight_guard counted(_in_flight);
+        ++_stats._requests;
         auto res = handle_any(req, ctx);
         if (draining()) {
             // Clients reconnect, and the listener no longer takes them.
@@ -390,6 +396,7 @@ public:
     [[nodiscard]] auto handle_internal(const https::request& req, const https::request_context& ctx)
         -> https::response {
         const in_flight_guard counted(_in_flight);
+        ++_stats._requests;
         if (auto internal = handle_internal_route(req, ctx)) {
             return std::move(*internal);
         }
@@ -430,7 +437,11 @@ public:
         // A last message can come with `_done`: send it, then end. A drain
         // ends the stream with the retryable error, so the client
         // resubscribes on another gateway.
-        out.next = [this, events = r._events, encoding, done = false](std::string& chunk) mutable {
+        // Open for as long as the pull function lives.
+        ++_stats._open_streams;
+        auto open = std::shared_ptr<void>(nullptr, [this](void*) { --_stats._open_streams; });
+        out.next = [this, events = r._events, encoding, done = false,
+                    open = std::move(open)](std::string& chunk) mutable {
             if (done) {
                 chunk.clear();
                 return false;
@@ -523,6 +534,11 @@ public:
                                                         std::string_view query)>;
     void set_admin_handler(admin_handler h) { _admin = std::move(h); }
 
+    /// Serves the layer membership group's members route
+    /// (`kinesis_membership.hpp`, task 11) from this node's replica; a node
+    /// without one answers 404. Set before the listener starts.
+    void set_membership_replica(const membership::replica_hooks* replica) { _membership = replica; }
+
     /// Called once when a drain begins, by `begin_drain` or the drain
     /// route: the composition root stops the listener accepting there.
     void set_drain_hook(std::function<void()> hook) { _drain_hook = std::move(hook); }
@@ -588,6 +604,7 @@ private:
     lease_authenticator _lease_auth;
     front_end_server* _fe_server = nullptr;
     std::function<void()> _drain_hook;
+    const membership::replica_hooks* _membership = nullptr;
     admin_handler _admin;
     std::atomic<bool> _draining{false};
     std::atomic<std::uint64_t> _in_flight{0};
@@ -750,6 +767,24 @@ private:
         return _admin(req, op, query);
     }
 
+    /// The layer membership group's list and proposals (task 11): signed
+    /// over the method, path and body, or from a caller with a layer
+    /// identity of this cluster.
+    auto members_route(const https::request& req, const https::request_context& ctx,
+                       std::string_view path) -> https::response {
+        const bool signed_ok =
+            !_secret.empty() &&
+            signed_by_peer(req, membership::signed_text(std::string_view(req.method_string()), path,
+                                                        req.body()));
+        const bool identity_ok =
+            !signed_ok && _guard && _guard->check(req, ctx).kind == layers::verdict_kind::allowed;
+        if (!signed_ok && !identity_ok) {
+            return refuse(req, 403, "bad or stale forwarding signature");
+        }
+        auto a = membership::serve(_membership, req.method(), path, req.body());
+        return gateway_detail::reply(req, a._status, std::move(a._body), "application/json");
+    }
+
     /// A client call to a node that runs no gateway: 404, in the API's own
     /// error shape, naming the node's roles so an operator sees at once
     /// that the load balancer points at the wrong layer.
@@ -794,6 +829,9 @@ private:
         }
         if (path.starts_with(k_admin_path_prefix)) {
             return admin_route(req, path.substr(k_admin_path_prefix.size()), query);
+        }
+        if (path.starts_with(membership::k_prefix)) {
+            return members_route(req, ctx, path);
         }
         if (path == forward::k_path) {
             return propose(req);

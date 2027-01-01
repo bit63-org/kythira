@@ -20,6 +20,7 @@
 #include <kythira/kinesis/kinesis_authenticated_call.hpp>
 #include <kythira/kinesis/kinesis_data_api.hpp>
 #include <kythira/kinesis/kinesis_forward.hpp>
+#include <kythira/kinesis/kinesis_membership.hpp>
 #include <kythira/kinesis/kinesis_migration.hpp>
 
 #include <raft/layer_identity.hpp>
@@ -45,7 +46,8 @@ inline constexpr std::string_view k_layer_service = "kinesis";
 ///   nodes, between themselves (the `--admin` client presents its own
 ///   node's identity);
 /// - segment fetches: data nodes and front ends;
-/// - the volume API: data nodes, of their segment nodes.
+/// - the volume API: data nodes, of their segment nodes;
+/// - the layer membership group's members route: any layer.
 ///
 /// `/healthz`, `/metrics`, the drain call and the public API are not
 /// internal routes: no rule names them, and the guard passes them.
@@ -62,6 +64,8 @@ inline constexpr std::string_view k_layer_service = "kinesis";
         {std::string(k_admin_path_prefix), role_set{role::data}},
         {std::string(segment_path), role_set{role::data, role::front_end}},
         {std::string(volume_path), role_set{role::data}},
+        // Every layer announces itself to the membership group (task 11).
+        {std::string(membership::k_prefix), role_set::all()},
     };
 }
 
