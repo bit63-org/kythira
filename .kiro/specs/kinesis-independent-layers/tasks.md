@@ -425,7 +425,7 @@ every role (7, 8, 10).
     module workflow
   - _Requirements: 11.1, 11.6, 11.7, 13.1-13.3, 15.4, 15.7_
 
-- [ ] 15. Compose layout, differential and measurement
+- [x] 15. Compose layout, differential and measurement
   - Four-service compose file wired by service name, Docker and rootless
     Podman; SDK, KPL, KCL 2.x and 3.x against it; DynamoDB destination
     with and without a co-located Kinesis gateway
@@ -442,8 +442,11 @@ every role (7, 8, 10).
     on the cluster's Lease API) and KCL 3.x (leases in Kythira's
     DynamoDB, no Kinesis gateway beside it), and the differential
     self-check (kin-gw against kin-fe) and AWS replay through kin-gw.
-    Open: the measurement row (co-located against split percentiles and
-    throughput)
+    The measurement row is in `services/kinesis/doc/throughput.md`
+    ("co-located against the four-way split", 2027-01-01, one
+    shared-disk sandbox): the split adds about 2 ms to PutRecord and
+    GetRecords at p50 and p99, and held 16 hot shards per group at the
+    write limit where co-located held 8 (against 4 in November's row)
 
 - [ ] 16. Interoperability with real AWS
   - CI (no spend): the recorded AWS Kinesis fixtures replayed against the

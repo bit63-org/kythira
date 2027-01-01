@@ -227,6 +227,11 @@ would the cluster's root key.
   Keep one more segment node than there are voters, so a lost one can be
   replaced at once.
 
+The split adds about 2 ms to a call at p50 and p99 on one shared-disk
+sandbox, and held at least as many hot shards per group as co-located
+nodes there: see "co-located against the four-way split" in
+[throughput.md](throughput.md).
+
 Each data node reports its segment layer's free space to the same disk floor
 (`KINESIS_DISK_FLOOR_BYTES`) and capacity probe it uses for a local disk.
 

@@ -116,3 +116,54 @@ The tiling guidance follows from this: plan for **at most 4 shards at the
 full write limit per group**, cut with `KYTHIRA_SHARD_CUTS` today and with
 the elastic split policy once resharding (task 11) lands. Shards below the
 limit share a group in proportion.
+
+## Measurement: co-located against the four-way split
+
+The question is what splitting the layers
+([independent-layers.md](independent-layers.md)) costs a call, and whether
+it changes how many hot shards one group holds.
+
+**Setup** (2027-01-01):
+- The same kind of sandbox as the row above: 4 vCPUs, 16 GB, one shared
+  virtual disk, every process on it, plain HTTP, one Raft group,
+  throttling on, `-O1` build.
+- **Co-located:** three nodes with every role. Clients send each call to
+  the next node in turn.
+- **Split:** three data nodes, three segment nodes
+  (`KINESIS_SEGMENT_NODES`), one front end and one gateway, found
+  through `KINESIS_MEMBERSHIP`. Clients call the gateway.
+- Latency: one client, 500 rounds of one 1 KiB `PutRecord` then one
+  `GetRecords` on its shard, paced at the `GetRecords` limit.
+- Throughput: the load of the row above (one boto3 process per shard
+  offering 1.25 MiB/s), 30 s per run. The driver is not in the tree.
+
+| Layout | `PutRecord` p50 / p99 | `GetRecords` p50 / p99 |
+| --- | --- | --- |
+| Co-located | 3.8 / 5.5 ms | 1.4 / 2.0 ms |
+| Split | 5.8 / 7.9 ms | 3.3 / 4.4 ms |
+
+| Hot shards | Co-located: per shard min / mean MiB/s, `PutRecords` p50 / p99 | Split: the same |
+| --- | --- | --- |
+| 4 | 1.027 / 1.027, 32 / 60 ms | 1.026 / 1.027, 45 / 304 ms |
+| 8 | 1.027 / 1.028, 38 / 284 ms | 1.026 / 1.026, 71 / 338 ms |
+| 16 | 0.538 / 0.544, 73 / 4921 ms (a fresh cluster: 0.624 / 0.640, 45 / 5415 ms) | 1.023 / 1.025, 102 / 268 ms (again: 1.024 / 1.026, 92 / 189 ms) |
+
+**Result:**
+- The split adds about 2 ms to a call: one more hop for a read (gateway
+  to front end to data node) and, for a write, the hop plus a call to a
+  segment node per barrier. The added percentiles stay tight.
+- Co-located now holds **8 hot shards** at the write limit on this
+  machine, where the row above held 4 on a sandbox of the same size; this
+  run does not say whether the node or the host changed. At 16 it
+  delivers 54-64% of the limit, with the same multi-second p99 as
+  before.
+- The split held **16** at the limit in both runs, with p99 under 0.35 s.
+  During those runs the host wrote about 69 MB/s to the disk with 35-40%
+  idle CPU; the co-located 16-shard run wrote 110-135 MB/s, read back up
+  to 39 MB/s, and had 45-65% idle CPU, so it was waiting on the disk.
+  Why the co-located layout writes almost twice the bytes for fewer
+  accepted records is not established yet. Until it is, size groups by
+  the co-located figure (8), and treat the split's headroom as a
+  measurement on one shared disk rather than a planning number.
+- Separate disks per node (the re-run the row above asks for) need real
+  instances, which is real-cloud spend and waits for approval.
