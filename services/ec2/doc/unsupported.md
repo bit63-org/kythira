@@ -51,14 +51,12 @@ The `Planned` column says which task of the spec takes the operation:
 | `AcceptVpcEndpointConnections` | none (out of scope) | VPC endpoints and PrivateLink have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `AcceptVpcPeeringConnection` | none (out of scope) | VPC peering has no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `AdvertiseByoipCidr` | none (out of scope) | Bring-your-own IP ranges have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `AllocateAddress` | task 13 (refusal) | Elastic IP addresses have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `AllocateHosts` | task 13 (refusal) | Dedicated hosts have no Kythira counterpart (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `AllocateIpamPoolCidr` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ApplySecurityGroupsToClientVpnTargetNetwork` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `AssignIpv6Addresses` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `AssignPrivateIpAddresses` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `AssignPrivateNatGatewayAddress` | task 13 (refusal) | NAT gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
-| `AssociateAddress` | task 13 (refusal) | Elastic IP addresses have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `AssociateApplicationStatusCheck` | none (out of scope) | Application status checks are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `AssociateCapacityReservationBillingOwner` | none (out of scope) | Capacity reservations have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `AssociateClientVpnTargetNetwork` | none (out of scope) | Client VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -299,7 +297,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeAccountAttributes` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeAccountVpcEncryptionControl` | none (out of scope) | VPC encryption controls are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeAddressTransfers` | task 13 (empty list) | Elastic IP addresses have no antikythera backing yet (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeAddresses` | task 13 (empty list) | Elastic IP addresses have no antikythera backing yet (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeAddressesAttribute` | task 13 (empty list) | Elastic IP addresses have no antikythera backing yet (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeAggregateIdFormat` | none (out of scope) | EC2's long-ID opt-in is over; Kythira IDs always have the long form. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeApplicationStatus` | none (out of scope) | Application status checks are not in the spec. | `UnsupportedOperation`, HTTP 400 |
@@ -505,7 +502,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DisableVgwRoutePropagation` | none (out of scope) | Site-to-site VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DisableVpcClassicLink` | none (out of scope) | EC2-Classic is retired on AWS and has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DisableVpcClassicLinkDnsSupport` | none (out of scope) | EC2-Classic is retired on AWS and has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DisassociateAddress` | task 13 (refusal) | Elastic IP addresses have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `DisassociateApplicationStatusCheck` | none (out of scope) | Application status checks are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DisassociateCapacityReservationBillingOwner` | none (out of scope) | Capacity reservations have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DisassociateClientVpnTargetNetwork` | none (out of scope) | Client VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -745,7 +741,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `RejectTransitGatewayVpcAttachment` | task 13 (refusal) | Transit gateways have no antikythera backing (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `RejectVpcEndpointConnections` | none (out of scope) | VPC endpoints and PrivateLink have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `RejectVpcPeeringConnection` | none (out of scope) | VPC peering has no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
-| `ReleaseAddress` | task 13 (refusal) | Elastic IP addresses have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `ReleaseHosts` | task 13 (refusal) | Dedicated hosts have no Kythira counterpart (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `ReleaseIpamPoolAllocation` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ReplaceIamInstanceProfileAssociation` | none (out of scope) | Instance profiles arrive with instance metadata (task 14) as RunInstances' IamInstanceProfile; association calls are not in the spec. | `UnsupportedOperation`, HTTP 400 |

@@ -711,9 +711,18 @@ is one PR unless noted.
     route's `GatewayId` checked against the regional record
     (`InvalidInternetGatewayID.NotFound`), 5 internet gateways an account
     by default, and `CreateEgressOnlyInternetGateway` with ClientToken.
-    Still open: the default VPC's internet gateway and route (EC2 makes
-    both; they matter once public addresses exist), public pools,
-    Elastic IPs, NAT gateways, the edge table's deltas and snapshots to
+  - Part done (January 1, 2027): public pools in the region's
+    configuration and Elastic IPs in the edge group (snapshot version 2):
+    the lowest free address of the pools, 5 an account by default
+    (`AddressLimitExceeded`, also when the pools are exhausted),
+    associations only in a VPC with an internet gateway
+    (`Gateway.NotAttached`), `AllowReassociation`, release and gateway
+    detach refused while associated, associations dropped with their
+    interface, and the addresses in the interface describes. Still open:
+    the default VPC's internet gateway and route (EC2 makes both; they
+    matter once public addresses exist), public IPs on launch, the wait
+    for `edge_applied` before an association is reported done, NAT
+    gateways, the edge table's deltas and snapshots to
     edge servers with `edge_applied`, edge peers in `TunnelPeers`,
     hosting the edge group in `ec2_node`'s replicated layer, metering.
 

@@ -64,18 +64,21 @@ public:
     auto edge_group() -> edge_store* override { return this; }
 
     auto edge(const edge_command& c) -> std::optional<edge_result> override {
-        const std::scoped_lock lock(_mutex);
+        const std::scoped_lock lock(_edge_mutex);
         return decode_edge_result(_edge.apply(encode_command(c), ++_edge_index));
     }
 
     auto read_edge(const std::function<void(const edge_state_machine&)>& read) const
         -> void override {
-        const std::scoped_lock lock(_mutex);
+        const std::scoped_lock lock(_edge_mutex);
         read(_edge);
     }
 
 private:
     mutable std::mutex _mutex;
+    /// The edge group's own lock: a network read (an interface describe)
+    /// reads the edge group inside it, as the replicated groups allow.
+    mutable std::mutex _edge_mutex;
     catalog_state_machine _catalog;
     network_state_machine _network;
     edge_state_machine _edge;

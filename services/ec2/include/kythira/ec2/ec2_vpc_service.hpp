@@ -105,7 +105,7 @@ public:
         // The gateway operations (task 17a) need the region's edge group.
         if (auto* edge = store.edge_group()) {
             _gateways = std::make_unique<gateway_service>(
-                store, *edge, _sealer,
+                store, *edge, _region._name, _sealer,
                 [this](std::string_view account) { return ensure_default_vpc(account); },
                 _config._gateways);
         }
@@ -1037,6 +1037,24 @@ private:
             .boolean("sourceDestCheck", i._source_dest_check);
         security_group_service::write_group_set(w, sm, i);
         security_group_service::write_tracking(w, i);
+        const auto publics = _gateways ? _gateways->public_addresses(i._id)
+                                       : std::map<std::uint32_t, const address_record*>{};
+        const auto association = [&](aws_query::xml_writer& x, std::uint32_t private_ip) {
+            const auto it = publics.find(private_ip);
+            if (it == publics.end()) {
+                return;
+            }
+            const auto& e = *it->second;
+            x.open("association")
+                .element("publicIp", vpc_detail::text4(e._public_ip))
+                .element("publicDnsName", "")
+                .element("ipOwnerId", e._account)
+                .element("allocationId", render_id(id_kind::address_allocation, e._id))
+                .element("associationId",
+                         render_id(id_kind::address_association, e._association->_id))
+                .close();
+        };
+        association(w, i._ipv4.front());
         if (i._attachment) {
             const auto& a = *i._attachment;
             w.open("attachment")
@@ -1058,6 +1076,7 @@ private:
             x.element("privateIpAddress", vpc_detail::text4(a))
                 .element("privateDnsName", dns_name(a))
                 .boolean("primary", first);
+            association(x, a);
             first = false;
         });
         aws_ec2::item_list(w, "ipv6AddressesSet", i._ipv6, [](auto& x, const ipv6_address& a) {
@@ -2200,6 +2219,15 @@ private:
             *vpc_detail::required_id(p, "NetworkInterfaceId", id_kind::network_interface)});
         if (!r) {
             return r.err();
+        }
+        // Its public addresses go back to their accounts' pools unassociated,
+        // as EC2 does. Should the edge group be unreachable now, the stale
+        // association names a deleted interface: it blocks only the VPC's
+        // gateway detach, and the next DisassociateAddress clears it.
+        if (_gateways) {
+            _gateways->interface_deleted(
+                ctx._principal.account,
+                *vpc_detail::required_id(p, "NetworkInterfaceId", id_kind::network_interface));
         }
         return std::string(aws_ec2::return_true);
     }

@@ -5,7 +5,10 @@
 // (`.kiro/specs/ec2-compatible-api/` task 17a, Requirements 19.3 and
 // 19.4): gateways made, attached, detached and deleted with EC2's errors,
 // routes to them that go blackhole and come back, the account's quota,
-// describes with filters, and ClientToken retries.
+// describes with filters, and ClientToken retries. Elastic IPs
+// (Requirements 19.1, 19.3 and 19.5): allocated from the region's pool,
+// associated only in a VPC with an internet gateway, moved with
+// AllowReassociation, freed when their interface goes.
 
 #define BOOST_TEST_MODULE ec2_gateway_service_test
 #include <boost/test/unit_test.hpp>
@@ -82,7 +85,8 @@ struct fixture {
 
     static auto config() -> ec2::vpc_service_config {
         ec2::vpc_service_config c;
-        c._gateways._accounts.emplace("444455556666", 1);  // one internet gateway
+        c._gateways._accounts.emplace("444455556666", 1);      // one internet gateway
+        c._gateways._public_ipv4_pools = {"198.51.100.0/30"};  // two usable addresses
         return c;
     }
 
@@ -303,4 +307,118 @@ BOOST_AUTO_TEST_CASE(the_edge_group_replays_and_restores_the_same_state) {
     BOOST_TEST(b.find_internet_gateway(7, "999988887777") == nullptr);
     std::vector<std::byte> junk{std::byte{1}, std::byte{9}};
     BOOST_TEST(!ec2::decode_edge_result(b.apply(junk, index + 1)).ok());
+}
+
+BOOST_FIXTURE_TEST_CASE(elastic_ips_come_from_the_pool_and_need_a_gateway, fixture) {
+    const auto vpc = make_vpc("10.9.0.0/16");
+    const auto subnet = make_subnet(vpc, "10.9.1.0/24");
+    const auto nic =
+        element(ok("Action=CreateNetworkInterface&SubnetId=" + subnet), "networkInterfaceId");
+    const auto igw = make_igw();
+
+    const auto first = ok("Action=AllocateAddress&Domain=vpc");
+    BOOST_TEST(element(first, "publicIp") == "198.51.100.1");
+    const auto alloc = element(first, "allocationId");
+    BOOST_TEST(alloc.starts_with("eipalloc-"));
+    BOOST_TEST(code("Action=AllocateAddress&Domain=standard") == "UnsupportedOperation");
+
+    // No gateway yet, so nothing can reach the address.
+    BOOST_TEST(code("Action=AssociateAddress&AllocationId=" + alloc +
+                    "&NetworkInterfaceId=" + nic) == "Gateway.NotAttached");
+    ok("Action=AttachInternetGateway&InternetGatewayId=" + igw + "&VpcId=" + vpc);
+    const auto assoc =
+        element(ok("Action=AssociateAddress&AllocationId=" + alloc + "&NetworkInterfaceId=" + nic),
+                "associationId");
+    BOOST_TEST(assoc.starts_with("eipassoc-"));
+
+    const auto described = ok("Action=DescribeAddresses&AllocationId.1=" + alloc);
+    BOOST_TEST(element(described, "associationId") == assoc);
+    BOOST_TEST(element(described, "networkInterfaceId") == nic);
+    BOOST_TEST(count(ok("Action=DescribeAddresses&Filter.1.Name=network-interface-id"
+                        "&Filter.1.Value.1=" +
+                        nic),
+                     "<allocationId>") == 1U);
+    const auto interface = ok("Action=DescribeNetworkInterfaces&NetworkInterfaceId.1=" + nic);
+    BOOST_TEST(element(element(interface, "association"), "publicIp") == "198.51.100.1");
+
+    // In use: neither released nor the gateway detached.
+    BOOST_TEST(code("Action=ReleaseAddress&AllocationId=" + alloc) == "InvalidIPAddress.InUse");
+    BOOST_TEST(code("Action=DetachInternetGateway&InternetGatewayId=" + igw + "&VpcId=" + vpc) ==
+               "DependencyViolation");
+
+    // The pool holds two addresses; a third allocation finds none.
+    const auto alloc2 = element(ok("Action=AllocateAddress"), "allocationId");
+    BOOST_TEST(code("Action=AllocateAddress") == "AddressLimitExceeded");
+
+    // The second address takes over the interface only when asked to.
+    BOOST_TEST(code("Action=AssociateAddress&AllocationId=" + alloc2 +
+                    "&NetworkInterfaceId=" + nic) == "Resource.AlreadyAssociated");
+    const auto assoc2 = element(ok("Action=AssociateAddress&AllocationId=" + alloc2 +
+                                   "&NetworkInterfaceId=" + nic + "&AllowReassociation=true"),
+                                "associationId");
+    BOOST_TEST(
+        element(ok("Action=DescribeAddresses&AllocationId.1=" + alloc), "associationId").empty());
+    BOOST_TEST(code("Action=DisassociateAddress&AssociationId=" + assoc) ==
+               "InvalidAssociationID.NotFound");
+
+    // Deleting the interface frees its address.
+    ok("Action=DeleteNetworkInterface&NetworkInterfaceId=" + nic);
+    BOOST_TEST(
+        element(ok("Action=DescribeAddresses&AllocationId.1=" + alloc2), "associationId").empty());
+    BOOST_TEST(!assoc2.empty());
+    ok("Action=DetachInternetGateway&InternetGatewayId=" + igw + "&VpcId=" + vpc);
+    ok("Action=ReleaseAddress&AllocationId=" + alloc);
+    ok("Action=ReleaseAddress&AllocationId=" + alloc2);
+    BOOST_TEST(code("Action=ReleaseAddress&AllocationId=" + alloc) ==
+               "InvalidAllocationID.NotFound");
+    BOOST_TEST(count(ok("Action=DescribeAddresses"), "<allocationId>") == 0U);
+    // Freed addresses go back to the pool.
+    BOOST_TEST(element(ok("Action=AllocateAddress"), "publicIp") == "198.51.100.1");
+}
+
+BOOST_AUTO_TEST_CASE(the_edge_group_keeps_addresses_across_snapshots) {
+    const std::string me = "111122223333";
+    const std::vector<ec2::ipv4_cidr> pool = {{0xC6336400U, 30}};  // 198.51.100.0/30
+    const ec2::address_association on_nic{40, 50, 100, 0x0A090105U, 0};
+    const std::vector<ec2::edge_command> commands = {
+        ec2::create_internet_gateway_command{me, 7, {}, 5},
+        ec2::attach_gateway_to_vpc_command{me, 7, 100},
+        ec2::allocate_address_command{me, 20, pool, 0, {{"k", "v"}}, 5},
+        ec2::allocate_address_command{me, 20, pool, 0, {}, 5},  // retried
+        ec2::allocate_address_command{me, 21, pool, 0, {}, 1},  // over the account's limit
+        ec2::allocate_address_command{me, 21, pool, 0xC6336402U, {}, 5},
+        ec2::associate_address_command{me, 20, on_nic, false},
+        ec2::associate_address_command{me, 20, on_nic, false},  // retried
+        ec2::detach_gateway_from_vpc_command{me, 7, 100},       // refused: mapped address
+        ec2::release_address_command{me, 20},                   // refused: in use
+        ec2::disassociate_address_command{me, 41, 0},           // unknown association
+    };
+    ec2::edge_state_machine a;
+    std::vector<ec2::edge_result> results;
+    std::uint64_t index = 0;
+    for (const auto& c : commands) {
+        const auto bytes = ec2::encode_command(c);
+        BOOST_TEST((ec2::encode_command(ec2::decode_edge_command(bytes)) == bytes));
+        results.push_back(ec2::decode_edge_result(a.apply(bytes, ++index)));
+    }
+    BOOST_TEST(results.at(2)._public_ip == 0xC6336401U);
+    BOOST_TEST(results.at(3)._duplicate);
+    BOOST_TEST(results.at(3)._public_ip == 0xC6336401U);
+    BOOST_TEST(results.at(4)._code == "AddressLimitExceeded");
+    BOOST_TEST(results.at(5)._public_ip == 0xC6336402U);
+    BOOST_TEST(results.at(6).ok());
+    BOOST_TEST(results.at(7)._duplicate);
+    BOOST_TEST(results.at(8)._code == "DependencyViolation");
+    BOOST_TEST(results.at(9)._code == "InvalidIPAddress.InUse");
+    BOOST_TEST(results.at(10)._code == "InvalidAssociationID.NotFound");
+    ec2::edge_state_machine b;
+    b.restore_from_snapshot(a.get_state(), index);
+    BOOST_TEST((b.get_state() == a.get_state()));
+    BOOST_TEST(b.address_on(50, 0x0A090105U)->_id == 20U);
+    BOOST_TEST(b.find_address(20, me)->_tags.at("k") == "v");
+    // Deleting the interface drops its association.
+    const auto dropped = ec2::decode_edge_result(
+        b.apply(ec2::encode_command(ec2::disassociate_address_command{me, 0, 50}), ++index));
+    BOOST_TEST(dropped.ok());
+    BOOST_TEST(b.address_on(50, 0x0A090105U) == nullptr);
 }
