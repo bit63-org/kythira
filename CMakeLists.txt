@@ -2952,6 +2952,10 @@ file(GLOB_RECURSE TIDY_SOURCES
 # (services/khold/README.md).
 if(NOT KYTHIRA_BUILD_KHOLD)
     list(FILTER TIDY_SOURCES EXCLUDE REGEX "/services/khold/")
+    # The EC2 test of ec2_node's image manifest reader links khold's build
+    # of antikythera's object store client, so it builds only with khold.
+    list(FILTER TIDY_SOURCES EXCLUDE REGEX
+        "/services/ec2/tests/ec2_image_manifests_test\\.cpp$")
 endif()
 # The same holds for the EC2 sources that use antikythera's link codecs
 # (KYTHIRA_EC2_FLEET, services/ec2/README.md "Toolchains"), including the

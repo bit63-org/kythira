@@ -8,7 +8,8 @@
 // replicated stores, and the forward scheme's encodings and signatures;
 // the volume kind (task 12a-3b): its parts, the volume record store over
 // it, the backend calls carried to its leader, and the volume master that
-// follows the group's leadership.
+// follows the group's leadership; the catalog kind's images part (task 12)
+// and its store.
 
 #define BOOST_TEST_MODULE ec2_data_groups_test
 #include <boost/test/unit_test.hpp>
@@ -397,6 +398,50 @@ BOOST_AUTO_TEST_CASE(the_volume_kind_holds_records_and_the_master) {
     down._down = true;
     ec2::replicated_volume_record_store none(down);
     BOOST_TEST(!none.submit(ec2::put_volume_command{._record = v}).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(the_catalog_kind_holds_the_images) {
+    BOOST_TEST(ec2::holds_part(ec2::group_kind::catalog, ec2::data_part::images));
+    BOOST_TEST(!ec2::holds_part(ec2::group_kind::volume, ec2::data_part::images));
+
+    ec2::local_data_group catalog(ec2::group_kind::catalog);
+    ec2::replicated_image_store images(catalog);
+    ec2::image_record v;
+    v._id = 7;
+    v._account = "111122223333";
+    v._name = "web";
+    v._root_device = "/dev/xvda";
+    v._mappings.push_back({._device = "/dev/xvda", ._snapshot = 9, ._ebs = true});
+    BOOST_TEST((images.submit(ec2::put_image_command{v}) == ec2::image_status::ok));
+    BOOST_TEST((images.submit(ec2::put_image_command{v}) == ec2::image_status::duplicate));
+    bool found = false;
+    images.read([&](const ec2::image_state_machine& sm) { found = sm.find(7) != nullptr; });
+    BOOST_TEST(found);
+
+    // The images survive a snapshot of the group.
+    ec2::data_state_machine copy;
+    copy.restore_from_snapshot(state_of(catalog), 4);
+    BOOST_TEST(copy.images().find(7) != nullptr);
+    BOOST_TEST((copy.get_state() == state_of(catalog)));
+
+    // A catalog group made before images were a part: its snapshot has
+    // only the catalog and the key table, and restores with no images.
+    ec2::data_state_machine fresh(ec2::group_kind::catalog);
+    ec2::codec::writer w;
+    w.u8(ec2::data_state_machine::k_snapshot_version)
+        .u8(static_cast<std::uint8_t>(ec2::group_kind::catalog))
+        .u32(2);
+    w.u8(static_cast<std::uint8_t>(ec2::data_part::catalog)).bytes(fresh.catalog().get_state());
+    w.u8(static_cast<std::uint8_t>(ec2::data_part::key_table)).bytes(fresh.key_table().get_state());
+    ec2::data_state_machine old;
+    old.restore_from_snapshot(w.take(), 3);
+    BOOST_TEST(old.images().images().empty());
+
+    // A group that cannot commit: no status.
+    flaky_group down(ec2::group_kind::catalog);
+    down._down = true;
+    ec2::replicated_image_store none(down);
+    BOOST_TEST(!none.submit(ec2::put_image_command{v}).has_value());
 }
 
 BOOST_AUTO_TEST_CASE(khold_commits_into_its_own_record_space) {

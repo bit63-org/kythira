@@ -110,6 +110,16 @@ kythira_ec2_test(ec2_images_test ec2_images_test.cpp)
 # grouped by reservation with the network group's addresses,
 # DescribeInstanceStatus from the server's health, and the attribute calls.
 kythira_ec2_test(ec2_instances_test ec2_instances_test.cpp)
+# Task 12: ec2_node's ImageLocation reader over antikythera's object store
+# client, which khold compiles (kythira_khold_ak_objstore, defined after
+# this directory; the name resolves at generation) under the same
+# condition as here.
+if(KYTHIRA_BUILD_KHOLD AND OpenSSL_FOUND AND ANTIKYTHERA_PROTO_OBJSTORE_SOURCES)
+    kythira_ec2_test(ec2_image_manifests_test ec2_image_manifests_test.cpp)
+    target_include_directories(ec2_image_manifests_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../cmd/ec2_node")
+    target_link_libraries(ec2_image_manifests_test PRIVATE kythira_khold_ak_objstore)
+endif()
 kythira_ec2_test(ec2_kms_client_test ec2_kms_client_test.cpp)
 # khold-block-service task 21, Requirement 18.3: EC2_VOLUME_BACKENDS
 # (each class's backend, hold by default), the router (new volumes by

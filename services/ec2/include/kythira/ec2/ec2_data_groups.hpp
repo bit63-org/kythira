@@ -19,12 +19,15 @@
 ///
 /// | Kind | Parts | Holds |
 /// |---|---|---|
-/// | catalog | catalog, key table | allocators, ClientTokens, default VPCs; the controller's
-/// signing keys | | account | settings, key pairs | per-account defaults and key pairs | | network
-/// | network | VPCs, subnets, route tables, ENIs | | server | server group | each antikythera
-/// server: registration, link, reports, outbox |
+/// | catalog | catalog, key table, images | allocators, ClientTokens, default VPCs; the
+/// controller's signing keys; AMIs | | account | settings, key pairs | per-account defaults and key
+/// pairs | | network | network | VPCs, subnets, route tables, ENIs | | server | server group | each
+/// antikythera server: registration, link, reports, outbox |
 ///
-/// The volume kind (task 12a-3) joins the table with its parts.
+/// The volume kind (task 12a-3) joins the table with its parts. Images
+/// (task 12) are a part of the catalog kind: they are regional and
+/// account-wide, and DescribeImages reads across owners, so the one
+/// regional group holds them rather than a kind of their own.
 ///
 /// ### One state machine of parts
 ///
@@ -50,6 +53,7 @@
 #include <kythira/ec2/ec2_account_settings.hpp>
 #include <kythira/ec2/ec2_catalog.hpp>
 #include <kythira/ec2/ec2_codec.hpp>
+#include <kythira/ec2/ec2_images.hpp>
 #include <kythira/ec2/ec2_key_pairs.hpp>
 #include <kythira/ec2/ec2_network_group.hpp>
 #include <kythira/ec2/ec2_server_group.hpp>
@@ -96,6 +100,8 @@ enum class data_part : std::uint8_t {
     /// The volume master's (and khold's) committed records
     /// (ec2_volume_group.hpp), one space per backend.
     volume_master = 8,
+    /// The AMIs (ec2_images.hpp), in the catalog group.
+    images = 9,
 };
 
 inline constexpr unsigned k_group_kind_shift = 48;
@@ -140,7 +146,7 @@ inline constexpr std::array<group_kind, 5> k_data_group_kinds{
 [[nodiscard]] constexpr auto holds_part(group_kind k, data_part p) -> bool {
     switch (k) {
         case group_kind::catalog:
-            return p == data_part::catalog || p == data_part::key_table;
+            return p == data_part::catalog || p == data_part::key_table || p == data_part::images;
         case group_kind::account:
             return p == data_part::settings || p == data_part::key_pairs;
         case group_kind::network:
@@ -206,6 +212,8 @@ public:
                 return _volume_records.apply(inner, index);
             case data_part::volume_master:
                 return _volume_master.apply(inner, index);
+            case data_part::images:
+                return _images.apply(inner, index);
         }
         return {};
     }
@@ -269,12 +277,13 @@ public:
     [[nodiscard]] auto volume_master() const -> const volume_master_state_machine& {
         return _volume_master;
     }
+    [[nodiscard]] auto images() const -> const image_state_machine& { return _images; }
 
 private:
-    [[nodiscard]] static constexpr auto all_parts() -> std::array<data_part, 8> {
-        return {data_part::catalog,        data_part::settings,     data_part::key_pairs,
-                data_part::network,        data_part::server_group, data_part::key_table,
-                data_part::volume_records, data_part::volume_master};
+    [[nodiscard]] static constexpr auto all_parts() -> std::array<data_part, 9> {
+        return {data_part::catalog,        data_part::settings,      data_part::key_pairs,
+                data_part::network,        data_part::server_group,  data_part::key_table,
+                data_part::volume_records, data_part::volume_master, data_part::images};
     }
 
     [[nodiscard]] auto part_state(data_part p) const -> std::vector<std::byte> {
@@ -295,6 +304,8 @@ private:
                 return _volume_records.get_state();
             case data_part::volume_master:
                 return _volume_master.get_state();
+            case data_part::images:
+                return _images.get_state();
         }
         return {};
     }
@@ -326,6 +337,9 @@ private:
             case data_part::volume_master:
                 _volume_master.restore_from_snapshot(bytes, index);
                 return;
+            case data_part::images:
+                _images.restore_from_snapshot(bytes, index);
+                return;
         }
         throw ec2_codec_error("ec2 codec: unknown part in a data group snapshot");
     }
@@ -340,6 +354,7 @@ private:
     key_table_state_machine _key_table;
     volume_record_state_machine _volume_records;
     volume_master_state_machine _volume_master;
+    image_state_machine _images;
 };
 
 // ---- access ---------------------------------------------------------------------
@@ -530,6 +545,28 @@ private:
     }
 
     data_group& _volume;
+};
+
+/// The image operations' store over the catalog group's images part
+/// (task 12), the encodings `local_image_store` applies.
+class replicated_image_store final : public image_store {
+public:
+    explicit replicated_image_store(data_group& catalog) : _catalog(catalog) {}
+
+    auto submit(const image_command& c) -> std::optional<image_status> override {
+        const auto bytes = _catalog.propose(part_command(data_part::images, encode_command(c)));
+        if (!bytes || bytes->empty()) {
+            return std::nullopt;
+        }
+        return static_cast<image_status>(std::to_integer<std::uint8_t>(bytes->front()));
+    }
+
+    auto read(const std::function<void(const image_state_machine&)>& f) const -> void override {
+        _catalog.read([&](const data_state_machine& sm) { f(sm.images()); });
+    }
+
+private:
+    data_group& _catalog;
 };
 
 /// What the volume master's (and khold's) hosts commit their batches with:

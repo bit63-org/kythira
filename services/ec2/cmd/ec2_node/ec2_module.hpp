@@ -88,6 +88,18 @@
 ///   EC2_KMS_CA              the CA its certificate chains to [KYTHIRA_NODE_TLS_CA]
 ///   EC2_VOLUME_INTERVAL_MS  how often the volume master ticks [100]
 ///
+/// Snapshots, fast snapshot restores and copies (ec2_snapshots.hpp) and the
+/// AMIs (ec2_images.hpp, in the catalog group's images part) are served
+/// with the volume operations (task 12). The volume group's leader sweeps
+/// every 30 s: deleted snapshots the backend has swept, unused lineages,
+/// old volume and image records.
+///   EC2_IMAGE_STORE         ID=PATH: the region's image store, in the
+///                           file format oar-blk and khold_node read
+///                           (ec2_image_manifests.hpp); RegisterImage
+///                           ImageLocation reads manifests there. Unset:
+///                           ImageLocation is refused. Needs khold
+///                           and its object store client.
+///
 /// Built only under `KYTHIRA_EC2_FLEET` (every data group's parts must be
 /// the same on every member) with a future backend and the Beast transport.
 
@@ -96,6 +108,7 @@
 #include <kythira/ec2/ec2_fleet_layer.hpp>
 #include <kythira/ec2/ec2_forward.hpp>
 #include <kythira/ec2/ec2_helm_relay.hpp>
+#include <kythira/ec2/ec2_images.hpp>
 #include <kythira/ec2/ec2_kms_client.hpp>
 #include <kythira/ec2/ec2_lineage_keys.hpp>
 #include <kythira/ec2/ec2_link_listener.hpp>
@@ -104,6 +117,7 @@
 #include <kythira/ec2/ec2_profile.hpp>
 #include <kythira/ec2/ec2_raft.hpp>
 #include <kythira/ec2/ec2_region.hpp>
+#include <kythira/ec2/ec2_snapshots.hpp>
 #include <kythira/ec2/ec2_volume_forward.hpp>
 #include <kythira/ec2/ec2_volume_host.hpp>
 #include <kythira/ec2/ec2_volume_link.hpp>
@@ -111,6 +125,9 @@
 
 #if KYTHIRA_EC2_KHOLD
 #include "ec2_khold.hpp"
+#endif
+#if KYTHIRA_EC2_IMAGE_STORE
+#include "ec2_image_manifests.hpp"
 #endif
 
 #include <raft/beast_https_server.hpp>
@@ -129,6 +146,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -144,6 +162,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <variant>
@@ -276,6 +295,10 @@ struct data_settings {
     std::string kms_secret_access_key;
     std::string kms_session_token;
     std::chrono::milliseconds volume_interval{100};
+
+    // The AMIs (task 12).
+    std::uint32_t image_store_id = 0;  ///< 0: no image store
+    std::filesystem::path image_store;
 };
 
 /// The settings from the node's variables and the module's, with
@@ -418,6 +441,20 @@ struct data_settings {
     if (auto v = env("EC2_VOLUME_INTERVAL_MS")) {
         s.volume_interval = md::millis("EC2_VOLUME_INTERVAL_MS", *v, 10);
     }
+    if (auto v = env("EC2_IMAGE_STORE"); v && !v->empty()) {
+        const auto eq = v->find('=');
+        std::uint32_t id = 0;
+        const auto* end = v->data() + (eq == std::string::npos ? 0 : eq);
+        const auto [ptr, ec] = std::from_chars(v->data(), end, id);
+        if (eq == std::string::npos || ec != std::errc{} || ptr != end || id == 0 ||
+            eq + 1 == v->size()) {
+            throw std::invalid_argument(
+                "EC2_IMAGE_STORE must be ID=PATH, with ID the store's number (1 or more) as "
+                "the restoring nodes are configured with it");
+        }
+        s.image_store_id = id;
+        s.image_store = v->substr(eq + 1);
+    }
     // The groups hold leader leases (ec2_raft.hpp); a heartbeat that cannot
     // renew one inside the shortest election timeout, less the clock drift
     // bound (100 ms), would leave the volume master unable to grant.
@@ -490,6 +527,18 @@ public:
             }
             if (_settings.kms_region.empty()) {
                 _settings.kms_region = _options._region;
+            }
+            if (_settings.image_store_id != 0) {
+#if KYTHIRA_EC2_IMAGE_STORE
+                auto m = e::load_image_manifests(_settings.image_store_id, _settings.image_store);
+                if (!m) {
+                    return "EC2_IMAGE_STORE: " + m.error();
+                }
+                _image_manifests = std::move(*m);
+#else
+                return "EC2_IMAGE_STORE: this ec2_node is built without khold and its object "
+                       "store client; khold restores images";
+#endif
             }
             if (!_settings.signer_uri.empty()) {
                 _signer = std::make_unique<e::pkcs11_ed25519_signer>(_settings.signer_uri);
@@ -569,6 +618,8 @@ public:
         // the backend calls there.
         auto& volume = *_groups.at(e::group_kind::volume);
         _volume_records = std::make_unique<e::replicated_volume_record_store>(volume);
+        _image_records =
+            std::make_unique<e::replicated_image_store>(*_groups.at(e::group_kind::catalog));
         if (!_settings.kms_endpoint.empty()) {
             kythira::service_node::kms_https_config kc;
             kc.endpoint = "https://" + _settings.kms_endpoint;
@@ -674,6 +725,20 @@ public:
                     return defaults->default_key(c);
                 });
             _volumes->register_with(stack->front_end());
+            const auto sealer = e::ec2_region_stack::make_sealer(page_key());
+            const e::region_config region{
+                ._name = _options._region, ._endpoint = {}, ._zones = _options._zones};
+            _snapshots = std::make_unique<e::snapshot_service>(*_network_store, *_volume_records,
+                                                               *_volume_backend, region, sealer);
+            _images = std::make_unique<e::image_service>(*_network_store, *_image_records,
+                                                         *_volume_records, *_volume_backend,
+                                                         image_manifests(), sealer);
+            _snapshots->set_in_use(
+                [images = _images.get()](std::string_view account, std::uint64_t snapshot) {
+                    return images->in_use(account, snapshot);
+                });
+            _snapshots->register_with(stack->front_end());
+            _images->register_with(stack->front_end());
         }
         {
             const std::scoped_lock lock(_stack_mutex);
@@ -1162,6 +1227,29 @@ private:
     }
 
     /// Follows the volume group's leadership and ticks its master.
+    /// On the volume group's leader only, every k_sweep_interval: each
+    /// sweep proposes, so one member runs it.
+    auto sweep_records() -> void {
+        const auto now = std::chrono::steady_clock::now();
+        if (!_volumes || !_groups.at(e::group_kind::volume)->leads() || now < _next_sweep) {
+            return;
+        }
+        _next_sweep = now + k_sweep_interval;
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+        _volumes->purge(ms);
+        _images->purge(ms);
+    }
+
+    [[nodiscard]] auto image_manifests() -> e::image_manifests* {
+#if KYTHIRA_EC2_IMAGE_STORE
+        return _image_manifests.get();
+#else
+        return nullptr;
+#endif
+    }
+
     auto volume_loop() -> void {
         while (_driving.load(std::memory_order_acquire)) {
             try {
@@ -1171,6 +1259,11 @@ private:
                 }
             } catch (const std::exception& ex) {
                 std::cerr << "ec2: volume master step failed: " << ex.what() << std::endl;
+            }
+            try {
+                sweep_records();
+            } catch (const std::exception& ex) {
+                std::cerr << "ec2: volume record sweep failed: " << ex.what() << std::endl;
             }
             const auto until = std::chrono::steady_clock::now() + _settings.volume_interval;
             while (_driving.load(std::memory_order_acquire) &&
@@ -1284,6 +1377,16 @@ private:
     std::unique_ptr<e::kythira_kms_client> _kms_client;
     std::unique_ptr<e::lineage_keys> _lineage_keys;
     std::unique_ptr<e::volume_service> _volumes;
+
+    // Snapshots and images (task 12).
+    static constexpr auto k_sweep_interval = std::chrono::seconds(30);
+    std::unique_ptr<e::replicated_image_store> _image_records;
+#if KYTHIRA_EC2_IMAGE_STORE
+    std::unique_ptr<e::store_image_manifests> _image_manifests;
+#endif
+    std::unique_ptr<e::snapshot_service> _snapshots;
+    std::unique_ptr<e::image_service> _images;
+    std::chrono::steady_clock::time_point _next_sweep{};
     std::thread _volume_loop;
     std::atomic<std::uint64_t> _volume_calls_out{0};
     std::atomic<std::uint64_t> _volume_calls_in{0};

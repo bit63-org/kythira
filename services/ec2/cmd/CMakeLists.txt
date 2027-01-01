@@ -50,6 +50,15 @@ if(KYTHIRA_EC2_FLEET AND TARGET network_simulator AND TARGET kythira_host_node_i
         target_link_libraries(kythira_ec2_node_common INTERFACE kythira_khold)
         target_compile_definitions(kythira_ec2_node_common INTERFACE KYTHIRA_EC2_KHOLD=1)
         message(STATUS "ec2_node: khold's controller beside the hold volume master")
+        # RegisterImage's ImageLocation reader (ec2_node/ec2_image_manifests.hpp,
+        # task 12) uses antikythera's object store client, which khold
+        # compiles where OpenSSL and its sources are there; without it
+        # ec2_node refuses EC2_IMAGE_STORE. Resolved at generation, as
+        # kythira_khold is.
+        target_link_libraries(kythira_ec2_node_common INTERFACE
+            $<TARGET_NAME_IF_EXISTS:kythira_khold_ak_objstore>)
+        target_compile_definitions(kythira_ec2_node_common INTERFACE
+            $<$<TARGET_EXISTS:kythira_khold_ak_objstore>:KYTHIRA_EC2_IMAGE_STORE=1>)
     endif()
     # ec2_module<kythira_node_host>, compiled once for ec2_node and
     # ec2_module_test (ec2_module.hpp's extern template;
