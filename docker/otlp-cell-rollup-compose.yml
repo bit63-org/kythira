@@ -1,0 +1,90 @@
+# Copyright (c) 2027 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# docker/otlp-cell-rollup-compose.yml — a cell's collector forwarding
+# per-cell rollups to the regional collector (.kiro/specs/fleet-cells/
+# Requirement 10.1).
+#
+# Used by tests/docker_chaos/otlp_cell_rollup_test.cpp, which plays two
+# servers of cell 7 by POSTing OTLP/HTTP JSON to the cell collector's
+# published port, then reads what each sink received:
+#
+#   test -> cell-collector -> cell-sink       (full detail)
+#                          -> regional-collector -> region-sink (rollups)
+#
+# Both sinks are docker/otel-collector/otel-collector-config.yaml, which
+# writes every export request to /data/otlp-export.jsonl. Every image is
+# the stock otel/opentelemetry-collector-contrib, as in
+# otlp-collector-compose.yml. No static IPs: everything is addressed by
+# service name, so this runs unchanged under Docker and rootless Podman.
+
+services:
+  cell-collector:
+    image: otel/opentelemetry-collector-contrib:0.116.1@sha256:d0ebf65280da2e1b1491d1b93648281afd353d4b9ea19160090303cec9a233bd
+    container_name: otlp-cell-rollup-cell-collector
+    hostname: cell-collector
+    environment:
+      KYTHIRA_CELL_ID: "7"
+      KYTHIRA_CELL_BACKEND: "http://cell-sink:4318"
+      KYTHIRA_REGIONAL_COLLECTOR: "http://regional-collector:4318"
+      KYTHIRA_COLLECTOR_BATCH_TIMEOUT: "2s"
+      # An hour, so both "servers'" points always share one rollup grain;
+      # the test avoids the last seconds before an hour boundary.
+      KYTHIRA_ROLLUP_INTERVAL: "1h"
+    volumes:
+      - ./otel-collector/cell-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "${KYTHIRA_BIND_ADDRESS:-127.0.0.1}:4391:4318"
+    depends_on:
+      - cell-sink
+      - regional-collector
+    networks:
+      - otlp-cell-rollup-net
+
+  regional-collector:
+    image: otel/opentelemetry-collector-contrib:0.116.1@sha256:d0ebf65280da2e1b1491d1b93648281afd353d4b9ea19160090303cec9a233bd
+    container_name: otlp-cell-rollup-regional-collector
+    hostname: regional-collector
+    environment:
+      KYTHIRA_REGIONAL_BACKEND: "http://region-sink:4318"
+      KYTHIRA_COLLECTOR_BATCH_TIMEOUT: "1s"
+    volumes:
+      - ./otel-collector/regional-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    depends_on:
+      - region-sink
+    networks:
+      - otlp-cell-rollup-net
+
+  cell-sink:
+    image: otel/opentelemetry-collector-contrib:0.116.1@sha256:d0ebf65280da2e1b1491d1b93648281afd353d4b9ea19160090303cec9a233bd
+    # The file exporter writes to a fresh named volume owned by root; see
+    # otlp-collector-compose.yml.
+    user: "0:0"
+    container_name: otlp-cell-rollup-cell-sink
+    hostname: cell-sink
+    volumes:
+      - ./otel-collector/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - otlp-cell-sink-data:/data
+    networks:
+      - otlp-cell-rollup-net
+
+  region-sink:
+    image: otel/opentelemetry-collector-contrib:0.116.1@sha256:d0ebf65280da2e1b1491d1b93648281afd353d4b9ea19160090303cec9a233bd
+    # The file exporter writes to a fresh named volume owned by root; see
+    # otlp-collector-compose.yml.
+    user: "0:0"
+    container_name: otlp-cell-rollup-region-sink
+    hostname: region-sink
+    volumes:
+      - ./otel-collector/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - otlp-region-sink-data:/data
+    networks:
+      - otlp-cell-rollup-net
+
+networks:
+  otlp-cell-rollup-net:
+    driver: bridge
+
+volumes:
+  otlp-cell-sink-data:
+  otlp-region-sink-data:

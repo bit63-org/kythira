@@ -1,0 +1,41 @@
+# Copyright (c) 2027 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The regional OpenTelemetry Collector (.kiro/specs/fleet-cells/
+# Requirement 10.1): receives only the cells' rollups (per-cell metric
+# totals, error logs) from cell-collector-config.yaml and forwards them to
+# the regional backend, so its load grows with the number of cells, not
+# servers.
+#
+# Environment:
+#   KYTHIRA_REGIONAL_BACKEND    the regional metrics and logs store, an
+#                               OTLP/HTTP base URL
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  batch:
+    timeout: ${env:KYTHIRA_COLLECTOR_BATCH_TIMEOUT:-30s}
+
+exporters:
+  otlphttp/region:
+    endpoint: ${env:KYTHIRA_REGIONAL_BACKEND}
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp/region]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp/region]
