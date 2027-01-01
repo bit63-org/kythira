@@ -877,7 +877,9 @@ the authoritative list, and `COMMAND INFO` and `COMMAND DOCS` give each
 command's arity, flags, key positions and ACL categories as Redis 7.2 does.
 `COMMAND GETKEYS` and `GETKEYSANDFLAGS` name the keys of a given command
 line (from the key positions, or `numkeys` for the scripts, functions,
-`LMPOP`, `BLMPOP` and `SINTERCARD`), which cluster clients ask before
+`LMPOP`, `BLMPOP`, `SINTERCARD` and the sorted-set `ZMPOP`, `BZMPOP`,
+`ZUNION`, `ZINTER`, `ZDIFF`, `ZINTERCARD` and `STORE` forms, a store's
+destination first), which cluster clients ask before
 `EVAL_RO` and `FCALL`. The sections after this one describe each group.
 
 | Group | Commands |
@@ -887,7 +889,7 @@ line (from the key positions, or `numkeys` for the scripts, functions,
 | hash | † `HSET` `HSETNX` `HMSET` `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN` |
 | set | † `SADD` `SREM` `SISMEMBER` `SMISMEMBER` `SMEMBERS` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERCARD` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SSCAN` |
 | list | † `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LRANGE` `LSET` `LINSERT` `LREM` `LTRIM` `LPOS` `LMOVE` `RPOPLPUSH` `LMPOP` |
-| sorted set | ‡ `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE` `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREVRANGE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` `ZRANGESTORE` `ZMPOP` `ZSCAN` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZINTERCARD` |
+| sorted set | ‡ `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE` `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREVRANGE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` `ZRANGESTORE` `ZMPOP` `ZSCAN` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZINTERCARD` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `DBSIZE` `INFO`, and † `FLUSHDB` `FLUSHALL` `MEMORY USAGE` `SLOWLOG` |
@@ -895,12 +897,9 @@ line (from the key positions, or `numkeys` for the scripts, functions,
 
 ‡ marks a phase 3 command, served once the cluster has passed format
 level 8 (*Format level and the rolling upgrade*); below it the command
-answers the format refusal. The rest of the sorted-set group
-(`ZRANGESTORE`, `ZMPOP`, `ZSCAN`, `ZINTER`, `ZUNION`, `ZDIFF` and their
-`STORE` forms, `ZINTERCARD` and the blocking `BZPOPMIN`, `BZPOPMAX` and
-`BZMPOP`), streams and the rest of Redis are later phase 3 tasks; until
-they ship they answer `unknown command`, exactly as a command Redis does
-not know.
+answers the format refusal. Streams and the rest of Redis are later
+phase 3 tasks; until they ship they answer `unknown command`, exactly as
+a command Redis does not know.
 
 ### Differences from Redis
 
@@ -1138,15 +1137,18 @@ immutable-value rule. The blocking forms are described below.
 
 ### Blocking list commands
 
-`BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH` and `BLMPOP` behave as in Redis 7,
-with Redis's timeouts: seconds, fractions allowed, `0` waiting forever, a
-timeout answering a null array (`BLPOP`, `BRPOP`, `BLMPOP`) or a null bulk
-string (`BLMOVE`, `BRPOPLPUSH`). They are built in with
+`BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH` and `BLMPOP`, and the sorted-set
+`BZPOPMIN`, `BZPOPMAX` and `BZMPOP` (at format level 8), behave as in
+Redis 7.4, with Redis's timeouts: seconds, fractions allowed, `0` waiting
+forever, a timeout answering a null array (`BLPOP`, `BRPOP`, `BLMPOP` and
+the sorted-set three) or a null bulk string (`BLMOVE`, `BRPOPLPUSH`).
+`BZPOPMIN` and `BZPOPMAX` answer `[key, member, score]`, the score a
+double in RESP3. They are built in with
 `CONFIG_REDIS_GATEWAY_BLOCKING` (on by default); without it they answer
 `-ERR unknown command`. Nothing about them is stored, so turning them on or
 off changes no format.
 
-A client whose lists are empty is **parked**: its connection runs no other
+A client whose keys are empty is **parked**: its connection runs no other
 command, and its idle timeout does not close it, until an element arrives
 or its timeout ends. Meanwhile the front end holds a **key watch** with the
 leader of each key's group (`KYTHIRA.DATA WATCH`, a lease of 10 seconds by
@@ -1174,7 +1176,8 @@ Differences from Redis:
   window).
 - Inside `MULTI` a blocking command does not block, as in Redis: it pops if
   it can and otherwise answers the timeout's null.
-- `BLMOVE`, `BRPOPLPUSH` and `BLMPOP` across shards follow their
+- In a script they pop if they can and otherwise answer nil, as in Redis.
+- `BLMOVE`, `BRPOPLPUSH`, `BLMPOP` and `BZMPOP` across shards follow their
   non-blocking forms: one transaction where transactions are on,
   `-CROSSSLOT` elsewhere, answered before any wait.
 - A gateway without a front end (`KYTHIRA_REDIS_ROLES` without
@@ -1259,6 +1262,12 @@ the other collections. They need format level 8 (`KYTHIRA.FORMAT UPGRADE
   last element returned, so a member is never returned twice within one
   walk (Redis walks its hash table instead, so the pages differ). Scores
   come back as text in both protocols, as from Redis.
+- `BZPOPMIN`, `BZPOPMAX` and `BZMPOP` wait as the blocking list pops do
+  (*Blocking list commands*), woken by any write to a key they watch.
+- Key permissions follow Redis 7.4's key specifications: a pop and
+  `ZINCRBY` need read and write access to their key, `ZADD` and the
+  removals only write access, and a store write access to its
+  destination and read access to its sources.
 - All of them queue inside `MULTI` and run in scripts, where replies take
   Redis's RESP2 shapes (flat member, score lists; `ZMPOP` nested).
   `ZRANDMEMBER` is refused in a script, as `SRANDMEMBER` is, because
