@@ -36,11 +36,13 @@
 /// operator lists (metal registers the hosts it enrolled):
 ///
 /// - `RegisterServer` `{Server, Cell, Spine, Rack, StorageAddresses,
-///   NicSlot, NicFunctions}`: registers (or updates) a server; reports from
-///   a server nobody registered close its link. A node with `EC2_CELL_ID`
-///   refuses a server whose `Cell` is another (409 `WrongCell`), so a
-///   server is only ever managed by its own cell (fleet-cells Requirement
-///   1.5).
+///   NicSlot, NicFunctions, BlkSlot, BlkFunctions}`: registers (or
+///   updates) a server; reports from a server nobody registered close its
+///   link. `BlkSlot` and `BlkFunctions` name the storage functions
+///   instances attach volumes through (EC2 task 13). A node with
+///   `EC2_CELL_ID` refuses a server whose `Cell` is another (409
+///   `WrongCell`), so a server is only ever managed by its own cell
+///   (fleet-cells Requirement 1.5).
 /// - `DeclareLost` / `Reinstate` `{Server}`: the operator's loss decision
 ///   (Requirement 5.6).
 /// - `DescribeServers` `{}`: every server's registration, link and counts.
@@ -568,6 +570,20 @@ namespace json = boost::json;
                 return error(400, "InvalidRequest", "NicFunctions must be 0-65535");
             }
             c._nic_functions = static_cast<std::uint16_t>(*n);
+        }
+        if (o.contains("BlkSlot")) {
+            const auto slot = unsigned_of(o, "BlkSlot", UINT8_MAX);
+            if (!slot) {
+                return error(400, "InvalidRequest", "BlkSlot must be 0-255");
+            }
+            c._blk_slot = static_cast<std::uint8_t>(*slot);
+        }
+        if (o.contains("BlkFunctions")) {
+            const auto n = unsigned_of(o, "BlkFunctions", UINT16_MAX);
+            if (!n) {
+                return error(400, "InvalidRequest", "BlkFunctions must be 0-65535");
+            }
+            c._blk_functions = static_cast<std::uint16_t>(*n);
         }
         return server_answer(propose(*server, encode_command(c)), *server);
     }
