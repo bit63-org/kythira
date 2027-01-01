@@ -270,9 +270,12 @@ enum class redis_command_id : std::uint16_t {
     hpexpiretime = 311,
     hpersist = 312,
     kythira_hexpired = 313,
+    hgetdel = 314,
+    hgetex = 315,
+    hsetex = 316,
 };
 
-inline constexpr std::array<redis_command_info, 247> k_redis_commands{{
+inline constexpr std::array<redis_command_info, 250> k_redis_commands{{
     {"ACL", 142, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "server", "6.0.0", 31, ""},
     {"APPEND", 41, 3, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::string | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "2.0.0", 3, ""},
     {"ASKING", 146, 1, redis_command_flag::fast, redis_acl_category::fast | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "cluster", "3.0.0", 32, ""},
@@ -340,6 +343,8 @@ inline constexpr std::array<redis_command_info, 247> k_redis_commands{{
     {"HEXPIRETIME", 310, -5, redis_command_flag::readonly | redis_command_flag::fast, redis_acl_category::read | redis_acl_category::hash | redis_acl_category::fast, 1, 1, 1, redis_command_path::read, redis_command_status::shipped, "hash", "7.4.0", 42, ""},
     {"HGET", 62, 3, redis_command_flag::readonly | redis_command_flag::fast, redis_acl_category::read | redis_acl_category::hash | redis_acl_category::fast, 1, 1, 1, redis_command_path::read, redis_command_status::shipped, "hash", "2.0.0", 7, ""},
     {"HGETALL", 70, 2, redis_command_flag::readonly, redis_acl_category::read | redis_acl_category::hash | redis_acl_category::slow, 1, 1, 1, redis_command_path::read, redis_command_status::shipped, "hash", "2.0.0", 7, "nondeterministic_output_order"},
+    {"HGETDEL", 314, -5, redis_command_flag::write | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::hash | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "hash", "8.0.0", 42, ""},
+    {"HGETEX", 315, -5, redis_command_flag::write | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::hash | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "hash", "8.0.0", 42, ""},
     {"HINCRBY", 71, 4, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::hash | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "hash", "2.0.0", 7, ""},
     {"HINCRBYFLOAT", 72, 4, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::hash | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "hash", "2.6.0", 7, ""},
     {"HKEYS", 68, 2, redis_command_flag::readonly, redis_acl_category::read | redis_acl_category::hash | redis_acl_category::slow, 1, 1, 1, redis_command_path::read, redis_command_status::shipped, "hash", "2.0.0", 7, "nondeterministic_output_order"},
@@ -354,6 +359,7 @@ inline constexpr std::array<redis_command_info, 247> k_redis_commands{{
     {"HRANDFIELD", 73, -2, redis_command_flag::readonly, redis_acl_category::read | redis_acl_category::hash | redis_acl_category::slow, 1, 1, 1, redis_command_path::read, redis_command_status::shipped, "hash", "6.2.0", 7, "nondeterministic_output"},
     {"HSCAN", 108, -3, redis_command_flag::readonly, redis_acl_category::read | redis_acl_category::hash | redis_acl_category::slow, 1, 1, 1, redis_command_path::read, redis_command_status::shipped, "hash", "2.8.0", 12, "nondeterministic_output"},
     {"HSET", 59, -4, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::hash | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "hash", "2.0.0", 7, ""},
+    {"HSETEX", 316, -6, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::hash | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "hash", "8.0.0", 42, ""},
     {"HSETNX", 60, 4, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::hash | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "hash", "2.0.0", 7, ""},
     {"HSTRLEN", 67, 3, redis_command_flag::readonly | redis_command_flag::fast, redis_acl_category::read | redis_acl_category::hash | redis_acl_category::fast, 1, 1, 1, redis_command_path::read, redis_command_status::shipped, "hash", "3.2.0", 7, ""},
     {"HTTL", 308, -5, redis_command_flag::readonly | redis_command_flag::fast, redis_acl_category::read | redis_acl_category::hash | redis_acl_category::fast, 1, 1, 1, redis_command_path::read, redis_command_status::shipped, "hash", "7.4.0", 42, ""},

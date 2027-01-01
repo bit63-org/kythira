@@ -1015,7 +1015,20 @@ auto random_hash_ttl_command(std::mt19937_64& rng, const std::vector<std::string
         }
         return args;
     };
-    switch (rng() % 8) {
+    switch (rng() % 10) {
+        case 8:
+            // Redis 8's HSETEX, with a deadline sometimes already past.
+            return exec_record(
+                redis_command_id::hsetex,
+                {key, k_max_bytes, k_max_count, "PXAT", std::to_string(now - 5 + rng() % 200),
+                 "FIELDS", "1", std::string(1, static_cast<char>('a' + rng() % 6)),
+                 std::to_string(rng() % 100)},
+                now);
+        case 9:
+            return rng() % 2 == 0
+                       ? exec_record(redis_command_id::hgetdel, fields({key}), now)
+                       : exec_record(redis_command_id::hgetex,
+                                     fields({key, "PX", std::to_string(rng() % 100)}), now);
         case 0:
         case 1:
             return exec_record(

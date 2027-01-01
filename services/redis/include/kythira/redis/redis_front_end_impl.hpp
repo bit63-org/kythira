@@ -7607,6 +7607,17 @@ auto redis_front_end<Host, Logger, Metrics>::handle_collection(session& s,
         std::vector<std::string> args(a.begin() + 1, a.end());
         return propose_exec(s, cmd, key, id, std::move(args), false);
     }
+    if (redis_hash_detail::is_hash_setex(id)) {
+        // HSETEX: the limits after the key, as HSET has them, then the
+        // client's arguments.
+        if (auto refused = format_refusal(s, key, k_redis_hash_ttl_level)) {
+            return *refused;
+        }
+        std::vector<std::string> args{key, std::to_string(_config._max_collection_bytes),
+                                      std::to_string(_config._max_collection_elements)};
+        args.insert(args.end(), a.begin() + 2, a.end());
+        return propose_exec(s, cmd, key, id, std::move(args), true);
+    }
     if (redis_hash_detail::is_hash_write(id)) {
         std::vector<std::string> args{key};
         if (id != redis_command_id::hdel) {

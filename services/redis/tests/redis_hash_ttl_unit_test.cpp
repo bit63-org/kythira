@@ -6,7 +6,8 @@
 ///        golden/redis/hash_ttl_vectors.txt (Redis 7.4's own answers, in
 ///        RESP2 and RESP3, to seeded runs of HSET, HEXPIRE, HPEXPIRE,
 ///        HEXPIREAT, HPEXPIREAT, HPERSIST, HINCRBY, HDEL and the reads)
-///        replayed through the memory store, then deadlines surviving a
+///        replayed through the memory store, golden/redis/hash_ex_vectors.txt
+///        (Redis 8.0's HGETDEL, HGETEX and HSETEX) the same way, then deadlines surviving a
 ///        snapshot, fields vanishing at their deadline, the leader's field
 ///        sweep, and the records waiting for format level 13.
 
@@ -68,7 +69,7 @@ struct fixture {
             return exec(id, std::vector<std::string>(argv.begin() + 1, argv.end()));
         }
         if (id == redis_command_id::hset || id == redis_command_id::hincrby ||
-            id == redis_command_id::rpush) {
+            id == redis_command_id::rpush || redis_hash_detail::is_hash_setex(id)) {
             std::vector<std::string> args{key, k_max_bytes, k_max_count};
             args.insert(args.end(), argv.begin() + 2, argv.end());
             return exec(id, std::move(args));
@@ -140,8 +141,12 @@ auto codes(std::initializer_list<std::int64_t> v) -> redis_reply {
 
 }  // namespace
 
-BOOST_AUTO_TEST_CASE(answers_match_redis_7_4) {
-    std::ifstream in(std::string(KYTHIRA_REDIS_GOLDEN_DIR) + "/hash_ttl_vectors.txt");
+namespace {
+
+/// Replays one vectors file (hash_ttl_vectors.txt's format) and checks it
+/// held `want_cases` cases.
+void replay(const std::string& file, std::size_t want_cases, std::size_t min_calls) {
+    std::ifstream in(std::string(KYTHIRA_REDIS_GOLDEN_DIR) + "/" + file);
     BOOST_REQUIRE(in);
     std::optional<fixture> f;
     std::string line;
@@ -188,8 +193,19 @@ BOOST_AUTO_TEST_CASE(answers_match_redis_7_4) {
         }
     }
     BOOST_CHECK_EQUAL(mismatches, 0U);
-    BOOST_CHECK_EQUAL(cases, 600U);
-    BOOST_CHECK_GT(calls, 4000U);
+    BOOST_CHECK_EQUAL(cases, want_cases);
+    BOOST_CHECK_GT(calls, min_calls);
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(answers_match_redis_7_4) {
+    replay("hash_ttl_vectors.txt", 600, 4000);
+}
+
+// Redis 8's HGETDEL, HGETEX and HSETEX, beside HSET, HPEXPIRE and the reads.
+BOOST_AUTO_TEST_CASE(answers_match_redis_8_0) {
+    replay("hash_ex_vectors.txt", 600, 4000);
 }
 
 BOOST_FIXTURE_TEST_CASE(a_field_vanishes_at_its_deadline, fixture) {
@@ -235,16 +251,29 @@ BOOST_AUTO_TEST_CASE(field_expiry_waits_for_level_13) {
     fixture f(k_redis_hash_ttl_level - 1);
     (void)f.run({"HSET", "h", "a", "1"});
     for (const auto id : {redis_command_id::hpexpire, redis_command_id::hpersist,
-                          redis_command_id::kythira_hexpired}) {
+                          redis_command_id::kythira_hexpired, redis_command_id::hgetdel,
+                          redis_command_id::hgetex, redis_command_id::hsetex}) {
         redis_kv_exec_command c;
         c._key = "h";
         c._command_id = static_cast<std::uint16_t>(id);
         c._now_ms = f.now;
-        c._args = id == redis_command_id::hpersist
-                      ? std::vector<std::string>{"h", "FIELDS", "1", "a"}
-                  : id == redis_command_id::kythira_hexpired
-                      ? std::vector<std::string>{"h", "500", "a"}
-                      : std::vector<std::string>{"h", "500", "FIELDS", "1", "a"};
+        switch (id) {
+            case redis_command_id::hpersist:
+            case redis_command_id::hgetdel:
+                c._args = {"h", "FIELDS", "1", "a"};
+                break;
+            case redis_command_id::kythira_hexpired:
+                c._args = {"h", "500", "a"};
+                break;
+            case redis_command_id::hgetex:
+                c._args = {"h", "PX", "500", "FIELDS", "1", "a"};
+                break;
+            case redis_command_id::hsetex:
+                c._args = {"h", k_max_bytes, k_max_count, "PX", "500", "FIELDS", "1", "a", "2"};
+                break;
+            default:
+                c._args = {"h", "500", "FIELDS", "1", "a"};
+        }
         BOOST_CHECK(f.sm.apply(encode_redis_kv_command(c), ++f.index) ==
                     redis_v3_apply_result(redis_v3_apply_status::refused_before_gate));
     }

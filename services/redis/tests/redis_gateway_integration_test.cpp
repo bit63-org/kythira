@@ -3570,6 +3570,63 @@ BOOST_AUTO_TEST_CASE(hash_field_expiry_commands, *boost::unit_test::timeout(180)
         call({"KYTHIRA.HEXPIRED", "sccache/r", "1", "f"}).starts_with("-ERR unknown command"));
 }
 
+// Task 42: Redis 8's HGETDEL, HGETEX and HSETEX from a follower, on both
+// groups. HSETEX reads its arguments before the key's type, as Redis does;
+// a limit on collection size holds for HSETEX as for HSET.
+BOOST_AUTO_TEST_CASE(hash_get_and_set_with_expiry, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_hash_ttl_level) {
+        return;
+    }
+    redis_gateway_config cfg;
+    cfg._max_collection_elements = 4;
+    auto c = typed_cluster(cfg);
+    raise_both_groups(*c);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+
+    for (const std::string key : {"sccache/h8", "a/h8"}) {
+        BOOST_CHECK_EQUAL(
+            call({"HSETEX", key, "FNX", "EX", "1000", "FIELDS", "2", "f", "1", "g", "2"}),
+            ":1\r\n");
+        BOOST_CHECK_EQUAL(call({"HSETEX", key, "FNX", "FIELDS", "1", "f", "9"}), ":0\r\n");
+        BOOST_CHECK_EQUAL(call({"HTTL", key, "FIELDS", "2", "f", "g"}), "*2\r\n:1000\r\n:1000\r\n");
+        // KEEPTTL keeps the deadline; without it HSETEX clears it.
+        BOOST_CHECK_EQUAL(call({"HSETEX", key, "FXX", "KEEPTTL", "FIELDS", "1", "f", "3"}),
+                          ":1\r\n");
+        BOOST_CHECK_EQUAL(call({"HSETEX", key, "FIELDS", "1", "g", "4"}), ":1\r\n");
+        BOOST_CHECK_EQUAL(call({"HTTL", key, "FIELDS", "2", "f", "g"}), "*2\r\n:1000\r\n:-1\r\n");
+        BOOST_CHECK_EQUAL(call({"HGETEX", key, "PERSIST", "FIELDS", "2", "f", "zz"}),
+                          "*2\r\n$1\r\n3\r\n$-1\r\n");
+        BOOST_CHECK_EQUAL(call({"HGETEX", key, "PXAT", "4000000000000", "FIELDS", "1", "g"}),
+                          "*1\r\n$1\r\n4\r\n");
+        BOOST_CHECK_EQUAL(call({"HPEXPIRETIME", key, "FIELDS", "2", "f", "g"}),
+                          "*2\r\n:-1\r\n:4000000000000\r\n");
+        BOOST_CHECK_EQUAL(call({"HGETDEL", key, "FIELDS", "2", "f", "f"}),
+                          "*2\r\n$1\r\n3\r\n$-1\r\n");
+        // A past deadline deletes the field, and the key with its last.
+        BOOST_CHECK_EQUAL(call({"HGETEX", key, "EX", "0", "FIELDS", "1", "g"}),
+                          "*1\r\n$1\r\n4\r\n");
+        BOOST_CHECK_EQUAL(call({"EXISTS", key}), ":0\r\n");
+        BOOST_CHECK_EQUAL(call({"HGETDEL", key, "FIELDS", "1", "g"}), "*1\r\n$-1\r\n");
+    }
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/str8", "x"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"HSETEX", "sccache/str8", "NX", "FIELDS", "1", "f", "1"}),
+                      "-ERR unknown argument: NX\r\n");
+    BOOST_CHECK_EQUAL(call({"HSETEX", "sccache/str8", "FIELDS", "1", "f", "1"}),
+                      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+    BOOST_CHECK_EQUAL(call({"HGETDEL", "sccache/str8", "FIELD", "1", "f"}),
+                      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+    BOOST_CHECK_EQUAL(call({"HGETEX", "sccache/none", "EX", "-1", "FIELDS", "1", "f"}),
+                      "-ERR invalid expire time, must be >= 0\r\n");
+    BOOST_CHECK_EQUAL(call({"HSETEX", "sccache/none", "FIELDS", "1", "f"}),
+                      "-ERR wrong number of arguments for 'hsetex' command\r\n");
+    BOOST_CHECK(call({"HSETEX", "sccache/big", "FIELDS", "5", "a", "1", "b", "1", "c", "1", "d",
+                      "1", "e", "1"})
+                    .starts_with("-ERR collection exceeds the configured maximum of 4"));
+    BOOST_CHECK_EQUAL(call({"EXISTS", "sccache/big"}), ":0\r\n");
+}
+
 // Task 39: streams from a follower, with Redis 7.4's bytes. IDs given as
 // `*` come from the command time (the record's `t`), so every replica
 // assigns the same one; a trimmed-to-empty stream stays a key, as in

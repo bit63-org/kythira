@@ -151,6 +151,44 @@ BOOST_AUTO_TEST_CASE(stream_group_commands, *boost::unit_test::timeout(30)) {
                     .empty());
 }
 
+// Task 42: Redis 8's HGETDEL, HGETEX and HSETEX, from the record and the
+// reply: a field found and deleted raises hdel, a deadline set hexpire, a
+// past one hdel; HSETEX raises hset first.
+BOOST_AUTO_TEST_CASE(hash_get_and_set_with_expiry, *boost::unit_test::timeout(30)) {
+    const auto values = redis_reply::array({nil, redis_reply::bulk("1")});
+    const auto nils = redis_reply::array({nil, nil});
+    BOOST_CHECK(events(id::hgetdel, {"h", "FIELDS", "2", "a", "b"}, values) ==
+                std::vector<event>{ev(hash, "hdel", "h")});
+    BOOST_CHECK(events(id::hgetdel, {"h", "FIELDS", "2", "a", "b"}, nils).empty());
+    BOOST_CHECK(events(id::hgetex, {"h", "PX", "500", "FIELDS", "2", "a", "b"}, values) ==
+                std::vector<event>{ev(hash, "hexpire", "h")});
+    BOOST_CHECK(events(id::hgetex, {"h", "EX", "0", "FIELDS", "2", "a", "b"}, values) ==
+                std::vector<event>{ev(hash, "hdel", "h")});
+    BOOST_CHECK(events(id::hgetex, {"h", "pxat", "999", "FIELDS", "2", "a", "b"}, values) ==
+                std::vector<event>{ev(hash, "hdel", "h")});
+    BOOST_CHECK(events(id::hgetex, {"h", "EXAT", "9", "FIELDS", "2", "a", "b"}, values) ==
+                std::vector<event>{ev(hash, "hexpire", "h")});
+    BOOST_CHECK(events(id::hgetex, {"h", "PERSIST", "FIELDS", "2", "a", "b"}, values) ==
+                std::vector<event>{ev(hash, "hpersist", "h")});
+    BOOST_CHECK(events(id::hgetex, {"h", "FIELDS", "2", "a", "b"}, values).empty());
+    BOOST_CHECK(events(id::hgetex, {"h", "PX", "500", "FIELDS", "2", "a", "b"}, nils).empty());
+    BOOST_CHECK(
+        events(id::hsetex, {"h", "0", "0", "FXX", "PX", "5", "FIELDS", "1", "a", "1"}, one) ==
+        (std::vector<event>{ev(hash, "hset", "h"), ev(hash, "hexpire", "h")}));
+    BOOST_CHECK(events(id::hsetex, {"h", "0", "0", "PXAT", "5", "FIELDS", "1", "a", "1"}, one) ==
+                (std::vector<event>{ev(hash, "hset", "h"), ev(hash, "hdel", "h")}));
+    // A field named like an option is a field, not a deadline.
+    BOOST_CHECK(events(id::hsetex, {"h", "0", "0", "KEEPTTL", "FIELDS", "1", "EX", "1"}, one) ==
+                std::vector<event>{ev(hash, "hset", "h")});
+    BOOST_CHECK(events(id::hsetex, {"h", "0", "0", "FNX", "FIELDS", "1", "a", "1"}, zero).empty());
+    BOOST_CHECK(may_empty(id::hgetdel, std::vector<std::string>{"h", "FIELDS", "1", "a"}, values) ==
+                std::vector<std::string>{"h"});
+    BOOST_CHECK(
+        may_empty(id::hgetex, std::vector<std::string>{"h", "FIELDS", "1", "a"}, nils).empty());
+    BOOST_CHECK(may_empty(id::hsetex, std::vector<std::string>{"h", "0", "0", "FIELDS"}, one) ==
+                std::vector<std::string>{"h"});
+}
+
 BOOST_AUTO_TEST_CASE(keys_a_write_may_have_emptied, *boost::unit_test::timeout(30)) {
     BOOST_CHECK(may_empty(id::lpop, std::vector<std::string>{"l", "0", "1"},
                           redis_reply::bulk("x")) == std::vector<std::string>{"l"});

@@ -250,6 +250,55 @@ namespace detail {
     return std::nullopt;
 }
 
+/// The deadline Redis 8's `EX`/`PX`/`EXAT`/`PXAT` `value` names at
+/// `now_ms`, for a record apply() already accepted; nullopt for another
+/// word.
+[[nodiscard]] inline auto field_time_at(std::string_view word, std::string_view value,
+                                        std::uint64_t now_ms) -> std::optional<std::uint64_t> {
+    std::uint64_t v = 0;
+    for (const char c : value) {
+        if (c < '0' || c > '9') {
+            return std::nullopt;
+        }
+        v = v * 10 + static_cast<std::uint64_t>(c - '0');
+    }
+    if (upper_is(word, "EX")) {
+        return now_ms + v * 1000;
+    }
+    if (upper_is(word, "PX")) {
+        return now_ms + v;
+    }
+    if (upper_is(word, "EXAT")) {
+        return v * 1000;
+    }
+    if (upper_is(word, "PXAT")) {
+        return v;
+    }
+    return std::nullopt;
+}
+
+/// Whether a reply array holds any value (`HGETDEL`, `HGETEX`).
+[[nodiscard]] inline auto any_value(const redis_reply& r) -> bool {
+    return r._kind == redis_reply_kind::array &&
+           std::ranges::any_of(r._elements, [](const redis_reply& e) { return !is_nil(e); });
+}
+
+/// `HSETEX`'s deadline, when it names one: the word before the value is
+/// among its options, which end at `FIELDS`.
+[[nodiscard]] inline auto hsetex_deadline(std::span<const std::string> args, std::uint64_t now_ms)
+    -> std::optional<std::uint64_t> {
+    // key max-bytes max-count options... FIELDS n field value...
+    for (std::size_t i = 3; i + 1 < args.size(); ++i) {
+        if (upper_is(args[i], "FIELDS")) {
+            break;
+        }
+        if (auto at = field_time_at(args[i], args[i + 1], now_ms)) {
+            return at;
+        }
+    }
+    return std::nullopt;
+}
+
 }  // namespace detail
 
 /// The events Redis raises for one committed `exec` record of command `id`
@@ -525,6 +574,36 @@ namespace detail {
             }
             break;
         }
+        case c::hgetdel:
+            if (detail::any_value(reply)) {
+                add(hash, "hdel", key);
+            }
+            break;
+        case c::hgetex: {
+            // A field found is given the deadline (hexpire), or deleted by
+            // a past one (hdel); PERSIST raises hpersist. Redis raises
+            // hpersist only when a field had a deadline, which the reply
+            // does not tell (the guide lists this).
+            if (!detail::any_value(reply) || args.size() < 2) {
+                break;
+            }
+            if (detail::upper_is(args[1], "PERSIST")) {
+                add(hash, "hpersist", key);
+            } else if (const auto at = args.size() > 2
+                                           ? detail::field_time_at(args[1], args[2], now_ms)
+                                           : std::nullopt) {
+                add(hash, *at <= now_ms ? "hdel" : "hexpire", key);
+            }
+            break;
+        }
+        case c::hsetex:
+            if (detail::positive(reply)) {
+                add(hash, "hset", key);
+                if (const auto at = detail::hsetex_deadline(args, now_ms)) {
+                    add(hash, *at <= now_ms ? "hdel" : "hexpire", key);
+                }
+            }
+            break;
 
         // ---- sets (s)
         case c::sadd:
@@ -720,6 +799,15 @@ namespace detail {
                                                })
                        ? std::vector<std::string>{args[0]}
                        : std::vector<std::string>{};
+        case c::hgetdel:
+        case c::hgetex:
+            // A deletion, or a past deadline, may have taken the last
+            // field; the front end looks.
+            return detail::any_value(reply) ? std::vector<std::string>{args[0]}
+                                            : std::vector<std::string>{};
+        case c::hsetex:
+            return detail::positive(reply) ? std::vector<std::string>{args[0]}
+                                           : std::vector<std::string>{};
         case c::ltrim:
             return {args[0]};
         case c::lmove:

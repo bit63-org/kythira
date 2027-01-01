@@ -886,7 +886,7 @@ destination first), which cluster clients ask before
 |---|---|
 | string | `GET` `SET` `SETEX` `STRLEN` `GETRANGE` `MGET` `MSET`, and † `APPEND` `DECR` `DECRBY` `GETDEL` `GETEX` `GETSET` `INCR` `INCRBY` `INCRBYFLOAT` `MSETNX` `PSETEX` `SETNX` `SETRANGE`, and the phase 3 `LCS` `SUBSTR` (at any format level: they store nothing new) |
 | generic | `DEL` `EXISTS` `TTL`, and † `COPY` `EXPIRE` `EXPIREAT` `EXPIRETIME` `KEYS` `OBJECT` `PERSIST` `PEXPIRE` `PEXPIREAT` `PEXPIRETIME` `PTTL` `RANDOMKEY` `RENAME` `RENAMENX` `SCAN` `TOUCH` `TYPE` `UNLINK`, and the phase 3 `SORT` `SORT_RO` (`SORT … STORE` at format level 12) |
-| hash | † `HSET` `HSETNX` `HMSET` `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN`, and the phase 3 `HTTL` `HPTTL` `HEXPIRETIME` `HPEXPIRETIME`, with `HEXPIRE` `HPEXPIRE` `HEXPIREAT` `HPEXPIREAT` `HPERSIST` at format level 13 (*Hash field expiry*) |
+| hash | † `HSET` `HSETNX` `HMSET` `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN`, and the phase 3 `HTTL` `HPTTL` `HEXPIRETIME` `HPEXPIRETIME`, with `HEXPIRE` `HPEXPIRE` `HEXPIREAT` `HPEXPIREAT` `HPERSIST` and Redis 8's `HGETDEL` `HGETEX` `HSETEX` at format level 13 (*Hash field expiry*) |
 | set | † `SADD` `SREM` `SISMEMBER` `SMISMEMBER` `SMEMBERS` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERCARD` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SSCAN` |
 | list | † `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LRANGE` `LSET` `LINSERT` `LREM` `LTRIM` `LPOS` `LMOVE` `RPOPLPUSH` `LMPOP` |
 | sorted set | ‡ `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE` `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREVRANGE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` `ZRANGESTORE` `ZMPOP` `ZSCAN` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZINTERCARD` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
@@ -1112,8 +1112,11 @@ KYTHIRA_CACHE_PERSISTENCE=memory or engine`, and its formats never change.
 and `LT`), `HPERSIST`, `HTTL`, `HPTTL`, `HEXPIRETIME` and `HPEXPIRETIME`
 answer as Redis 7.4 does, per field and error for error
 (`services/redis/tests/golden/redis/hash_ttl_vectors.txt` holds Redis's
-own answers, which the unit test replays). The writes need format level
-13 (`KYTHIRA.FORMAT UPGRADE 13`), the reads do not.
+own answers, which the unit test replays). Redis 8's `HGETDEL`,
+`HGETEX` (`EX`, `PX`, `EXAT`, `PXAT`, `PERSIST`) and `HSETEX` (`FNX`,
+`FXX`, `EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`) answer as Redis 8.0 does
+(`hash_ex_vectors.txt`, recorded the same way). The writes need format
+level 13 (`KYTHIRA.FORMAT UPGRADE 13`), the reads do not.
 
 - A relative deadline counts from the log entry's command time, so every
   replica sets the same one. A deadline already past deletes the field
@@ -1130,7 +1133,14 @@ own answers, which the unit test replays). The writes need format level
   Redis 7.4's and Valkey 9's. `KYTHIRA.INSTALL` and `KYTHIRA.LOAD` carry
   them as type `hashttl` (field, value, deadline triples).
 - Keyspace notifications are Redis's: `hexpire`, `hpersist`, and `hdel`
-  (with `del` when the key empties) for a field a past deadline deleted.
+  (with `del` when the key empties) for a field a past deadline deleted;
+  `HGETDEL` raises `hdel` and `HSETEX` `hset` first. One difference:
+  `HGETEX … PERSIST` raises `hpersist` when it found any of the fields,
+  where Redis raises it only when one of them had a deadline, which the
+  command's reply does not tell the node that raises the event.
+- `HSETEX` obeys the collection limits, as `HSET` does, and reads its
+  arguments before it looks at the key, so a malformed one answers its
+  error even against a key of another type, as in Redis.
 - A hash with deadlines is written whole in each MVCC version rather
   than sharing chunks between versions; the engine store keeps each
   deadline in a row of its own beside the field's.

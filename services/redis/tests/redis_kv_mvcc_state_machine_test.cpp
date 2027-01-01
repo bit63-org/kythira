@@ -704,8 +704,18 @@ BOOST_AUTO_TEST_CASE(hash_field_deadlines_match_the_single_version_store,
                     ++sweeps;
                 }
             }
-            switch (cmd.empty() ? rng() % 5 : 5) {
+            switch (cmd.empty() ? rng() % 7 : 7) {
+                case 7:
+                    break;
                 case 5:
+                    cmd = exec_cmd(
+                        redis_command_id::hsetex,
+                        {k, k_max_bytes, k_max_count, "PXAT", std::to_string(now - 3 + rng() % 100),
+                         "FIELDS", "1", f, std::to_string(i)},
+                        now);
+                    break;
+                case 6:
+                    cmd = exec_cmd(redis_command_id::hgetdel, {k, "FIELDS", "1", f}, now);
                     break;
                 case 0:
                     cmd =

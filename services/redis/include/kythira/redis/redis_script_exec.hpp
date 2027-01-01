@@ -1653,6 +1653,11 @@ private:
         if (redis_hash_detail::is_hash_field_expiry_write(id)) {
             return exec(id, std::vector<std::string>(a.begin() + 1, a.end()));
         }
+        if (redis_hash_detail::is_hash_setex(id)) {
+            std::vector<std::string> args{key, max_bytes(), max_count()};
+            args.insert(args.end(), a.begin() + 2, a.end());
+            return exec(id, std::move(args));
+        }
         if (redis_hash_detail::is_hash_write(id)) {
             std::vector<std::string> args{key};
             if (id != redis_command_id::hdel) {

@@ -2791,6 +2791,40 @@ commands:
     path: W
     status: shipped
     task: 42
+  # Redis 8's field expiry commands (task 42): ids after the sweep's.
+  - name: HGETDEL
+    id: 314
+    group: hash
+    since: 8.0.0
+    arity: -5
+    flags: [write, fast]
+    acl: [write, hash, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 42
+  - name: HGETEX
+    id: 315
+    group: hash
+    since: 8.0.0
+    arity: -5
+    flags: [write, fast]
+    acl: [write, hash, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 42
+  - name: HSETEX
+    id: 316
+    group: hash
+    since: 8.0.0
+    arity: -6
+    flags: [write, denyoom, fast]
+    acl: [write, hash, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 42
   # The leader's sweep of expired hash fields (task 42): an exec record
   # `key deadline field [deadline field ...]` that deletes each field only
   # if its deadline still is the one the sweep saw.

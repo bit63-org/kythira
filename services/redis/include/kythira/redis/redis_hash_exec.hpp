@@ -100,8 +100,11 @@ namespace redis_hash_detail {
     }
 }
 
-/// The field expiry writes (task 42): `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`,
-/// `HPEXPIREAT` and `HPERSIST`.
+/// The field expiry writes (task 42) whose record carries the client's
+/// arguments from the key on: `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`,
+/// `HPEXPIREAT`, `HPERSIST`, and Redis 8's `HGETDEL` and `HGETEX`.
+/// `HSETEX` (is_hash_setex) puts the collection limits after the key, as
+/// `HSET` does.
 [[nodiscard]] inline auto is_hash_field_expiry_write(redis_command_id id) noexcept -> bool {
     switch (id) {
         case redis_command_id::hexpire:
@@ -109,10 +112,18 @@ namespace redis_hash_detail {
         case redis_command_id::hexpireat:
         case redis_command_id::hpexpireat:
         case redis_command_id::hpersist:
+        case redis_command_id::hgetdel:
+        case redis_command_id::hgetex:
             return true;
         default:
             return false;
     }
+}
+
+/// `HSETEX` (task 42): `key max-bytes max-count` then the client's
+/// arguments after the key.
+[[nodiscard]] inline auto is_hash_setex(redis_command_id id) noexcept -> bool {
+    return id == redis_command_id::hsetex;
 }
 
 /// The latest field deadline a command may set: Redis's
@@ -336,6 +347,207 @@ auto apply_field_expiry(const redis_hash& current, bool exists, redis_command_id
     return redis_reply::array(std::move(out));
 }
 
+/// An `EX`, `PX`, `EXAT` or `PXAT` value as Redis 8's parseExpireTime reads
+/// it for `command` (lowercase) at command time `now`: the deadline in
+/// milliseconds, or the error.
+[[nodiscard]] inline auto field_time(char unit, const std::string& value, std::int64_t now,
+                                     std::string_view command)
+    -> std::variant<std::int64_t, redis_reply> {
+    auto v = redis_string_detail::parse_int64(value);
+    if (!v) {
+        return redis_reply::error(std::string(redis_string_detail::k_not_integer));
+    }
+    if (*v < 0) {
+        return redis_reply::error("ERR invalid expire time, must be >= 0");
+    }
+    const auto time_error = [&] {
+        return redis_reply::error("ERR invalid expire time in '" + std::string(command) +
+                                  "' command");
+    };
+    const bool seconds = unit == 'E' || unit == 'e';
+    const bool relative = unit == 'E' || unit == 'P';
+    if (seconds) {
+        if (*v > k_max_field_deadline / 1000) {
+            return time_error();
+        }
+        *v *= 1000;
+    }
+    const auto base = relative ? now : 0;
+    if (*v > k_max_field_deadline - base) {
+        return time_error();
+    }
+    return *v + base;
+}
+
+/// The time option at `word`: `E` EX, `P` PX, `e` EXAT, `p` PXAT, else 0.
+[[nodiscard]] inline auto time_unit(std::string_view word) -> char {
+    if (equals_ignoring_case(word, "EX")) {
+        return 'E';
+    }
+    if (equals_ignoring_case(word, "PX")) {
+        return 'P';
+    }
+    if (equals_ignoring_case(word, "EXAT")) {
+        return 'e';
+    }
+    if (equals_ignoring_case(word, "PXAT")) {
+        return 'p';
+    }
+    return 0;
+}
+
+/// `HSETEX`'s options, as Redis 8's hsetexParseArgs reads them.
+struct hsetex_options {
+    char _condition = 0;                  ///< `N` FNX, `X` FXX, else 0
+    bool _keep_ttl = false;               ///< KEEPTTL
+    bool _timed = false;                  ///< EX, PX, EXAT or PXAT
+    std::int64_t _at = 0;                 ///< the deadline when `_timed`
+    std::span<const std::string> _pairs;  ///< field value ...
+};
+
+/// Parses `HSETEX`'s arguments after the key (`rest`) at command time
+/// `now`, in Redis's order: options one by one until `FIELDS`.
+[[nodiscard]] inline auto parse_hsetex(std::span<const std::string> rest, std::int64_t now)
+    -> std::variant<hsetex_options, redis_reply> {
+    const auto arity = [] {
+        return redis_reply::error("ERR wrong number of arguments for 'hsetex' command");
+    };
+    hsetex_options o;
+    bool time_set = false;
+    for (std::size_t j = 0; j < rest.size(); ++j) {
+        const auto& word = rest[j];
+        if (equals_ignoring_case(word, "FIELDS")) {
+            if (j + 1 >= rest.size() || rest.size() - j - 1 < 3) {
+                return arity();
+            }
+            const auto n = redis_string_detail::parse_int64(rest[j + 1]);
+            if (!n || *n < 1 || *n > std::numeric_limits<std::int32_t>::max()) {
+                return redis_reply::error("ERR invalid number of fields");
+            }
+            const auto remaining = rest.size() - j - 2;
+            if (remaining % 2 != 0 || static_cast<std::uint64_t>(*n) != remaining / 2) {
+                return arity();
+            }
+            o._pairs = rest.subspan(j + 2);
+            return o;
+        }
+        if (const auto unit = time_unit(word); unit != 0) {
+            if (time_set) {
+                return redis_reply::error(
+                    "ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified");
+            }
+            if (j + 1 >= rest.size()) {
+                return redis_reply::error("ERR missing expire time");
+            }
+            ++j;
+            auto at = field_time(unit, rest[j], now, "hsetex");
+            if (auto* error = std::get_if<redis_reply>(&at)) {
+                return std::move(*error);
+            }
+            o._timed = true;
+            o._at = std::get<std::int64_t>(at);
+            time_set = true;
+        } else if (equals_ignoring_case(word, "KEEPTTL")) {
+            if (time_set) {
+                return redis_reply::error(
+                    "ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified");
+            }
+            o._keep_ttl = true;
+            time_set = true;
+        } else if (equals_ignoring_case(word, "FXX") || equals_ignoring_case(word, "FNX")) {
+            if (o._condition != 0) {
+                return redis_reply::error("ERR Only one of FXX or FNX arguments can be specified");
+            }
+            o._condition = equals_ignoring_case(word, "FXX") ? 'X' : 'N';
+        } else {
+            return redis_reply::error("ERR unknown argument: " + word);
+        }
+    }
+    // Redis asserts here; its arity keeps a client from reaching it.
+    return arity();
+}
+
+/// `HGETDEL key FIELDS n field...` and `HGETEX key [EX s|PX ms|EXAT t|
+/// PXAT t|PERSIST] FIELDS n field...` (`a`: key then the client's
+/// arguments) on `current`, as Redis 8 decides them at command time `t`:
+/// each field's value (null when absent), deleting it (`HGETDEL`) or
+/// setting its deadline. A past deadline deletes the field.
+template<typename Install>
+auto apply_hash_get_ex(const redis_hash& current, bool exists, redis_command_id id,
+                       const std::vector<std::string>& a, std::uint64_t t, Install&& install)
+    -> redis_reply {
+    const std::span<const std::string> args(a);
+    const auto now = static_cast<std::int64_t>(t);
+    std::size_t fields_from = 1;
+    char unit = 0;
+    bool persist = false;
+    std::int64_t at = 0;
+    if (id == redis_command_id::hgetex) {
+        if (args.size() < 2) {
+            return redis_reply::error("ERR wrong number of arguments for 'hgetex' command");
+        }
+        unit = time_unit(args[1]);
+        persist = unit == 0 && equals_ignoring_case(args[1], "PERSIST");
+        if (unit != 0) {
+            fields_from = 3;
+            if (args.size() < 3) {
+                return redis_reply::error("ERR wrong number of arguments for 'hgetex' command");
+            }
+            auto parsed = field_time(unit, args[2], now, "hgetex");
+            if (auto* error = std::get_if<redis_reply>(&parsed)) {
+                return std::move(*error);
+            }
+            at = std::get<std::int64_t>(parsed);
+        } else if (persist) {
+            fields_from = 2;
+        }
+        // Redis: the count must exist past FIELDS.
+        if (fields_from + 1 >= args.size()) {
+            return redis_reply::error("ERR wrong number of arguments for 'hgetex' command");
+        }
+    }
+    auto parsed = fields_at(args, fields_from, "Number of fields must be a positive integer");
+    if (auto* error = std::get_if<redis_reply>(&parsed)) {
+        return std::move(*error);
+    }
+    const auto fields = std::get<std::span<const std::string>>(parsed);
+    std::vector<redis_reply> out;
+    out.reserve(fields.size());
+    if (!exists) {
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+            out.push_back(redis_reply::null());
+        }
+        return redis_reply::array(std::move(out));
+    }
+    redis_hash next = current;
+    bool changed = false;
+    for (const auto& f : fields) {
+        const auto* value = next.find(f);
+        if (value == nullptr) {
+            out.push_back(redis_reply::null());
+            continue;
+        }
+        out.push_back(redis_reply::bulk(*value));
+        if (id == redis_command_id::hgetdel || (unit != 0 && at <= now)) {
+            bool removed = false;
+            next = next.without(f, removed);
+            changed = true;
+        } else if (unit != 0) {
+            next = next.with_deadline(f, static_cast<std::uint64_t>(at));
+            changed = true;
+        } else if (persist && next.deadline(f) != 0) {
+            next = next.with_deadline(f, 0);
+            changed = true;
+        }
+    }
+    if (changed) {
+        if (auto refused = install(std::move(next))) {
+            return *refused;
+        }
+    }
+    return redis_reply::array(std::move(out));
+}
+
 }  // namespace redis_hash_detail
 
 /// Applies one hash `exec` record at command time `t`. `Store` is the
@@ -348,7 +560,7 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
     using namespace redis_string_detail;
     using namespace redis_hash_detail;
     const auto id = static_cast<redis_command_id>(c._command_id);
-    if (!is_hash_write(id) && !is_hash_field_expiry_write(id) &&
+    if (!is_hash_write(id) && !is_hash_field_expiry_write(id) && !is_hash_setex(id) &&
         id != redis_command_id::kythira_hexpired) {
         return std::nullopt;
     }
@@ -356,6 +568,19 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
     const auto syntax = [] { return redis_reply::error(std::string(k_syntax)); };
     if (a.empty()) {
         return syntax();
+    }
+    // HSETEX reads its arguments before it looks at the key (Redis 8).
+    std::optional<hsetex_options> setex;
+    if (is_hash_setex(id)) {
+        if (a.size() < 3 || !parse_u64(a[1]) || !parse_u64(a[2])) {
+            return syntax();
+        }
+        auto parsed =
+            parse_hsetex(std::span<const std::string>(a).subspan(3), static_cast<std::int64_t>(t));
+        if (auto* error = std::get_if<redis_reply>(&parsed)) {
+            return std::move(*error);
+        }
+        setex = std::get<hsetex_options>(parsed);
     }
     const std::string& key = a[0];
     auto live = store.find(key);
@@ -430,6 +655,10 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
         return std::nullopt;
     };
 
+    if (id == redis_command_id::hgetdel || id == redis_command_id::hgetex) {
+        return apply_hash_get_ex(current, live != nullptr, id, a, t,
+                                 [&](redis_hash next) { return install(std::move(next)); });
+    }
     if (is_hash_field_expiry_write(id)) {
         return apply_field_expiry(current, live != nullptr, id, a, t,
                                   [&](redis_hash next) { return install(std::move(next)); });
@@ -455,7 +684,8 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
     }
 
     // Every other write: key max-bytes max-count field value [...]
-    if (a.size() < 5 || (a.size() - 3) % 2 != 0) {
+    // (HSETEX's options were read above).
+    if (!setex && (a.size() < 5 || (a.size() - 3) % 2 != 0)) {
         return syntax();
     }
     const auto max_bytes = parse_u64(a[1]);
@@ -486,6 +716,38 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
         }
         return reply;
     };
+
+    if (setex) {
+        // FXX: every field exists; FNX: none does. Redis stops looking at
+        // the first that decides it.
+        if (setex->_condition == 'X' && !live) {
+            return redis_reply::integer(0);
+        }
+        if (setex->_condition != 0) {
+            for (std::size_t i = 0; i < setex->_pairs.size(); i += 2) {
+                const bool there = current.find(setex->_pairs[i]) != nullptr;
+                if (there != (setex->_condition == 'X')) {
+                    return redis_reply::integer(0);
+                }
+            }
+        }
+        const auto now = static_cast<std::int64_t>(t);
+        redis_hash next = current;
+        for (std::size_t i = 0; i + 1 < setex->_pairs.size(); i += 2) {
+            const auto& f = setex->_pairs[i];
+            bool is_new = false;
+            next = next.with(f, setex->_pairs[i + 1], is_new, setex->_keep_ttl || setex->_timed);
+            if (setex->_timed) {
+                if (setex->_at <= now) {
+                    bool removed = false;
+                    next = next.without(f, removed);
+                } else {
+                    next = next.with_deadline(f, static_cast<std::uint64_t>(setex->_at));
+                }
+            }
+        }
+        return commit(std::move(next), true, redis_reply::integer(1));
+    }
 
     switch (id) {
         case redis_command_id::hset:

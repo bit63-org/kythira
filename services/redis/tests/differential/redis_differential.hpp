@@ -832,6 +832,9 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"HEXPIRETIME", "Redis 7.4 hash field expiry; checked by the hash TTL unit test"},
         {"HPEXPIRETIME", "Redis 7.4 hash field expiry; checked by the hash TTL unit test"},
         {"HPERSIST", "Redis 7.4 hash field expiry; checked by the hash TTL unit test"},
+        {"HGETDEL", "Redis 8 hash field expiry; checked by the hash TTL unit test"},
+        {"HGETEX", "Redis 8 hash field expiry; checked by the hash TTL unit test"},
+        {"HSETEX", "Redis 8 hash field expiry; checked by the hash TTL unit test"},
     };
     return table;
 }

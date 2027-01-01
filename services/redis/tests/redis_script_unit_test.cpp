@@ -276,6 +276,17 @@ BOOST_AUTO_TEST_CASE(hash_field_expiry_in_a_script, *boost::unit_test::timeout(3
     BOOST_CHECK(
         m.run("return redis.pcall('HEXPIRE', KEYS[1], 10, 'FIELDS', 2, 'f')", {"h"}) ==
         redis_reply::error("ERR The `numfields` parameter must match the number of arguments"));
+    // Redis 8's HSETEX, HGETEX and HGETDEL.
+    BOOST_CHECK(m.run("return redis.call('HSETEX', KEYS[1], 'PXAT', 4000000000000, 'FIELDS', 1, "
+                      "'n', 'v')",
+                      {"h"}) == redis_reply::integer(1));
+    BOOST_CHECK(m.run("return redis.call('HGETEX', KEYS[1], 'PERSIST', 'FIELDS', 2, 'n', 'x')",
+                      {"h"}) == redis_reply::array({redis_reply::bulk("v"), redis_reply::null()}));
+    BOOST_CHECK(m.run("return redis.call('HPEXPIRETIME', KEYS[1], 'FIELDS', 1, 'n')", {"h"}) ==
+                codes({-1}));
+    BOOST_CHECK(m.run("return redis.call('HGETDEL', KEYS[1], 'FIELDS', 1, 'n')", {"h"}) ==
+                redis_reply::array({redis_reply::bulk("v")}));
+    BOOST_CHECK(m.run("return redis.call('HLEN', KEYS[1])", {"h"}) == redis_reply::integer(1));
 }
 
 BOOST_AUTO_TEST_CASE(redis_call_runs_the_appliers, *boost::unit_test::timeout(30)) {

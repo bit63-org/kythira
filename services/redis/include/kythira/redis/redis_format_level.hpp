@@ -256,9 +256,11 @@ inline auto require_redis_record_level(std::span<const std::byte> record) -> voi
 
 /// Whether `id` writes a hash field's deadline, so needs
 /// `k_redis_hash_ttl_level`: `HEXPIRE` to `HPEXPIREAT` (304-307),
-/// `HPERSIST` (312) and the leader's sweep of expired fields (313).
+/// `HPERSIST` (312), the leader's sweep of expired fields (313) and
+/// Redis 8's `HGETDEL`, `HGETEX` and `HSETEX` (314-316), records a binary
+/// before them would not know.
 [[nodiscard]] constexpr auto redis_command_needs_hash_ttl_level(std::uint16_t id) noexcept -> bool {
-    return (id >= 304 && id <= 307) || id == 312 || id == 313;
+    return (id >= 304 && id <= 307) || (id >= 312 && id <= 316);
 }
 
 /// Whether an `exec` record installs a whole value of `type` (`zset` needs

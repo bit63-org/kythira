@@ -1545,4 +1545,20 @@ BOOST_AUTO_TEST_CASE(hash_field_expiry_in_multi_across_groups, *boost::unit_test
                       "*2\r\n:4000000000000\r\n:-2\r\n");
     BOOST_CHECK_EQUAL(r.call({"HPEXPIRETIME", "z/h", "FIELDS", "1", "f"}),
                       "*1\r\n:4000000000001\r\n");
+
+    // Redis 8's HSETEX, HGETEX and HGETDEL in one transaction.
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    for (const std::vector<std::string>& queued :
+         {std::vector<std::string>{"HSETEX", "a/h", "PXAT", "4000000000002", "FIELDS", "1", "n",
+                                   "v"},
+          {"HGETEX", "z/h", "PERSIST", "FIELDS", "1", "f"},
+          {"HGETDEL", "a/h", "FIELDS", "2", "f", "f"},
+          {"HPEXPIRETIME", "a/h", "FIELDS", "2", "n", "f"}}) {
+        BOOST_CHECK_EQUAL(r.call(queued), "+QUEUED\r\n");
+    }
+    BOOST_CHECK_EQUAL(r.call({"EXEC"}),
+                      "*4\r\n:1\r\n*1\r\n$1\r\n1\r\n*2\r\n$1\r\n1\r\n$-1\r\n*2\r\n:"
+                      "4000000000002\r\n:-2\r\n");
+    BOOST_CHECK_EQUAL(r.call({"HPEXPIRETIME", "z/h", "FIELDS", "1", "f"}), "*1\r\n:-1\r\n");
+    BOOST_CHECK_EQUAL(r.call({"HGETALL", "a/h"}), "*2\r\n$1\r\nn\r\n$1\r\nv\r\n");
 }
