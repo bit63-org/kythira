@@ -483,8 +483,9 @@ is extended as the rest land.
     `ZREMRANGEBY*` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER`; then `ZRANGESTORE`,
     `ZMPOP`, `ZSCAN`, `ZINTER`/`ZUNION`/`ZDIFF` (+ `STORE`),
     `ZINTERCARD`, sorted sets in `MULTI` and scripts, and the blocking
-    `BZPOPMIN` `BZPOPMAX` `BZMPOP`. Left: the differential generator and
-    client-suite shapes.
+    `BZPOPMIN` `BZPOPMAX` `BZMPOP`, with redis-py's, go-redis's and
+    ioredis's sorted-set tests in the client suites. Left: the
+    differential generator's sorted-set shapes.
 
 - [ ] 38. Geo
   - Geohash scores over zsets; reads on the serving node;

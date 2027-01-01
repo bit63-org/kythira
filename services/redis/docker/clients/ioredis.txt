@@ -61,6 +61,7 @@ send command should reject when enableOfflineQueue is disabled
 send command should support key prefixing
 send command should support prefixing buffer keys
 send command should support buffer as keyPrefix
+send command should support key prefixing for zunionstore
 autoPipelining for single node should automatic add commands to auto pipelines
 autoPipelining for single node should not add non-compatible commands to auto pipelines
 autoPipelining for single node should work with db parameter
@@ -137,7 +138,6 @@ transformer default transformer call keyPrefix should be case insensitive for co
 # pipeline exec should reload scripts on redis restart (reconnect): defineCommand runs Lua; scripting is not shipped
 # *scanStream hscanStream should recognize `NOVALUES`: HSCAN NOVALUES is Redis 7.4; Kythira answers as Redis 7.2 does
 # send command should support key prefixing with multiple keys: needs BLPOP; blocking commands are not shipped
-# send command should support key prefixing for zunionstore: needs ZADD; sorted sets are not shipped
 # autoPipelining for single node should support custom commands: defineCommand runs Lua; scripting is not shipped
 # autoPipelining for single node should handle large pipelines without RangeError: a throughput check: 600 MiB written and read back through Raft within mocha's 8 s budget, sized for a local in-memory server
 # connection autoResendUnfulfilledCommands should resend unfulfilled commands to the correct db when reconnected: needs a database other than 0
