@@ -26,6 +26,7 @@
 #include <kythira/khold/stripe_group.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -38,6 +39,7 @@
 #include <ranges>
 #include <set>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -67,6 +69,10 @@ inline constexpr const char* store_dir = "/drive0/g100";
 struct shared_store {
     std::mutex mu;
     memory_engine_t state;
+    // A log device model (design "Failure cases", `log_full`): once set,
+    // every write to the log or the hard state fails as a full device's
+    // does (ENOSPC), as kythira's binary log engine throws.
+    bool full{false};
 };
 
 class shared_engine {
@@ -78,6 +84,7 @@ public:
 
     auto save_current_term(std::uint64_t t) -> void {
         const std::lock_guard lock(_s->mu);
+        refuse_if_full();
         _s->state.save_current_term(t);
     }
     auto load_current_term() -> std::uint64_t {
@@ -86,6 +93,7 @@ public:
     }
     auto save_voted_for(std::uint64_t n) -> void {
         const std::lock_guard lock(_s->mu);
+        refuse_if_full();
         _s->state.save_voted_for(n);
     }
     auto load_voted_for() -> std::optional<std::uint64_t> {
@@ -94,6 +102,7 @@ public:
     }
     auto append_log_entry(const log_entry_t& e) -> void {
         const std::lock_guard lock(_s->mu);
+        refuse_if_full();
         _s->state.append_log_entry(e);
     }
     auto get_log_entry(std::uint64_t i) -> std::optional<log_entry_t> {
@@ -126,6 +135,12 @@ public:
     }
 
 private:
+    auto refuse_if_full() const -> void {
+        if (_s->full) {
+            throw std::system_error(ENOSPC, std::generic_category(), "raft log: device full");
+        }
+    }
+
     std::shared_ptr<shared_store> _s;
 };
 

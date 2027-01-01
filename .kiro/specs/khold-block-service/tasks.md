@@ -296,10 +296,19 @@ start at once). 30-31 close the spec.
     group commits it, because the controller now publishes to members
     first and to gateways and attachment servers once every group
     committed, as hold's master does). `evacuate` is the controller's
-    `drain` (task 11), and metal asks for it through task 33. Left: yielding rebuild to tenant I/O, and `log_full`, which needs the Raft
-    log engine to surface a full device to the group (today the binary
-    log engine throws) and a log device model in the sim (its log is in
-    memory).
+    `drain` (task 11), and metal asks for it through task 33. Rebuild
+    yields to tenant I/O: a group that served a guest read or write in
+    the last 200 ms reconciles at 50 MiB/s instead of 200, and a
+    per-server budget (400 MiB/s, shared by every group the server
+    hosts) bounds a server that rebuilds many groups at once
+    (`rebuild_pacing.hpp`). `log_full`: a Raft log write that throws
+    (the binary log engine on a full device) now fails the member's
+    store through the append sink's `on_log_failure` hook, so it is
+    handled as any store failure (`media_error`, leadership handed
+    over); the sim models a log device that fills, sim cases
+    `log_full_on_the_leader`, `log_full_on_the_data_follower` and
+    `log_full_on_the_witness`. Left: the 1 TiB measurement on task 23's
+    hardware.
 
 - [x] 11. `khold_controller` and the test controller
   - Deterministic library: placement with failure domains, drives,

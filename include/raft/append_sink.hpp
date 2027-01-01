@@ -87,6 +87,11 @@ namespace kythira {
 ///   above (a leader overwrote them, or a snapshot replaced the log).
 /// - `release_before(index)`: the log no longer holds entries below `index`;
 ///   their payloads may go once the state machine no longer needs them.
+///
+/// Optional: `on_log_failure()`, called when the wrapped engine refuses a
+/// write to the log or the hard state (a full or failing log device), just
+/// before the error reaches the node. A block service treats that as a
+/// store failure of the replica (khold design "Failure cases", `log_full`).
 template<typename S, typename LogEntry, typename LogIndex>
 concept append_sink = requires(S& sink, const LogEntry& entry, LogIndex index) {
     { sink.on_append(entry) } -> std::same_as<LogEntry>;
@@ -153,18 +158,18 @@ public:
     // ── persistence_engine ───────────────────────────────────────────────────
 
     template<typename TermId> auto save_current_term(TermId term) -> void {
-        _engine.save_current_term(term);
+        noting_failure([&] { _engine.save_current_term(term); });
     }
     auto load_current_term() { return _engine.load_current_term(); }
 
     template<typename NodeId> auto save_voted_for(NodeId node) -> void {
-        _engine.save_voted_for(std::move(node));
+        noting_failure([&] { _engine.save_voted_for(std::move(node)); });
     }
     auto load_voted_for() { return _engine.load_voted_for(); }
 
     auto append_log_entry(const log_entry_t& entry) -> void {
         if (!takes_payload(entry)) {
-            _engine.append_log_entry(entry);
+            noting_failure([&] { _engine.append_log_entry(entry); });
             return;
         }
         auto stored = take(entry);
@@ -234,7 +239,7 @@ public:
     requires bulk_append_persistence_engine<Engine>
     {
         if (entries.empty()) {
-            _engine.append_log_entries(entries);
+            noting_failure([&] { _engine.append_log_entries(entries); });
             return;
         }
         std::vector<log_entry_t> stored;
@@ -260,7 +265,7 @@ public:
     auto save_hard_state(TermId term, std::optional<NodeId> vote) -> void
     requires hard_state_persistence_engine<Engine>
     {
-        _engine.save_hard_state(term, std::move(vote));
+        noting_failure([&] { _engine.save_hard_state(term, std::move(vote)); });
     }
 
     // ── barriered_persistence_engine, conditionally ──────────────────────────
@@ -269,7 +274,9 @@ public:
     requires barriered_persistence_engine<Engine>
     {
         if (!takes_payload(entry)) {
-            return _engine.append_log_entry_sequenced(entry);
+            write_sequence seq{};
+            noting_failure([&] { seq = _engine.append_log_entry_sequenced(entry); });
+            return seq;
         }
         auto stored = take(entry);
         write_sequence seq{};
@@ -356,7 +363,25 @@ private:
             std::forward<F>(f)();
         } catch (...) {
             _sink->on_truncate(first);
+            log_failed();
             throw;
+        }
+    }
+
+    /// Runs @p f, a write to the wrapped engine; if it throws, tells the
+    /// sink (on_log_failure, where it has one) before the error goes on.
+    template<typename F> auto noting_failure(F&& f) -> void {
+        try {
+            std::forward<F>(f)();
+        } catch (...) {
+            log_failed();
+            throw;
+        }
+    }
+
+    auto log_failed() -> void {
+        if constexpr (requires(Sink& s) { s.on_log_failure(); }) {
+            _sink->on_log_failure();
         }
     }
 

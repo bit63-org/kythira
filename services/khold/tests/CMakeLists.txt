@@ -157,6 +157,10 @@ kythira_khold_test(khold_forward_group_test khold_forward_group_test.cpp)
 # median, the floor and the window both ways, on synthetic time.
 kythira_khold_test(khold_fail_slow_test khold_fail_slow_test.cpp)
 
+# Rebuild pacing (task 10, Requirements 10.3 and 13.2): the busy rate while
+# a group serves tenant I/O, and a server budget shared by its groups.
+kythira_khold_test(khold_rebuild_pacing_test khold_rebuild_pacing_test.cpp)
+
 # Controller placement (task 11, Requirements 3.2, 4.3, 4.4, 5.3, 5.4 and
 # 12.2): the design's worked widths, failure domains, drive spread,
 # reservations against overcommit, watermarks and shared leader budgets.

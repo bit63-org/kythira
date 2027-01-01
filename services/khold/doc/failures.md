@@ -8,7 +8,7 @@ antikythera's `GroupFaultKind`.
 |---|---|---|---|
 | a data member is slow to answer (past the member deadline, 1 s) | the leader records it lagging and commits without it | `lagging`, later `caught_up` | replaces it if it stays lagging past the resync window (900 s by default) |
 | a member's drive is slow against its peers (p99 over 4x the peers' median and over 2 ms, for 60 s) | a slow follower is held lagging; a slow leader hands leadership over | `fail_slow` | nothing by itself; an operator may `move_replica` |
-| EIO on a write, a metadata write, an fsync or the log | the store is failed; a leader hands leadership to a data peer, then the member stops campaigning (it still votes) | `media_error` | replaces the replica (`store_failed`) |
+| EIO on a write, a metadata write, an fsync or the log, or a full log device | the store is failed; a leader hands leadership to a data peer, then the member stops campaigning (it still votes) | `media_error` | replaces the replica (`store_failed`) |
 | EIO or a bad checksum on a read | that block becomes suspect and the read is answered `repairing` (14); the leader copies the block from a clean member and settles it | none unless no clean copy exists | nothing |
 | bit rot found by scrub (every replica read in full each 14 days, planned to finish in 70 % of that) | as a bad read | none unless no clean copy exists | nothing |
 | every copy of a block bad for 2 s | the blocks are recorded lost: they read bad until written or zeroed, and rebuilds carry that | `checksum_unrepairable` | replaces the bad replica(s) |
@@ -25,7 +25,10 @@ antikythera's `GroupFaultKind`.
 A replacement joins as a learner seeded from a group snapshot that
 carries a changed-region map, then copies the regions it lacks a chunk
 at a time (4 MiB, paced at 200 MiB/s), sparse: never-written regions
-are not copied. The leader promotes it to a voter only when it is caught
+are not copied. Rebuilds yield to tenant I/O: a group that served a
+guest read or write in the last 200 ms copies at 50 MiB/s instead, and
+every group on one server shares a 400 MiB/s budget, so a server loss
+that rebuilds many groups onto one server does not multiply the pace. The leader promotes it to a voter only when it is caught
 up and reports no suspect blocks. The old replica's column stays reserved
 until every member reports the new layout in sync.
 
@@ -39,4 +42,3 @@ until every member reports the new layout in sync.
   khold answers `repairing` rather than stale data, and there is no
   operator step yet to accept the loss and re-enable I/O (an
   `EnableVolumeIO` equivalent).
-- Log device full is not modelled yet.

@@ -59,6 +59,7 @@
 #include <kythira/khold/khold_proto.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -447,8 +448,18 @@ public:
     [[nodiscard]] auto block_size() const noexcept -> std::uint32_t { return _block_size; }
     [[nodiscard]] auto is_witness() const noexcept -> bool { return !_store; }
     [[nodiscard]] auto failed() const -> bool {
+        if (_log_failed.load(std::memory_order_acquire)) {
+            return true;
+        }
         const std::lock_guard lock{_mu};
         return _store && _store->failed();
+    }
+    // The Raft log refused a write (a full or failing log device; design
+    // "Failure cases", `log_full`): the replica fails as if its store had,
+    // witness or not, and stays failed while this object lives.
+    auto mark_log_failed() -> void { _log_failed.store(true, std::memory_order_release); }
+    [[nodiscard]] auto log_failed() const -> bool {
+        return _log_failed.load(std::memory_order_acquire);
     }
 
     // ── restart ─────────────────────────────────────────────────────────────
@@ -1857,6 +1868,7 @@ private:
     }
 
     mutable std::mutex _mu;
+    std::atomic<bool> _log_failed{false};
     std::uint64_t _group_id;
     std::uint32_t _block_size;
     std::unique_ptr<BlockStore> _store;  // null on a witness
@@ -1933,6 +1945,8 @@ public:
     auto sync() -> void { _group->sync(); }
     auto on_truncate(std::uint64_t index) -> void { _group->on_truncate(index); }
     auto release_before(std::uint64_t index) -> void { _group->release_before(index); }
+    // append_sink_persistence: the log engine refused a write.
+    auto on_log_failure() -> void { _group->mark_log_failed(); }
 
     [[nodiscard]] auto group() const -> const std::shared_ptr<StripeGroup>& { return _group; }
 
