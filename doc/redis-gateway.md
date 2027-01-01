@@ -891,16 +891,16 @@ destination first), which cluster clients ask before
 | list | † `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LRANGE` `LSET` `LINSERT` `LREM` `LTRIM` `LPOS` `LMOVE` `RPOPLPUSH` `LMPOP` |
 | sorted set | ‡ `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE` `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREVRANGE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` `ZRANGESTORE` `ZMPOP` `ZSCAN` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZINTERCARD` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
 | geo | ‡ `GEOADD` `GEODIST` `GEOHASH` `GEOPOS` `GEOSEARCH` `GEOSEARCHSTORE` `GEORADIUS` `GEORADIUSBYMEMBER` `GEORADIUS_RO` `GEORADIUSBYMEMBER_RO` |
-| stream | ‡ `XADD` `XRANGE` `XREVRANGE` `XLEN` `XDEL` `XTRIM` `XSETID` `XREAD` `XINFO` (at format level 9) |
+| stream | ‡ `XADD` `XRANGE` `XREVRANGE` `XLEN` `XDEL` `XTRIM` `XSETID` `XREAD` `XINFO` (at format level 9), and the consumer groups' `XGROUP` `XREADGROUP` `XACK` `XPENDING` `XCLAIM` `XAUTOCLAIM` (at 10) |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `DBSIZE` `INFO`, and † `FLUSHDB` `FLUSHALL` `MEMORY USAGE` `SLOWLOG` |
 | Kythira | `KYTHIRA.FORMAT` (*Format level and the rolling upgrade*), `KYTHIRA.ADVISE`, `KYTHIRA.ISOLATION` and `KYTHIRA.TXN` (*Transactions*), and † `KYTHIRA.USAGE` `KYTHIRA.DELPREFIX` (*Admin tools and introspection*) |
 
 ‡ marks a phase 3 command, served once the cluster has passed format
-level 8 (streams: 9, *Format level and the rolling upgrade*); below it
-the command answers the format refusal. Consumer groups and the rest of
-Redis are later phase 3 tasks; until they ship they answer `unknown command`, exactly as
+level 8 (streams: 9, their consumer groups: 10, *Format level and the
+rolling upgrade*); below it the command answers the format refusal. The
+rest of Redis is later phase 3 tasks; until they ship they answer `unknown command`, exactly as
 a command Redis does not know.
 
 ### Differences from Redis
@@ -1376,8 +1376,7 @@ and a replica below 9 never sees a stream.
   Kythira's 128-entry runs (the runs, and one more), not Redis's radix
   tree, whose shape depends on its settings and history (D13); for a
   stream that fits one Redis node, as most small streams do, the numbers
-  are Redis's. A stream has no consumer groups yet (task 40), so
-  `GROUPS` answers an empty array and `CONSUMERS` names no group.
+  are Redis's.
 - The stream commands queue inside `MULTI`, where they read and write the
   transaction's view, and run in scripts, where an ID given as `*` takes
   the script record's command time. A script on a group below format
@@ -1397,9 +1396,57 @@ and a replica below 9 never sees a stream.
   restored stream's 128-entry runs (D13) start afresh. Below level 9 a
   `RESTORE` of a stream answers the format refusal, and an import or key
   copy refuses each stream as `unsupported` (`ERR streams need format
-  level 9`). A stream with consumer groups is refused by type until task
-  40; a key copy that falls back to reads without `DUMP` still refuses
-  streams by name.
+  level 9`). Consumer groups travel with their stream (*Consumer
+  groups*); a key copy that falls back to reads without `DUMP` still
+  refuses streams by name.
+
+### Consumer groups
+
+`XGROUP` (`CREATE` with `MKSTREAM` and `ENTRIESREAD`, `SETID` with
+`ENTRIESREAD`, `DESTROY`, `CREATECONSUMER`, `DELCONSUMER`, `HELP`),
+`XREADGROUP` (with `COUNT`, `NOACK`, `>` and history IDs), `XACK`,
+`XPENDING` (the summary, and the extended form with `IDLE` and a
+consumer), `XCLAIM` (with `IDLE`, `TIME`, `RETRYCOUNT`, `FORCE`, `JUSTID`
+and `LASTID`), `XAUTOCLAIM` (with `COUNT` and `JUSTID`) and `XINFO`'s
+`GROUPS`, `CONSUMERS` and `STREAM FULL` groups behave as in Redis 7.4,
+with the same errors in the same order. They need format level 10
+(`KYTHIRA.FORMAT UPGRADE 10`); below it they answer the format refusal,
+and a replica below 10 never sees a group.
+
+- A group lives in its stream's value: its last-delivered ID,
+  entries-read, pending entries (each with its consumer, delivery time
+  and count) and consumers (seen and active times). So a snapshot, the
+  engine store's metadata row, `KYTHIRA.INSTALL`, `DUMP` and the verifier
+  carry the groups with the stream, and the collection limits count them.
+- Every time a write records comes from the command time in the log
+  entry, so every replica stamps the same delivery, seen and active
+  times, and `XCLAIM`'s and `XAUTOCLAIM`'s idle tests decide alike on
+  every replica. The reads (`XPENDING`'s idle, `XINFO CONSUMERS`' idle and
+  inactive) use the clock of the node that answers.
+- Redis checks some arguments only after it has found the key and group
+  (an invalid `XGROUP CREATE` ID on a missing key answers the key's error
+  first). The front end carries such an error in the record and the
+  replica answers it in Redis's place, so the error precedence is Redis's.
+- `XREADGROUP`'s keys need only read permission, as in Redis 7.4's key
+  specifications, and in cluster mode they must share a slot. Keyspace
+  notifications send `xgroup-create`, `xgroup-setid`, `xgroup-destroy` and
+  `xgroup-createconsumer` for `XGROUP`; not yet `xgroup-delconsumer`
+  (its reply cannot tell a consumer with nothing pending from none), nor
+  the `xgroup-createconsumer` Redis sends when `XREADGROUP`, `XCLAIM` or
+  `XAUTOCLAIM` make a consumer.
+- `DUMP` writes a stream's groups as Redis does: with every server in
+  `services/redis/tests/golden/rdb/` a Kythira `DUMP` of a stream with
+  groups, pending entries and consumers `RESTORE`s to the same `XINFO
+  STREAM FULL` as the server's own. Types 15 and 19 load as Redis loads
+  them (19 has no active time, so it is the seen time; 15 has no
+  entries-read, so it is estimated from the last ID). An import, key copy
+  or `RESTORE` of a stream with groups below level 10 is refused as the
+  stream is below 9 (`ERR stream consumer groups need format level 10`).
+- The group commands queue inside `MULTI`, where an `XREADGROUP` of
+  streams on two groups reads and updates both in one transaction, and
+  run in scripts, where `XREADGROUP`'s `BLOCK` never waits, as in Redis.
+- Not yet (task 40b): outside `MULTI` and scripts, `XREADGROUP` with
+  `BLOCK` answers at once instead of waiting.
 
 ## Serialization and key migration
 
@@ -2809,7 +2856,8 @@ and snapshot format (`0x03` records, the `KRV3` snapshot marker). A binary's
 **format level** is the newest format it reads: level 2 is the earlier
 records, level 3 adds the typed-value records, level 4 the catalog group
 level 5 the `script` record, level 6 the stream fence and level 7 the
-shared-chunk snapshot, level 8 sorted sets and level 9 streams (a build
+shared-chunk snapshot, level 8 sorted sets, level 9 streams and level 10
+stream consumer groups (a build
 without Lua stops at 4, and `UPGRADE 5` or higher names it as below the
 level). Each node reports its level
 as `kythira_format_level` in `INFO`, as the module's `format_level` health
