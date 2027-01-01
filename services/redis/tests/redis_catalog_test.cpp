@@ -1503,4 +1503,89 @@ BOOST_AUTO_TEST_CASE(client_pause_holds_clients_on_every_gateway, *boost::unit_t
     }
 }
 
+// Task 45: CONFIG SET checks a value as Redis 7.4 does, stores it in the
+// catalog, and every gateway reports and honours it before the writer's
+// reply; nothing is stored when one value of a SET fails.
+BOOST_AUTO_TEST_CASE(config_set_reaches_every_gateway, *boost::unit_test::timeout(240)) {
+    data_cluster c;
+    BOOST_REQUIRE(c.await([&] { return !c.voters_of(1).empty() && !c.voters_of(2).empty(); }, 20s));
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE", "4"}), "+OK\r\n");
+    auto one = admin(c, 1);
+    const auto get = [](const std::string& name, const std::string& value) {
+        return "*2\r\n" + bulk(name) + bulk(value);
+    };
+    BOOST_TEST(one->call({"CONFIG", "GET", "maxmemory"}) == get("maxmemory", "0"));
+    BOOST_TEST(one->call({"CONFIG", "SET", "maxmemory", "1mb", "maxmemory-policy",
+                          "ALLKEYS-LRU"}) == "+OK\r\n");
+    for (node_id_t id = 1; id <= k_nodes; ++id) {
+        auto n = admin(c, id);
+        BOOST_TEST(n->call({"CONFIG", "GET", "maxmemory"}) == get("maxmemory", "1048576"),
+                   "node " << id);
+        BOOST_TEST(n->call({"CONFIG", "GET", "MAXMEMORY-policy"}) ==
+                       get("MAXMEMORY-policy", "allkeys-lru"),
+                   "node " << id);
+    }
+
+    // Redis's refusals, in its order; a failed SET stores nothing.
+    const auto failed = [](const std::string& name, const std::string& why) {
+        return "-ERR CONFIG SET failed (possibly related to argument '" + name + "') - " + why +
+               "\r\n";
+    };
+    BOOST_TEST(one->call({"CONFIG", "SET", "maxmemory", "5", "hz", "x"}) ==
+               failed("hz", "argument couldn't be parsed into an integer"));
+    BOOST_TEST(one->call({"CONFIG", "GET", "maxmemory"}) == get("maxmemory", "1048576"));
+    BOOST_TEST(one->call({"CONFIG", "SET", "no-such", "1"}) ==
+               "-ERR Unknown option or number of arguments for CONFIG SET - 'no-such'\r\n");
+    BOOST_TEST(one->call({"CONFIG", "SET", "Daemonize", "yes"}) ==
+               failed("Daemonize", "can't set immutable config"));
+    BOOST_TEST(one->call({"CONFIG", "SET", "port", "7000"}) ==
+               failed("port", "can't set immutable config"));
+    BOOST_TEST(one->call({"CONFIG", "SET", "dir", "/tmp"}) ==
+               failed("dir", "can't set protected config"));
+    BOOST_TEST(one->call({"CONFIG", "SET", "hz", "5", "HZ", "6"}) ==
+               failed("HZ", "duplicate parameter"));
+    BOOST_TEST(one->call({"CONFIG", "SET", "hz", "5", "x"}) == "-ERR syntax error\r\n");
+    BOOST_TEST(one->call({"CONFIG", "SET", "hz"}) ==
+               "-ERR wrong number of arguments for 'config|set' command\r\n");
+    BOOST_TEST(one->call({"CONFIG", "SET", "maxmemory-clients", "200%"}) ==
+               failed("maxmemory-clients", "percentage argument must be less or equal to 100"));
+
+    // Aliases answer under the asker's name; patterns skip hidden
+    // parameters, which an exact name still finds.
+    BOOST_TEST(one->call({"CONFIG", "GET", "hash-max-ziplist-entries"}) ==
+               get("hash-max-ziplist-entries", "512"));
+    BOOST_TEST(one->call({"CONFIG", "GET", "key-load-delay"}) == get("key-load-delay", "0"));
+    BOOST_TEST(one->call({"CONFIG", "GET", "key-load-del*"}) == "*0\r\n");
+    const auto all = one->call({"CONFIG", "GET", "*"});
+    BOOST_TEST(all.find(bulk("maxmemory-policy") + bulk("allkeys-lru")) != std::string::npos);
+    BOOST_TEST(all.find(bulk("databases") + bulk("1")) != std::string::npos);
+
+    // Honoured at run time: the slow log's threshold, and maxclients.
+    auto three = admin(c, 3);
+    BOOST_TEST(three->call({"SLOWLOG", "RESET"}) == "+OK\r\n");
+    BOOST_TEST(one->call({"CONFIG", "SET", "slowlog-log-slower-than", "0"}) == "+OK\r\n");
+    BOOST_TEST(three->call({"PING"}) == "+PONG\r\n");
+    BOOST_TEST(three->call({"SLOWLOG", "LEN"}) != ":0\r\n");
+    BOOST_TEST(one->call({"CONFIG", "SET", "maxclients", "1"}) == "+OK\r\n");
+    {
+        resp_client late(c.port(3));
+        BOOST_TEST(late.call({"PING"}) == "-ERR max number of clients reached\r\n");
+    }
+    BOOST_TEST(one->call({"CONFIG", "SET", "maxclients", "1000"}) == "+OK\r\n");
+    {
+        resp_client late(c.port(3));
+        BOOST_TEST(late.call({"AUTH", "farm", "farm-secret"}) == "+OK\r\n");
+        // Clients may not read or change the configuration.
+        BOOST_TEST(late.call({"CONFIG", "GET", "*"}).rfind("-NOPERM", 0) == 0);
+    }
+
+    // RESETSTAT clears this node's counters; REWRITE has nothing to write.
+    BOOST_TEST(three->call({"CONFIG", "RESETSTAT"}) == "+OK\r\n");
+    BOOST_TEST(three->call({"INFO", "stats"}).find("total_commands_processed:1\r\n") !=
+               std::string::npos);
+    BOOST_TEST(one->call({"CONFIG", "REWRITE"}) == "+OK\r\n");
+    BOOST_TEST(one->call({"CONFIG", "NOPE"}) ==
+               "-ERR unknown subcommand 'NOPE'. Try CONFIG HELP.\r\n");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

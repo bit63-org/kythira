@@ -862,10 +862,10 @@ BOOST_AUTO_TEST_CASE(config_set_turns_keyspace_events_on_cluster_wide,
     BOOST_CHECK_EQUAL(
         ops->call({"CONFIG", "SET", "notify-keyspace-events", "KEq"}),
         "-ERR CONFIG SET failed (possibly related to argument 'notify-keyspace-events') - "
-        "Invalid argument\r\n");
-    BOOST_CHECK_EQUAL(ops->call({"CONFIG", "SET", "maxmemory", "1"}),
+        "Invalid event class character. Use 'Ag$lshzxeKEtmdn'.\r\n");
+    BOOST_CHECK_EQUAL(ops->call({"CONFIG", "SET", "no-such-parameter", "1"}),
                       "-ERR Unknown option or number of arguments for CONFIG SET - "
-                      "'maxmemory'\r\n");
+                      "'no-such-parameter'\r\n");
     BOOST_CHECK(c.client(1)->call({"CONFIG", "GET", "*"}).rfind("-NOPERM", 0) == 0);
     // Nothing is published while it is off.
     auto writer = c.client(1);

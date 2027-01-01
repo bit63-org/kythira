@@ -122,6 +122,11 @@ target_compile_definitions(redis_hash_ttl_unit_test PRIVATE
 kythira_redis_test(redis_server_surface_unit_test redis_server_surface_unit_test.cpp)
 target_compile_definitions(redis_server_surface_unit_test PRIVATE
     KYTHIRA_REDIS_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden/redis")
+# Task 45: CONFIG's parameter table and value rules, against CONFIG SET
+# answers recorded from Redis 7.4 (tools/generate_config_vectors.py).
+kythira_redis_test(redis_config_unit_test redis_config_unit_test.cpp)
+target_compile_definitions(redis_config_unit_test PRIVATE
+    KYTHIRA_REDIS_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden/redis")
 # Task 11: typed values in transactions (view, commit records, KYTHIRA.INSTALL).
 kythira_redis_test(redis_txn_view_unit_test redis_txn_view_unit_test.cpp)
 # redis-migration-tooling task 2: the key writer, KYTHIRA.LOAD and job state.
@@ -250,6 +255,12 @@ add_test(NAME redis_command_ids_header_fresh
             include/kythira/redis/redis_command_ids.hpp --check
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set_tests_properties(redis_command_ids_header_fresh PROPERTIES LABELS "unit;redis" TIMEOUT 60)
+add_test(NAME redis_config_params_header_fresh
+    COMMAND "${Python3_EXECUTABLE}" tools/gen_redis_config.py
+            tools/redis_config_params.yaml
+            include/kythira/redis/redis_config_params.hpp --check
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set_tests_properties(redis_config_params_header_fresh PROPERTIES LABELS "unit;redis" TIMEOUT 60)
 kythira_redis_test(redis_auth_limiter_unit_test redis_auth_limiter_unit_test.cpp)
 # redis-general-data-types task 16: the data-layer API's bytes and the
 # remote data access, against scripted data nodes.

@@ -832,6 +832,22 @@ does not track which group a connection last wrote, and a write is on a
 quorum of every group it touched before its reply, so the smallest
 group's quorum is what any write is guaranteed.
 
+As built (task 45, second part): `CONFIG` over Redis 7.4's 188 parameters,
+generated from `redis_config_params.yaml` (taken from config.c's
+`static_configs` and `CONFIG GET *` on a fresh server) by
+`tools/gen_redis_config.py`. A value is checked by Redis's rules
+(`memtoull`, `string2ll`, the percent and octal forms, enums, and the
+special setters of `save`, `client-output-buffer-limit`,
+`oom-score-adj-values`, `latency-tracking-info-percentiles` and
+`notify-keyspace-events`), which 2,563 recorded `CONFIG SET` answers of
+Redis 7.4 confirm (`golden/redis/config_vectors.txt`). The catalog stores
+the printed form under the parameter's name in the `setting` section;
+every node reads it with the notification flags when the catalog version
+moves, into run-time settings that the slow log, the latency monitor, the
+connection limit and the idle timer read. Parameters a node cannot change
+at run time (its listeners, its files, limits fixed at start) are marked
+`set: no` and refused as immutable.
+
 ### Component 22: Redis 8 types
 
 Each type is a command family registered in the command registry with its

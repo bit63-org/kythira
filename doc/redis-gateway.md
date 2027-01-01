@@ -178,17 +178,17 @@ The Redis front end:
 | `KYTHIRA_REDIS_MAX_VALUE_BYTES` | `8388608` | Largest value a `SET` may carry; larger is refused |
 | `KYTHIRA_REDIS_MAX_COLLECTION_BYTES` | `67108864` | Largest total size of one hash, set or list (each element's bytes plus 16); a write past it is refused |
 | `KYTHIRA_REDIS_MAX_COLLECTION_ELEMENTS` | `4194304` | Most elements in one hash, set or list; a write past it is refused |
-| `KYTHIRA_REDIS_MAX_CLIENTS` | `1024` | Connection cap; beyond it new connections are refused |
-| `KYTHIRA_REDIS_IDLE_TIMEOUT_MS` | `300000` | Idle connections are closed after this |
+| `KYTHIRA_REDIS_MAX_CLIENTS` | `1024` | Connection cap; beyond it new connections are refused. `CONFIG SET maxclients` replaces it on every node |
+| `KYTHIRA_REDIS_IDLE_TIMEOUT_MS` | `300000` | Idle connections are closed after this. `CONFIG SET timeout` (seconds, `0` for none) replaces it on every node |
 | `KYTHIRA_REDIS_COMMAND_TIMEOUT_MS` | `5000` | A command that cannot be committed in this time answers with an error |
 | `KYTHIRA_REDIS_CURSOR_IDLE_MS` | `600000` | A `SCAN`, `HSCAN` or `SSCAN` cursor unused this long is forgotten; using it then answers `-ERR invalid cursor` |
 | `KYTHIRA_REDIS_MAX_CURSORS` | `100000` | Cursors one node holds at once; past it the least recently used is forgotten |
 | `KYTHIRA_REDIS_KEYS_LIMIT` | `10000` | Most keys `KEYS` returns; past it `KEYS` answers an error rather than a truncated list |
 | `KYTHIRA_REDIS_ALLOW_FLUSH` | `false` | Let admins run `FLUSHDB` and `FLUSHALL`. Off, both answer an error and the refusal is audited |
 | `KYTHIRA_REDIS_RANGE_DELETE_KEYS` | `1000` | Most keys one log entry of `KYTHIRA.DELPREFIX` or a flush deletes (1 to 1000000); a larger range takes several entries |
-| `KYTHIRA_REDIS_SLOWLOG_SLOWER_THAN_US` | `10000` | Commands slower than this many microseconds go to `SLOWLOG`; negative disables it, `0` logs everything |
-| `KYTHIRA_REDIS_SLOWLOG_MAX_LEN` | `128` | Entries `SLOWLOG` keeps; the oldest is dropped past it |
-| `KYTHIRA_REDIS_LATENCY_MONITOR_THRESHOLD_MS` | `0` | Redis's `latency-monitor-threshold`: commands at least this many milliseconds long are `LATENCY` samples (event `command`, or `fast-command` for commands Redis flags fast); `0` records none |
+| `KYTHIRA_REDIS_SLOWLOG_SLOWER_THAN_US` | `10000` | Commands slower than this many microseconds go to `SLOWLOG`; negative disables it, `0` logs everything. `CONFIG SET slowlog-log-slower-than` replaces it on every node |
+| `KYTHIRA_REDIS_SLOWLOG_MAX_LEN` | `128` | Entries `SLOWLOG` keeps; the oldest is dropped past it. `CONFIG SET slowlog-max-len` replaces it on every node |
+| `KYTHIRA_REDIS_LATENCY_MONITOR_THRESHOLD_MS` | `0` | Redis's `latency-monitor-threshold`: commands at least this many milliseconds long are `LATENCY` samples (event `command`, or `fast-command` for commands Redis flags fast); `0` records none. `CONFIG SET latency-monitor-threshold` replaces it on every node |
 | `KYTHIRA_REDIS_MAX_SHARD_BYTES` | `1073741824` | Per-shard budget; over it the leader evicts least-recently-used keys (the LRU is the leader's own view and starts over on a leadership change). Under snapshot isolation it counts each key's newest value, not the older versions waiting for garbage collection. A cluster that is a replica (`REPLICAOF`) never evicts, as a Redis replica ignores `maxmemory` by default |
 | `KYTHIRA_REDIS_SWEEP_BATCH` | `1024` | Expired keys removed per sweep command |
 | `KYTHIRA_REDIS_IMMUTABLE_VALUES` | `true` | A `SET` to an existing key with different bytes is refused. sccache keys are content hashes, so a conflicting write is a corrupted client, not an update |
@@ -897,7 +897,7 @@ destination first), which cluster clients ask before
 | hyperloglog | ‡ `PFADD` `PFCOUNT` `PFMERGE` (at format level 11) |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
-| server | `COMMAND` `DBSIZE` `INFO` `TIME` `LOLWUT` `WAITAOF` `MEMORY` (`USAGE`, `STATS`, `DOCTOR`, `MALLOC-STATS`, `PURGE`), and † `FLUSHDB` `FLUSHALL` `SLOWLOG` `LATENCY` |
+| server | `COMMAND` `CONFIG` `DBSIZE` `INFO` `TIME` `LOLWUT` `WAITAOF` `MEMORY` (`USAGE`, `STATS`, `DOCTOR`, `MALLOC-STATS`, `PURGE`), and † `FLUSHDB` `FLUSHALL` `SLOWLOG` `LATENCY` |
 | Kythira | `KYTHIRA.FORMAT` (*Format level and the rolling upgrade*), `KYTHIRA.ADVISE`, `KYTHIRA.ISOLATION` and `KYTHIRA.TXN` (*Transactions*), and † `KYTHIRA.USAGE` `KYTHIRA.DELPREFIX` (*Admin tools and introspection*) |
 
 ‡ marks a phase 3 command, served once the cluster has passed format
@@ -2323,6 +2323,42 @@ watch the gateway, without a client walking the keyspace.
   its "no issue" one above; `MALLOC-STATS` answers, as Redis on libc
   malloc does, that the allocator has no statistics; `PURGE` returns freed
   memory to the system (`malloc_trim`).
+- `CONFIG GET|SET|RESETSTAT|REWRITE|HELP` (admin) know Redis 7.4's 188
+  parameters, with their aliases, types, bounds and defaults
+  (`services/redis/tools/redis_config_params.yaml`, whose `class` column
+  says what each does here). `CONFIG SET` checks every value as Redis does,
+  with Redis's errors, and sets nothing when one fails; it stores the
+  values in the catalog group (format level 4), in the text `CONFIG GET`
+  prints (`1mb` is stored and reported as `1048576`), and replies once every
+  node has them, so each parameter has one value for the whole cluster.
+  `CONFIG GET` takes exact names (hidden parameters included, answered under
+  the name asked) and glob patterns. Each parameter is one of:
+  - **mapped**: reports this node's Kythira setting until a `SET` stores
+    one. `maxclients` (`KYTHIRA_REDIS_MAX_CLIENTS`) and `timeout`
+    (`KYTHIRA_REDIS_IDLE_TIMEOUT_MS`, in seconds) can be set and take effect
+    on every gateway at once. `port`, `bind`, `tls-port`, `tls-cert-file`,
+    `tls-key-file`, `tls-ca-cert-file`, `tls-auth-clients`,
+    `proto-max-bulk-len` and `repl-backlog-size` are the node's own start-up
+    settings and answer `can't set immutable config`; `databases` is `1` and
+    `cluster-enabled` follows `KYTHIRA_REDIS_CLUSTER_MODE`.
+  - **emulated**: stored and honoured. `notify-keyspace-events`
+    (*Keyspace notifications*), `slowlog-log-slower-than` and
+    `slowlog-max-len` (the slow log; defaults from
+    `KYTHIRA_REDIS_SLOWLOG_*`), and `latency-monitor-threshold` take effect
+    at once. `maxmemory`, `maxmemory-policy`, `maxmemory-samples`,
+    `lfu-log-factor` and `lfu-decay-time` are stored now and honoured by the
+    memory policies (task 47).
+  - **inert**: everything else (`save`, `appendonly`, `appendfsync`,
+    `hz`, the listpack sizes, ...): accepted, stored and reported, with no
+    effect. Kythira keeps data in Raft logs and snapshots, not in
+    `dump.rdb` or an AOF file.
+  Protected parameters (`dir`, `dbfilename`, ...) answer `can't set
+  protected config`, as on a Redis whose `enable-protected-configs` is
+  `no`; `requirepass`, `masterauth` and `masteruser` are refused (users and
+  passwords are `ACL SETUSER`'s). `CONFIG RESETSTAT` clears this node's
+  `INFO` counters, command statistics, error statistics and latency
+  histograms. `CONFIG REWRITE` answers `OK`: a `SET` is already durable in
+  the catalog.
 - `TIME` is this node's clock. `LOLWUT` draws Redis 5's and 6's pictures
   for `VERSION 5` and `VERSION 6` (the same drawing code, ported) and
   otherwise prints the version line; the version it names is the
@@ -2335,7 +2371,7 @@ watch the gateway, without a client walking the keyspace.
   nothing to wait for; it never waits for more than that guarantee.
 - `LATENCY LATEST`, `HISTORY`, `GRAPH`, `DOCTOR`, `RESET`, `HISTOGRAM` and
   `HELP` (admin, as in Redis) report this node's commands at least
-  `KYTHIRA_REDIS_LATENCY_MONITOR_THRESHOLD_MS` long (0, the default, records
+  `latency-monitor-threshold` milliseconds long (0, the default, records
   none), as event `command`, or `fast-command` for commands Redis flags
   fast. Each event keeps 160 one-second slots, as Redis's do; the graph and
   the doctor's report are Redis's own. Redis's fork, AOF and eviction
@@ -2736,8 +2772,7 @@ range holds it, and that group's leader carries its messages:
 `CONFIG SET notify-keyspace-events <flags>` turns on Redis's keyspace
 events, with Redis's letters (`K`, `E`, `g`, `$`, `l`, `s`, `h`, `z`, `x`,
 `e`, `t`, `m`, `d`, `n`, `A`), and `CONFIG GET notify-keyspace-events`
-answers them in Redis's order. `CONFIG` has no other parameter yet; any
-other name is refused as unknown, and `CONFIG` needs the admin role.
+answers them in Redis's order (*CONFIG* covers the other parameters).
 
 - **One setting for the cluster.** The value lives in the catalog group,
   so `CONFIG SET` needs a cluster at format level 4 or above and replies

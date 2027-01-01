@@ -63,6 +63,7 @@
 #include <kythira/redis/redis_migration_job.hpp>
 #include <kythira/redis/redis_bulk_copy.hpp>
 #include <kythira/redis/redis_psync.hpp>
+#include <kythira/redis/redis_config_params.hpp>
 #include <kythira/redis/redis_latency.hpp>
 #include <kythira/redis/redis_lolwut.hpp>
 #include <kythira/redis/redis_change_feed.hpp>
@@ -1967,6 +1968,13 @@ protected:
     /// Keyspace notifications (task 30): `CONFIG GET|SET`, the flags from
     /// the catalog, and the events of a write this node's leader committed.
     auto handle_config(session& s, const resp_command& cmd) -> std::string;
+    auto config_get(session& s, const std::vector<std::string>& patterns) -> std::string;
+    auto config_set(session& s, const resp_command& cmd) -> std::string;
+    /// What CONFIG GET prints for `p`: the catalog's value, else the node's
+    /// own setting for a mapped parameter, else Redis's default.
+    auto config_value(const redis_config_param& p, const redis_catalog::state* st) const
+        -> std::string;
+    auto config_resetstat() -> void;
     auto refresh_notify_flags(bool force) -> void;
     /// `CLIENT PAUSE` across the cluster (redis-migration-tooling task
     /// 11c): the pause from the catalog, read again when the catalog moved
@@ -2021,6 +2029,18 @@ protected:
     /// shows it.
     std::atomic<std::uint32_t> _notify_flags{0};
     std::atomic<std::uint32_t> _notify_text_flags{0};
+    /// The CONFIG SET parameters Kythira honours at run time (task 45),
+    /// read with the notification flags whenever the catalog moves on:
+    /// the catalog's value, else the node's configuration.
+    struct live_settings {
+        std::atomic<std::int64_t> _slowlog_slower_than_us{10000};
+        std::atomic<std::uint64_t> _slowlog_max_len{128};
+        std::atomic<std::uint64_t> _latency_monitor_threshold_ms{0};
+        std::atomic<std::uint64_t> _max_clients{1024};
+        /// 0: no idle timeout.
+        std::atomic<std::int64_t> _idle_timeout_ms{300000};
+    };
+    live_settings _live;
     std::uint64_t _notify_catalog_seen = 0;
     std::mutex _notify_mu;
     /// The pause in force: its deadline (unix ms, 0 for none) and whether
@@ -2456,6 +2476,7 @@ private:
     using front_end::_forward_mutex;
     using front_end::_forward_pools;
     using front_end::_forward_ssl_ctx;
+    using front_end::_live;
     using front_end::_logger;
     using front_end::_running;
     using front_end::_started_at;

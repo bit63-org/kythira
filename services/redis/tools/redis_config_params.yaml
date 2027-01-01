@@ -1,0 +1,1084 @@
+# Copyright (c) 2027 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Redis's configuration parameters, as CONFIG GET|SET serves them
+# (.kiro/specs/redis-general-data-types/ task 45, Requirement 45.1, design
+# Component 21). services/redis/tools/gen_redis_config.py turns it into
+# include/kythira/redis/redis_config_params.hpp; the test
+# redis_config_params_header_fresh fails when the two disagree:
+#
+#   python3 services/redis/tools/gen_redis_config.py \
+#       services/redis/tools/redis_config_params.yaml \
+#       services/redis/include/kythira/redis/redis_config_params.hpp
+#
+# Taken from Redis 7.4's config.c (static_configs: name, alias, type,
+# bounds, flags, enum values) and CONFIG GET * on a fresh redis:7.4
+# server (each default as Redis prints it). Columns:
+# - `type`: bool, int, memory (a byte count with k/kb/m/mb/g/gb units,
+#   printed as bytes), percent (memory, or a negative n printed `n%`),
+#   octal, enum (one of `values`; `multi: yes` takes several), string.
+# - `flags`: Redis's: immutable (CONFIG SET refuses it), sensitive,
+#   hidden (only an exact CONFIG GET name shows it), multi-arg,
+#   protected, debug, deny-loading.
+# - `class`: mapped (a Kythira setting: CONFIG GET reports the node's
+#   value, and a SET, where `set: yes`, is a catalog entry every node
+#   follows), emulated (a catalog entry Kythira honours where `kythira`
+#   says), or inert (a catalog entry, reported, with no effect).
+# - `set: no` refuses CONFIG SET of a parameter Redis could change at run
+#   time but Kythira cannot (a node's listener, its TLS files, limits fixed
+#   at start), with Redis's immutable-config error.
+# - `kythira`: what the value maps to or where it is honoured.
+#
+# The format is the flat subset of YAML that gen_redis_commands.py reads.
+
+params:
+  - name: rdbchecksum
+    type: bool
+    default: "yes"
+    flags: [immutable]
+    class: inert
+  - name: daemonize
+    type: bool
+    default: "no"
+    flags: [immutable]
+    class: inert
+  - name: io-threads-do-reads
+    type: bool
+    default: "no"
+    flags: [debug, immutable]
+    class: inert
+  - name: always-show-logo
+    type: bool
+    default: "no"
+    flags: [immutable]
+    class: inert
+  - name: protected-mode
+    type: bool
+    default: "no"
+    class: inert
+  - name: rdbcompression
+    type: bool
+    default: "yes"
+    class: inert
+  - name: rdb-del-sync-files
+    type: bool
+    default: "no"
+    class: inert
+  - name: activerehashing
+    type: bool
+    default: "yes"
+    class: inert
+  - name: stop-writes-on-bgsave-error
+    type: bool
+    default: "yes"
+    class: inert
+  - name: set-proc-title
+    type: bool
+    default: "yes"
+    flags: [immutable]
+    class: inert
+  - name: dynamic-hz
+    type: bool
+    default: "yes"
+    class: inert
+  - name: lazyfree-lazy-eviction
+    type: bool
+    default: "no"
+    flags: [debug]
+    class: inert
+  - name: lazyfree-lazy-expire
+    type: bool
+    default: "no"
+    flags: [debug]
+    class: inert
+  - name: lazyfree-lazy-server-del
+    type: bool
+    default: "no"
+    flags: [debug]
+    class: inert
+  - name: lazyfree-lazy-user-del
+    type: bool
+    default: "no"
+    flags: [debug]
+    class: inert
+  - name: lazyfree-lazy-user-flush
+    type: bool
+    default: "no"
+    flags: [debug]
+    class: inert
+  - name: repl-disable-tcp-nodelay
+    type: bool
+    default: "no"
+    class: inert
+  - name: repl-diskless-sync
+    type: bool
+    default: "yes"
+    flags: [debug]
+    class: inert
+  - name: aof-rewrite-incremental-fsync
+    type: bool
+    default: "yes"
+    class: inert
+  - name: no-appendfsync-on-rewrite
+    type: bool
+    default: "no"
+    class: inert
+  - name: cluster-require-full-coverage
+    type: bool
+    default: "yes"
+    class: inert
+  - name: rdb-save-incremental-fsync
+    type: bool
+    default: "yes"
+    class: inert
+  - name: aof-load-truncated
+    type: bool
+    default: "yes"
+    class: inert
+  - name: aof-use-rdb-preamble
+    type: bool
+    default: "yes"
+    class: inert
+  - name: aof-timestamp-enabled
+    type: bool
+    default: "no"
+    class: inert
+  - name: cluster-replica-no-failover
+    alias: cluster-slave-no-failover
+    type: bool
+    default: "no"
+    class: inert
+  - name: replica-lazy-flush
+    alias: slave-lazy-flush
+    type: bool
+    default: "no"
+    class: inert
+  - name: replica-serve-stale-data
+    alias: slave-serve-stale-data
+    type: bool
+    default: "yes"
+    class: inert
+  - name: replica-read-only
+    alias: slave-read-only
+    type: bool
+    default: "yes"
+    flags: [debug]
+    class: inert
+  - name: replica-ignore-maxmemory
+    alias: slave-ignore-maxmemory
+    type: bool
+    default: "yes"
+    class: inert
+  - name: jemalloc-bg-thread
+    type: bool
+    default: "yes"
+    class: inert
+  - name: activedefrag
+    type: bool
+    default: "no"
+    flags: [debug]
+    class: inert
+  - name: syslog-enabled
+    type: bool
+    default: "no"
+    flags: [immutable]
+    class: inert
+  - name: cluster-enabled
+    type: bool
+    default: "no"
+    flags: [immutable]
+    class: mapped
+    kythira: "KYTHIRA_REDIS_CLUSTER_MODE"
+  - name: appendonly
+    type: bool
+    default: "no"
+    flags: [deny-loading]
+    class: inert
+  - name: cluster-allow-reads-when-down
+    type: bool
+    default: "no"
+    class: inert
+  - name: cluster-allow-pubsubshard-when-down
+    type: bool
+    default: "yes"
+    class: inert
+  - name: crash-log-enabled
+    type: bool
+    default: "yes"
+    class: inert
+  - name: crash-memcheck-enabled
+    type: bool
+    default: "yes"
+    class: inert
+  - name: use-exit-on-panic
+    type: bool
+    default: "no"
+    flags: [hidden]
+    class: inert
+  - name: disable-thp
+    type: bool
+    default: "yes"
+    flags: [immutable]
+    class: inert
+  - name: cluster-allow-replica-migration
+    type: bool
+    default: "yes"
+    class: inert
+  - name: replica-announced
+    type: bool
+    default: "yes"
+    class: inert
+  - name: latency-tracking
+    type: bool
+    default: "yes"
+    class: inert
+  - name: aof-disable-auto-gc
+    type: bool
+    default: "no"
+    flags: [hidden]
+    class: inert
+  - name: replica-ignore-disk-write-errors
+    type: bool
+    default: "no"
+    class: inert
+  - name: hide-user-data-from-log
+    type: bool
+    default: "no"
+    class: inert
+  - name: aclfile
+    type: string
+    default: ""
+    flags: [immutable]
+    class: inert
+  - name: unixsocket
+    type: string
+    default: ""
+    flags: [immutable]
+    class: inert
+  - name: pidfile
+    type: string
+    default: ""
+    flags: [immutable]
+    class: inert
+  - name: replica-announce-ip
+    alias: slave-announce-ip
+    type: string
+    default: ""
+    class: inert
+  - name: masteruser
+    type: string
+    default: ""
+    flags: [sensitive]
+    class: inert
+    set: no
+  - name: cluster-announce-ip
+    type: string
+    default: ""
+    class: inert
+  - name: cluster-config-file
+    type: string
+    default: "nodes.conf"
+    flags: [immutable]
+    class: inert
+  - name: cluster-announce-hostname
+    type: string
+    default: ""
+    class: inert
+  - name: cluster-announce-human-nodename
+    type: string
+    default: ""
+    class: inert
+  - name: syslog-ident
+    type: string
+    default: "redis"
+    flags: [immutable]
+    class: inert
+  - name: dbfilename
+    type: string
+    default: "dump.rdb"
+    flags: [protected]
+    class: inert
+    set: no
+  - name: appendfilename
+    type: string
+    default: "appendonly.aof"
+    flags: [immutable]
+    class: inert
+  - name: appenddirname
+    type: string
+    default: "appendonlydir"
+    flags: [immutable]
+    class: inert
+  - name: server-cpulist
+    alias: server_cpulist
+    type: string
+    default: ""
+    flags: [immutable]
+    class: inert
+  - name: bio-cpulist
+    alias: bio_cpulist
+    type: string
+    default: ""
+    flags: [immutable]
+    class: inert
+  - name: aof-rewrite-cpulist
+    alias: aof_rewrite_cpulist
+    type: string
+    default: ""
+    flags: [immutable]
+    class: inert
+  - name: bgsave-cpulist
+    alias: bgsave_cpulist
+    type: string
+    default: ""
+    flags: [immutable]
+    class: inert
+  - name: ignore-warnings
+    type: string
+    default: ""
+    class: inert
+  - name: proc-title-template
+    type: string
+    default: "{title} {listen-addr} {server-mode}"
+    class: inert
+  - name: bind-source-addr
+    type: string
+    default: ""
+    class: inert
+  - name: logfile
+    type: string
+    default: ""
+    flags: [immutable]
+    class: inert
+  - name: req-res-logfile
+    type: string
+    default: ""
+    flags: [immutable, hidden]
+    class: inert
+  - name: locale-collate
+    type: string
+    default: ""
+    class: inert
+  - name: masterauth
+    type: string
+    default: ""
+    flags: [sensitive]
+    class: inert
+    set: no
+  - name: requirepass
+    type: string
+    default: ""
+    flags: [sensitive]
+    class: inert
+    set: no
+    kythira: "refused: users and passwords are ACL SETUSER (Requirement 31)"
+  - name: supervised
+    type: enum
+    values: [upstart, systemd, auto, no]
+    default: "no"
+    flags: [immutable]
+    class: inert
+  - name: syslog-facility
+    type: enum
+    values: [user, local0, local1, local2, local3, local4, local5, local6, local7]
+    default: "local0"
+    flags: [immutable]
+    class: inert
+  - name: repl-diskless-load
+    type: enum
+    values: [disabled, on-empty-db, swapdb]
+    default: "disabled"
+    flags: [debug, deny-loading]
+    class: inert
+  - name: loglevel
+    type: enum
+    values: [debug, verbose, notice, warning, nothing]
+    default: "notice"
+    class: inert
+  - name: maxmemory-policy
+    type: enum
+    values: [volatile-lru, volatile-lfu, volatile-random, volatile-ttl, allkeys-lru, allkeys-lfu, allkeys-random, noeviction]
+    default: "noeviction"
+    class: emulated
+    kythira: "memory policies (task 47)"
+  - name: appendfsync
+    type: enum
+    values: [everysec, always, no]
+    default: "everysec"
+    class: inert
+  - name: oom-score-adj
+    type: enum
+    values: [no, yes, relative, absolute]
+    default: "no"
+    class: inert
+  - name: acl-pubsub-default
+    type: enum
+    values: [allchannels, resetchannels]
+    default: "resetchannels"
+    class: inert
+  - name: sanitize-dump-payload
+    type: enum
+    values: [no, yes, clients]
+    default: "no"
+    flags: [debug]
+    class: inert
+  - name: enable-protected-configs
+    type: enum
+    values: [no, yes, local]
+    default: "no"
+    flags: [immutable]
+    class: inert
+  - name: enable-debug-command
+    type: enum
+    values: [no, yes, local]
+    default: "no"
+    flags: [immutable]
+    class: inert
+  - name: enable-module-command
+    type: enum
+    values: [no, yes, local]
+    default: "no"
+    flags: [immutable]
+    class: inert
+  - name: cluster-preferred-endpoint-type
+    type: enum
+    values: [ip, hostname, unknown-endpoint]
+    default: "ip"
+    class: inert
+  - name: propagation-error-behavior
+    type: enum
+    values: [ignore, panic, panic-on-replicas]
+    default: "ignore"
+    class: inert
+  - name: shutdown-on-sigint
+    type: enum
+    values: [default, save, nosave, now, force]
+    multi: yes
+    default: "default"
+    flags: [multi-arg]
+    class: inert
+  - name: shutdown-on-sigterm
+    type: enum
+    values: [default, save, nosave, now, force]
+    multi: yes
+    default: "default"
+    flags: [multi-arg]
+    class: inert
+  - name: databases
+    type: int
+    min: 1
+    max: 2147483647
+    default: "16"
+    flags: [immutable]
+    class: mapped
+    kythira: "one database until task 44"
+  - name: port
+    type: int
+    min: 0
+    max: 65535
+    default: "6379"
+    class: mapped
+    set: no
+    kythira: "the port of KYTHIRA_REDIS_LISTEN"
+  - name: io-threads
+    type: int
+    min: 1
+    max: 128
+    default: "1"
+    flags: [debug, immutable]
+    class: inert
+  - name: auto-aof-rewrite-percentage
+    type: int
+    min: 0
+    max: 2147483647
+    default: "100"
+    class: inert
+  - name: cluster-replica-validity-factor
+    alias: cluster-slave-validity-factor
+    type: int
+    min: 0
+    max: 2147483647
+    default: "10"
+    class: inert
+  - name: list-max-listpack-size
+    alias: list-max-ziplist-size
+    type: int
+    min: -2147483648
+    max: 2147483647
+    default: "-2"
+    class: inert
+  - name: tcp-keepalive
+    type: int
+    min: 0
+    max: 2147483647
+    default: "300"
+    class: inert
+  - name: cluster-migration-barrier
+    type: int
+    min: 0
+    max: 2147483647
+    default: "1"
+    class: inert
+  - name: active-defrag-cycle-min
+    type: int
+    min: 1
+    max: 99
+    default: "1"
+    class: inert
+  - name: active-defrag-cycle-max
+    type: int
+    min: 1
+    max: 99
+    default: "25"
+    class: inert
+  - name: active-defrag-threshold-lower
+    type: int
+    min: 0
+    max: 1000
+    default: "10"
+    class: inert
+  - name: active-defrag-threshold-upper
+    type: int
+    min: 0
+    max: 1000
+    default: "100"
+    class: inert
+  - name: lfu-log-factor
+    type: int
+    min: 0
+    max: 2147483647
+    default: "10"
+    class: emulated
+    kythira: "memory policies (task 47)"
+  - name: lfu-decay-time
+    type: int
+    min: 0
+    max: 2147483647
+    default: "1"
+    class: emulated
+    kythira: "memory policies (task 47)"
+  - name: replica-priority
+    alias: slave-priority
+    type: int
+    min: 0
+    max: 2147483647
+    default: "100"
+    class: inert
+  - name: repl-diskless-sync-delay
+    type: int
+    min: 0
+    max: 2147483647
+    default: "5"
+    class: inert
+  - name: maxmemory-samples
+    type: int
+    min: 1
+    max: 64
+    default: "5"
+    class: emulated
+    kythira: "memory policies (task 47)"
+  - name: maxmemory-eviction-tenacity
+    type: int
+    min: 0
+    max: 100
+    default: "10"
+    class: inert
+  - name: timeout
+    type: int
+    min: 0
+    max: 2147483647
+    default: "0"
+    class: mapped
+    kythira: "KYTHIRA_REDIS_IDLE_TIMEOUT_MS (in seconds)"
+  - name: replica-announce-port
+    alias: slave-announce-port
+    type: int
+    min: 0
+    max: 65535
+    default: "0"
+    class: inert
+  - name: tcp-backlog
+    type: int
+    min: 0
+    max: 2147483647
+    default: "511"
+    flags: [immutable]
+    class: inert
+  - name: cluster-port
+    type: int
+    min: 0
+    max: 65535
+    default: "0"
+    flags: [immutable]
+    class: inert
+  - name: cluster-announce-bus-port
+    type: int
+    min: 0
+    max: 65535
+    default: "0"
+    class: inert
+  - name: cluster-announce-port
+    type: int
+    min: 0
+    max: 65535
+    default: "0"
+    class: inert
+  - name: cluster-announce-tls-port
+    type: int
+    min: 0
+    max: 65535
+    default: "0"
+    class: inert
+  - name: repl-timeout
+    type: int
+    min: 1
+    max: 2147483647
+    default: "60"
+    class: inert
+  - name: repl-ping-replica-period
+    alias: repl-ping-slave-period
+    type: int
+    min: 1
+    max: 2147483647
+    default: "10"
+    class: inert
+  - name: list-compress-depth
+    type: int
+    min: 0
+    max: 2147483647
+    default: "0"
+    flags: [debug]
+    class: inert
+  - name: rdb-key-save-delay
+    type: int
+    min: -2147483648
+    max: 2147483647
+    default: "0"
+    flags: [hidden]
+    class: inert
+  - name: key-load-delay
+    type: int
+    min: -2147483648
+    max: 2147483647
+    default: "0"
+    flags: [hidden]
+    class: inert
+  - name: active-expire-effort
+    type: int
+    min: 1
+    max: 10
+    default: "1"
+    class: inert
+  - name: hz
+    type: int
+    min: 0
+    max: 2147483647
+    default: "10"
+    class: inert
+  - name: min-replicas-to-write
+    alias: min-slaves-to-write
+    type: int
+    min: 0
+    max: 2147483647
+    default: "0"
+    class: inert
+  - name: min-replicas-max-lag
+    alias: min-slaves-max-lag
+    type: int
+    min: 0
+    max: 2147483647
+    default: "10"
+    class: inert
+  - name: watchdog-period
+    type: int
+    min: 0
+    max: 2147483647
+    default: "0"
+    flags: [hidden]
+    class: inert
+  - name: shutdown-timeout
+    type: int
+    min: 0
+    max: 2147483647
+    default: "10"
+    class: inert
+  - name: repl-diskless-sync-max-replicas
+    type: int
+    min: 0
+    max: 2147483647
+    default: "0"
+    class: inert
+  - name: maxclients
+    type: int
+    min: 1
+    max: 4294967295
+    default: "10000"
+    class: mapped
+    kythira: "KYTHIRA_REDIS_MAX_CLIENTS"
+  - name: unixsocketperm
+    type: octal
+    min: 0
+    max: 511
+    default: "0"
+    flags: [immutable]
+    class: inert
+  - name: socket-mark-id
+    type: int
+    min: 0
+    max: 4294967295
+    default: "0"
+    flags: [immutable]
+    class: inert
+  - name: max-new-connections-per-cycle
+    type: int
+    min: 1
+    max: 1000
+    default: "10"
+    class: inert
+  - name: max-new-tls-connections-per-cycle
+    type: int
+    min: 1
+    max: 1000
+    default: "1"
+    class: inert
+  - name: client-default-resp
+    type: int
+    min: 2
+    max: 3
+    default: "2"
+    flags: [immutable, hidden]
+    class: inert
+  - name: active-defrag-max-scan-fields
+    type: int
+    min: 1
+    max: 9223372036854775807
+    default: "1000"
+    class: inert
+  - name: slowlog-max-len
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "128"
+    class: emulated
+    kythira: "SLOWLOG"
+  - name: acllog-max-len
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "128"
+    class: inert
+  - name: busy-reply-threshold
+    alias: lua-time-limit
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "5000"
+    class: inert
+  - name: cluster-node-timeout
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "15000"
+    class: inert
+  - name: cluster-ping-interval
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "0"
+    flags: [hidden]
+    class: inert
+  - name: slowlog-log-slower-than
+    type: int
+    min: -1
+    max: 9223372036854775807
+    default: "10000"
+    class: emulated
+    kythira: "SLOWLOG"
+  - name: latency-monitor-threshold
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "0"
+    class: emulated
+    kythira: "LATENCY"
+  - name: proto-max-bulk-len
+    type: memory
+    min: 1048576
+    max: 9223372036854775807
+    default: "536870912"
+    flags: [debug]
+    class: mapped
+    set: no
+    kythira: "KYTHIRA_REDIS_MAX_VALUE_BYTES"
+  - name: stream-node-max-entries
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "100"
+    class: inert
+  - name: repl-backlog-size
+    type: memory
+    min: 1
+    max: 9223372036854775807
+    default: "1048576"
+    class: mapped
+    set: no
+    kythira: "KYTHIRA_REDIS_REPL_BACKLOG_BYTES"
+  - name: maxmemory
+    type: memory
+    min: 0
+    max: 18446744073709551615
+    default: "0"
+    class: emulated
+    kythira: "memory policies (task 47)"
+  - name: cluster-link-sendbuf-limit
+    type: memory
+    min: 0
+    max: 18446744073709551615
+    default: "0"
+    class: inert
+  - name: hash-max-listpack-entries
+    alias: hash-max-ziplist-entries
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "512"
+    class: inert
+  - name: set-max-intset-entries
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "512"
+    class: inert
+  - name: set-max-listpack-entries
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "128"
+    class: inert
+  - name: set-max-listpack-value
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "64"
+    class: inert
+  - name: zset-max-listpack-entries
+    alias: zset-max-ziplist-entries
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "128"
+    class: inert
+  - name: active-defrag-ignore-bytes
+    type: memory
+    min: 1
+    max: 9223372036854775807
+    default: "104857600"
+    class: inert
+  - name: hash-max-listpack-value
+    alias: hash-max-ziplist-value
+    type: memory
+    min: 0
+    max: 9223372036854775807
+    default: "64"
+    class: inert
+  - name: stream-node-max-bytes
+    type: memory
+    min: 0
+    max: 9223372036854775807
+    default: "4096"
+    class: inert
+  - name: zset-max-listpack-value
+    alias: zset-max-ziplist-value
+    type: memory
+    min: 0
+    max: 9223372036854775807
+    default: "64"
+    class: inert
+  - name: hll-sparse-max-bytes
+    type: memory
+    min: 0
+    max: 9223372036854775807
+    default: "3000"
+    class: inert
+  - name: tracking-table-max-keys
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "1000000"
+    class: inert
+  - name: client-query-buffer-limit
+    type: memory
+    min: 1048576
+    max: 9223372036854775807
+    default: "1073741824"
+    flags: [debug]
+    class: inert
+  - name: maxmemory-clients
+    type: percent
+    min: -100
+    max: 9223372036854775807
+    default: "0"
+    class: inert
+  - name: repl-backlog-ttl
+    type: int
+    min: 0
+    max: 9223372036854775807
+    default: "3600"
+    class: inert
+  - name: auto-aof-rewrite-min-size
+    type: memory
+    min: 0
+    max: 9223372036854775807
+    default: "67108864"
+    class: inert
+  - name: loading-process-events-interval-bytes
+    type: int
+    min: 1024
+    max: 2147483647
+    default: "2097152"
+    flags: [hidden]
+    class: inert
+  - name: tls-port
+    type: int
+    min: 0
+    max: 65535
+    default: "0"
+    class: mapped
+    set: no
+    kythira: "the port of KYTHIRA_REDIS_TLS_LISTEN"
+  - name: tls-session-cache-size
+    type: int
+    min: 0
+    max: 2147483647
+    default: "20480"
+    class: inert
+  - name: tls-session-cache-timeout
+    type: int
+    min: 0
+    max: 2147483647
+    default: "300"
+    class: inert
+  - name: tls-cluster
+    type: bool
+    default: "no"
+    class: inert
+  - name: tls-replication
+    type: bool
+    default: "no"
+    class: inert
+  - name: tls-auth-clients
+    type: enum
+    values: [no, yes, optional]
+    default: "yes"
+    class: mapped
+    set: no
+    kythira: "KYTHIRA_REDIS_TLS_REQUIRE_CLIENT_CERT"
+  - name: tls-prefer-server-ciphers
+    type: bool
+    default: "no"
+    class: inert
+  - name: tls-session-caching
+    type: bool
+    default: "yes"
+    class: inert
+  - name: tls-cert-file
+    type: string
+    default: ""
+    class: mapped
+    set: no
+    kythira: "KYTHIRA_REDIS_TLS_CERT"
+  - name: tls-key-file
+    type: string
+    default: ""
+    class: mapped
+    set: no
+    kythira: "KYTHIRA_REDIS_TLS_KEY"
+  - name: tls-key-file-pass
+    type: string
+    default: ""
+    flags: [sensitive]
+    class: inert
+  - name: tls-client-cert-file
+    type: string
+    default: ""
+    class: inert
+  - name: tls-client-key-file
+    type: string
+    default: ""
+    class: inert
+  - name: tls-client-key-file-pass
+    type: string
+    default: ""
+    flags: [sensitive]
+    class: inert
+  - name: tls-dh-params-file
+    type: string
+    default: ""
+    class: inert
+  - name: tls-ca-cert-file
+    type: string
+    default: ""
+    class: mapped
+    set: no
+    kythira: "KYTHIRA_REDIS_TLS_CA"
+  - name: tls-ca-cert-dir
+    type: string
+    default: ""
+    class: inert
+  - name: tls-protocols
+    type: string
+    default: ""
+    class: inert
+  - name: tls-ciphers
+    type: string
+    default: ""
+    class: inert
+  - name: tls-ciphersuites
+    type: string
+    default: ""
+    class: inert
+  - name: dir
+    type: string
+    default: ""
+    flags: [protected, deny-loading]
+    class: inert
+    set: no
+  - name: save
+    type: string
+    default: "3600 1 300 100 60 10000"
+    flags: [multi-arg]
+    class: inert
+  - name: client-output-buffer-limit
+    type: string
+    default: "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60"
+    flags: [multi-arg]
+    class: inert
+  - name: oom-score-adj-values
+    type: string
+    default: "0 200 800"
+    flags: [multi-arg]
+    class: inert
+  - name: notify-keyspace-events
+    type: string
+    default: ""
+    class: emulated
+    kythira: "keyspace notifications (task 30)"
+  - name: bind
+    type: string
+    default: "* -::*"
+    flags: [multi-arg]
+    class: mapped
+    set: no
+    kythira: "the host of KYTHIRA_REDIS_LISTEN"
+  - name: replicaof
+    alias: slaveof
+    type: string
+    default: ""
+    flags: [immutable, multi-arg]
+    class: inert
+  - name: latency-tracking-info-percentiles
+    type: string
+    default: "50 99 99.9"
+    flags: [multi-arg]
+    class: inert

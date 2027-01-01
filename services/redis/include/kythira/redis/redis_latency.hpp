@@ -442,6 +442,13 @@ struct histogram {
         _counts[k].fetch_add(1, std::memory_order_relaxed);
     }
 
+    /// `CONFIG RESETSTAT`.
+    auto clear() -> void {
+        for (auto& c : _counts) {
+            c.store(0, std::memory_order_relaxed);
+        }
+    }
+
     /// The (bound µs, cumulative count) pairs of the non-empty buckets,
     /// and the total: fillCommandCDF's `histogram_usec` and `calls`.
     [[nodiscard]] auto cumulative() const

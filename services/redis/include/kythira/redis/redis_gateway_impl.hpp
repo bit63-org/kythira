@@ -256,8 +256,8 @@ private:
     auto arm_idle() -> void {
         using namespace std::chrono;
         std::optional<steady_clock::duration> wait;
-        if (_gw._config._idle_timeout.count() > 0) {
-            wait = _gw._config._idle_timeout;
+        if (const auto ms = _gw._live._idle_timeout_ms.load(); ms > 0) {
+            wait = milliseconds(ms);
         }
         bool for_deadline = false;
         if (auto d = _deadline_ns.load(); d != 0) {
@@ -1104,7 +1104,7 @@ auto redis_gateway<Host, Logger, Metrics>::accept_loop(
             }
             return;
         }
-        if (_stats._connections_current.load() >= _config._max_clients) {
+        if (_stats._connections_current.load() >= this->_live._max_clients.load()) {
             // Requirement 13.1: say why before closing.
             ++_stats._connections_rejected;
             boost::system::error_code ignored;

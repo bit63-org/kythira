@@ -378,6 +378,12 @@ redis_front_end<Host, Logger, Metrics>::redis_front_end(Host& host, redis_acl& a
       _config(std::move(config)),
       _resolver(std::move(resolver)) {
     _serving.store(&_data, std::memory_order_release);
+    // CONFIG SET's run-time parameters start as configured (task 45).
+    _live._slowlog_slower_than_us = _config._slowlog_slower_than_us;
+    _live._slowlog_max_len = _config._slowlog_max_len;
+    _live._latency_monitor_threshold_ms = _config._latency_monitor_threshold_ms;
+    _live._max_clients = _config._max_clients;
+    _live._idle_timeout_ms = static_cast<std::int64_t>(_config._idle_timeout.count());
     // A front end without the data layer reaches it over KYTHIRA.DATA on
     // the forward link (task 16). Its host holds no groups, so every call
     // goes remote; a node with `data` never attaches one.
@@ -2436,7 +2442,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
     if (wanted("clients", true)) {
         section("Clients");
         out << "connected_clients:" << _stats._connections_current.load() << "\r\n"
-            << "maxclients:" << _config._max_clients << "\r\n"
+            << "maxclients:" << _live._max_clients.load() << "\r\n"
             << "rejected_connections:" << _stats._connections_rejected.load() << "\r\n"
             << "blocked_clients:" << _stats._blocked_clients.load() << "\r\n";
     }
@@ -11081,9 +11087,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_latency(session& s, const re
         return w.verbatim(redis_latency::graph(it->first, it->second, now));
     }
     // DOCTOR
-    return w.verbatim(redis_latency::doctor(events, _config._latency_monitor_threshold_ms,
-                                            _config._slowlog_slower_than_us,
-                                            _config._slowlog_max_len, now));
+    return w.verbatim(redis_latency::doctor(events, _live._latency_monitor_threshold_ms.load(),
+                                            _live._slowlog_slower_than_us.load(),
+                                            _live._slowlog_max_len.load(), now));
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -11201,7 +11207,7 @@ auto redis_front_end<Host, Logger, Metrics>::record_command(
             _errorstats.emplace(*code, 1);
         }
     }
-    if (const auto limit = _config._latency_monitor_threshold_ms;
+    if (const auto limit = _live._latency_monitor_threshold_ms.load();
         limit != 0 && usec / 1000 >= limit) {
         // latencyAddSampleIfNeeded: `fast-command` for commands flagged
         // fast, `command` for the rest (and for commands not in the
@@ -11213,9 +11219,10 @@ auto redis_front_end<Host, Logger, Metrics>::record_command(
                          .count(),
                      static_cast<std::uint32_t>(std::min<std::uint64_t>(usec / 1000, 0xFFFFFFFFU)));
     }
-    const auto threshold = _config._slowlog_slower_than_us;
+    const auto threshold = _live._slowlog_slower_than_us.load();
+    const auto max_len = _live._slowlog_max_len.load();
     if (threshold < 0 || usec < static_cast<std::uint64_t>(threshold) || upper == "SLOWLOG" ||
-        upper == "AUTH" || upper == "HELLO" || _config._slowlog_max_len == 0) {
+        upper == "AUTH" || upper == "HELLO" || max_len == 0) {
         return;
     }
     slowlog_entry e;
@@ -11229,7 +11236,7 @@ auto redis_front_end<Host, Logger, Metrics>::record_command(
     std::lock_guard lock(_slowlog_mutex);
     e._id = _slowlog_next_id++;
     _slowlog.push_front(std::move(e));
-    while (_slowlog.size() > _config._slowlog_max_len) {
+    while (_slowlog.size() > max_len) {
         _slowlog.pop_back();
     }
 }
@@ -13674,90 +13681,317 @@ auto redis_front_end<Host, Logger, Metrics>::shard_renew() -> void {
 
 // ---- keyspace notifications (task 30) ------------------------------------------
 
-/// `CONFIG GET|SET|HELP`. Only `notify-keyspace-events` exists yet (the
-/// rest of Redis's parameter table is task 45); its value is the catalog
-/// group's setting, so every node agrees, and before the catalog holds it
-/// the daemon's `KYTHIRA_REDIS_NOTIFY_KEYSPACE_EVENTS`.
+/// `CONFIG GET|SET|RESETSTAT|REWRITE|HELP` over Redis 7.4's parameter
+/// table (task 45, Requirement 45.1; redis_config_params.yaml). A SET is
+/// checked as Redis checks it and stored in the catalog group's `setting`
+/// section under the parameter's name, in the text CONFIG GET prints, so
+/// every node reports and honours the same value; the parameters Kythira
+/// honours (the `emulated` class, and `maxclients` and `timeout`) take
+/// effect when each node next reads the catalog. `notify-keyspace-events`
+/// before the catalog holds it is the daemon's
+/// `KYTHIRA_REDIS_NOTIFY_KEYSPACE_EVENTS`, as before.
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::handle_config(session& s, const resp_command& cmd)
     -> std::string {
-    if (auto e = authorize(s, "CONFIG", {})) {
-        return *e;
-    }
     const auto& a = cmd._argv;
     if (a.size() < 2) {
         return s._writer.error("ERR wrong number of arguments for 'config' command");
     }
     const auto sub = resp_to_upper(a[1]);
-    if (sub == "HELP" && a.size() == 2) {
+    const auto arity = [&](std::string_view lower) {
+        return s._writer.error("ERR wrong number of arguments for 'config|" + std::string(lower) +
+                               "' command");
+    };
+    // Redis checks a subcommand's arity before ACL.
+    if (sub == "GET" && a.size() < 3) {
+        return arity("get");
+    }
+    if (sub == "SET" && a.size() < 4) {
+        return arity("set");
+    }
+    if ((sub == "RESETSTAT" || sub == "REWRITE" || sub == "HELP") && a.size() != 2) {
+        return arity(sub == "HELP" ? "help" : sub == "REWRITE" ? "rewrite" : "resetstat");
+    }
+    if (sub != "GET" && sub != "SET" && sub != "RESETSTAT" && sub != "REWRITE" && sub != "HELP") {
+        return s._writer.error("ERR unknown subcommand '" + a[1] + "'. Try CONFIG HELP.");
+    }
+    if (auto e = authorize(s, "CONFIG|" + sub, {})) {
+        return *e;
+    }
+    if (sub == "HELP") {
         std::vector<std::string> lines;
-        for (const char* line :
-             {"CONFIG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:", "GET <pattern>",
-              "    Return parameters matching the glob-like <pattern> and their", "    values.",
-              "SET <directive> <value>", "    Set the configuration <directive> to <value>.",
-              "HELP", "    Print this help."}) {
+        for (const char* line : {
+                 "CONFIG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                 "GET <pattern>",
+                 "    Return parameters matching the glob-like <pattern> and their values.",
+                 "SET <directive> <value>",
+                 "    Set the configuration <directive> to <value>.",
+                 "RESETSTAT",
+                 "    Reset statistics reported by the INFO command.",
+                 "REWRITE",
+                 "    Rewrite the configuration file.",
+                 "HELP",
+                 "    Print this help.",
+             }) {
             lines.push_back(s._writer.simple_string(line));
         }
         return s._writer.array(lines);
     }
     if (sub == "GET") {
-        if (a.size() < 3) {
-            return s._writer.error("ERR wrong number of arguments for 'config|get' command");
-        }
-        const std::string name(redis_notify::k_setting);
-        bool matched = false;
-        for (std::size_t i = 2; i < a.size() && !matched; ++i) {
-            matched = redis_glob_match(a[i], name, true);
-        }
-        if (!matched) {
-            return s._writer.version() >= 3 ? s._writer.map({}) : s._writer.array({});
-        }
-        refresh_notify_flags(true);
-        const auto value = redis_notify::format_flags(_notify_text_flags.load());
-        if (s._writer.version() >= 3) {
-            return s._writer.map({{name, s._writer.bulk(value)}});
-        }
-        return s._writer.array({s._writer.bulk(name), s._writer.bulk(value)});
+        return config_get(s, std::vector<std::string>(a.begin() + 2, a.end()));
     }
     if (sub == "SET") {
-        if (a.size() < 4 || a.size() % 2 != 0) {
-            return s._writer.error("ERR wrong number of arguments for 'config|set' command");
+        return config_set(s, cmd);
+    }
+    if (sub == "RESETSTAT") {
+        config_resetstat();
+        audit(s, "CONFIG", "RESETSTAT");
+        return s._writer.simple_string("OK");
+    }
+    // REWRITE: Redis writes its file; Kythira's CONFIG SET is already
+    // durable in the catalog, so there is nothing left to write.
+    return s._writer.simple_string("OK");
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::config_value(const redis_config_param& p,
+                                                          const redis_catalog::state* st) const
+    -> std::string {
+    if (p._name == redis_notify::k_setting) {
+        return redis_notify::format_flags(_notify_text_flags.load());
+    }
+    if (st != nullptr) {
+        if (auto v = st->get(redis_catalog::section::setting, p._name)) {
+            return *v;
         }
-        std::optional<std::uint32_t> flags;
-        for (std::size_t i = 2; i < a.size(); i += 2) {
-            if (resp_to_upper(a[i]) != resp_to_upper(std::string(redis_notify::k_setting))) {
+    }
+    const auto port_of = [](const std::string& listen) -> std::string {
+        const auto colon = listen.rfind(':');
+        return listen.empty() || colon == std::string::npos ? "0" : listen.substr(colon + 1);
+    };
+    const auto& n = p._name;
+    if (n == "port") {
+        return port_of(_config._listen);
+    }
+    if (n == "bind") {
+        const auto colon = _config._listen.rfind(':');
+        return colon == std::string::npos ? std::string{} : _config._listen.substr(0, colon);
+    }
+    if (n == "tls-port") {
+        return port_of(_config._tls_listen);
+    }
+    if (n == "tls-cert-file") {
+        return _config._tls_cert_path;
+    }
+    if (n == "tls-key-file") {
+        return _config._tls_key_path;
+    }
+    if (n == "tls-ca-cert-file") {
+        return _config._tls_ca_path;
+    }
+    if (n == "tls-auth-clients") {
+        return _config._require_client_cert ? "yes" : "no";
+    }
+    if (n == "maxclients") {
+        return std::to_string(_config._max_clients);
+    }
+    if (n == "timeout") {
+        return std::to_string(_config._idle_timeout.count() / 1000);
+    }
+    if (n == "proto-max-bulk-len") {
+        return std::to_string(_config._max_value_bytes);
+    }
+    if (n == "repl-backlog-size") {
+        return std::to_string(_config._repl_backlog_bytes);
+    }
+    if (n == "cluster-enabled") {
+        return _config._cluster_compat_mode ? "yes" : "no";
+    }
+    if (n == "databases") {
+        return "1";  // one database until task 44
+    }
+    if (n == "slowlog-log-slower-than") {
+        return std::to_string(_config._slowlog_slower_than_us);
+    }
+    if (n == "slowlog-max-len") {
+        return std::to_string(_config._slowlog_max_len);
+    }
+    if (n == "latency-monitor-threshold") {
+        return std::to_string(_config._latency_monitor_threshold_ms);
+    }
+    if (n == "dir") {
+        std::error_code ec;
+        auto cwd = std::filesystem::current_path(ec);
+        return ec ? std::string{} : cwd.string();
+    }
+    return std::string(p._default);
+}
+
+/// CONFIG GET: an exact name (no `*`, `?` or `[`) is looked up as typed,
+/// hidden parameters included, and answered under the asker's spelling; a
+/// pattern matches every other name and alias, case-insensitively. Each
+/// parameter answers once per spelling, in the table's order (Redis's is
+/// its dictionary's, which no client relies on: the reply is a map).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::config_get(session& s,
+                                                        const std::vector<std::string>& patterns)
+    -> std::string {
+    refresh_notify_flags(true);
+    std::optional<redis_catalog::state> st;
+    if (catalog().version() != 0) {
+        st = catalog().read(_config._catalog_max_age);
+    }
+    const auto* state = st ? &*st : nullptr;
+    std::vector<std::pair<std::string, const redis_config_param*>> hits;
+    const auto seen = [&](std::string_view name, const redis_config_param* p) {
+        return std::any_of(hits.begin(), hits.end(), [&](const auto& h) {
+            return h.second == p && redis_config::detail::iequal(h.first, name);
+        });
+    };
+    const auto named = [&](const redis_config_param* p) {
+        return std::any_of(hits.begin(), hits.end(),
+                           [&](const auto& h) { return h.second == p && (h.first == p->_name); });
+    };
+    for (const auto& pattern : patterns) {
+        if (pattern.find_first_of("*?[") == std::string::npos) {
+            const auto* p = redis_config::find(k_redis_config_params, pattern);
+            if (p != nullptr && !std::any_of(hits.begin(), hits.end(), [&](const auto& h) {
+                    return redis_config::detail::iequal(h.first, pattern);
+                })) {
+                hits.emplace_back(pattern, p);
+            }
+            continue;
+        }
+        for (const auto& p : k_redis_config_params) {
+            if ((p._flags & redis_config_flag::hidden) != 0 || named(&p)) {
+                continue;
+            }
+            for (const auto name : {p._name, p._alias}) {
+                if (!name.empty() && !seen(name, &p) &&
+                    redis_glob_match(pattern, std::string(name), true)) {
+                    hits.emplace_back(std::string(name), &p);
+                }
+            }
+        }
+    }
+    std::vector<std::pair<std::string, std::string>> pairs;
+    pairs.reserve(hits.size());
+    for (const auto& [name, p] : hits) {
+        pairs.emplace_back(name, s._writer.bulk(config_value(*p, state)));
+    }
+    if (s._writer.version() >= 3) {
+        return s._writer.map(pairs);
+    }
+    std::vector<std::string> flat;
+    for (auto& [name, value] : pairs) {
+        flat.push_back(s._writer.bulk(name));
+        flat.push_back(std::move(value));
+    }
+    return s._writer.array(flat);
+}
+
+/// CONFIG SET: every pair is checked before anything is stored, as Redis
+/// sets nothing when one value fails, and the first failure answers, in
+/// Redis's order (an unknown name, then an immutable or protected one, a
+/// name given twice, then each value's own check).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::config_set(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto& a = cmd._argv;
+    if (a.size() % 2 != 0) {
+        return s._writer.error("ERR syntax error");
+    }
+    const auto failed = [&](std::string_view name, std::string_view why) {
+        return s._writer.error("ERR CONFIG SET failed (possibly related to argument '" +
+                               std::string(name) + "') - " + std::string(why));
+    };
+    std::vector<const redis_config_param*> params;
+    std::optional<std::string> refusal;
+    for (std::size_t i = 2; i < a.size(); i += 2) {
+        const auto* p = redis_config::find(k_redis_config_params, a[i]);
+        if (p == nullptr) {
+            if (!refusal) {
                 return s._writer.error(
                     "ERR Unknown option or number of arguments for CONFIG SET - '" + a[i] + "'");
             }
-            flags = redis_notify::parse_flags(a[i + 1]);
-            if (!flags) {
-                return s._writer.error(
-                    "ERR CONFIG SET failed (possibly related to argument "
-                    "'notify-keyspace-events') - Invalid argument");
-            }
+            continue;
         }
-        redis_catalog::batch b;
+        if (refusal) {
+            continue;
+        }
+        // A parameter Redis could change but a Kythira node cannot (its
+        // listener, its files) answers as an immutable one, after Redis's
+        // own protected refusal (enable-protected-configs is `no`).
+        const bool immutable = (p->_flags & redis_config_flag::immutable) != 0;
+        const bool guarded = (p->_flags & redis_config_flag::protected_) != 0;
+        if (immutable || (!guarded && !p->_settable)) {
+            refusal = failed(a[i], "can't set immutable config");
+        } else if (guarded) {
+            refusal = failed(a[i], "can't set protected config");
+        } else if (std::find(params.begin(), params.end(), p) != params.end()) {
+            refusal = failed(a[i], "duplicate parameter");
+        }
+        params.push_back(p);
+    }
+    if (refusal) {
+        return *refusal;
+    }
+    refresh_notify_flags(true);
+    std::optional<redis_catalog::state> st;
+    if (catalog().version() != 0) {
+        st = catalog().read(_config._catalog_max_age);
+    }
+    redis_catalog::batch b;
+    std::string audit_text = "SET";
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        const auto& p = *params[i];
+        const auto current = config_value(p, st ? &*st : nullptr);
+        auto c = redis_config::check(p, a[2 + 2 * i + 1], current);
+        if (!c._value) {
+            return failed(p._name, c._error);
+        }
+        audit_text += " " + std::string(p._name) + " " +
+                      ((p._flags & redis_config_flag::sensitive) != 0 ? "(redacted)" : *c._value);
         b._ops.emplace_back(redis_catalog::put_op{redis_catalog::section::setting,
-                                                  std::string(redis_notify::k_setting),
-                                                  redis_notify::format_flags(*flags)});
-        audit(s, "CONFIG", "SET notify-keyspace-events " + redis_notify::format_flags(*flags));
-        auto r = catalog().write(b);
-        if (r.index() == 1) {
-            return s._writer.error(std::get<1>(r));
-        }
-        if (!std::get<0>(r)._unconfirmed.empty()) {
-            std::string names;
-            for (const auto& n : std::get<0>(r)._unconfirmed) {
-                names += (names.empty() ? "" : ", ") + n;
-            }
-            refresh_notify_flags(true);
-            return s._writer.error(
-                "TRYAGAIN the setting applied but these nodes did not confirm it: " + names);
+                                                  std::string(p._name), std::move(*c._value)});
+    }
+    audit(s, "CONFIG", audit_text);
+    auto r = catalog().write(b);
+    if (r.index() == 1) {
+        return s._writer.error(std::get<1>(r));
+    }
+    if (!std::get<0>(r)._unconfirmed.empty()) {
+        std::string names;
+        for (const auto& n : std::get<0>(r)._unconfirmed) {
+            names += (names.empty() ? "" : ", ") + n;
         }
         refresh_notify_flags(true);
-        return s._writer.simple_string("OK");
+        return s._writer.error("TRYAGAIN the setting applied but these nodes did not confirm it: " +
+                               names);
     }
-    return s._writer.error("ERR unknown subcommand '" + a[1] + "'. Try CONFIG HELP.");
+    refresh_notify_flags(true);
+    return s._writer.simple_string("OK");
+}
+
+/// CONFIG RESETSTAT: this node's counters, as Redis's resetServerStats,
+/// resetCommandTableStats and resetErrorTableStats reset them (the slow
+/// log and the latency monitor have their own RESET).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::config_resetstat() -> void {
+    for (auto* c : {&_stats._hits, &_stats._misses, &_stats._expirations, &_stats._evictions,
+                    &_stats._commands, &_stats._connections_accepted, &_stats._connections_rejected,
+                    &_stats._bytes_in, &_stats._bytes_out}) {
+        c->store(0);
+    }
+    for (auto& t : _command_tallies) {
+        t._calls.store(0);
+        t._usec.store(0);
+        t._rejected.store(0);
+        t._failed.store(0);
+        t._histogram.clear();
+    }
+    std::lock_guard lock(_errorstats_mutex);
+    _errorstats.clear();
 }
 
 /// Reads the flags again when the catalog moved on (or `force`): the
@@ -13771,11 +14005,13 @@ auto redis_front_end<Host, Logger, Metrics>::refresh_notify_flags(bool force) ->
         return;
     }
     _notify_catalog_seen = version;
-    std::optional<std::string> text;
+    std::optional<redis_catalog::state> st;
     if (version != 0) {
-        if (const auto st = cat.read(_config._catalog_max_age)) {
-            text = st->get(redis_catalog::section::setting, std::string(redis_notify::k_setting));
-        }
+        st = cat.read(_config._catalog_max_age);
+    }
+    std::optional<std::string> text;
+    if (st) {
+        text = st->get(redis_catalog::section::setting, std::string(redis_notify::k_setting));
     }
     if (!text) {
         text = _config._notify_keyspace_events;
@@ -13785,6 +14021,33 @@ auto redis_front_end<Host, Logger, Metrics>::refresh_notify_flags(bool force) ->
     // single check stays false for settings such as "K" alone.
     _notify_flags = redis_notify::active(flags) ? flags : 0;
     _notify_text_flags = flags;
+    // The CONFIG SET parameters Kythira honours, from the same read.
+    const auto number = [&](std::string_view name, auto fallback) {
+        using T = decltype(fallback);
+        if (st) {
+            if (const auto v = st->get(redis_catalog::section::setting, name)) {
+                T out{};
+                const auto* end = v->data() + v->size();
+                if (auto [p, ec] = std::from_chars(v->data(), end, out);
+                    ec == std::errc{} && p == end) {
+                    return out;
+                }
+            }
+        }
+        return fallback;
+    };
+    _live._slowlog_slower_than_us =
+        number("slowlog-log-slower-than", _config._slowlog_slower_than_us);
+    _live._slowlog_max_len =
+        number("slowlog-max-len", static_cast<std::uint64_t>(_config._slowlog_max_len));
+    _live._latency_monitor_threshold_ms =
+        number("latency-monitor-threshold", _config._latency_monitor_threshold_ms);
+    _live._max_clients = number("maxclients", static_cast<std::uint64_t>(_config._max_clients));
+    _live._idle_timeout_ms =
+        number("timeout", static_cast<std::int64_t>(_config._idle_timeout.count() / 1000)) * 1000;
+    if (!st || !st->get(redis_catalog::section::setting, "timeout")) {
+        _live._idle_timeout_ms = static_cast<std::int64_t>(_config._idle_timeout.count());
+    }
 }
 
 /// Reads the pause again when the catalog moved on (or `force`).
