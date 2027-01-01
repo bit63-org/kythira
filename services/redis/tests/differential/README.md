@@ -59,7 +59,7 @@ Environment knobs are documented at the top of `redis_differential_test.cpp`
 
 ## Adding a command
 
-Generator version 4 covers every shipped command but those listed, with a
+Generator version 5 covers every shipped command but those listed, with a
 reason, in `excluded_commands()` (identity, whole-server, random, blocking
 and Kythira-only commands); the unit test fails when a shipped command is in
 neither place. When a task ships a command, add its shape to `shapes()` (or
@@ -73,7 +73,8 @@ exactly: the AWS recordings keep the version they were made with (a run
 costs money and needs Clark's go), and the unit test checks each against
 the stream of its own version. Version 3 added the sorted-set shapes and
 the `<letter>:z:<tag>` keys, version 4 the geo shapes and the
-`<letter>:g:<tag>` keys; version 2's stream is pinned by a second
+`<letter>:g:<tag>` keys, version 5 the stream shapes and the
+`<letter>:x:<tag>` keys; version 2's stream is pinned by a second
 fingerprint in `seed_one_is_stable`. When `recs/` moves to a new version,
 copy the old local recordings to `recs/aws/reference/` first if the AWS
 recordings still use that version, since the replay takes the other
@@ -86,13 +87,18 @@ answers in one call with cursor 0 (`ZSCAN` and `ZRANDMEMBER` too). Geo
 points and search centres keep to three places a degree across, so
 searches find members. Members at exactly the same distance can come back
 in another order after a `COUNT` cut (design D12); no recorded stream has
-such a tie, and a regenerated one that does needs a rule.
-Collection keys are `<letter>:h|s|l|z|g:<tag>`; one key in twelve comes from
+such a tie, and a regenerated one that does needs a rule. Stream shapes
+always give explicit entry IDs (never `*`, which reads the clock), read
+a single key with `XREAD` outside `MULTI` (several keys only inside it,
+where the replay's front end has transactions), and compare `XINFO
+STREAM` but for its `radix-tree-keys` and `radix-tree-nodes`, which
+count Kythira's 128-entry chunks rather than Redis's nodes (D13).
+Collection keys are `<letter>:h|s|l|z|g|x:<tag>`; one key in twelve comes from
 another family, so `WRONGTYPE` is compared too. Both the container run and
 the replay raise the format gate before streaming: `KYTHIRA.FORMAT UPGRADE`
-to level 8 (sorted sets) in the container run (`KYTHIRA_DIFF_FORMAT_LEVEL`
+to level 9 (streams) in the container run (`KYTHIRA_DIFF_FORMAT_LEVEL`
 lowers it), and in the replay, whose cluster has no catalog group to carry
-an `UPGRADE` past 4, `UPGRADE 3` and then `KYTHIRA.FORMAT GATE 8` on each
+an `UPGRADE` past 4, `UPGRADE 3` and then `KYTHIRA.FORMAT GATE 9` on each
 shard's leader.
 
 ## AWS recordings and access strings

@@ -339,7 +339,7 @@ inline auto encode_command(std::span<const std::string> argv) -> std::string {
 
 /// Bumped whenever a seed's output changes; recordings carry it, and the
 /// unit test refuses recordings from another version.
-inline constexpr int k_generator_version = 4;
+inline constexpr int k_generator_version = 5;
 
 /// splitmix64: tiny, fast, and specified bit for bit.
 class rng {
@@ -386,7 +386,7 @@ struct generator_options {
     /// The generator version to reproduce: an older one leaves out the
     /// shapes and key families added since, so a recording made with it
     /// (the AWS ones, whose runs cost money) still checks against its
-    /// stream. Version 3 added sorted sets.
+    /// stream. Version 3 added sorted sets, 4 geo and 5 streams.
     int version = k_generator_version;
 };
 
@@ -424,16 +424,18 @@ public:
         return std::to_string(_rng.between(lo, hi));
     }
     /// A key of one type family: `<letter>:<kind>:<tag>`, kind `h` (hash),
-    /// `s` (set), `l` (list) or `z` (sorted set); strings keep the plain
-    /// `<letter>:<tag>`.
+    /// `s` (set), `l` (list), `z` (sorted set), `g` (geo) or `x` (stream);
+    /// strings keep the plain `<letter>:<tag>`.
     /// One time in twelve the key comes from another family, so WRONGTYPE
     /// replies are compared too.
     auto typed_key(char kind) -> std::string {
-        static constexpr std::array<char, 6> kinds{'h', 's', 'l', 'z', 'g', 0};
+        static constexpr std::array<char, 7> kinds{'h', 's', 'l', 'z', 'g', 'x', 0};
+        static constexpr std::array<char, 6> kinds_v4{'h', 's', 'l', 'z', 'g', 0};
         static constexpr std::array<char, 5> kinds_v3{'h', 's', 'l', 'z', 0};
         static constexpr std::array<char, 4> kinds_v2{'h', 's', 'l', 0};
         if (_rng.below(12) == 0) {
-            kind = _opt.version >= 4   ? kinds[_rng.below(kinds.size())]
+            kind = _opt.version >= 5   ? kinds[_rng.below(kinds.size())]
+                   : _opt.version >= 4 ? kinds_v4[_rng.below(kinds_v4.size())]
                    : _opt.version >= 3 ? kinds_v3[_rng.below(kinds_v3.size())]
                                        : kinds_v2[_rng.below(kinds_v2.size())];
         }
@@ -560,12 +562,61 @@ public:
         return out;
     }
 
+    /// A stream entry ID for XADD. IDs come from one clock that every
+    /// stream shares and that moves on a little at each call, so most
+    /// adds land above their stream's last ID; one in six is an older
+    /// explicit ID, which Redis refuses as equal or smaller. Never `*`:
+    /// that is the server's clock, so the two servers would differ.
+    auto stream_add_id() -> std::string {
+        if (_rng.below(6) == 0) {
+            return std::to_string(_rng.between(0, static_cast<std::int64_t>(_stream_ms))) + "-" +
+                   std::to_string(_rng.below(3));
+        }
+        _stream_ms += _rng.below(3);
+        if (_rng.chance(50)) {
+            return std::to_string(_stream_ms) + "-*";
+        }
+        return std::to_string(_stream_ms) + "-" + std::to_string(_rng.below(3));
+    }
+    /// An ID near the clock, for ranges, XDEL, XREAD, MINID and XSETID:
+    /// `ms` alone (sequence 0, or the last at an end bound) or `ms-seq`.
+    auto stream_id() -> std::string {
+        const auto ms = _rng.between(0, static_cast<std::int64_t>(_stream_ms) + 1);
+        if (_rng.chance(40)) {
+            return std::to_string(ms);
+        }
+        return std::to_string(ms) + "-" + std::to_string(_rng.below(3));
+    }
+    /// A range bound: `-` or `+` (as `low` says), an ID, or an exclusive
+    /// `(ID`.
+    auto stream_bound(bool low) -> std::string {
+        switch (_rng.below(5)) {
+            case 0:
+                return low ? "-" : "+";
+            case 1:
+                return "(" + stream_id();
+            default:
+                return stream_id();
+        }
+    }
+    /// One to three field/value pairs, fields a..c, so most entries share
+    /// their node's field names and some do not.
+    auto stream_fields() -> std::vector<std::string> {
+        std::vector<std::string> out;
+        for (auto n = _rng.between(1, 3); n > 0; --n) {
+            out.push_back(std::string(1, static_cast<char>('a' + _rng.below(3))));
+            out.push_back(value());
+        }
+        return out;
+    }
+
     auto random() -> rng& { return _rng; }
     [[nodiscard]] auto options() const -> const generator_options& { return _opt; }
 
 private:
     rng& _rng;
     const generator_options& _opt;
+    std::uint64_t _stream_ms = 1;
 };
 
 /// One way to generate commands. `emit` returns one or more commands that
@@ -698,18 +749,6 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"BZPOPMIN", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZPOPMAX", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZMPOP", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
-        // Phase 3 task 39: streams get their shapes with XREAD and XINFO
-        // (generator version 5); until then redis_stream_exec_unit_test
-        // holds Redis 7.4's answers.
-        {"XADD", "phase 3 streams; shapes come with generator version 5"},
-        {"XRANGE", "phase 3 streams; shapes come with generator version 5"},
-        {"XREVRANGE", "phase 3 streams; shapes come with generator version 5"},
-        {"XLEN", "phase 3 streams; shapes come with generator version 5"},
-        {"XDEL", "phase 3 streams; shapes come with generator version 5"},
-        {"XTRIM", "phase 3 streams; shapes come with generator version 5"},
-        {"XSETID", "phase 3 streams; shapes come with generator version 5"},
-        {"XREAD", "phase 3 streams; shapes come with generator version 5"},
-        {"XINFO", "phase 3 streams; shapes come with generator version 5"},
     };
     return table;
 }
@@ -1645,6 +1684,151 @@ inline auto shapes() -> const std::vector<shape>& {
              }
          },
          4},
+        // ---- streams (task 39), generator version 5. No `*` IDs (the
+        // server's clock) and no `~` trims (Redis trims whole 100-entry
+        // nodes, Kythira 128-entry runs: D13), and XREAD never BLOCKs.
+        {"stream_write", 8, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             std::vector<std::string> argv{"XADD", b.typed_key('x')};
+             if (r.chance(8)) {
+                 argv.emplace_back("NOMKSTREAM");
+             }
+             if (r.chance(15)) {
+                 argv.insert(argv.end(), {"MAXLEN", b.small_int(0, 6)});
+             } else if (r.chance(8)) {
+                 argv.insert(argv.end(), {"MINID", b.stream_id()});
+             }
+             argv.push_back(b.stream_add_id());
+             for (auto& f : b.stream_fields()) {
+                 argv.push_back(std::move(f));
+             }
+             return {argv};
+         },
+         5},
+        {"stream_read", 7, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             auto k = b.typed_key('x');
+             const auto count = [&](std::vector<std::string> argv) {
+                 if (r.chance(40)) {
+                     argv.insert(argv.end(), {"COUNT", b.small_int(0, 4)});
+                 }
+                 return argv;
+             };
+             switch (r.below(5)) {
+                 case 0:
+                 case 1:
+                     return {count({"XRANGE", k, b.stream_bound(true), b.stream_bound(false)})};
+                 case 2:
+                     return {count({"XREVRANGE", k, b.stream_bound(false), b.stream_bound(true)})};
+                 case 3:
+                     return {{"XLEN", k}};
+                 default: {
+                     // One stream, so no shard pair is needed. `+` is a
+                     // Redis 7.4 ID the 7.2 and Valkey 8 recordings lack.
+                     std::vector<std::string> argv{"XREAD"};
+                     if (r.chance(50)) {
+                         argv.insert(argv.end(), {"COUNT", b.small_int(1, 4)});
+                     }
+                     const auto id = r.chance(15) ? std::string("$") : b.stream_id();
+                     argv.insert(argv.end(), {"STREAMS", k, id});
+                     return {argv};
+                 }
+             }
+         },
+         5},
+        {"stream_read_many", 2, true,
+         [](stream_builder& b) -> cmds {
+             auto keys = b.distinct_typed_keys('x', 2);
+             std::vector<std::string> argv{"XREAD", "COUNT", b.small_int(1, 3), "STREAMS"};
+             argv.insert(argv.end(), keys.begin(), keys.end());
+             for (std::size_t i = 0; i < keys.size(); ++i) {
+                 argv.push_back(b.stream_id());
+             }
+             return {argv};
+         },
+         5},
+        {"stream_trim", 4, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             auto k = b.typed_key('x');
+             switch (r.below(4)) {
+                 case 0:
+                 case 1: {
+                     std::vector<std::string> argv{"XDEL", k};
+                     for (auto n = r.between(1, 3); n > 0; --n) {
+                         argv.push_back(b.stream_id());
+                     }
+                     return {argv};
+                 }
+                 case 2: {
+                     std::vector<std::string> argv{"XTRIM", k};
+                     if (r.chance(50)) {
+                         argv.emplace_back("MAXLEN");
+                         if (r.chance(30)) {
+                             argv.emplace_back("=");
+                         }
+                         argv.push_back(b.small_int(0, 6));
+                     } else {
+                         argv.emplace_back("MINID");
+                         if (r.chance(30)) {
+                             argv.emplace_back("=");
+                         }
+                         argv.push_back(b.stream_id());
+                     }
+                     return {argv, {"XLEN", k}};
+                 }
+                 default: {
+                     std::vector<std::string> argv{"XSETID", k, b.stream_id()};
+                     if (r.chance(40)) {
+                         argv.insert(argv.end(), {"ENTRIESADDED", b.small_int(0, 40)});
+                     }
+                     if (r.chance(40)) {
+                         argv.insert(argv.end(), {"MAXDELETEDID", b.stream_id()});
+                     }
+                     return {argv};
+                 }
+             }
+         },
+         5},
+        {"stream_info", 2, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             auto k = b.typed_key('x');
+             if (r.chance(30)) {
+                 std::vector<std::string> argv{"XINFO", "STREAM", k, "FULL"};
+                 if (r.chance(50)) {
+                     argv.insert(argv.end(), {"COUNT", b.small_int(0, 3)});
+                 }
+                 return {argv};
+             }
+             return {{"XINFO", "STREAM", k}};
+         },
+         5},
+        {"stream_errors", 1, false,
+         [](stream_builder& b) -> cmds {
+             auto k = b.typed_key('x');
+             switch (b.random().below(8)) {
+                 case 0:
+                     return {{"XADD", k, "0-0", "a", "1"}};
+                 case 1:
+                     return {{"XADD", k, "1-1", "a"}};
+                 case 2:
+                     return {{"XADD", k, "MAXLEN", "2", "LIMIT", "1", "9-9", "a", "1"}};
+                 case 3:
+                     return {{"XRANGE", k, "x", "+"}};
+                 case 4:
+                     return {{"XTRIM", k, "MAXLEN", "-1"}};
+                 case 5:
+                     return {{"XREAD", "STREAMS", k}};
+                 case 6:
+                     return {{"XSETID", k, "1-1", "ENTRIESADDED", "-1"}};
+                 default:
+                     return {{"XINFO", "STREAM", k, "FULL", "COUNT", "x"}};
+             }
+         },
+         5},
     };
     return table;
 }
@@ -1689,8 +1873,9 @@ inline auto stream_keys(const generator_options& opt) -> std::vector<std::string
     for (std::size_t i = 0; i < n; ++i) {
         const std::string letter(1, static_cast<char>('a' + i));
         out.push_back(letter + ":" + opt.tag);
-        for (const char* kind : {"h", "s", "l", "z", "g"}) {
-            if ((*kind == 'z' && opt.version < 3) || (*kind == 'g' && opt.version < 4)) {
+        for (const char* kind : {"h", "s", "l", "z", "g", "x"}) {
+            if ((*kind == 'z' && opt.version < 3) || (*kind == 'g' && opt.version < 4) ||
+                (*kind == 'x' && opt.version < 5)) {
                 continue;
             }
             out.push_back(letter + ":" + kind + ":" + opt.tag);
@@ -1928,6 +2113,30 @@ inline auto rules() -> const std::vector<rule>& {
                  return false;
              }
              return detail::unordered(e) == detail::unordered(a);
+         }},
+        {"D13", "design.md difference table D13",
+         "XINFO STREAM's radix-tree-keys and radix-tree-nodes count Redis's 100-entry "
+         "listpack nodes; Kythira counts its own 128-entry runs",
+         [](const command& c, const reply& e, const reply& a) {
+             if (c.argv.size() < 3 || detail::upper(c.argv[0]) != "XINFO" ||
+                 detail::upper(c.argv[1]) != "STREAM" || e.kind != a.kind ||
+                 (e.kind != reply_kind::array && e.kind != reply_kind::map) ||
+                 e.items.size() != a.items.size() || e.items.size() % 2 != 0) {
+                 return false;
+             }
+             // The RESP2 flat array or the RESP3 map, as key/value items:
+             // every pair equal but those two values.
+             for (std::size_t i = 0; i < e.items.size(); i += 2) {
+                 if (e.items[i] != a.items[i]) {
+                     return false;
+                 }
+                 const auto& key = e.items[i].text;
+                 if (key != "radix-tree-keys" && key != "radix-tree-nodes" &&
+                     e.items[i + 1] != a.items[i + 1]) {
+                     return false;
+                 }
+             }
+             return true;
          }},
     };
     return table;

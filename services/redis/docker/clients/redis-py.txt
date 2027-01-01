@@ -199,6 +199,18 @@ tests/test_commands.py::TestRedisCommands::test_ttl_nokey
 tests/test_commands.py::TestRedisCommands::test_type
 tests/test_commands.py::TestRedisCommands::test_unlink
 tests/test_commands.py::TestRedisCommands::test_unlink_with_multiple_keys
+tests/test_commands.py::TestRedisCommands::test_xadd
+tests/test_commands.py::TestRedisCommands::test_xadd_explicit_ms
+tests/test_commands.py::TestRedisCommands::test_xadd_minlen_and_limit
+tests/test_commands.py::TestRedisCommands::test_xadd_nomkstream
+tests/test_commands.py::TestRedisCommands::test_xdel
+tests/test_commands.py::TestRedisCommands::test_xinfo_stream
+tests/test_commands.py::TestRedisCommands::test_xlen
+tests/test_commands.py::TestRedisCommands::test_xrange
+tests/test_commands.py::TestRedisCommands::test_xread
+tests/test_commands.py::TestRedisCommands::test_xrevrange
+tests/test_commands.py::TestRedisCommands::test_xtrim
+tests/test_commands.py::TestRedisCommands::test_xtrim_minlen_and_length_args
 tests/test_commands.py::TestRedisCommands::test_zadd
 tests/test_commands.py::TestRedisCommands::test_zadd_ch
 tests/test_commands.py::TestRedisCommands::test_zadd_gt_lt
@@ -323,3 +335,4 @@ tests/test_pipeline.py::TestPipeline::test_watch_succeed
 # tests/test_commands.py::TestRedisCommands::test_slowlog_get: needs CONFIG GET/SET, which Kythira does not offer
 # tests/test_commands.py::TestRedisCommands::test_slowlog_get_limit: needs CONFIG GET/SET, which Kythira does not offer
 # tests/test_commands.py::TestRedisCommands::test_slowlog_length: needs CONFIG GET/SET, which Kythira does not offer
+# tests/test_commands.py::TestRedisCommands::test_xinfo_stream_full: reads consumer groups, which Kythira does not hold yet (task 40)

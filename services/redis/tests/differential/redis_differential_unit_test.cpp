@@ -114,9 +114,13 @@ BOOST_AUTO_TEST_CASE(seed_one_is_stable) {
     diff::generator_options opt;
     opt.tag = "s1";
     const auto stream = diff::generate(1, opt);
-    BOOST_TEST(diff::k_generator_version == 4);
-    BOOST_TEST(diff::fingerprint(stream) == 0x3ca28167a36c1a8dULL,
+    BOOST_TEST(diff::k_generator_version == 5);
+    BOOST_TEST(diff::fingerprint(stream) == 0x4213899c95e85001ULL,
                std::hex << diff::fingerprint(stream));
+    // Version 4's stream too (the geo shapes' recordings were made with it).
+    auto v4opt = opt;
+    v4opt.version = 4;
+    BOOST_TEST(diff::fingerprint(diff::generate(1, v4opt)) == 0x3ca28167a36c1a8dULL);
     // Version 2's stream is still reproduced exactly, so the AWS recordings
     // made with it stay checkable.
     opt.version = 2;
@@ -133,7 +137,7 @@ BOOST_AUTO_TEST_CASE(keys_stay_in_the_key_space_and_blocks_are_whole) {
     BOOST_TEST(stream.size() >= opt.length);
     const auto all_keys = diff::stream_keys(opt);
     const std::set<std::string> keys(all_keys.begin(), all_keys.end());
-    BOOST_TEST(keys.size() == 48U);
+    BOOST_TEST(keys.size() == 56U);
     std::set<std::string> shapes;
     int depth = 0;
     for (const auto& c : stream) {
@@ -238,6 +242,27 @@ BOOST_AUTO_TEST_CASE(d2_unordered_collections) {
         (diff::classify(cmd({"HGETALL", "h"}), m1, m1, m3).result == diff::outcome::differs));
 }
 
+BOOST_AUTO_TEST_CASE(d13_xinfo_radix_counts) {
+    const auto info = [](int keys, int nodes, int length) {
+        return "*6\r\n$6\r\nlength\r\n:" + std::to_string(length) +
+               "\r\n$15\r\nradix-tree-keys\r\n:" + std::to_string(keys) +
+               "\r\n$16\r\nradix-tree-nodes\r\n:" + std::to_string(nodes) + "\r\n";
+    };
+    const auto redis = diff::parse_one(info(2, 3, 150));
+    const auto c = cmd({"XINFO", "STREAM", "x"});
+    BOOST_TEST(diff::classify(c, redis, redis, diff::parse_one(info(1, 2, 150))).rule == "D13");
+    BOOST_TEST((diff::classify(c, redis, redis, diff::parse_one(info(1, 2, 149))).result ==
+                diff::outcome::differs));
+    BOOST_TEST((diff::classify(cmd({"XRANGE", "x", "-", "+"}), redis, redis,
+                               diff::parse_one(info(1, 2, 150)))
+                    .result == diff::outcome::differs));
+    const auto map = [](int keys) {
+        return "%2\r\n+length\r\n:5\r\n+radix-tree-keys\r\n:" + std::to_string(keys) + "\r\n";
+    };
+    const auto r3 = diff::parse_one(map(2));
+    BOOST_TEST(diff::classify(c, r3, r3, diff::parse_one(map(1))).rule == "D13");
+}
+
 // Every gap names the task that closes it, and the list is explicit here so
 // adding a gap is a visible decision in review, not a silent widening.
 BOOST_AUTO_TEST_CASE(rules_are_named_and_gaps_name_their_task) {
@@ -249,7 +274,7 @@ BOOST_AUTO_TEST_CASE(rules_are_named_and_gaps_name_their_task) {
             BOOST_TEST(r.reference.find("task") != std::string::npos, r.id);
         }
     }
-    const std::set<std::string> expected{"clock", "D1", "D2"};
+    const std::set<std::string> expected{"clock", "D1", "D2", "D13"};
     BOOST_TEST((ids == expected));
 }
 

@@ -520,8 +520,8 @@ auto replay(const port_for_fn& port_for, const diff::recording& first,
 
 namespace {
 
-/// The typed commands need the format gate raised (Requirement 2), and
-/// the sorted sets level 8. This cluster has no catalog group, which
+/// The typed commands need the format gate raised (Requirement 2), the
+/// sorted sets level 8 and the streams 9. This cluster has no catalog group, which
 /// UPGRADE needs from level 4 on, so the peers' gate raises each shard
 /// through a key it owns ("a" below the "e" cut, "f" above), on its
 /// leader, and every replica is awaited.
