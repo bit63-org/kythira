@@ -891,7 +891,7 @@ destination first), which cluster clients ask before
 | list | † `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LRANGE` `LSET` `LINSERT` `LREM` `LTRIM` `LPOS` `LMOVE` `RPOPLPUSH` `LMPOP` |
 | sorted set | ‡ `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE` `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREVRANGE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` `ZRANGESTORE` `ZMPOP` `ZSCAN` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZINTERCARD` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
 | geo | ‡ `GEOADD` `GEODIST` `GEOHASH` `GEOPOS` `GEOSEARCH` `GEOSEARCHSTORE` `GEORADIUS` `GEORADIUSBYMEMBER` `GEORADIUS_RO` `GEORADIUSBYMEMBER_RO` |
-| stream | ‡ `XADD` `XRANGE` `XREVRANGE` `XLEN` `XDEL` `XTRIM` `XSETID` (at format level 9) |
+| stream | ‡ `XADD` `XRANGE` `XREVRANGE` `XLEN` `XDEL` `XTRIM` `XSETID` `XREAD` `XINFO` (at format level 9) |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `DBSIZE` `INFO`, and † `FLUSHDB` `FLUSHALL` `MEMORY USAGE` `SLOWLOG` |
@@ -899,8 +899,8 @@ destination first), which cluster clients ask before
 
 ‡ marks a phase 3 command, served once the cluster has passed format
 level 8 (streams: 9, *Format level and the rolling upgrade*); below it
-the command answers the format refusal. `XREAD`, `XINFO`, consumer
-groups and the rest of Redis are later phase 3 tasks; until they ship they answer `unknown command`, exactly as
+the command answers the format refusal. Consumer groups and the rest of
+Redis are later phase 3 tasks; until they ship they answer `unknown command`, exactly as
 a command Redis does not know.
 
 ### Differences from Redis
@@ -1331,8 +1331,9 @@ is a sorted set, so they need format level 8 as sorted sets do, and every
 `XADD` (with `NOMKSTREAM`, `MAXLEN`/`MINID`, `=` or `~`, `LIMIT`, and
 IDs given as `*`, `<ms>-*` or `<ms>-<seq>`), `XRANGE` and `XREVRANGE`
 (with `-`, `+`, exclusive `(` bounds and `COUNT`), `XLEN`, `XDEL`,
-`XTRIM` and `XSETID` (with `ENTRIESADDED` and `MAXDELETEDID`) behave as in
-Redis 7.4, with the same errors in the same order. They need format level
+`XTRIM`, `XSETID` (with `ENTRIESADDED` and `MAXDELETEDID`), `XREAD` (with
+`COUNT`, `BLOCK`, and `$` and `+` IDs) and `XINFO` (`STREAM` with `FULL`
+and `COUNT`, `GROUPS`, `CONSUMERS`, `HELP`) behave as in Redis 7.4, with the same errors in the same order. They need format level
 9 (`KYTHIRA.FORMAT UPGRADE 9`); below it they answer the format refusal,
 and a replica below 9 never sees a stream.
 
@@ -1363,10 +1364,29 @@ and a replica below 9 never sees a stream.
   version store shares unchanged runs of 128 entries between versions,
   and the engine store keeps one row per entry (keyed by its 16-byte ID),
   so an `XADD` writes one entry row, the metadata row and the header.
-- Not yet (later parts of task 39): `XREAD` (and `BLOCK`), `XINFO STREAM`,
-  streams inside `MULTI` and scripts, and `DUMP`/`RESTORE` and RDB
-  files with streams (which answer that streams have no RDB encoding in
-  this build). Consumer groups are task 40.
+- `XREAD` reads each stream where it lives, so its streams may sit on
+  different groups (in cluster mode they must share a slot, as in
+  Redis). `$` is the stream's last ID when `XREAD` arrives and `+` reads
+  its last entry (Redis 7.4.12's meaning). With `BLOCK` and nothing to
+  read, the client is parked as the blocking pops park it (*Blocking
+  list commands*): any write to one of its streams wakes it, and it reads
+  past the IDs resolved on arrival. Inside `MULTI` and in scripts
+  `BLOCK` never waits, as in Redis.
+- `XINFO STREAM`'s `radix-tree-keys` and `radix-tree-nodes` count
+  Kythira's 128-entry runs (the runs, and one more), not Redis's radix
+  tree, whose shape depends on its settings and history (D13); for a
+  stream that fits one Redis node, as most small streams do, the numbers
+  are Redis's. A stream has no consumer groups yet (task 40), so
+  `GROUPS` answers an empty array and `CONSUMERS` names no group.
+- The stream commands queue inside `MULTI`, where they read and write the
+  transaction's view, and run in scripts, where an ID given as `*` takes
+  the script record's command time. A script on a group below format
+  level 9 gets the format refusal for a stream command (and below 8 for
+  a sorted-set or geo one), since the script record itself only needs
+  level 5.
+- Not yet (later parts of task 39): `DUMP`/`RESTORE` and RDB files with
+  streams (the RDB encoder refuses a stream as an unsupported type).
+  Consumer groups are task 40.
 
 ## Serialization and key migration
 
