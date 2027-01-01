@@ -8,7 +8,9 @@
 // rebuilds the servers and volumes and resends layouts; the EC2 module's
 // backend calls map onto the controller (blocks, classes, QoS, refusals)
 // and a volume serves without any lease once its groups report leaders.
-// Also: the records round-trip, and a report arriving as bytes.
+// Also: the records round-trip, a report arriving as bytes, and the EC2
+// module's snapshot calls (ec2-compatible-api task 12): snapshots, restores,
+// copies and deletes through the backend concept.
 
 #define BOOST_TEST_MODULE khold_hosted_controller_test
 #include <boost/test/unit_test.hpp>
@@ -75,6 +77,8 @@ struct Sink final : kc::Transport {
     auto assemble_manifest(const kc::AssembleRequest& r) -> void override {
         assembles.push_back(r);
     }
+    std::vector<kc::SweepRequest> sweeps;
+    auto sweep_lineage(const kc::SweepRequest& r) -> void override { sweeps.push_back(r); }
 };
 
 auto server(std::uint64_t id) -> kc::StorageServer {
@@ -107,7 +111,7 @@ struct Leader {
 
     // Every member of every group reports the current epoch; the group's
     // first data member leads.
-    auto report_all(std::uint64_t volume) -> void {
+    auto report_all(std::uint64_t volume, std::uint32_t unhydrated = 0) -> void {
         const auto* rec = host.controller()->volume(volume);
         BOOST_REQUIRE(rec != nullptr);
         for (const auto& g : rec->layout.groups) {
@@ -124,7 +128,8 @@ struct Leader {
                                      .epoch = rec->layout.epoch,
                                      .kind = static_cast<std::uint8_t>(m.kind),
                                      .state = lead ? proto::GroupMemberState::leader
-                                                   : proto::GroupMemberState::follower});
+                                                   : proto::GroupMemberState::follower,
+                                     .unhydrated_chunks = unhydrated});
                 r.body = s;
                 auto bytes = proto::encode_report(r);
                 BOOST_REQUIRE(bytes.has_value());
@@ -438,4 +443,201 @@ BOOST_AUTO_TEST_CASE(snapshot_ops_leave_only_once_committed, *boost::unit_test::
     auto& value = bad.at("s/0000000000000032");
     value[1 + 8 + 8 + 8 + 8] = std::byte{1};  // completed -> queued, with a cut and a name
     BOOST_TEST((kc::hosted_state_of(bad).error() == kc::RecordError::bad_value));
+}
+
+namespace {
+
+// Answers every volume op the sink holds as done.
+auto answer_ops(Leader& l) -> void {
+    auto ops = std::move(l.sink.ops);
+    l.sink.ops.clear();
+    for (const auto& op : ops) {
+        proto::Report r;
+        r.server_id = op.server_id;
+        r.report_seq = ++l.seq;
+        r.body = proto::OpOutcome{.volume_id = op.volume_id,
+                                  .op_id = op.op_id,
+                                  .epoch = op.epoch,
+                                  .detail = ~std::uint64_t{0},
+                                  .kind = proto::volume_op_kind(op.args),
+                                  .status = proto::OpStatus::ok,
+                                  .slot = 0};
+        auto bytes = proto::encode_report(r);
+        BOOST_REQUIRE(bytes.has_value());
+        l.host.on_report(*bytes, l.now);
+    }
+}
+
+// Cuts, uploads and stores the snapshot `id` of a volume whose groups
+// reported.
+auto complete_snapshot(Leader& l, std::uint64_t id, std::byte fill) -> void {
+    l.host.tick(l.now);
+    answer_ops(l);  // prepare
+    answer_ops(l);  // commit
+    l.host.tick(l.now);
+    answer_ops(l);  // upload
+    BOOST_REQUIRE(!l.sink.assembles.empty());
+    const auto a = l.sink.assembles.back();
+    l.sink.assembles.clear();
+    BOOST_REQUIRE(a.snapshot_id == id);
+    proto::ManifestName name{};
+    name.fill(fill);
+    BOOST_REQUIRE(l.host.call(l.now, [&](kc::Controller& c) {
+        c.manifest_assembled(id, a.cut_id, name, l.now);
+        return std::expected<void, kc::Error>{};
+    }));
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(the_ec2_snapshot_calls_map_onto_the_controller,
+                     *boost::unit_test::timeout(30)) {
+    using kythira::block_snapshot_state;
+    Group g;
+    Leader l{g};
+    const kythira::block_snapshot_spec one{._id = 50, ._volume = 1};
+    BOOST_TEST((l.host.create_snapshots({&one, 1}) == block_volume_refusal::unavailable));
+    BOOST_TEST(!l.host.snapshot_condition(50).has_value());
+    BOOST_REQUIRE(l.host.take_leadership(l.now));
+    l.register_servers(6);
+    BOOST_REQUIRE((l.host.create(gp3(1)) == block_volume_refusal::none));
+    l.report_all(1);
+
+    // Refusals: an unknown volume, two snapshots of one volume.
+    const kythira::block_snapshot_spec stray{._id = 51, ._volume = 9};
+    BOOST_TEST((l.host.create_snapshots({&stray, 1}) == block_volume_refusal::unknown));
+    const std::vector<kythira::block_snapshot_spec> twice{{._id = 52, ._volume = 1},
+                                                          {._id = 53, ._volume = 1}};
+    BOOST_TEST((l.host.create_snapshots(twice) == block_volume_refusal::other));
+
+    BOOST_REQUIRE((l.host.create_snapshots({&one, 1}) == block_volume_refusal::none));
+    BOOST_TEST((l.host.create_snapshots({&one, 1}) == block_volume_refusal::none));  // a retry
+    const kythira::block_snapshot_spec other_volume{._id = 50, ._volume = 2};
+    BOOST_TEST((l.host.create_snapshots({&other_volume, 1}) == block_volume_refusal::other));
+    auto c = l.host.snapshot_condition(50);
+    BOOST_REQUIRE(c.has_value());
+    BOOST_TEST((c->_state == block_snapshot_state::pending));
+    BOOST_TEST(c->_volume == 1U);
+    BOOST_TEST(c->_lineage == 1001U);
+
+    // Not deletable while its cut is under way.
+    l.host.tick(l.now);
+    BOOST_TEST((l.host.delete_snapshot(50) == block_volume_refusal::snapshot_busy));
+    answer_ops(l);
+    answer_ops(l);
+    l.host.tick(l.now);
+    answer_ops(l);
+    BOOST_REQUIRE(l.sink.assembles.size() == 1U);
+    proto::ManifestName name{};
+    name.fill(std::byte{7});
+    const auto cut = l.sink.assembles.front().cut_id;
+    l.sink.assembles.clear();
+    BOOST_REQUIRE(l.host.call(l.now, [&](kc::Controller& ctl) {
+        ctl.manifest_assembled(50, cut, name, l.now);
+        return std::expected<void, kc::Error>{};
+    }));
+    c = l.host.snapshot_condition(50);
+    BOOST_TEST((c->_state == block_snapshot_state::completed));
+
+    // A restore joins the lineage and hydrates; its source snapshot is
+    // busy until it is whole.
+    auto restored = gp3(2, 20);
+    restored._lineage = 1001;
+    restored._source = kythira::block_volume_source{
+        ._kind = kythira::block_volume_source::kind::snapshot, ._id = 50};
+    auto missing = restored;
+    missing._id = 3;
+    missing._source->_id = 77;
+    BOOST_TEST((l.host.create(missing) == block_volume_refusal::unknown_snapshot));
+    BOOST_REQUIRE((l.host.create(restored) == block_volume_refusal::none));
+    const auto* rec = l.host.controller()->volume(2);
+    BOOST_REQUIRE(rec != nullptr);
+    BOOST_REQUIRE(rec->layout.source.has_value());
+    BOOST_TEST((rec->layout.source->manifest_name == name));
+    BOOST_TEST((rec->layout.source->kind == proto::LayoutSourceKind::snapshot));
+    l.report_all(2, 5);  // five chunks still to copy
+    BOOST_TEST(l.host.condition(2)->_hydrating);
+    BOOST_TEST((l.host.delete_snapshot(50) == block_volume_refusal::snapshot_busy));
+    // ... and so is the restored volume for a snapshot of its own.
+    const kythira::block_snapshot_spec of_restore{._id = 54, ._volume = 2};
+    BOOST_TEST((l.host.create_snapshots({&of_restore, 1}) == block_volume_refusal::busy));
+
+    // A copy is a clone cut on its source until the cut is taken.
+    auto copy = gp3(4);
+    copy._lineage = 1001;
+    copy._source =
+        kythira::block_volume_source{._kind = kythira::block_volume_source::kind::copy, ._id = 1};
+    BOOST_REQUIRE((l.host.create(copy) == block_volume_refusal::none));
+    BOOST_TEST((l.host.create(copy) == block_volume_refusal::none));  // a retry
+    auto cc = l.host.condition(4);
+    BOOST_REQUIRE(cc.has_value());
+    BOOST_TEST(cc->_creating);
+    BOOST_TEST(cc->_hydrating);
+    BOOST_TEST(cc->_capacity_blocks == 10 * ebs_gib);
+    BOOST_TEST(!l.host.snapshot_condition(kc::clone_record_id(4)).has_value());
+    auto wrong = gp3(5, 20);
+    wrong._lineage = 1001;
+    wrong._source = copy._source;  // another size than its source
+    BOOST_TEST((l.host.create(wrong) == block_volume_refusal::other));
+
+    // Deleting a snapshot nothing reads: deleting until swept, then gone.
+    const kythira::block_snapshot_spec second{._id = 60, ._volume = 1};
+    l.host.tick(l.now);  // let the clone cut go first
+    answer_ops(l);
+    answer_ops(l);
+    BOOST_REQUIRE((l.host.create_snapshots({&second, 1}) == block_volume_refusal::none));
+    complete_snapshot(l, 60, std::byte{8});
+    BOOST_REQUIRE((l.host.snapshot_condition(60)->_state == block_snapshot_state::completed));
+    BOOST_REQUIRE((l.host.delete_snapshot(60) == block_volume_refusal::none));
+    BOOST_TEST((l.host.snapshot_condition(60)->_state == block_snapshot_state::deleting));
+    BOOST_TEST((l.host.delete_snapshot(60) == block_volume_refusal::none));  // still sweeping
+    for (int i = 0; i < 3 && l.sink.sweeps.empty(); ++i) {
+        l.now += 60s;
+        l.host.tick(l.now);
+    }
+    BOOST_REQUIRE(!l.sink.sweeps.empty());
+    const auto lineage = l.sink.sweeps.back().lineage_id;
+    BOOST_REQUIRE(l.host.call(l.now, [&](kc::Controller& ctl) {
+        ctl.lineage_swept(lineage, true, l.now);
+        return std::expected<void, kc::Error>{};
+    }));
+    BOOST_TEST(!l.host.snapshot_condition(60).has_value());
+    BOOST_TEST((l.host.delete_snapshot(60) == block_volume_refusal::unknown_snapshot));
+    BOOST_TEST((l.host.delete_snapshot(99) == block_volume_refusal::unknown_snapshot));
+}
+
+BOOST_AUTO_TEST_CASE(an_image_source_names_its_manifest, *boost::unit_test::timeout(30)) {
+    Group g;
+    Leader l{g};
+    BOOST_REQUIRE(l.host.take_leadership(l.now));
+    l.register_servers(6);
+    auto v = gp3(7, 8);
+    kythira::block_volume_source src{._kind = kythira::block_volume_source::kind::image,
+                                     ._store = 4,
+                                     ._chunk_shift = 20,
+                                     ._fast = false,
+                                     ._hydrate_mib_per_s = 200};
+    src._manifest[0] = std::byte{0xab};
+    v._source = src;
+    BOOST_REQUIRE((l.host.create(v) == block_volume_refusal::none));
+    const auto* rec = l.host.controller()->volume(7);
+    BOOST_REQUIRE(rec != nullptr);
+    const auto& s = *rec->layout.source;
+    BOOST_TEST((s.kind == proto::LayoutSourceKind::image));
+    BOOST_TEST(s.store_id == 4U);
+    BOOST_TEST(s.chunk_shift == 20U);
+    BOOST_TEST((s.manifest_name == src._manifest));
+    BOOST_TEST((s.flags & proto::source_flags::foreign_key) != 0);
+    l.report_all(7, 3);
+    BOOST_TEST(l.host.condition(7)->_hydrating);
+    BOOST_TEST(!l.host.condition(7)->_creating);  // attachable while it hydrates
+    // A fast restore needs the volume's own lineage: an image has none.
+    auto fast = v;
+    fast._id = 8;
+    fast._source->_fast = true;
+    BOOST_TEST((l.host.create(fast) == block_volume_refusal::other));
+
+    const auto m = kc::HostedController::source_of(src);
+    BOOST_TEST((m.kind == kc::VolumeSource::Kind::image));
+    BOOST_TEST(m.hydrate_mib_per_s == 200U);
 }

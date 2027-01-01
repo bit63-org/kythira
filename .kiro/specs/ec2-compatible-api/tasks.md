@@ -445,6 +445,19 @@ is one PR unless noted.
     `DeleteAssociatedSnapshots`, kernels, ramdisks, paravirtual and
     `i386` images are refused. Still open: the production manifest
     reader over S3 and `ec2_node` hosting the image group.
+  - Part done (January 1, 2027): khold answers the calls.
+    `HostedController` (khold's `controller/hosted_controller.hpp`)
+    implements `create_snapshots`, `delete_snapshot` and
+    `snapshot_condition` from the controller's snapshot records, and
+    turns a spec's source into the controller's `VolumeSource` (a copy
+    is a clone). A retried create or snapshot set that committed is
+    done; a snapshot whose cut or upload is under way, or that a restore
+    still reads, is `snapshot_busy`; a deleted snapshot reads `deleting`
+    until its lineage's sweep drops it, then `unknown_snapshot`, which is
+    when the EC2 module forgets its record. A copy is a clone cut on its
+    source until the cut is taken and reads creating meanwhile. A fast
+    restore from an image is refused (khold fast-restores only under the
+    volume's own lineage).
 
 - [ ] 12a. The data and fleet layers in `ec2_node`
   - Added December 28, 2026. Tasks 5-11 built the state machines, the
