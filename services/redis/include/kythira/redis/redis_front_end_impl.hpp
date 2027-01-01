@@ -11276,6 +11276,23 @@ inline auto is_rejection(const std::string& reply) -> bool {
            reply.starts_with("-ERR unknown command") || reply.starts_with("-EXECABORT");
 }
 
+/// Whether `name` (any case) is a command whose second argument names a
+/// subcommand.
+inline auto container_command(std::string_view name) -> bool {
+    static constexpr std::string_view containers[] = {
+        "ACL",    "CLIENT", "CLUSTER", "COMMAND", "CONFIG", "DEBUG",   "FUNCTION", "LATENCY",
+        "MEMORY", "MODULE", "OBJECT",  "PUBSUB",  "SCRIPT", "SLOWLOG", "XGROUP",   "XINFO"};
+    for (const auto c : containers) {
+        if (c.size() == name.size() &&
+            std::equal(c.begin(), c.end(), name.begin(), [](char a, char b) {
+                return a == static_cast<char>(std::toupper(static_cast<unsigned char>(b)));
+            })) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// A slow-log argument list: the command name and its keys as sent, every
 /// other argument (values, options, credentials) replaced, at most 32
 /// arguments of at most 128 bytes, as Redis truncates them.
@@ -11297,7 +11314,9 @@ inline auto slowlog_args(const redis_command_info* info, const std::vector<std::
             out.push_back("... (" + std::to_string(argv.size() - 31) + " more arguments)");
             break;
         }
-        if (i == 0 || is_key[i]) {
+        // A container command's subcommand (SLOWLOG RESET, CONFIG SET) is a
+        // name, not a value, and Redis's clients look for it.
+        if (i == 0 || is_key[i] || (i == 1 && container_command(argv[0]))) {
             const auto& a = argv[i];
             out.push_back(a.size() > 128 ? a.substr(0, 128) + "... (" +
                                                std::to_string(a.size() - 128) + " more bytes)"
@@ -11354,8 +11373,9 @@ auto redis_front_end<Host, Logger, Metrics>::record_command(
     }
     const auto threshold = _live._slowlog_slower_than_us.load();
     const auto max_len = _live._slowlog_max_len.load();
-    if (threshold < 0 || usec < static_cast<std::uint64_t>(threshold) || upper == "SLOWLOG" ||
-        upper == "AUTH" || upper == "HELLO" || max_len == 0) {
+    if (threshold < 0 || usec < static_cast<std::uint64_t>(threshold) || upper == "AUTH" ||
+        upper == "HELLO" || max_len == 0 ||
+        (info != nullptr && (info->flags & redis_command_flag::skip_slowlog) != 0)) {
         return;
     }
     slowlog_entry e;

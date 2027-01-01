@@ -6976,10 +6976,12 @@ BOOST_AUTO_TEST_CASE(info_sections_and_slowlog, *boost::unit_test::timeout(180))
     BOOST_CHECK(two.find("# Stats") == std::string::npos);
 
     // The slow log keeps the newest five; a value never appears in it.
+    // SLOWLOG logs itself, as in Redis, so the SET is second newest.
     BOOST_REQUIRE_EQUAL(ops.call({"SET", "a/secret", "hunter2-value"}), "+OK\r\n");
     BOOST_CHECK_EQUAL(ops.call({"SLOWLOG", "LEN"}), ":5\r\n");
-    const auto newest = ops.call({"SLOWLOG", "GET", "1"});
-    BOOST_CHECK(newest.starts_with("*1\r\n*6\r\n:"));
+    const auto newest = ops.call({"SLOWLOG", "GET", "2"});
+    BOOST_CHECK(newest.starts_with("*2\r\n*6\r\n:"));
+    BOOST_CHECK(newest.find("*2\r\n$7\r\nSLOWLOG\r\n$3\r\nLEN\r\n") != std::string::npos);
     BOOST_CHECK(newest.find("*3\r\n$3\r\nSET\r\n$8\r\na/secret\r\n$10\r\n(redacted)\r\n") !=
                 std::string::npos);
     BOOST_CHECK(newest.find("hunter2") == std::string::npos);
@@ -6991,7 +6993,8 @@ BOOST_AUTO_TEST_CASE(info_sections_and_slowlog, *boost::unit_test::timeout(180))
     BOOST_CHECK(ops.call({"SLOWLOG", "NOPE"}).starts_with("-ERR unknown subcommand"));
     BOOST_CHECK(farm.call({"SLOWLOG", "LEN"}).starts_with("-NOPERM"));
     BOOST_CHECK_EQUAL(ops.call({"SLOWLOG", "RESET"}), "+OK\r\n");
-    BOOST_CHECK_EQUAL(ops.call({"SLOWLOG", "LEN"}), ":0\r\n");
+    // Only the RESET, logged once it ran, as Redis logs it.
+    BOOST_CHECK_EQUAL(ops.call({"SLOWLOG", "LEN"}), ":1\r\n");
 }
 
 // Task 45 (Requirement 45.6): TIME, LOLWUT, LATENCY, WAITAOF, MEMORY's

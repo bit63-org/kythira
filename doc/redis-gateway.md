@@ -2462,10 +2462,11 @@ watch the gateway, without a client walking the keyspace.
   `errorstats` counts replies by error code, at most 128 codes.
 - `SLOWLOG GET [n]`, `LEN`, `RESET` and `HELP` (admin only) show this
   node's commands slower than `KYTHIRA_REDIS_SLOWLOG_SLOWER_THAN_US`.
-  An entry keeps the command name and its keys; every other argument is
-  replaced with `(redacted)`, so values and secrets never reach the log.
-  At most 32 arguments of 128 bytes each are kept. `AUTH`, `HELLO` and
-  `SLOWLOG` itself are never logged.
+  An entry keeps the command name, a subcommand (`CONFIG SET`) and the
+  keys; every other argument is replaced with `(redacted)`, so values and
+  secrets never reach the log. At most 32 arguments of 128 bytes each are
+  kept. `AUTH`, `HELLO` and the commands Redis flags `skip_slowlog`
+  (`EXEC`) are never logged; `SLOWLOG` itself is, as in Redis.
 
 ## Transactions
 
