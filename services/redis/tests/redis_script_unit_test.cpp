@@ -220,6 +220,38 @@ BOOST_AUTO_TEST_CASE(lcs_and_substr_in_a_script, *boost::unit_test::timeout(30))
                 redis_reply::error("ERR The specified keys must contain string values"));
 }
 
+BOOST_AUTO_TEST_CASE(sort_in_a_script, *boost::unit_test::timeout(30)) {
+    mem m;
+    const auto bulks = [](std::vector<std::string> items) {
+        std::vector<redis_reply> out;
+        for (auto& i : items) {
+            out.push_back(redis_reply::bulk(std::move(i)));
+        }
+        return redis_reply::array(std::move(out));
+    };
+    BOOST_CHECK(m.run("redis.call('RPUSH', KEYS[1], '3', '1', '2') "
+                      "return redis.call('SORT', KEYS[1])",
+                      {"l"}) == bulks({"1", "2", "3"}));
+    BOOST_CHECK(m.run("return redis.call('SORT_RO', KEYS[1], 'DESC', 'LIMIT', 0, 2)", {"l"}) ==
+                bulks({"3", "2"}));
+    // A set under a constant BY is sorted, as Redis sorts it in a script.
+    BOOST_CHECK(m.run("redis.call('SADD', KEYS[1], 'b', 'c', 'a') "
+                      "return redis.call('SORT', KEYS[1], 'BY', 'nosort')",
+                      {"s"}) == bulks({"a", "b", "c"}));
+    BOOST_CHECK(m.run("return redis.call('SORT', KEYS[1], 'ALPHA', 'DESC', 'STORE', KEYS[2])",
+                      {"s", "d"}) == redis_reply::integer(3));
+    BOOST_CHECK(m.run("return redis.call('LRANGE', KEYS[1], 0, -1)", {"d"}) ==
+                bulks({"c", "b", "a"}));
+    // Patterns name keys the script did not declare.
+    BOOST_CHECK(m.run("return redis.pcall('SORT', KEYS[1], 'BY', 'w_*')", {"l"}).is_error());
+    BOOST_CHECK(m.run("return redis.pcall('SORT', KEYS[1], 'GET', 'w_*')", {"l"}).is_error());
+    BOOST_CHECK(m.run("return redis.call('SORT', KEYS[1], 'GET', '#')", {"l"}) ==
+                bulks({"1", "2", "3"}));
+    BOOST_CHECK(
+        m.run("redis.call('SET', KEYS[1], 'x') return redis.pcall('SORT', KEYS[1])", {"str"}) ==
+        redis_reply::error("WRONGTYPE Operation against a key holding the wrong kind of value"));
+}
+
 BOOST_AUTO_TEST_CASE(redis_call_runs_the_appliers, *boost::unit_test::timeout(30)) {
     mem m;
     BOOST_CHECK(m.run("return redis.call('SET', KEYS[1], ARGV[1])", {"k"}, {"v"}) ==

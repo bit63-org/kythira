@@ -442,6 +442,10 @@ enum class acl_decision : std::uint8_t {
     if (upper_name == "PFMERGE") {
         return index == 0 ? read | write : read;
     }
+    // The key to sort, then a STORE destination (task 42).
+    if (upper_name == "SORT") {
+        return index == 0 ? read : write;
+    }
     // The source, then a STORE or STOREDIST destination (task 38).
     if (upper_name == "GEORADIUS" || upper_name == "GEORADIUSBYMEMBER") {
         return index == 0 ? read : write;

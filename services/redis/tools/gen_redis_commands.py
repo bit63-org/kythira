@@ -152,10 +152,11 @@ def validate(sections):
         if (first, last, step) != (0, 0, 0) and (first < 1 or step < 1):
             raise RegistryError(f"{where}: keys must be all zero or start at 1 with step >= 1")
         # A movable command names no keys here, except where Redis's own
-        # COMMAND INFO gives its first key (GEORADIUS: the source, with the
-        # STORE key found by command_keys).
+        # COMMAND INFO gives its first key (GEORADIUS and SORT: the source,
+        # with the STORE key found by command_keys).
         if ("movablekeys" in e["flags"] and (first, last, step) != (0, 0, 0)
-                and not e["name"].startswith("GEORADIUS")):
+                and not e["name"].startswith("GEORADIUS")
+                and not e["name"].startswith("SORT")):
             raise RegistryError(f"{where}: a movablekeys command has keys [0, 0, 0] here")
         if e["path"] not in PATHS:
             raise RegistryError(f"{where}: path must be one of {sorted(PATHS)}")

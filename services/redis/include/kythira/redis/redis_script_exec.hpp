@@ -47,6 +47,7 @@
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_hyperloglog.hpp>
 #include <kythira/redis/redis_lcs.hpp>
+#include <kythira/redis/redis_sort.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_server_identity.hpp>
@@ -728,6 +729,9 @@ private:
             return std::move(*r);
         }
         if (auto r = hll(info, a)) {
+            return std::move(*r);
+        }
+        if (auto r = sort(info, a)) {
             return std::move(*r);
         }
         if (auto r = string_write(id, name, a)) {
@@ -1535,6 +1539,60 @@ private:
             operands.emplace_back(redis_pfcount_operand{true, bytes.back()});
         }
         return evaluate_redis_pfcount(operands);
+    }
+
+    /// `SORT` and `SORT_RO` (task 42) on the script's view. A `BY` or
+    /// `GET` pattern names keys the script did not declare, which this
+    /// group may not hold, so a script refuses them (`GET #` and a
+    /// constant `BY` name none). A set sorted by a constant `BY` is sorted
+    /// `ALPHA`, as Redis does in a script. `STORE` is the record the front
+    /// end proposes, at level 12.
+    auto sort(const redis_command_info& info, std::span<const std::string> a)
+        -> std::optional<redis_reply> {
+        const auto id = static_cast<redis_command_id>(info.id);
+        if (id != redis_command_id::sort && id != redis_command_id::sort_ro) {
+            return std::nullopt;
+        }
+        auto parsed = parse_redis_sort(a, id == redis_command_id::sort_ro, true);
+        if (auto* error = std::get_if<redis_reply>(&parsed)) {
+            return std::move(*error);
+        }
+        const auto& q = std::get<redis_sort_query>(parsed);
+        const bool by_pattern = q._by && !q._dontsort;
+        const bool get_pattern =
+            std::ranges::any_of(q._gets, [](const std::string& g) { return g != "#"; });
+        if (by_pattern || get_pattern) {
+            return redis_reply::error(
+                "ERR SORT's BY and GET patterns are not allowed in a script on this gateway: the "
+                "keys they name are not declared");
+        }
+        if (q._store) {
+            if constexpr (requires { _store.format_level(); }) {
+                if (_store.format_level() < k_redis_sort_level) {
+                    return redis_reply::error(std::string(k_redis_format_gate_error));
+                }
+            }
+        }
+        redis_sort_source source;
+        if (auto e = _store.find(a[1]); live(e)) {
+            auto found = redis_sort_source_of(*e);
+            if (!found) {
+                return redis_reply::error(std::string(k_redis_wrongtype));
+            }
+            source = std::move(*found);
+        }
+        auto result = evaluate_redis_sort(
+            q, source, true,
+            [](const std::string&, const std::string*) -> std::optional<std::string> {
+                return std::nullopt;
+            });
+        if (result._error || !q._store) {
+            return redis_sort_reply(result);
+        }
+        auto args = redis_sort_store_args(*q._store, result, 0, 0);
+        args[1] = max_bytes();
+        args[2] = max_count();
+        return exec(redis_command_id::sort, std::move(args));
     }
 
     auto collection_write(redis_command_id id, std::span<const std::string> a)

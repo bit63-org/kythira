@@ -572,6 +572,18 @@ namespace detail {
                 add(zset, id == c::zpopmin ? "zpopmin" : "zpopmax", key);
             }
             break;
+        case c::sort:
+            // SORT … STORE (task 42): Redis's sortstore, a list event, or
+            // del when the result was empty.
+            if (reply._kind != redis_reply_kind::integer) {
+                break;
+            }
+            if (reply._integer == 0) {
+                add(generic, "del", key);
+            } else {
+                add(list, "sortstore", key);
+            }
+            break;
         case c::geosearchstore:
         case c::georadius:
         case c::georadiusbymember:

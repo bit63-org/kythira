@@ -14,6 +14,7 @@
 #include <kythira/redis/redis_bitmap.hpp>
 #include <kythira/redis/redis_hyperloglog.hpp>
 #include <kythira/redis/redis_lcs.hpp>
+#include <kythira/redis/redis_sort.hpp>
 #include <kythira/redis/redis_geo.hpp>
 #include <kythira/redis/redis_cluster.hpp>
 #include <kythira/redis/redis_keyspace_move.hpp>
@@ -1467,6 +1468,12 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         auto as_getrange = cmd;
         as_getrange._argv[0] = "GETRANGE";
         return handle_getrange(s, as_getrange, true);
+    }
+    if (upper == "SORT" || upper == "SORT_RO") {
+        if (auto e = arity(2, std::numeric_limits<std::size_t>::max())) {
+            return *e;
+        }
+        return handle_sort(s, *find_redis_command(upper), cmd);
     }
     if (upper == "LCS") {
         if (auto e = arity(3, std::numeric_limits<std::size_t>::max())) {
@@ -8441,6 +8448,169 @@ auto redis_front_end<Host, Logger, Metrics>::handle_lcs(session& s, const resp_c
     return render_redis_reply(
         evaluate_redis_lcs(operands[0], operands[1], std::span<const std::string>(a).subspan(3)),
         s._writer.version());
+}
+
+/// `SORT` and `SORT_RO` (task 42). The sort runs here on the key's
+/// elements as this front end reads them; a `STORE` writes the sorted
+/// list through an `exec` record that carries it, so the destination may
+/// be in any group (as `GEOSEARCHSTORE`'s, deviation D12). `BY` and `GET`
+/// patterns name keys the command does not declare: each is read where it
+/// lives, allowed in another group than the sorted key's only with
+/// transactions on, else `-CROSSSLOT` (deviation D15).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_sort(session& s, const redis_command_info& info,
+                                                         const resp_command& cmd) -> std::string {
+    const auto id = static_cast<redis_command_id>(info.id);
+    const auto& a = cmd._argv;
+    const std::string upper(info.name);
+    const bool readonly = id == redis_command_id::sort_ro;
+    // The keys Redis's ACL finds before the command runs (sortGetKeys):
+    // the key to sort, then the last STORE key.
+    std::vector<std::string_view> acl_keys{a[1]};
+    if (!readonly) {
+        if (const auto at = redis_sort_store_key(a)) {
+            acl_keys.emplace_back(a[*at]);
+        }
+    }
+    if (auto e = authorize(s, upper, acl_keys)) {
+        return *e;
+    }
+    // Patterns read any key, so Redis allows them only to a user who may
+    // read every key.
+    const bool full_key_access =
+        !s._identity || redis_acl::key_permits(*s._identity, "", redis_key_access::read);
+    auto parsed = parse_redis_sort(a, readonly, full_key_access);
+    if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+        return render_redis_reply(*refusal, s._writer.version());
+    }
+    const auto& q = std::get<redis_sort_query>(parsed);
+    if (q._store) {
+        if (auto refused = format_refusal(s, *q._store, k_redis_sort_level)) {
+            return *refused;
+        }
+    }
+
+    // The key's elements, read here or from its node: the sort runs here
+    // either way, so the command never travels under another user.
+    redis_sort_source source;
+    auto source_read = read_local(s, a[1]);
+    if (source_read._error.empty()) {
+        if (source_read._entry && !is_expired(*source_read._entry)) {
+            auto found = redis_sort_source_of(*source_read._entry);
+            if (!found) {
+                return s._writer.error(std::string(k_redis_wrongtype));
+            }
+            source = std::move(*found);
+        }
+    } else if (!source_read._forward_to) {
+        return source_read._error;
+    } else {
+        // Another node's key: as a list, else as a sorted set or a set.
+        auto reply = forward_argv({"LRANGE", a[1], "0", "-1"}, *source_read._forward_to, "LRANGE");
+        auto tree = reply ? parse_resp2_reply(*reply) : std::nullopt;
+        if (!tree) {
+            return source_read._error;
+        }
+        if (tree->_kind == redis_reply_kind::array) {
+            source._kind = tree->_elements.empty() ? redis_sort_source_kind::none
+                                                   : redis_sort_source_kind::list;
+            for (auto& e : tree->_elements) {
+                source._elements.push_back(std::move(e._text));
+            }
+        } else if (!tree->is_error() || !tree->_text.starts_with("WRONGTYPE")) {
+            return *reply;
+        } else {
+            auto in = zset_input_of(s, a[1]);
+            if (auto* e = std::get_if<std::string>(&in)) {
+                return *e;
+            }
+            const auto& input = std::get<zset_input>(in);
+            if (input._zset) {
+                source._kind = redis_sort_source_kind::zset;
+                input._zset->visit(0, input._zset->size(),
+                                   [&](std::size_t, const redis_zset_entry& z) {
+                                       source._elements.push_back(z._member);
+                                       return true;
+                                   });
+            } else if (input._set) {
+                source._kind = redis_sort_source_kind::set;
+                input._set->for_each([&](const std::string& m) { source._elements.push_back(m); });
+            }
+        }
+    }
+
+    // A pattern's key: a string's bytes, or a hash's field; anything else
+    // (or no key) reads as missing, as Redis's lookupKeyByPattern does.
+    const auto sorted_group = data().group_of(a[1]);
+    bool crossed = false;
+    std::optional<std::string> failed;
+    const auto lookup = [&](const std::string& key,
+                            const std::string* field) -> std::optional<std::string> {
+        if (crossed || failed) {
+            return std::nullopt;
+        }
+        if (data().group_of(key) != sorted_group && !_config._transactions) {
+            crossed = true;
+            return std::nullopt;
+        }
+        auto r = read_local(s, key);
+        if (r._error.empty()) {
+            if (!r._entry || is_expired(*r._entry)) {
+                return std::nullopt;
+            }
+            if (field != nullptr) {
+                if constexpr (requires { r._entry->_hash; }) {
+                    if (redis_entry_type(*r._entry) == redis_value_type::hash) {
+                        if (const auto* v = r._entry->_hash->find(*field)) {
+                            return *v;
+                        }
+                    }
+                }
+                return std::nullopt;
+            }
+            if (redis_entry_type(*r._entry) != redis_value_type::string) {
+                return std::nullopt;
+            }
+            auto bytes = value_access::read(r._context, *r._entry);
+            if (!bytes) {
+                return std::string{};
+            }
+            const auto v = bytes->view();
+            return std::string(reinterpret_cast<const char*>(v.data()), v.size());
+        }
+        if (!r._forward_to) {
+            failed = r._error;
+            return std::nullopt;
+        }
+        auto reply = field != nullptr ? forward_argv({"HGET", key, *field}, *r._forward_to, "HGET")
+                                      : forward_argv({"GET", key}, *r._forward_to, "GET");
+        auto tree = reply ? parse_resp2_reply(*reply) : std::nullopt;
+        if (!tree) {
+            failed = r._error;
+            return std::nullopt;
+        }
+        if (tree->_kind == redis_reply_kind::bulk) {
+            return std::move(tree->_text);
+        }
+        if (tree->_kind != redis_reply_kind::null &&
+            !(tree->is_error() && tree->_text.starts_with("WRONGTYPE"))) {
+            failed = *reply;
+        }
+        return std::nullopt;
+    };
+    auto result = evaluate_redis_sort(q, source, false, lookup);
+    if (failed) {
+        return *failed;
+    }
+    if (crossed) {
+        return s._writer.error("CROSSSLOT Keys in request don't hash to the same slot");
+    }
+    if (result._error || !q._store) {
+        return render_redis_reply(redis_sort_reply(result), s._writer.version());
+    }
+    auto args = redis_sort_store_args(*q._store, result, _config._max_collection_bytes,
+                                      _config._max_collection_elements);
+    return propose_exec(s, cmd, *q._store, id, std::move(args), true);
 }
 
 template<typename Host, typename Logger, typename Metrics>

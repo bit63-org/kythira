@@ -3439,6 +3439,59 @@ BOOST_AUTO_TEST_CASE(lcs_and_substr, *boost::unit_test::timeout(180)) {
                       "-ERR value is not an integer or out of range\r\n");
 }
 
+// Task 42: SORT and SORT_RO from a follower. The weights and hashes a
+// pattern names sit on the sorted key's group; a pattern that reaches the
+// other group ("a/...") needs transactions, which this cluster lacks, so
+// it answers CROSSSLOT (deviation D15). A STORE writes the list through
+// one record, so its destination may be on either group.
+BOOST_AUTO_TEST_CASE(sort_commands, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_sort_level) {
+        return;
+    }
+    auto c = typed_cluster();
+    raise_both_groups(*c);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+
+    BOOST_CHECK_EQUAL(call({"RPUSH", "sccache/s", "3", "1", "2"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(call({"SORT", "sccache/s"}), "*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n");
+    BOOST_CHECK_EQUAL(call({"SORT_RO", "sccache/s", "DESC", "LIMIT", "0", "2"}),
+                      "*2\r\n$1\r\n3\r\n$1\r\n2\r\n");
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/w_1", "30"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/w_2", "10"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/w_3", "20"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"HSET", "sccache/h_2", "f", "two"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"SORT", "sccache/s", "BY", "sccache/w_*", "GET", "#", "GET", "sccache/h_*->f"}),
+        "*6\r\n$1\r\n2\r\n$3\r\ntwo\r\n$1\r\n3\r\n$-1\r\n$1\r\n1\r\n$-1\r\n");
+    BOOST_CHECK_EQUAL(call({"SORT", "sccache/s", "BY", "a/w_*"}),
+                      "-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+    BOOST_CHECK_EQUAL(call({"SORT", "sccache/s", "GET", "a/w_*"}),
+                      "-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+    // STORE, onto either group; an empty result deletes the destination.
+    BOOST_CHECK_EQUAL(call({"SORT", "sccache/s", "DESC", "STORE", "a/dst"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(call({"LRANGE", "a/dst", "0", "-1"}),
+                      "*3\r\n$1\r\n3\r\n$1\r\n2\r\n$1\r\n1\r\n");
+    BOOST_CHECK_EQUAL(call({"SORT", "sccache/s", "BY", "sccache/w_*", "STORE", "sccache/dst"}),
+                      ":3\r\n");
+    BOOST_CHECK_EQUAL(call({"LRANGE", "sccache/dst", "0", "-1"}),
+                      "*3\r\n$1\r\n2\r\n$1\r\n3\r\n$1\r\n1\r\n");
+    BOOST_CHECK_EQUAL(call({"SORT", "sccache/none", "STORE", "a/dst"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"EXISTS", "a/dst"}), ":0\r\n");
+    // Errors in Redis's order: options first, then the key's type.
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/str", "x"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"SORT", "sccache/str", "BOGUS"}), "-ERR syntax error\r\n");
+    BOOST_CHECK_EQUAL(call({"SORT", "sccache/str"}),
+                      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+    BOOST_CHECK_EQUAL(call({"SORT_RO", "sccache/s", "STORE", "a/dst"}), "-ERR syntax error\r\n");
+    BOOST_CHECK_EQUAL(call({"SADD", "sccache/set", "b", "a"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(call({"SORT", "sccache/set"}),
+                      "-ERR One or more scores can't be converted into double\r\n");
+    BOOST_CHECK_EQUAL(call({"SORT", "sccache/set", "ALPHA"}), "*2\r\n$1\r\na\r\n$1\r\nb\r\n");
+    BOOST_CHECK_EQUAL(call({"SORT"}), "-ERR wrong number of arguments for 'sort' command\r\n");
+}
+
 // Task 39: streams from a follower, with Redis 7.4's bytes. IDs given as
 // `*` come from the command time (the record's `t`), so every replica
 // assigns the same one; a trimmed-to-empty stream stays a key, as in

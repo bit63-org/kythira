@@ -1142,6 +1142,8 @@ protected:
     /// `LCS key1 key2 [options]` (task 42): both keys read where they
     /// are, the answer computed here.
     auto handle_lcs(session& s, const resp_command& cmd) -> std::string;
+    auto handle_sort(session& s, const redis_command_info& info, const resp_command& cmd)
+        -> std::string;
 
     // ---- the SCAN family (redis-general-data-types task 12) ---------------
 

@@ -819,6 +819,8 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         // Phase 3 task 42: shapes arrive with the rest of the task (42d).
         {"LCS", "phase 3 task 42; shapes arrive in 42d, checked by the LCS unit test"},
         {"SUBSTR", "phase 3 task 42; shapes arrive in 42d, checked by the LCS unit test"},
+        {"SORT", "phase 3 task 42; shapes arrive in 42d, checked by the SORT unit test"},
+        {"SORT_RO", "phase 3 task 42; shapes arrive in 42d, checked by the SORT unit test"},
     };
     return table;
 }

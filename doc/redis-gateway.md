@@ -885,7 +885,7 @@ destination first), which cluster clients ask before
 | Group | Commands |
 |---|---|
 | string | `GET` `SET` `SETEX` `STRLEN` `GETRANGE` `MGET` `MSET`, and † `APPEND` `DECR` `DECRBY` `GETDEL` `GETEX` `GETSET` `INCR` `INCRBY` `INCRBYFLOAT` `MSETNX` `PSETEX` `SETNX` `SETRANGE`, and the phase 3 `LCS` `SUBSTR` (at any format level: they store nothing new) |
-| generic | `DEL` `EXISTS` `TTL`, and † `COPY` `EXPIRE` `EXPIREAT` `EXPIRETIME` `KEYS` `OBJECT` `PERSIST` `PEXPIRE` `PEXPIREAT` `PEXPIRETIME` `PTTL` `RANDOMKEY` `RENAME` `RENAMENX` `SCAN` `TOUCH` `TYPE` `UNLINK` |
+| generic | `DEL` `EXISTS` `TTL`, and † `COPY` `EXPIRE` `EXPIREAT` `EXPIRETIME` `KEYS` `OBJECT` `PERSIST` `PEXPIRE` `PEXPIREAT` `PEXPIRETIME` `PTTL` `RANDOMKEY` `RENAME` `RENAMENX` `SCAN` `TOUCH` `TYPE` `UNLINK`, and the phase 3 `SORT` `SORT_RO` (`SORT … STORE` at format level 12) |
 | hash | † `HSET` `HSETNX` `HMSET` `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN` |
 | set | † `SADD` `SREM` `SISMEMBER` `SMISMEMBER` `SMEMBERS` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERCARD` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SSCAN` |
 | list | † `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LRANGE` `LSET` `LINSERT` `LREM` `LTRIM` `LPOS` `LMOVE` `RPOPLPUSH` `LMPOP` |
@@ -905,7 +905,19 @@ level 8 (streams: 9, their consumer groups: 10, the bit and HyperLogLog commands
 `LCS` reads its two keys where they are, in one group or two, and
 computes the answer on the node the client talks to, with Redis 7.4's
 table and walk, so its `IDX` ranges are Redis's to the byte; `SUBSTR` is
-`GETRANGE` under its old name, as in Redis. The
+`GETRANGE` under its old name, as in Redis. `SORT` and `SORT_RO` sort on
+the node the client talks to, with Redis 7.4's options, order and errors;
+the keys a `BY` or `GET` pattern names are read where they live, and must
+be on the sorted key's group unless transactions are on, else the answer
+is `-CROSSSLOT` (D15). As in Redis, a pattern needs a user who may read
+every key. `STORE` writes the sorted list through one log entry that
+carries it, so the destination may be on any group; scripts refuse `BY`
+and `GET` patterns, since the keys they name are not declared. Where
+Redis leaves an order unspecified (a set under a constant `BY`, or equal
+`ALPHA` weights), Kythira gives the set's byte order, and an element
+whose score is out of a double's range is refused on its own, where
+Redis 7.4 can also refuse a later `SORT` after one (it reads a stale
+`errno`). The
 rest of Redis is later phase 3 tasks; until they ship they answer `unknown command`, exactly as
 a command Redis does not know.
 

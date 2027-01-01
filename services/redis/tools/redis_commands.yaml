@@ -2667,4 +2667,26 @@ commands:
     path: R
     status: shipped
     task: 42
+  - name: SORT
+    id: 302
+    group: generic
+    since: 1.0.0
+    arity: -2
+    flags: [write, denyoom, movablekeys]
+    acl: [write, set, sortedset, list, slow, dangerous]
+    keys: [1, 1, 1]
+    path: M
+    status: shipped
+    task: 42
+  - name: SORT_RO
+    id: 303
+    group: generic
+    since: 7.0.0
+    arity: -2
+    flags: [readonly, movablekeys]
+    acl: [read, set, sortedset, list, slow, dangerous]
+    keys: [1, 1, 1]
+    path: M
+    status: shipped
+    task: 42
 retired: []

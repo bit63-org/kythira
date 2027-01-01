@@ -25,6 +25,7 @@
 #include <kythira/redis/redis_command_types.hpp>
 #include <kythira/redis/redis_geo.hpp>
 #include <kythira/redis/redis_key_order.hpp>
+#include <kythira/redis/redis_sort.hpp>
 
 #include <openssl/evp.h>
 
@@ -65,7 +66,8 @@ template<typename Range>
 /// numkeys key...`, `LMPOP`/`SINTERCARD` and the sorted-set `ZMPOP`,
 /// `ZUNION`, `ZINTER`, `ZDIFF` and `ZINTERCARD numkeys key...`, and the
 /// `Z*STORE destination numkeys key...` forms, and `GEORADIUS` and
-/// `GEORADIUSBYMEMBER` (the source and any `STORE` key), `XREAD`'s and
+/// `GEORADIUSBYMEMBER` (the source and any `STORE` key), `SORT` (the same),
+/// `XREAD`'s and
 /// `XREADGROUP`'s streams (the first half of what follows `STREAMS`), and
 /// the key of `XINFO` and `XGROUP`, third. Another movable
 /// command names no keys here. A malformed count names none either: the
@@ -82,6 +84,19 @@ template<typename Range>
         }
         if (const auto at = redis_geo::radius_store_key(argv)) {
             keys.emplace_back(argv[*at]);
+        }
+        return keys;
+    }
+    // The key to sort, then a STORE destination (task 42; SORT_RO has
+    // none).
+    if (info.name == "SORT" || info.name == "SORT_RO") {
+        if (args > 1) {
+            keys.emplace_back(argv[1]);
+        }
+        if (info.name == "SORT") {
+            if (const auto at = redis_sort_store_key(argv)) {
+                keys.emplace_back(argv[*at]);
+            }
         }
         return keys;
     }
