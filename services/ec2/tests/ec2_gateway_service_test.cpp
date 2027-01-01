@@ -8,7 +8,10 @@
 // describes with filters, and ClientToken retries. Elastic IPs
 // (Requirements 19.1, 19.3 and 19.5): allocated from the region's pool,
 // associated only in a VPC with an internet gateway, moved with
-// AllowReassociation, freed when their interface goes.
+// AllowReassociation, freed when their interface goes. NAT gateways
+// (Requirement 19.6): an interface in the subnet and the address,
+// `failed` without an internet gateway, routes that go blackhole when
+// the gateway is deleted.
 
 #define BOOST_TEST_MODULE ec2_gateway_service_test
 #include <boost/test/unit_test.hpp>
@@ -421,4 +424,131 @@ BOOST_AUTO_TEST_CASE(the_edge_group_keeps_addresses_across_snapshots) {
         b.apply(ec2::encode_command(ec2::disassociate_address_command{me, 0, 50}), ++index));
     BOOST_TEST(dropped.ok());
     BOOST_TEST(b.address_on(50, 0x0A090105U) == nullptr);
+}
+
+BOOST_FIXTURE_TEST_CASE(nat_gateways_hold_an_address_and_an_interface, fixture) {
+    const auto vpc = make_vpc("10.8.0.0/16");
+    const auto subnet = make_subnet(vpc, "10.8.1.0/24");
+    const auto table = main_table(vpc);
+    const auto alloc = element(ok("Action=AllocateAddress"), "allocationId");
+
+    // Without an internet gateway it fails, as EC2 shows it, and leaves no
+    // interface behind; the address stays free.
+    const auto failed = ok("Action=CreateNatGateway&SubnetId=" + subnet + "&AllocationId=" + alloc);
+    BOOST_TEST(element(failed, "state") == "failed");
+    BOOST_TEST(element(failed, "failureCode") == "Gateway.NotAttached");
+    BOOST_TEST(count(ok("Action=DescribeNetworkInterfaces"), "<networkInterfaceId>") == 0U);
+    BOOST_TEST(
+        element(ok("Action=DescribeAddresses&AllocationId.1=" + alloc), "associationId").empty());
+
+    const auto igw = make_igw();
+    ok("Action=AttachInternetGateway&InternetGatewayId=" + igw + "&VpcId=" + vpc);
+    const auto made = ok("Action=CreateNatGateway&SubnetId=" + subnet + "&AllocationId=" + alloc +
+                         "&PrivateIpAddress=10.8.1.50&ClientToken=nat-1");
+    BOOST_TEST(element(made, "state") == "available");
+    BOOST_TEST(element(made, "privateIp") == "10.8.1.50");
+    BOOST_TEST(element(made, "publicIp") == "198.51.100.1");
+    const auto nat = element(made, "natGatewayId");
+    const auto eni = element(made, "networkInterfaceId");
+    BOOST_TEST(nat.starts_with("nat-"));
+    // A retried ClientToken answers the same gateway.
+    BOOST_TEST(element(ok("Action=CreateNatGateway&SubnetId=" + subnet + "&AllocationId=" + alloc +
+                          "&PrivateIpAddress=10.8.1.50&ClientToken=nat-1"),
+                       "natGatewayId") == nat);
+    BOOST_TEST(code("Action=CreateNatGateway&SubnetId=" + subnet + "&AllocationId=" + alloc) ==
+               "Resource.AlreadyAssociated");
+    BOOST_TEST(code("Action=CreateNatGateway&SubnetId=" + subnet + "&AllocationId=" + alloc +
+                    "&ConnectivityType=private") == "UnsupportedOperation");
+
+    // Its interface is requester-managed and goes only with it; its
+    // address is held until then.
+    const auto interface = ok("Action=DescribeNetworkInterfaces&NetworkInterfaceId.1=" + eni);
+    BOOST_TEST(element(interface, "interfaceType") == "nat_gateway");
+    BOOST_TEST(element(interface, "requesterManaged") == "true");
+    BOOST_TEST(code("Action=DeleteNetworkInterface&NetworkInterfaceId=" + eni) ==
+               "OperationNotPermitted");
+    const auto assoc =
+        element(ok("Action=DescribeAddresses&AllocationId.1=" + alloc), "associationId");
+    BOOST_TEST(code("Action=DisassociateAddress&AssociationId=" + assoc) ==
+               "OperationNotPermitted");
+    BOOST_TEST(code("Action=DetachInternetGateway&InternetGatewayId=" + igw + "&VpcId=" + vpc) ==
+               "DependencyViolation");
+
+    // A route to it, in the describe and its filter.
+    ok("Action=CreateRoute&RouteTableId=" + table +
+       "&DestinationCidrBlock=0.0.0.0/0&NatGatewayId=" + nat);
+    BOOST_TEST(code("Action=CreateRoute&RouteTableId=" + table +
+                    "&DestinationIpv6CidrBlock=::/0&NatGatewayId=" + nat) != "");
+    BOOST_TEST(route_state(table, "destinationCidrBlock", "0.0.0.0/0") == "active");
+    BOOST_TEST(count(ok("Action=DescribeRouteTables&Filter.1.Name=route.nat-gateway-id"
+                        "&Filter.1.Value.1=" +
+                        nat),
+                     "<routeSet>") == 1U);
+    const auto listed =
+        ok("Action=DescribeNatGateways&Filter.1.Name=vpc-id&Filter.1.Value.1=" + vpc +
+           "&Filter.2.Name=state&Filter.2.Value.1=available");
+    BOOST_TEST(count(listed, "<natGatewayId>") == 1U);
+    BOOST_TEST(count(ok("Action=DescribeNatGateways"), "<natGatewayId>") == 2U);  // + failed
+
+    // Deleted: the route goes blackhole, the interface and association go,
+    // and the record stays visible as deleted.
+    BOOST_TEST(element(ok("Action=DeleteNatGateway&NatGatewayId=" + nat), "natGatewayId") == nat);
+    BOOST_TEST(route_state(table, "destinationCidrBlock", "0.0.0.0/0") == "blackhole");
+    BOOST_TEST(count(ok("Action=DescribeNetworkInterfaces"), "<networkInterfaceId>") == 0U);
+    BOOST_TEST(
+        element(ok("Action=DescribeAddresses&AllocationId.1=" + alloc), "associationId").empty());
+    BOOST_TEST(element(ok("Action=DescribeNatGateways&NatGatewayId.1=" + nat), "state") ==
+               "deleted");
+    ok("Action=DeleteNatGateway&NatGatewayId=" + nat);  // again: nothing left to do
+    BOOST_TEST(code("Action=DeleteNatGateway&NatGatewayId=nat-0123456789abcdef0") ==
+               "NatGatewayNotFound");
+    ok("Action=DetachInternetGateway&InternetGatewayId=" + igw + "&VpcId=" + vpc);
+    ok("Action=ReleaseAddress&AllocationId=" + alloc);
+}
+
+BOOST_AUTO_TEST_CASE(the_network_group_keeps_nat_gateway_entries) {
+    const std::string me = "111122223333";
+    ec2::network_state_machine a;
+    std::uint64_t index = 0;
+    const auto run = [&](const ec2::network_command& c) {
+        const auto bytes = ec2::encode_command(c);
+        BOOST_TEST((ec2::encode_command(ec2::decode_network_command(bytes)) == bytes));
+        return ec2::decode_network_result(a.apply(bytes, ++index));
+    };
+    ec2::create_vpc_command v;
+    v._account = me;
+    v._vpc_id = 1;
+    v._vni = 100;
+    v._cidr = {0x0A080000U, 16};
+    v._main_table_id = 2;
+    v._block_association_id = 7;
+    v._main_association_id = 3;
+    BOOST_TEST(run(v).ok());
+    ec2::create_subnet_command s;
+    s._account = me;
+    s._subnet_id = 4;
+    s._vpc_id = 1;
+    s._zone = "us-east-1a";
+    s._cidr = {0x0A080100U, 24};
+    BOOST_TEST(run(s).ok());
+    ec2::create_nat_gateway_command n;
+    n._account = me;
+    n._nat_id = 5;
+    n._interface._account = me;
+    n._interface._interface_id = 6;
+    n._interface._subnet_id = 4;
+    n._interface._enforced = false;
+    n._interface._ipv6_subnet_default = false;
+    const auto made = run(n);
+    BOOST_TEST(made.ok());
+    BOOST_TEST(run(n)._duplicate);
+    BOOST_TEST(a.nat_of_interface(6)->_id == 5U);
+    BOOST_TEST(run(ec2::delete_interface_command{me, 6})._code == "OperationNotPermitted");
+    ec2::network_state_machine b;
+    b.restore_from_snapshot(a.get_state(), index);
+    BOOST_TEST((b.get_state() == a.get_state()));
+    BOOST_TEST(b.find_nat_gateway(5)->_interface_id == 6U);
+    BOOST_TEST(run(ec2::delete_nat_gateway_command{me, 5}).ok());
+    BOOST_TEST(a.find_interface(6) == nullptr);
+    BOOST_TEST(run(ec2::delete_nat_gateway_command{me, 5})._code == "NatGatewayNotFound");
 }

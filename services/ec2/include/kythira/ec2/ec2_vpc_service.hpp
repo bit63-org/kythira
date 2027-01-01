@@ -968,6 +968,8 @@ private:
             } else if (r._target == route_target::egress_only_internet_gateway) {
                 x.element("egressOnlyInternetGatewayId",
                           render_id(id_kind::egress_only_internet_gateway, r._interface_id));
+            } else if (r._target == route_target::nat_gateway) {
+                x.element("natGatewayId", render_id(id_kind::nat_gateway, r._interface_id));
             } else {
                 if (r._instance_id != 0) {
                     x.element("instanceId", render_id(id_kind::instance, r._instance_id))
@@ -1029,7 +1031,7 @@ private:
             .element("availabilityZone", s._zone)
             .element("description", i._description)
             .element("ownerId", i._account)
-            .boolean("requesterManaged", false)
+            .boolean("requesterManaged", sm.nat_of_interface(i._id) != nullptr)
             .element("status", i._attachment ? "in-use" : "available")
             .element("macAddress", vpc_detail::mac_text(i._mac))
             .element("privateIpAddress", vpc_detail::text4(i._ipv4.front()))
@@ -1082,7 +1084,8 @@ private:
         aws_ec2::item_list(w, "ipv6AddressesSet", i._ipv6, [](auto& x, const ipv6_address& a) {
             x.element("ipv6Address", vpc_detail::text6(a));
         });
-        w.element("interfaceType", "interface");
+        w.element("interfaceType",
+                  sm.nat_of_interface(i._id) != nullptr ? "nat_gateway" : "interface");
     }
 
     // ---- describes ------------------------------------------------------------------------
@@ -1365,6 +1368,8 @@ private:
                            r._target == route_target::egress_only_internet_gateway) {
                     out.push_back(
                         render_id(id_kind::egress_only_internet_gateway, r._interface_id));
+                } else if (n == "route.nat-gateway-id" && r._target == route_target::nat_gateway) {
+                    out.push_back(render_id(id_kind::nat_gateway, r._interface_id));
                 } else if (n == "route.state") {
                     out.emplace_back(sm.route_active(r, sm.vpcs().at(t._vpc_id)) ? "active"
                                                                                  : "blackhole");
@@ -1383,8 +1388,8 @@ private:
              "association.route-table-id", "association.subnet-id", "owner-id", "route-table-id",
              "route.destination-cidr-block", "route.destination-ipv6-cidr-block",
              "route.egress-only-internet-gateway-id", "route.gateway-id", "route.instance-id",
-             "route.network-interface-id", "route.origin", "route.state", "tag:", "tag-key",
-             "tag-value", "vpc-id"},
+             "route.nat-gateway-id", "route.network-interface-id", "route.origin", "route.state",
+             "tag:", "tag-key", "tag-value", "vpc-id"},
             100,
             [](const network_state_machine& sm) {
                 std::vector<const route_table_record*> out;
@@ -2045,8 +2050,8 @@ private:
             return c;
         }
         for (const auto* name :
-             {"NatGatewayId", "TransitGatewayId", "LocalGatewayId", "CarrierGatewayId",
-              "VpcPeeringConnectionId", "VpcEndpointId", "CoreNetworkArn", "OdbNetworkArn"}) {
+             {"TransitGatewayId", "LocalGatewayId", "CarrierGatewayId", "VpcPeeringConnectionId",
+              "VpcEndpointId", "CoreNetworkArn", "OdbNetworkArn"}) {
             if (p.has(name)) {
                 return vpc_detail::unsupported(std::string(name) +
                                                " route targets are not supported yet; route to "
@@ -2057,7 +2062,9 @@ private:
         const auto inst = p.get("InstanceId");
         const auto gateway = p.get("GatewayId");
         const auto egress = p.get("EgressOnlyInternetGatewayId");
-        const int targets = (nic ? 1 : 0) + (inst ? 1 : 0) + (gateway ? 1 : 0) + (egress ? 1 : 0);
+        const auto nat = p.get("NatGatewayId");
+        const int targets =
+            (nic ? 1 : 0) + (inst ? 1 : 0) + (gateway ? 1 : 0) + (egress ? 1 : 0) + (nat ? 1 : 0);
         if (targets != 1) {
             return aws_ec2::make_error(aws_ec2::codes::invalid_parameter_combination,
                                        "Exactly one route target must be given.");
@@ -2074,6 +2081,15 @@ private:
                 return id.err();
             }
             c._gateway_kind = route_target::internet_gateway;
+            c._gateway_id = *id;
+            return c;
+        }
+        if (nat) {
+            auto id = vpc_detail::required_id(p, "NatGatewayId", id_kind::nat_gateway);
+            if (!id) {
+                return id.err();
+            }
+            c._gateway_kind = route_target::nat_gateway;
             c._gateway_id = *id;
             return c;
         }

@@ -250,9 +250,10 @@ enum class route_target : std::uint8_t {
     network_interface,
     internet_gateway,              ///< the VPC's attached `igw-` (task 17a)
     egress_only_internet_gateway,  ///< the VPC's `eigw-`, IPv6 only (task 17a)
+    nat_gateway,                   ///< a `nat-` of the VPC, IPv4 only (task 17a)
 };
 inline constexpr std::uint8_t k_max_route_target =
-    static_cast<std::uint8_t>(route_target::egress_only_internet_gateway);
+    static_cast<std::uint8_t>(route_target::nat_gateway);
 
 /// How a route was made, as `DescribeRouteTables` shows it (`Origin`).
 enum class route_origin : std::uint8_t {
@@ -440,6 +441,23 @@ struct egress_gateway_record {
     tag_map _tags{};
     friend auto operator==(const egress_gateway_record&, const egress_gateway_record&)
         -> bool = default;
+};
+
+/// antikythera's `max_vpc_nat_gateways`: the NAT gateways one `VpcConfig`
+/// lists (the frames test checks the two agree).
+inline constexpr std::size_t k_max_vpc_nat_gateways = 16;
+
+/// A NAT gateway as its VPC sees it (task 17a): the requester-managed
+/// interface in its subnet that holds its private address, which routes
+/// and `VpcConfig` name. Its state, Elastic IP and tags are regional (the
+/// edge group).
+struct nat_gateway_entry {
+    std::uint64_t _id = 0;  ///< nat-
+    std::uint64_t _vpc_id = 0;
+    std::uint64_t _subnet_id = 0;
+    std::uint64_t _interface_id = 0;
+    std::string _account{};
+    friend auto operator==(const nat_gateway_entry&, const nat_gateway_entry&) -> bool = default;
 };
 
 // ---- commands ---------------------------------------------------------------
@@ -703,6 +721,20 @@ struct delete_egress_gateway_command {
     std::uint64_t _gateway_id = 0;
 };
 
+/// CreateNatGateway's VPC half: the gateway's interface (made as
+/// CreateNetworkInterface would, but owned by the gateway) and its entry.
+struct create_nat_gateway_command {
+    std::string _account{};
+    std::uint64_t _nat_id = 0;
+    create_interface_command _interface{};
+};
+/// DeleteNatGateway's VPC half: the interface goes, routes to the gateway
+/// stay and read `blackhole`.
+struct delete_nat_gateway_command {
+    std::string _account{};
+    std::uint64_t _nat_id = 0;
+};
+
 using network_command = std::variant<
     create_vpc_command, delete_vpc_command, associate_vpc_cidr_command,
     disassociate_vpc_cidr_command, create_subnet_command, delete_subnet_command,
@@ -715,7 +747,7 @@ using network_command = std::variant<
     delete_security_group_command, authorize_rules_command, revoke_rules_command,
     modify_rules_command, rule_descriptions_command, set_interface_groups_command,
     attach_internet_gateway_command, detach_internet_gateway_command, create_egress_gateway_command,
-    delete_egress_gateway_command>;
+    delete_egress_gateway_command, create_nat_gateway_command, delete_nat_gateway_command>;
 
 /// What a command did. An empty `_code` is success.
 struct network_result {
@@ -980,6 +1012,13 @@ inline constexpr std::uint8_t k_network_command_version = 1;
                 put(w, v._tags);
             } else if constexpr (std::is_same_v<T, delete_egress_gateway_command>) {
                 w.str(v._account).u64(v._gateway_id);
+            } else if constexpr (std::is_same_v<T, create_nat_gateway_command>) {
+                // The interface as its own encoded command, so its
+                // trailing-field rules hold inside this one.
+                w.str(v._account).u64(v._nat_id);
+                w.bytes(encode_command(network_command{v._interface}));
+            } else if constexpr (std::is_same_v<T, delete_nat_gateway_command>) {
+                w.str(v._account).u64(v._nat_id);
             }
         },
         c);
@@ -1332,6 +1371,26 @@ inline constexpr std::uint8_t k_network_command_version = 1;
             out = std::move(c);
             break;
         }
+        case 34: {
+            create_nat_gateway_command c;
+            c._account = r.str();
+            c._nat_id = r.u64();
+            const auto inner = r.bytes();
+            auto cmd = decode_network_command(inner);
+            if (!std::holds_alternative<create_interface_command>(cmd)) {
+                throw ec2_codec_error("ec2 codec: a NAT gateway command holds no interface");
+            }
+            c._interface = std::get<create_interface_command>(std::move(cmd));
+            out = std::move(c);
+            break;
+        }
+        case 35: {
+            delete_nat_gateway_command c;
+            c._account = r.str();
+            c._nat_id = r.u64();
+            out = std::move(c);
+            break;
+        }
         default:
             throw ec2_codec_error("ec2 codec: unknown network command");
     }
@@ -1438,6 +1497,22 @@ public:
         -> const std::map<std::uint64_t, egress_gateway_record>& {
         return _egress_gateways;
     }
+    [[nodiscard]] auto nat_gateways() const -> const std::map<std::uint64_t, nat_gateway_entry>& {
+        return _nat_gateways;
+    }
+    [[nodiscard]] auto find_nat_gateway(std::uint64_t id) const -> const nat_gateway_entry* {
+        return find(_nat_gateways, id);
+    }
+    /// The NAT gateway owning `interface_id`, or nullptr.
+    [[nodiscard]] auto nat_of_interface(std::uint64_t interface_id) const
+        -> const nat_gateway_entry* {
+        for (const auto& [_, n] : _nat_gateways) {
+            if (n._interface_id == interface_id) {
+                return &n;
+            }
+        }
+        return nullptr;
+    }
     [[nodiscard]] auto find_egress_gateway(std::uint64_t id) const -> const egress_gateway_record* {
         return find(_egress_gateways, id);
     }
@@ -1506,6 +1581,10 @@ public:
         if (r._target == route_target::egress_only_internet_gateway) {
             return v._egress_gateway_id != 0 && v._egress_gateway_id == r._interface_id;
         }
+        if (r._target == route_target::nat_gateway) {
+            const auto* n = find(_nat_gateways, r._interface_id);
+            return n != nullptr && n->_vpc_id == v._id;
+        }
         return route_active(r);
     }
     [[nodiscard]] auto route_active(const route_record& r) const -> bool {
@@ -1547,8 +1626,9 @@ private:
     /// (ec2-controller-scale task 6); version 3 security groups, each VPC's
     /// policy version and default group, and each interface's groups,
     /// tracking and enforcement (task 17b); version 4 each VPC's internet
-    /// gateway and the egress-only gateways (task 17a).
-    static constexpr std::uint8_t k_snapshot_version = 4;
+    /// gateway and the egress-only gateways (task 17a); version 5 the NAT
+    /// gateways' entries.
+    static constexpr std::uint8_t k_snapshot_version = 5;
 
     std::map<std::uint64_t, vpc_record> _vpcs{};
     std::map<std::uint64_t, subnet_record> _subnets{};
@@ -1557,6 +1637,7 @@ private:
     std::map<std::uint64_t, interface_record> _interfaces{};
     std::map<std::uint64_t, security_group_record> _groups{};
     std::map<std::uint64_t, egress_gateway_record> _egress_gateways{};
+    std::map<std::uint64_t, nat_gateway_entry> _nat_gateways{};
     std::uint64_t _last_applied = 0;
 
     template<class M>
@@ -1895,6 +1976,8 @@ private:
     auto apply_one(const detach_internet_gateway_command& c) -> network_result;
     auto apply_one(const create_egress_gateway_command& c) -> network_result;
     auto apply_one(const delete_egress_gateway_command& c) -> network_result;
+    auto apply_one(const create_nat_gateway_command& c) -> network_result;
+    auto apply_one(const delete_nat_gateway_command& c) -> network_result;
 
     auto check_vpc_block(const vpc_record* v, const ipv4_cidr& c) const
         -> std::optional<aws_ec2::error>;
@@ -2487,6 +2570,18 @@ inline auto network_state_machine::apply_one(const put_route_command& c) -> netw
                             id_text("igw-", c._gateway_id) + " belong to different networks");
         }
         target = c._gateway_id;
+    } else if (c._gateway_kind == route_target::nat_gateway) {
+        const auto* n = find(_nat_gateways, c._gateway_id);
+        if (c._gateway_id == 0 || n == nullptr || n->_vpc_id != v._id) {
+            return fail("InvalidNatGatewayID.NotFound",
+                        "The nat gateway ID '" + id_text("nat-", c._gateway_id) +
+                            "' does not exist in the VPC of " + id_text("rtb-", t->_id));
+        }
+        if (c._family != 4) {
+            return fail(aws_ec2::codes::invalid_parameter_value,
+                        "A NAT gateway takes IPv4 destinations only.");
+        }
+        target = c._gateway_id;
     } else if (c._gateway_kind == route_target::egress_only_internet_gateway) {
         if (c._gateway_id == 0 || v._egress_gateway_id != c._gateway_id) {
             return fail("InvalidEgressOnlyInternetGatewayId.NotFound",
@@ -2742,6 +2837,13 @@ inline auto network_state_machine::apply_one(const delete_interface_command& c) 
     if (i == nullptr) {
         return interface_not_found(c._interface_id);
     }
+    if (const auto* n = nat_of_interface(c._interface_id)) {
+        // Requester-managed: it goes with its gateway (error code guessed).
+        return fail("OperationNotPermitted",
+                    "The network interface '" + id_text("eni-", c._interface_id) +
+                        "' belongs to NAT gateway '" + id_text("nat-", n->_id) +
+                        "' and is deleted with it.");
+    }
     if (i->_attachment) {
         return fail("InvalidNetworkInterface.InUse", "The network interface '" +
                                                          id_text("eni-", c._interface_id) +
@@ -2770,6 +2872,11 @@ inline auto network_state_machine::apply_one(const delete_interface_command& c) 
 }
 
 inline auto network_state_machine::apply_one(const attach_interface_command& c) -> network_result {
+    if (const auto* n = nat_of_interface(c._interface_id)) {
+        return fail("OperationNotPermitted",
+                    "The network interface '" + id_text("eni-", c._interface_id) +
+                        "' belongs to NAT gateway '" + id_text("nat-", n->_id) + "'.");
+    }
     auto* i = interface_of(c._interface_id, c._account);
     if (i == nullptr) {
         return interface_not_found(c._interface_id);
@@ -3345,6 +3452,59 @@ inline auto network_state_machine::apply_one(const delete_egress_gateway_command
     return config_changed(v);
 }
 
+inline auto network_state_machine::apply_one(const create_nat_gateway_command& c)
+    -> network_result {
+    if (const auto* n = find(_nat_gateways, c._nat_id)) {
+        network_result r = unchanged(_vpcs.at(n->_vpc_id), true);
+        const auto& i = _interfaces.at(n->_interface_id);
+        r._ipv4 = i._ipv4;
+        r._mac = i._mac;
+        return r;
+    }
+    if (c._nat_id == 0 || c._interface._account != c._account) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The NAT gateway is missing an ID.");
+    }
+    if (const auto* s = subnet_of(c._interface._subnet_id, c._account)) {
+        const auto held = std::ranges::count_if(
+            _nat_gateways, [&](const auto& kv) { return kv.second._vpc_id == s->_vpc_id; });
+        // antikythera's VpcConfig lists at most this many a VPC.
+        if (static_cast<std::size_t>(held) >= k_max_vpc_nat_gateways) {
+            return fail("NatGatewayLimitExceeded", "The VPC '" + id_text("vpc-", s->_vpc_id) +
+                                                       "' has " + std::to_string(held) +
+                                                       " NAT gateways, the most it can hold.");
+        }
+    }
+    auto r = apply_one(c._interface);
+    if (!r._code.empty() || r._duplicate) {
+        return r;
+    }
+    const auto& i = _interfaces.at(c._interface._interface_id);
+    _nat_gateways.emplace(c._nat_id,
+                          nat_gateway_entry{c._nat_id, i._vpc_id, i._subnet_id, i._id, c._account});
+    auto out = config_changed(_vpcs.at(i._vpc_id));
+    out._ipv4 = i._ipv4;
+    out._mac = i._mac;
+    out._interface_id = i._id;
+    return out;
+}
+
+inline auto network_state_machine::apply_one(const delete_nat_gateway_command& c)
+    -> network_result {
+    const auto* n = owned(find(_nat_gateways, c._nat_id), c._account);
+    if (n == nullptr) {
+        return fail("NatGatewayNotFound",
+                    "The NAT gateway '" + id_text("nat-", c._nat_id) + "' does not exist");
+    }
+    const auto interface_id = n->_interface_id;
+    const auto vpc_id = n->_vpc_id;
+    _nat_gateways.erase(c._nat_id);
+    // Its interface now deletes like any other.
+    if (auto r = apply_one(delete_interface_command{c._account, interface_id}); !r._code.empty()) {
+        return r;  // cannot happen: the interface is never attached
+    }
+    return config_changed(_vpcs.at(vpc_id));
+}
+
 // ---- snapshots ----------------------------------------------------------------------------
 
 inline auto network_state_machine::get_state() const -> std::vector<std::byte> {
@@ -3434,6 +3594,10 @@ inline auto network_state_machine::get_state() const -> std::vector<std::byte> {
     for (const auto& [_, g] : _egress_gateways) {
         w.u64(g._id).u64(g._vpc_id).str(g._account);
         put(w, g._tags);
+    }
+    w.u32(static_cast<std::uint32_t>(_nat_gateways.size()));
+    for (const auto& [_, n] : _nat_gateways) {
+        w.u64(n._id).u64(n._vpc_id).u64(n._subnet_id).u64(n._interface_id).str(n._account);
     }
     return w.take();
 }
@@ -3591,7 +3755,25 @@ inline auto network_state_machine::restore_from_snapshot(const std::vector<std::
             egress.emplace(g._id, std::move(g));
         }
     }
+    std::map<std::uint64_t, nat_gateway_entry> nats;
+    if (version >= 5) {
+        for (auto n = r.count(36); n > 0; --n) {
+            nat_gateway_entry e;
+            e._id = r.u64();
+            e._vpc_id = r.u64();
+            e._subnet_id = r.u64();
+            e._interface_id = r.u64();
+            e._account = r.str();
+            nats.emplace(e._id, std::move(e));
+        }
+    }
     r.expect_end("network snapshot");
+    for (const auto& [_, e] : nats) {
+        const auto i = interfaces.find(e._interface_id);
+        if (i == interfaces.end() || i->second._vpc_id != e._vpc_id) {
+            throw ec2_codec_error("ec2 codec: a network snapshot NAT gateway is misplaced");
+        }
+    }
     for (const auto& [id, g] : egress) {
         const auto v = vpcs.find(g._vpc_id);
         if (v == vpcs.end() || v->second._egress_gateway_id != 0) {
@@ -3643,6 +3825,7 @@ inline auto network_state_machine::restore_from_snapshot(const std::vector<std::
     _interfaces = std::move(interfaces);
     _groups = std::move(groups);
     _egress_gateways = std::move(egress);
+    _nat_gateways = std::move(nats);
     _last_applied = index;
 }
 

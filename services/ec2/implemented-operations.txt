@@ -19,6 +19,7 @@ CreateDefaultVpc
 CreateEgressOnlyInternetGateway
 CreateInternetGateway
 CreateKeyPair
+CreateNatGateway
 CreateNetworkInterface
 CreateRoute
 CreateRouteTable
@@ -28,6 +29,7 @@ CreateVpc
 DeleteEgressOnlyInternetGateway
 DeleteInternetGateway
 DeleteKeyPair
+DeleteNatGateway
 DeleteNetworkInterface
 DeleteRoute
 DeleteRouteTable
@@ -40,6 +42,7 @@ DescribeEgressOnlyInternetGateways
 DescribeInstanceTypes
 DescribeInternetGateways
 DescribeKeyPairs
+DescribeNatGateways
 DescribeNetworkInterfaces
 DescribeRegions
 DescribeRouteTables

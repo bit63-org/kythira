@@ -718,13 +718,22 @@ is one PR unless noted.
     associations only in a VPC with an internet gateway
     (`Gateway.NotAttached`), `AllowReassociation`, release and gateway
     detach refused while associated, associations dropped with their
-    interface, and the addresses in the interface describes. Still open:
-    the default VPC's internet gateway and route (EC2 makes both; they
-    matter once public addresses exist), public IPs on launch, the wait
-    for `edge_applied` before an association is reported done, NAT
-    gateways, the edge table's deltas and snapshots to
-    edge servers with `edge_applied`, edge peers in `TunnelPeers`,
-    hosting the edge group in `ec2_node`'s replicated layer, metering.
+    interface, and the addresses in the interface describes.
+  - Part done (January 1, 2027): public NAT gateways. The VPC's network
+    group holds each one's requester-managed interface and the entry
+    routes with `NatGatewayId` name (IPv4 only, `blackhole` once
+    deleted), and `VpcConfig` lists it with its subnet and private
+    address; the edge group holds its state, Elastic IP and tags
+    (snapshot version 3), `failed` with `Gateway.NotAttached` when the
+    VPC has no internet gateway, deleted ones shown for an hour, 5 an
+    account per zone. Still open: the default VPC's internet gateway and
+    route (EC2 makes both; they matter once public addresses exist),
+    public IPs on launch, port block grants and their revocation (the
+    frames list no blocks yet, so a NAT gateway translates nothing), the
+    edge table's deltas and snapshots to edge servers with
+    `edge_applied` and the waits on it, edge peers in `TunnelPeers`,
+    tags on `nat-` through `CreateTags`, hosting the edge group in
+    `ec2_node`'s replicated layer, metering.
 
 - [ ] 17b. Security groups
   - Group and rule model in the VPC's network group: `CreateSecurityGroup`,
