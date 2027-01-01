@@ -350,6 +350,10 @@ struct Fault {
         // through its group's log, so while it leads, new layouts wait
         // (controller_link_cut).
         controller_cut,
+        // `node`'s Raft log device is full: every log and hard state write
+        // fails (ENOSPC), which is a store failure of that replica
+        // (design "Failure cases", log_full).
+        log_full,
     };
     Kind kind{Kind::heal};
     std::uint64_t node{0};
@@ -1518,6 +1522,12 @@ private:
             case Fault::Kind::eio_write:
                 add_file_fault(f.node, {.path_suffix = "data", .op = kh::MemOp::write});
                 break;
+            case Fault::Kind::log_full: {
+                auto& log = *_cluster.members[f.node - 1].log;
+                const std::lock_guard lock(log.mu);
+                log.full = true;
+                break;
+            }
             case Fault::Kind::eio_read: {
                 const kh::MemFault fault{.path_suffix = "data", .op = kh::MemOp::read};
                 add_file_fault(f.node, fault);
@@ -1964,11 +1974,11 @@ private:
     }
 
     [[nodiscard]] auto describe(const Fault& f) const -> std::string {
-        static constexpr std::array<const char*, 21> names = {
-            "crash",     "isolate",         "cut_one_way",   "lossy",      "heal",      "stop",
-            "start",     "cut_initiator",   "eio_write",     "eio_read",   "slow_disk", "replace",
-            "move_back", "layout_bump",     "compute_loss",  "drive_full", "bit_rot",   "split",
-            "colocate",  "controller_down", "controller_cut"};
+        static constexpr std::array<const char*, 22> names = {
+            "crash",     "isolate",         "cut_one_way",    "lossy",      "heal",      "stop",
+            "start",     "cut_initiator",   "eio_write",      "eio_read",   "slow_disk", "replace",
+            "move_back", "layout_bump",     "compute_loss",   "drive_full", "bit_rot",   "split",
+            "colocate",  "controller_down", "controller_cut", "log_full"};
         std::ostringstream os;
         os << std::chrono::duration_cast<std::chrono::milliseconds>(clock_type::now() - _t0).count()
            << "ms " << names.at(static_cast<std::size_t>(f.kind)) << " " << f.node;
@@ -2064,6 +2074,11 @@ private:
         _expiring.clear();
         for (const auto id : _present) {
             set_file_faults(id, {});
+            // The operator freed the log device: the member that failed on
+            // it restarts below and replays from the leader.
+            auto& log = *_cluster.members[id - 1].log;
+            const std::lock_guard lock(log.mu);
+            log.full = false;
         }
         heal_links();
         controller_back();
@@ -2256,9 +2271,15 @@ private:
                 os << ", apply mark " << g->apply_mark() << ", suspect ranges "
                    << g->suspect().size() << (g->failed() ? ", store failed" : "")
                    << (n->campaign_suppressed() ? ", campaign suppressed" : "");
-                if (!g->is_witness()) {
-                    const auto n_blocks = g->geometry()->column_blocks();
+                // A member that restarted and has no layout yet has no
+                // geometry: reading through the empty optional divided by
+                // a zero stripe unit and took the whole run down with
+                // SIGFPE instead of printing this diagnosis.
+                if (const auto geo = g->geometry(); !g->is_witness() && geo) {
+                    const auto n_blocks = geo->column_blocks();
                     os << ", read gate waits for " << g->read_gate(0, n_blocks).wait_for_index;
+                } else if (!g->is_witness()) {
+                    os << ", no layout yet";
                 }
                 for (const auto& r : g->suspect()) {
                     os << " [" << r.lba << "+" << r.blocks << "]";

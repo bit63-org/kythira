@@ -290,6 +290,46 @@ BOOST_AUTO_TEST_CASE(follower_eio, *boost::unit_test::timeout(120)) {
     BOOST_CHECK_GT(out.acked_writes, 20U);
 }
 
+// Task 10: a full Raft log device (design "Failure cases", log_full): the
+// log engine refuses the write, and the replica fails as if its store had.
+
+BOOST_AUTO_TEST_CASE(log_full_on_the_leader, *boost::unit_test::timeout(120)) {
+    // The leader's log device fills: its next append fails, it reports
+    // media_error, hands leadership to the other data replica and never
+    // leads again; the guests see a pause, never an error.
+    auto p = quiet(first_named_seed + 60);
+    p.schedule = {at(400ms, {.kind = K::log_full, .node = leader})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GE(out.media_errors, 1U);
+    BOOST_CHECK_GE(out.elections, 2U);
+    BOOST_CHECK_EQUAL(out.io_errors, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(log_full_on_the_data_follower, *boost::unit_test::timeout(120)) {
+    // The data follower's log device fills: it stops acknowledging, reports
+    // media_error, the leader records it lagging, and writes go on.
+    auto p = quiet(first_named_seed + 61);
+    p.schedule = {at(300ms, {.kind = K::log_full, .node = data_follower})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GE(out.media_errors, 1U);
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+    BOOST_CHECK_EQUAL(out.io_errors, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(log_full_on_the_witness, *boost::unit_test::timeout(120)) {
+    // The witness's log device fills: it reports media_error and stops
+    // acknowledging; both data replicas still commit every write.
+    auto p = quiet(first_named_seed + 62);
+    p.schedule = {at(300ms, {.kind = K::log_full, .node = krg::witness_id})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GE(out.media_errors, 1U);
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+    BOOST_CHECK_EQUAL(out.io_errors, 0U);
+}
+
 // Task 10: moves and replacements (design "Failure cases": follower
 // replaced, whole drive and whole server lost; Requirement 10.1). The
 // controller's part is the layout change; the group does the rest.

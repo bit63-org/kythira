@@ -80,6 +80,7 @@
 #include "kythira/khold/group_command.hpp"
 #include "kythira/khold/khold_proto.hpp"
 #include "kythira/khold/node_id.hpp"
+#include "kythira/khold/rebuild_pacing.hpp"
 #include "kythira/khold/stripe_group.hpp"
 
 #include <algorithm>
@@ -219,6 +220,15 @@ struct RaftLocalGroupOptions {
     // second. Sparse ranges travel as settling zeros and cost nothing.
     std::uint64_t rebuild_chunk_bytes{std::uint64_t{4} << 20U};
     std::uint64_t rebuild_rate{std::uint64_t{200} << 20U};
+    // Yielding to tenant I/O (Requirements 10.3 and 13.2,
+    // rebuild_pacing.hpp): while the group served a tenant read or write
+    // within `rebuild_quiet`, it reconciles at `rebuild_busy_rate` instead.
+    std::uint64_t rebuild_busy_rate{std::uint64_t{50} << 20U};
+    std::chrono::milliseconds rebuild_quiet{std::chrono::milliseconds{200}};
+    // The server's budget, shared by every group it hosts (Server makes
+    // one from ServerOptions::server_rebuild_rate); none means per-group
+    // pacing only.
+    std::shared_ptr<RebuildBudget> server_budget;
     FaultReport report;
     // Fail-slow detection (Requirement 9.5); nothing turns it off. The
     // leader holds a slow data follower lagging, hands leadership over
@@ -370,6 +380,9 @@ public:
             : changes ? Access::write
                       : Access::read;
         const auto admitted = _group->admit(h.epoch, h.attachment_id, h.generation, access);
+        if (access != Access::copy) {
+            _last_tenant = clock::now();  // rebuild yields (rebuild_pacing.hpp)
+        }
         if (admitted != proto::HoldV2Status::ok) {
             answer(admitted);
             return;
@@ -1229,6 +1242,15 @@ private:
             !_group->reconcile_queued()) {
             return;
         }
+        // The server's rebuild budget is shared with its other groups; in
+        // debt, this round waits until it is paid back.
+        if (_options.server_budget) {
+            if (const auto w = _options.server_budget->wait(now)) {
+                _next_reconcile = now + *w;
+                _member_reported = _member_reported || reported;
+                return;
+            }
+        }
         const auto bs = std::max<std::uint64_t>(_group->block_size(), 1);
         auto plan =
             _group->begin_reconcile(GroupCommand::max_blocks,
@@ -1236,9 +1258,16 @@ private:
         if (!plan) {
             return;  // a failed store: check_store hands leadership over
         }
+        const auto payload = plan->payload_blocks * bs;
+        if (_options.server_budget) {
+            _options.server_budget->charge(payload, now);
+        }
+        // Tenant I/O first: a group serving reads or writes rebuilds at the
+        // busy rate.
+        const auto rate = rebuild_rate_now(_options.rebuild_rate, _options.rebuild_busy_rate,
+                                           _last_tenant, _options.rebuild_quiet, now);
         const auto pace = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(
-            static_cast<double>(plan->payload_blocks * bs) /
-            static_cast<double>(std::max<std::uint64_t>(_options.rebuild_rate, 1))));
+            static_cast<double>(payload) / static_cast<double>(std::max<std::uint64_t>(rate, 1))));
         // A round that leaves reported ranges queued goes on at the paced
         // rate; one that may leave blocks waiting for a peer retries later.
         _next_reconcile =
@@ -1729,6 +1758,8 @@ private:
     std::set<std::uint64_t> _slow_reported;  // verdicts acted on this term
     std::uint64_t _reconciled_term{0};
     clock::time_point _next_reconcile{};
+    // When this group last served a tenant read or write (rebuild yields).
+    std::optional<clock::time_point> _last_tenant;
     // Membership driver: one step in flight; members' latest reports.
     bool _membership_busy{false};
     clock::time_point _next_membership{};

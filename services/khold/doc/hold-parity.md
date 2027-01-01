@@ -69,7 +69,7 @@ job; scheduling is Clark's call) and every harbor row.
 | 7.1 restore the replication factor | controller replacements | met: `khold_controller_test`, `khold_sim` `follower_replaced` |
 | 7.2 returning replica copies only what it missed | Raft log catch-up, or regions from the changed-region map | met: `khold_sim` `follower_returns`, `follower_rebuilt_from_a_snapshot` |
 | 7.3 new replica copies allocated regions, joins once complete | sparse chunked rebuild; promotion only when caught up and clean | met: `khold_stripe_group_test`, `khold_sim` `follower_replaced` |
-| 7.4 rebuild rate-limited and yields to tenant I/O | paced rebuild (200 MiB/s); background queue behind tenant I/O at the gateway | partly: rebuild does not yet yield to tenant I/O on the drive |
+| 7.4 rebuild rate-limited and yields to tenant I/O | paced rebuild (200 MiB/s per group, 400 MiB/s per server); a group serving tenant I/O within 200 ms rebuilds at 50 MiB/s; background queue behind tenant I/O at the gateway | done |
 | 7.5 fewest in-sync first, spread after server loss | `max_rebuilds_per_server`, fewest in-sync first | met: `khold_controller_test` `a_lost_server_rebuilds_spread_and_fewest_in_sync_first` |
 | 7.6 1 TiB in an hour on reference hardware | pacing allows it (200 MiB/s is about 1.5 h per TiB; G groups rebuild in parallel) | open: hardware rows |
 | 8.1 move while attached, no guest error | learner, promote, then remove | met: `khold_sim` `follower_replaced`, `leader_moved`, `*_moved_there_and_back` |

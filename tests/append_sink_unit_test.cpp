@@ -458,6 +458,57 @@ BOOST_FIXTURE_TEST_CASE(a_sink_that_changes_an_entrys_identity_is_refused, fixtu
     BOOST_CHECK_THROW((sinking{recording_engine{store, j}, nullptr}), std::invalid_argument);
 }
 
+// A log device that fills: every write the wrapped engine refuses reaches
+// the sink's optional on_log_failure() before the error reaches the node,
+// whether it carried a payload, a term or a vote. A block service fails the
+// replica's store on it (khold `log_full`); a sink without the hook is
+// unchanged (every other case here).
+BOOST_FIXTURE_TEST_CASE(a_refused_log_write_tells_the_sink, fixture) {
+    class full_engine : public plain_engine {
+    public:
+        using plain_engine::plain_engine;
+        bool full = false;
+        auto save_current_term(std::uint64_t t) -> void {
+            refuse();
+            plain_engine::save_current_term(t);
+        }
+        auto save_voted_for(std::uint64_t n) -> void {
+            refuse();
+            plain_engine::save_voted_for(n);
+        }
+        auto append_log_entry(const log_entry_t& e) -> void {
+            refuse();
+            plain_engine::append_log_entry(e);
+        }
+
+    private:
+        auto refuse() const -> void {
+            if (full) {
+                throw std::runtime_error("raft log: device full");
+            }
+        }
+    };
+    class noting_sink : public test_sink {
+    public:
+        using test_sink::test_sink;
+        int failures = 0;
+        auto on_log_failure() -> void { ++failures; }
+    };
+    auto s = std::make_shared<noting_sink>(j);
+    kythira::append_sink_persistence<full_engine, noting_sink> p{full_engine{j}, s};
+    p.append_log_entry(entry(1));
+    p.save_current_term(std::uint64_t{1});
+    BOOST_TEST(s->failures == 0);
+
+    p.engine().full = true;
+    BOOST_CHECK_THROW(p.append_log_entry(entry(2)), std::runtime_error);
+    BOOST_TEST(s->failures == 1);
+    BOOST_CHECK_THROW(p.save_current_term(std::uint64_t{2}), std::runtime_error);
+    BOOST_CHECK_THROW(p.save_voted_for(std::uint64_t{3}), std::runtime_error);
+    BOOST_TEST(s->failures == 3);
+    BOOST_TEST(p.get_last_log_index() == 1U);  // the refused entry is not in the log
+}
+
 // Random appends, truncations, barriers and crashes against a model: after
 // every crash and restart, the log is exactly the acknowledged prefix plus
 // whatever unacknowledged suffix kept all its payloads, and every entry

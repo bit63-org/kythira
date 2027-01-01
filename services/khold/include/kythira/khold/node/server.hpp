@@ -185,6 +185,11 @@ template<typename LogEngine> struct ServerOptions {
         service_node::group_space::composite(service_node::module_numbers::khold)};
 
     RaftLocalGroupOptions group;
+    // Rebuild and region copy across every group this server hosts, bytes
+    // per second (Requirement 10.3's per-server limit; rebuild_pacing.hpp).
+    // 0 leaves only each group's own pace. Ignored when `group` already
+    // carries a budget.
+    std::uint64_t server_rebuild_rate{std::uint64_t{400} << 20U};
     GatewayOptions gateway;
     // KYTHIRA_KHOLD_ROLES (Requirement 14.1). Without `data` the server
     // hosts no replica whatever a layout says; with `gateway` and a
@@ -269,6 +274,12 @@ public:
     // server fills in storage and state machines. Groups must not hibernate
     // (leases and leader duties tick), nor split or merge.
     Server(raft_config base, options_type options) : _o{std::move(options)} {
+        if (!_o.group.server_budget && _o.server_rebuild_rate != 0) {
+            // One chunk of burst: a server idle for a while starts its next
+            // rebuild at once, then keeps to the rate.
+            _o.group.server_budget = std::make_shared<RebuildBudget>(_o.server_rebuild_rate,
+                                                                     _o.group.rebuild_chunk_bytes);
+        }
         base.store_factory = [this](const std::uint64_t&) { return take_opening(); };
         base.state_machine_factory = [this](const std::uint64_t&) {
             return StripeGroupStateMachine{_opening_group};
