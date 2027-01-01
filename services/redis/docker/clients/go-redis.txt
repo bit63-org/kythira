@@ -3,9 +3,10 @@
 
 # go-redis's own Ginkgo specs that the client-suite run selects (.kiro/specs/
 # redis-general-data-types Requirement 23.3): the specs in commands_test.go
-# whose name is "should <Command>" for a command Kythira ships, and every
-# spec in pipeline_test.go, tx_test.go and tx_unwatch_test.go, at the
-# go-redis release services/redis/docker/clients/Dockerfile pins. One full
+# whose name is "should <Command>" for a command Kythira ships, every geo
+# spec ("Geo add and radius search"), and every spec in pipeline_test.go,
+# tx_test.go and tx_unwatch_test.go, at the go-redis release
+# services/redis/docker/clients/Dockerfile pins. One full
 # spec text per line (containers and It joined by spaces, labels left
 # off); run.sh focuses on exactly these. The ones left out are listed at
 # the end with the reason.
@@ -214,10 +215,22 @@ pipelining TxPipeline handles large pipelines
 pipelining TxPipeline should Exec, not Do
 pipelining TxPipeline should process
 pipelining TxPipeline should batchProcess
+Commands Geo add and radius search should not add same geo location
+Commands Geo add and radius search should search geo radius
+Commands Geo add and radius search should geo radius and store the result
+Commands Geo add and radius search should geo radius and store dist
+Commands Geo add and radius search should search geo radius with options
+Commands Geo add and radius search should search geo radius with WithDist=false
+Commands Geo add and radius search should search geo radius by member with options
+Commands Geo add and radius search should search geo radius with no results
+Commands Geo add and radius search should get geo distance with unit options
+Commands Geo add and radius search should get geo hash in string representation
+Commands Geo add and radius search should return geo position
+Commands Geo add and radius search should geo search
+Commands Geo add and radius search should geo search with options
+Commands Geo add and radius search should geo search store
 
 # Left out:
-# Commands Geo add and radius search should get geo distance with unit options: GEO commands are not shipped (its BeforeEach runs GEOADD)
-# Commands Geo add and radius search should get geo hash in string representation: GEO commands are not shipped (its BeforeEach runs GEOADD)
 # Commands keys should Object: OBJECT REFCOUNT is not offered (ENCODING is)
 # Commands server should Info cpu: INFO has no cpu section yet (full INFO is a later task)
 # Commands server should Info cpu and memory: INFO has no cpu section yet (full INFO is a later task)

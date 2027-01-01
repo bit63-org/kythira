@@ -489,7 +489,7 @@ is extended as the rest land.
     Redis 7.2 and Valkey 8). The AWS recordings stay at version 2 until
     the next AWS interop run, which needs Clark's go.
 
-- [ ] 38. Geo
+- [x] 38. Geo
   - Geohash scores over zsets; reads on the serving node;
     `GEOSEARCHSTORE` computed by the front end and proposed as an explicit
     store (D12)
@@ -497,8 +497,8 @@ is extended as the rest land.
   - Progress (2027-01-01): every geo command (`GEOADD`, `GEODIST`,
     `GEOHASH`, `GEOPOS`, `GEOSEARCH`, `GEOSEARCHSTORE`, `GEORADIUS*`),
     checked against Redis 7.4, in `MULTI` and (without distances) in
-    scripts. Left: the differential generator's geo shapes and the client
-    suites' geo tests.
+    scripts; the differential generator's geo shapes (version 4) and the
+    client suites' geo tests (redis-py's 30, go-redis's 14).
 
 - [ ] 39. Streams
   - `stream` type, `XADD` IDs from command time, `XRANGE`, `XREVRANGE`,
