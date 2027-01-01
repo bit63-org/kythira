@@ -1119,10 +1119,15 @@ BOOST_AUTO_TEST_CASE(a_run_of_appends_is_synced_once_at_its_end) {
     const auto key0 = k::routing_key(id, 0);
     const auto key1 = k::routing_key(id, 1);
 
-    // Outside a run every append syncs before apply() returns.
+    // Outside a run every append syncs before apply() returns, and the
+    // process's barrier timing counts it (task 17).
     auto before = store->stats()._barriers;
+    auto timed = k::barrier_timing()._count.load();
     BOOST_REQUIRE(d.run(append(key0, 2000, 2))._status == k::apply_status::ok);
     BOOST_CHECK_EQUAL(store->stats()._barriers, before + 1);
+    BOOST_CHECK_EQUAL(k::barrier_timing()._count.load(), timed + 1);
+    BOOST_CHECK_GE(k::barrier_timing()._max_nanos.load(), 1U);
+    BOOST_CHECK_GE(k::barrier_timing()._nanos.load(), k::barrier_timing()._max_nanos.load());
 
     before = store->stats()._barriers;
     sm.begin_deferred_durability();
@@ -1134,8 +1139,10 @@ BOOST_AUTO_TEST_CASE(a_run_of_appends_is_synced_once_at_its_end) {
                 ._status == k::apply_status::ok);
     }
     BOOST_CHECK_EQUAL(store->stats()._barriers, before);
+    timed = k::barrier_timing()._count.load();
     sm.end_deferred_durability();
     BOOST_CHECK_EQUAL(store->stats()._barriers, before + 1);
+    BOOST_CHECK_EQUAL(k::barrier_timing()._count.load(), timed + 1);
 
     // A run with no append owes nothing, and the mode ends with the run.
     before = store->stats()._barriers;

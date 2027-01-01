@@ -55,6 +55,8 @@
 #include <raft/types.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -68,6 +70,32 @@
 #include <vector>
 
 namespace kythira::kinesis {
+
+/// Every stream group's segment durability barriers in this process
+/// (independent layers task 17): how many, and the time spent in them.
+/// On a data node whose segments live on a segment node each barrier is
+/// a call to it, so this is the data layer's wait on the segment layer.
+struct segment_barrier_timing {
+    std::atomic<std::uint64_t> _count{0};
+    std::atomic<std::uint64_t> _nanos{0};
+    /// The slowest since start.
+    std::atomic<std::uint64_t> _max_nanos{0};
+
+    void note(std::chrono::steady_clock::duration d) noexcept {
+        const auto n = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+        _count.fetch_add(1, std::memory_order_relaxed);
+        _nanos.fetch_add(n, std::memory_order_relaxed);
+        auto m = _max_nanos.load(std::memory_order_relaxed);
+        while (n > m && !_max_nanos.compare_exchange_weak(m, n, std::memory_order_relaxed)) {
+        }
+    }
+};
+
+[[nodiscard]] inline auto barrier_timing() noexcept -> segment_barrier_timing& {
+    static segment_barrier_timing t;
+    return t;
+}
 
 // ---- per-shard state ------------------------------------------------------
 
@@ -1277,7 +1305,7 @@ public:
     void end_deferred_durability() {
         _durability_deferred = false;
         if (_barrier_owed && _store != nullptr) {
-            _store->barrier();
+            timed_barrier();
         }
         _barrier_owed = false;
     }
@@ -1707,8 +1735,21 @@ private:
         if (_durability_deferred) {
             _barrier_owed = true;
         } else {
-            _store->barrier();
+            timed_barrier();
         }
+    }
+
+    /// The store's barrier, counted in `barrier_timing()`; a failed one
+    /// counts too, for the time it held the apply.
+    void timed_barrier() {
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            _store->barrier();
+        } catch (...) {
+            barrier_timing().note(std::chrono::steady_clock::now() - t0);
+            throw;
+        }
+        barrier_timing().note(std::chrono::steady_clock::now() - t0);
     }
 
     /// An append without the durability barrier, which the caller owns.

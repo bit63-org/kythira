@@ -287,6 +287,28 @@ co-located. Co-located stays the default, and no layout requires a split.
 - The client's request id (`x-amzn-RequestId`) travels with every
   data-layer call in `x-kythira-request-id`. A failed call is logged on the
   front end and on the data node with `[request <id>]`.
+- `KINESIS_OTLP_ENDPOINT` (an OTLP/HTTP collector's base URL, such as
+  `http://otel-collector:4318`; `KINESIS_OTLP_HEADERS=k=v,...` for a key)
+  turns on traces. Every layer records a span per call and sends it to
+  `/v1/traces` as OTLP/JSON, with `service.name=kythira-kinesis`,
+  `service.instance.id` the node id and `kythira.roles` its roles. Calls
+  between layers carry a W3C `traceparent`, so one client call is one
+  trace: the gateway's server span (`Kinesis.PutRecord`, a child of the
+  client's own span when it sent a `traceparent`), the front end's
+  `kinesis.front_end_api` and `Kinesis.PutRecord execute`, and each data
+  node's `kinesis.data_api <kind>` (`propose`, `catalog`, `read`, ...).
+  Spans carry `kythira.layer`, `aws.request_id` and the answer's status;
+  a 5xx marks the span as an error. Spans leave from the exporter's own
+  thread in batches, and a collector that is down costs dropped spans,
+  never a slower call. Without the setting nothing is recorded. It needs a
+  build with cpp-httplib.
+- A gateway counts the calls each front end answered
+  (`kythira_kinesis_gateway_front_end_answered_total{front_end=...}`), so a
+  front end that affinity overloads or one that stopped taking calls
+  shows. A data node times its segment durability barriers
+  (`kythira_kinesis_segment_barrier_seconds` count and sum, and
+  `_max_seconds`): with its segments on a segment node each barrier is a
+  call there, so this is the data layer's wait on the segment layer.
 - Admin calls are signed with the forwarding secret (and, with
   `KINESIS_LAYER_CLUSTER`, carry the node's identity). `kinesis_gateway_node
   --admin METHOD OP` makes one call to the local node, or to

@@ -1104,6 +1104,30 @@ BOOST_AUTO_TEST_CASE(the_membership_group_replaces_the_layer_lists) {
     BOOST_TEST(refused_naming(gw, "KINESIS_MEMBERSHIP_INTERVAL_MS must be above 0"));
 }
 
+// Task 17: an OTLP collector for spans, and headers shown by name only.
+BOOST_AUTO_TEST_CASE(otlp_traces_need_an_http_collector) {
+    auto dn = raft_tls_vars();
+    dn["KINESIS_OTLP_ENDPOINT"] = "http://otel-collector:4318/";
+#ifdef KYTHIRA_KINESIS_OTLP
+    dn["KINESIS_OTLP_HEADERS"] = "x-api-key=s3cret,x-tenant=k";
+    const auto o = kn::from_env(lookup(dn));
+    BOOST_TEST(o._otlp_endpoint == "http://otel-collector:4318");
+    BOOST_REQUIRE_EQUAL(o._otlp_headers.size(), 2U);
+    BOOST_TEST(o._otlp_headers[0].second == "s3cret");
+    const auto d = kn::describe(o);
+    BOOST_TEST(d.find("otlp_traces=http://otel-collector:4318/v1/traces x-api-key=...") !=
+               std::string::npos);
+    BOOST_TEST(d.find("s3cret") == std::string::npos);
+    dn["KINESIS_OTLP_HEADERS"] = "novalue";
+    BOOST_TEST(refused_naming(dn, "KINESIS_OTLP_HEADERS expects k=v"));
+    dn.erase("KINESIS_OTLP_HEADERS");
+    dn["KINESIS_OTLP_ENDPOINT"] = "otel-collector:4318";
+    BOOST_TEST(refused_naming(dn, "must be an http:// or https:// base URL"));
+#else
+    BOOST_TEST(refused_naming(dn, "needs a build with cpp-httplib"));
+#endif
+}
+
 BOOST_AUTO_TEST_CASE(the_capacity_loop_needs_the_group_and_a_provider) {
     auto dn = raft_tls_vars();
     dn["KINESIS_CAPACITY_LAYER"] = "front_end";

@@ -79,6 +79,7 @@
 #include <raft/aws_eventstream.hpp>
 #include <raft/aws_json_protocol.hpp>
 #include <raft/aws_request_authorizer.hpp>
+#include <raft/trace_context.hpp>
 
 #include <boost/beast/http.hpp>
 #include <boost/json.hpp>
@@ -719,6 +720,10 @@ using front_end_transport = std::function<https_peer::peer_outcome(
                 std::string(forward::k_header),
                 forward::sign(secret, front_end_api::signed_text(path, body), clock()));
         }
+        // The gateway's span, so the front end's is its child (task 17).
+        if (auto tp = tracing::current_traceparent(); !tp.empty()) {
+            headers.emplace_back(std::string(tracing::k_traceparent_header), std::move(tp));
+        }
         return client.exchange(address, boost::beast::http::verb::post, path, headers,
                                std::move(body));
     };
@@ -810,6 +815,7 @@ public:
                 return out;
             }
             _set.mark_reachable(address);
+            note_answered(address);
             out._fate = fate::answered;
             out._answer = std::move(*a);
             out._address = address;
@@ -817,6 +823,13 @@ public:
         }
         ++_stats._unplaced;
         return out;
+    }
+
+    /// Calls each front end answered, by address (task 17): how the
+    /// gateway's affinity spreads the load.
+    [[nodiscard]] auto answered_by_front_end() const -> std::map<std::string, std::uint64_t> {
+        const std::scoped_lock lock(_answered_mu);
+        return _answered;
     }
 
     /// The next messages of `session` on `address`; nullopt when the front
@@ -863,6 +876,13 @@ private:
     front_end_set _set;
     front_end_transport _transport;
     remote_front_end_stats _stats;
+    mutable std::mutex _answered_mu;
+    std::map<std::string, std::uint64_t> _answered;
+
+    void note_answered(const std::string& address) {
+        const std::scoped_lock lock(_answered_mu);
+        ++_answered[address];
+    }
 };
 
 /// The events of a subscription executed on another node, relayed by the

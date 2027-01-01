@@ -64,6 +64,7 @@
 #include <raft/aws_eventstream.hpp>
 #include <raft/aws_json_protocol.hpp>
 #include <raft/aws_query_protocol.hpp>
+#include <raft/trace_context.hpp>
 #include <raft/aws_request_authorizer.hpp>
 #include <raft/sigv4_verifier.hpp>
 
@@ -471,8 +472,15 @@ public:
     [[nodiscard]] auto execute(authenticated_call& call) -> reply {
         const auto encoding = call._encoding;
         const auto& id = call._request_id;
-        // Every data-layer call this one makes carries its id (task 17).
+        // Every data-layer call this one makes carries its id (task 17),
+        // and is made in this span.
         const scoped_request_id request_scope(id);
+        tracing::scoped_span span("Kinesis." + call._operation + " execute",
+                                  tracing::span_kind::internal);
+        if (span.recording()) {
+            span.set_attribute("kythira.layer", "front_end");
+            span.set_attribute("aws.request_id", id);
+        }
         const auto* op = _codec.model().find_operation(call._operation);
         const auto h = _handlers.find(call._operation);
         if (op == nullptr || h == _handlers.end()) {

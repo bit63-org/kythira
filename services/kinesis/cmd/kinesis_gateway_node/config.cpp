@@ -291,6 +291,34 @@ void read_membership(const reader& r, node_options& o) {
     if (!o._advertise.empty() && !kinesis::split_host_port(o._advertise)) {
         fail("KINESIS_ADVERTISE must be host:port, got '" + o._advertise + "'");
     }
+    o._otlp_endpoint = r.opt("KINESIS_OTLP_ENDPOINT", "");
+    while (!o._otlp_endpoint.empty() && o._otlp_endpoint.back() == '/') {
+        o._otlp_endpoint.pop_back();
+    }
+    if (!o._otlp_endpoint.empty()) {
+#ifdef KYTHIRA_KINESIS_OTLP
+        constexpr bool k_otlp = true;
+#else
+        constexpr bool k_otlp = false;
+#endif
+        if (!k_otlp) {
+            fail(
+                "KINESIS_OTLP_ENDPOINT needs a build with cpp-httplib, which the OTLP exporter "
+                "sends with");
+        }
+        if (!o._otlp_endpoint.starts_with("http://") && !o._otlp_endpoint.starts_with("https://")) {
+            fail("KINESIS_OTLP_ENDPOINT must be an http:// or https:// base URL, got '" +
+                 o._otlp_endpoint + "'");
+        }
+    }
+    o._otlp_headers.clear();
+    for (const auto& item : split_list(r.opt("KINESIS_OTLP_HEADERS", ""))) {
+        const auto eq = item.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            fail("KINESIS_OTLP_HEADERS expects k=v[,k=v...], got '" + item + "'");
+        }
+        o._otlp_headers.emplace_back(item.substr(0, eq), item.substr(eq + 1));
+    }
     o._placement_group = r.opt("KINESIS_PLACEMENT_GROUP", "default");
     if (o._placement_group.empty()) {
         fail("KINESIS_PLACEMENT_GROUP is empty");
@@ -1146,6 +1174,14 @@ auto describe(const node_options& o) -> std::string {
             << '\n'
             << "placement_group=" << o._placement_group << '\n';
     }
+    if (!o._otlp_endpoint.empty()) {
+        // The headers can hold a key: only their names.
+        out << "otlp_traces=" << o._otlp_endpoint << "/v1/traces";
+        for (const auto& [k, v] : o._otlp_headers) {
+            out << ' ' << k << "=...";
+        }
+        out << '\n';
+    }
     if (!o._capacity._layer.empty()) {
         const auto& l = o._capacity._loop;
         out << "capacity_layer=" << o._capacity._layer << (l.dry_run ? " (dry run)" : "")
@@ -1304,6 +1340,10 @@ auto usage() -> std::string {
            "  KINESIS_ADVERTISE                host:port others reach this node on (host\n"
            "                                   name and the internal, else API, port)\n"
            "  KINESIS_PLACEMENT_GROUP          the capacity placement group (default)\n"
+           "  KINESIS_OTLP_ENDPOINT            OTLP/HTTP collector base URL: a span per call\n"
+           "                                   on every layer, sent to /v1/traces, and a\n"
+           "                                   traceparent on calls between layers (off)\n"
+           "  KINESIS_OTLP_HEADERS             k=v,... sent with every export\n"
            "  KINESIS_CAPACITY_LAYER           gateway or front_end: the membership leader\n"
            "                                   scales it through Docker (needs\n"
            "                                   KINESIS_MEMBERSHIP and _DOCKER_IMAGE,\n"
