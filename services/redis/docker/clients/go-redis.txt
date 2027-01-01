@@ -284,6 +284,9 @@ Commands server should ClientUnblockWithError
 Commands server should ClientInfo
 Commands server should ClientPause
 Commands server should ClientSetName and ClientGetName
+Commands server should ClientTracking ON/OFF
+Commands server should ClientTracking with BCAST and NOLOOP
+Commands server should reject invalid ClientTracking option combinations
 Commands server should ClientSetInfo
 Commands server should ConfigGet
 Commands server should ConfigResetStat
@@ -319,5 +322,4 @@ Tx UNWATCH elision records no UNWATCH server-side after an aborted EXEC (command
 # Commands hashes should HExpire ... HPTTL, HGETDEL, HGETEX, HSETEX (17 specs): they skip themselves below Redis 7.4 or 8.0, and run.sh sets REDIS_VERSION=7.0, the version Kythira announces; with REDIS_VERSION=8.0 all 17 pass locally
 # Commands server should WaitAOF: expects no replicas; Kythira counts the Raft followers that hold the write as replicas (D18)
 # Commands server should CommandGetKeysAndFlags: expects Redis's per-key flags (access, delete, insert); Kythira's key flags follow the command's read or write access
-# Commands server should ClientTracking ON/OFF, with BCAST and NOLOOP, and reject invalid ClientTracking option combinations: CLIENT TRACKING comes with client-side caching (task 46)
 # Monitor command should monitor: runs only with RUN_MONITOR_TEST=true, against a fixed local port without credentials

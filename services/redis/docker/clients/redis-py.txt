@@ -396,6 +396,8 @@ tests/test_commands.py::TestRedisCommands::test_client_list_types_not_replica
 tests/test_commands.py::TestRedisCommands::test_client_no_evict
 tests/test_commands.py::TestRedisCommands::test_client_reply
 tests/test_commands.py::TestRedisCommands::test_client_trackinginfo
+tests/test_commands.py::TestRedisCommands::test_client_tracking
+# tests/test_cache.py: redis-py's own client-side cache runs only over RESP3 and from Redis 7.4; the run uses RESP2 and Kythira announces 7.0.0
 tests/test_commands.py::TestRedisCommands::test_client_unblock
 tests/test_commands.py::TestRedisCommands::test_config_set
 tests/test_commands.py::TestRedisCommands::test_config_set_multi_params
@@ -416,7 +418,6 @@ tests/test_monitor.py::TestMonitor::test_command_with_escaped_data
 # Left out:
 # tests/test_commands.py::TestRedisCommands::test_auth: sets requirepass with CONFIG SET, which Kythira keeps immutable (users come from the ACL)
 # tests/test_commands.py::TestRedisCommands::test_client_kill_filter_by_user: creates a user with ACL SETUSER, which needs KYTHIRA_REDIS_ACL_MODE=catalog; this run reads an ACL file
-# tests/test_commands.py::TestRedisCommands::test_client_tracking: CLIENT TRACKING comes with client-side caching (task 46)
 # tests/test_commands.py::TestRedisCommands::test_command_getkeysandflags: expects Redis's per-key flags (access, delete, insert); Kythira's key flags follow the command's read or write access
 # tests/test_commands.py::TestRedisCommands::test_command_list: expects more than 300 commands; Kythira lists only what it ships
 # tests/test_commands.py::TestRedisCommands::test_copy_to_another_database: Kythira has only database 0
