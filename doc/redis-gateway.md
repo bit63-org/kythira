@@ -884,7 +884,7 @@ destination first), which cluster clients ask before
 
 | Group | Commands |
 |---|---|
-| string | `GET` `SET` `SETEX` `STRLEN` `GETRANGE` `MGET` `MSET`, and † `APPEND` `DECR` `DECRBY` `GETDEL` `GETEX` `GETSET` `INCR` `INCRBY` `INCRBYFLOAT` `MSETNX` `PSETEX` `SETNX` `SETRANGE` |
+| string | `GET` `SET` `SETEX` `STRLEN` `GETRANGE` `MGET` `MSET`, and † `APPEND` `DECR` `DECRBY` `GETDEL` `GETEX` `GETSET` `INCR` `INCRBY` `INCRBYFLOAT` `MSETNX` `PSETEX` `SETNX` `SETRANGE`, and the phase 3 `LCS` `SUBSTR` (at any format level: they store nothing new) |
 | generic | `DEL` `EXISTS` `TTL`, and † `COPY` `EXPIRE` `EXPIREAT` `EXPIRETIME` `KEYS` `OBJECT` `PERSIST` `PEXPIRE` `PEXPIREAT` `PEXPIRETIME` `PTTL` `RANDOMKEY` `RENAME` `RENAMENX` `SCAN` `TOUCH` `TYPE` `UNLINK` |
 | hash | † `HSET` `HSETNX` `HMSET` `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN` |
 | set | † `SADD` `SREM` `SISMEMBER` `SMISMEMBER` `SMEMBERS` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERCARD` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SSCAN` |
@@ -901,7 +901,11 @@ destination first), which cluster clients ask before
 
 ‡ marks a phase 3 command, served once the cluster has passed format
 level 8 (streams: 9, their consumer groups: 10, the bit and HyperLogLog commands: 11,
-*Format level and the rolling upgrade*); below it the command answers the format refusal. The
+*Format level and the rolling upgrade*); below it the command answers the format refusal.
+`LCS` reads its two keys where they are, in one group or two, and
+computes the answer on the node the client talks to, with Redis 7.4's
+table and walk, so its `IDX` ranges are Redis's to the byte; `SUBSTR` is
+`GETRANGE` under its old name, as in Redis. The
 rest of Redis is later phase 3 tasks; until they ship they answer `unknown command`, exactly as
 a command Redis does not know.
 

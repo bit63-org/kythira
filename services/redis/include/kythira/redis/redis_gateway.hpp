@@ -1135,7 +1135,13 @@ protected:
     auto handle_get(session& s, const resp_command& cmd) -> std::string;
     auto handle_exists(session& s, const resp_command& cmd) -> std::string;
     auto handle_strlen(session& s, const resp_command& cmd) -> std::string;
-    auto handle_getrange(session& s, const resp_command& cmd) -> std::string;
+    /// `authorized`: the caller already checked ACL under another name
+    /// (`SUBSTR`, which runs as `GETRANGE`).
+    auto handle_getrange(session& s, const resp_command& cmd, bool authorized = false)
+        -> std::string;
+    /// `LCS key1 key2 [options]` (task 42): both keys read where they
+    /// are, the answer computed here.
+    auto handle_lcs(session& s, const resp_command& cmd) -> std::string;
 
     // ---- the SCAN family (redis-general-data-types task 12) ---------------
 

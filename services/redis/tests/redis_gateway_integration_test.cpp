@@ -3405,6 +3405,40 @@ BOOST_AUTO_TEST_CASE(hyperloglog_commands, *boost::unit_test::timeout(180)) {
                       "-INVALIDOBJ Corrupted HLL object detected\r\n");
 }
 
+// Task 42: LCS and SUBSTR from a follower, with Redis 7.4's replies; LCS
+// reads each key where it is, so the two may sit on different groups.
+BOOST_AUTO_TEST_CASE(lcs_and_substr, *boost::unit_test::timeout(180)) {
+    auto c = typed_cluster();
+    raise_both_groups(*c);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/l1", "ohmytext"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"SET", "a/l2", "mynewtext"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"LCS", "sccache/l1", "a/l2"}), "$6\r\nmytext\r\n");
+    BOOST_CHECK_EQUAL(call({"LCS", "sccache/l1", "a/l2", "LEN"}), ":6\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"LCS", "sccache/l1", "a/l2", "IDX", "MINMATCHLEN", "4", "WITHMATCHLEN"}),
+        "*4\r\n$7\r\nmatches\r\n*1\r\n*3\r\n*2\r\n:4\r\n:7\r\n*2\r\n:5\r\n:8\r\n:4\r\n"
+        "$3\r\nlen\r\n:6\r\n");
+    BOOST_CHECK_EQUAL(call({"LCS", "sccache/none", "a/l2"}), "$0\r\n\r\n");
+    BOOST_CHECK_EQUAL(call({"LCS", "sccache/l1", "a/l2", "LEN", "IDX"}),
+                      "-ERR If you want both the length and indexes, please just use IDX.\r\n");
+    BOOST_CHECK_EQUAL(call({"SADD", "a/set", "v"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"LCS", "sccache/l1", "a/set"}),
+                      "-ERR The specified keys must contain string values\r\n");
+    BOOST_CHECK_EQUAL(call({"LCS", "sccache/l1"}),
+                      "-ERR wrong number of arguments for 'lcs' command\r\n");
+
+    BOOST_CHECK_EQUAL(call({"SUBSTR", "sccache/l1", "2", "-1"}), "$6\r\nmytext\r\n");
+    BOOST_CHECK_EQUAL(call({"SUBSTR", "a/l2", "0", "1"}), "$2\r\nmy\r\n");
+    BOOST_CHECK_EQUAL(call({"SUBSTR", "a/set", "0", "1"}),
+                      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+    BOOST_CHECK_EQUAL(call({"SUBSTR", "a/l2", "x", "1"}),
+                      "-ERR value is not an integer or out of range\r\n");
+}
+
 // Task 39: streams from a follower, with Redis 7.4's bytes. IDs given as
 // `*` come from the command time (the record's `t`), so every replica
 // assigns the same one; a trimmed-to-empty stream stays a key, as in

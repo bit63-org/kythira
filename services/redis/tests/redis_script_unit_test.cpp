@@ -203,6 +203,23 @@ BOOST_AUTO_TEST_CASE(typed_commands_need_their_level_inside_a_script,
     }
 }
 
+// LCS and SUBSTR (task 42) read in scripts, as GET and GETRANGE do.
+BOOST_AUTO_TEST_CASE(lcs_and_substr_in_a_script, *boost::unit_test::timeout(30)) {
+    mem m;
+    BOOST_CHECK(m.run("redis.call('SET', KEYS[1], 'ohmytext') "
+                      "redis.call('SET', KEYS[2], 'mynewtext') "
+                      "return redis.call('LCS', KEYS[1], KEYS[2])",
+                      {"a", "b"}) == redis_reply::bulk("mytext"));
+    BOOST_CHECK(m.run("return redis.call('LCS', KEYS[1], KEYS[2], 'LEN')", {"a", "b"}) ==
+                redis_reply::integer(6));
+    BOOST_CHECK(m.run("return redis.call('SUBSTR', KEYS[1], 2, -1)", {"a"}) ==
+                redis_reply::bulk("mytext"));
+    BOOST_CHECK(m.run("redis.call('RPUSH', KEYS[2], 'x') "
+                      "return redis.pcall('LCS', KEYS[1], KEYS[2])",
+                      {"a", "l"}) ==
+                redis_reply::error("ERR The specified keys must contain string values"));
+}
+
 BOOST_AUTO_TEST_CASE(redis_call_runs_the_appliers, *boost::unit_test::timeout(30)) {
     mem m;
     BOOST_CHECK(m.run("return redis.call('SET', KEYS[1], ARGV[1])", {"k"}, {"v"}) ==

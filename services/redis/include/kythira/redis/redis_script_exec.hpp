@@ -46,6 +46,7 @@
 #include <kythira/redis/redis_exec_appliers.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_hyperloglog.hpp>
+#include <kythira/redis/redis_lcs.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_server_identity.hpp>
@@ -1628,6 +1629,29 @@ private:
                 }
                 return read(id, a[2], {});
             }
+            case redis_command_id::lcs: {
+                // Copies, reserved so each view stays put.
+                std::vector<std::string> bytes;
+                bytes.reserve(2);
+                std::optional<redis_lcs_operand> operands[2];
+                for (std::size_t i = 0; i < 2; ++i) {
+                    auto e = _store.find(a[i + 1]);
+                    if (!live(e)) {
+                        continue;
+                    }
+                    if (redis_entry_type(*e) != redis_value_type::string) {
+                        operands[i] = redis_lcs_operand{false, {}};
+                        continue;
+                    }
+                    bytes.push_back(redis_hll_detail::text_of(e->_value));
+                    operands[i] = redis_lcs_operand{true, bytes.back()};
+                }
+                return evaluate_redis_lcs(operands[0], operands[1], a.subspan(3));
+            }
+            case redis_command_id::substr:
+                // GETRANGE under its old name.
+                return read(redis_command_id::getrange, a[1],
+                            std::vector<std::string>(a.begin() + 2, a.end()));
             default:
                 break;
         }

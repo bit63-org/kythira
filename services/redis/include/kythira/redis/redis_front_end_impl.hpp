@@ -13,6 +13,7 @@
 #include <kythira/redis/redis_gateway.hpp>
 #include <kythira/redis/redis_bitmap.hpp>
 #include <kythira/redis/redis_hyperloglog.hpp>
+#include <kythira/redis/redis_lcs.hpp>
 #include <kythira/redis/redis_geo.hpp>
 #include <kythira/redis/redis_cluster.hpp>
 #include <kythira/redis/redis_keyspace_move.hpp>
@@ -1453,6 +1454,26 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         }
         return handle_getrange(s, cmd);
     }
+    if (upper == "SUBSTR") {
+        // Redis's SUBSTR is GETRANGE under its old name (the same
+        // getrangeCommand). ACL checks the name the client sent; the rest,
+        // forwarding included, runs as GETRANGE, which every node knows.
+        if (auto e = arity(4, 4)) {
+            return *e;
+        }
+        if (auto e = authorize(s, "SUBSTR", {cmd._argv[1]})) {
+            return *e;
+        }
+        auto as_getrange = cmd;
+        as_getrange._argv[0] = "GETRANGE";
+        return handle_getrange(s, as_getrange, true);
+    }
+    if (upper == "LCS") {
+        if (auto e = arity(3, std::numeric_limits<std::size_t>::max())) {
+            return *e;
+        }
+        return handle_lcs(s, cmd);
+    }
     if (upper == "TTL") {
         if (auto e = arity(2, 2)) {
             return *e;
@@ -1921,11 +1942,13 @@ auto redis_front_end<Host, Logger, Metrics>::handle_strlen(session& s, const res
 }
 
 template<typename Host, typename Logger, typename Metrics>
-auto redis_front_end<Host, Logger, Metrics>::handle_getrange(session& s, const resp_command& cmd)
-    -> std::string {
+auto redis_front_end<Host, Logger, Metrics>::handle_getrange(session& s, const resp_command& cmd,
+                                                             bool authorized) -> std::string {
     const auto& key = cmd._argv[1];
-    if (auto e = authorize(s, "GETRANGE", {key})) {
-        return *e;
+    if (!authorized) {
+        if (auto e = authorize(s, "GETRANGE", {key})) {
+            return *e;
+        }
     }
     std::int64_t start = 0;
     std::int64_t end = 0;
@@ -8358,6 +8381,66 @@ auto redis_front_end<Host, Logger, Metrics>::handle_bitmap(session& s,
         return s._writer.error("ERR unknown command id " + std::to_string(info.id));
     }
     return render_redis_reply(*reply, version);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_lcs(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto& a = cmd._argv;
+    if (auto e = authorize(s, "LCS", {a[1], a[2]})) {
+        return *e;
+    }
+    // Each key's bytes, read here or from its node. The reads stay alive
+    // until the answer is made: a value's bytes can be a view into its
+    // entry, which only the read's handle keeps.
+    std::vector<read_result> reads;
+    std::vector<std::optional<redis_gateway_value_bytes>> held;
+    std::vector<std::string> fetched;
+    std::vector<std::optional<redis_lcs_operand>> operands;
+    reads.reserve(2);
+    held.reserve(2);
+    fetched.reserve(2);
+    for (std::size_t i = 1; i <= 2; ++i) {
+        const auto& key = a[i];
+        auto& r = reads.emplace_back(read_local(s, key));
+        if (r._error.empty()) {
+            if (!r._entry || is_expired(*r._entry)) {
+                operands.emplace_back();
+            } else if (redis_entry_type(*r._entry) != redis_value_type::string) {
+                operands.emplace_back(redis_lcs_operand{false, {}});
+            } else {
+                held.push_back(value_access::read(r._context, *r._entry));
+                std::string_view bytes;
+                if (held.back()) {
+                    const auto v = held.back()->view();
+                    bytes = std::string_view(reinterpret_cast<const char*>(v.data()), v.size());
+                }
+                operands.emplace_back(redis_lcs_operand{true, bytes});
+            }
+            continue;
+        }
+        if (!r._forward_to) {
+            return r._error;
+        }
+        auto reply = forward_argv({"GET", key}, *r._forward_to, "GET");
+        auto tree = reply ? parse_resp2_reply(*reply) : std::nullopt;
+        if (!tree) {
+            return r._error;
+        }
+        if (tree->_kind == redis_reply_kind::null) {
+            operands.emplace_back();
+        } else if (tree->_kind == redis_reply_kind::bulk) {
+            fetched.push_back(std::move(tree->_text));
+            operands.emplace_back(redis_lcs_operand{true, fetched.back()});
+        } else if (tree->is_error() && tree->_text.starts_with("WRONGTYPE")) {
+            operands.emplace_back(redis_lcs_operand{false, {}});
+        } else {
+            return *reply;
+        }
+    }
+    return render_redis_reply(
+        evaluate_redis_lcs(operands[0], operands[1], std::span<const std::string>(a).subspan(3)),
+        s._writer.version());
 }
 
 template<typename Host, typename Logger, typename Metrics>

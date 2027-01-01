@@ -816,6 +816,9 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"BZPOPMIN", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZPOPMAX", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZMPOP", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
+        // Phase 3 task 42: shapes arrive with the rest of the task (42d).
+        {"LCS", "phase 3 task 42; shapes arrive in 42d, checked by the LCS unit test"},
+        {"SUBSTR", "phase 3 task 42; shapes arrive in 42d, checked by the LCS unit test"},
     };
     return table;
 }

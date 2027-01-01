@@ -2645,4 +2645,26 @@ commands:
     path: M
     status: shipped
     task: 41
+  - name: LCS
+    id: 300
+    group: string
+    since: 7.0.0
+    arity: -3
+    flags: [readonly]
+    acl: [read, string, slow]
+    keys: [1, 2, 1]
+    path: M
+    status: shipped
+    task: 42
+  - name: SUBSTR
+    id: 301
+    group: string
+    since: 1.0.0
+    arity: 4
+    flags: [readonly]
+    acl: [read, string, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 42
 retired: []
