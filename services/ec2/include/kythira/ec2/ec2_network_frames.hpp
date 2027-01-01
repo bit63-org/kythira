@@ -33,7 +33,23 @@
 ///   order (family, prefix, length), which is the order the state machine
 ///   keeps.
 /// - Interfaces: only attached ones, each with its MAC, its server's VTEP,
-///   its subnet and its source/destination check; their addresses sorted.
+///   its subnet, its source/destination check and whether its security
+///   groups are enforced (every interface the API made; task 17b); their
+///   addresses sorted.
+///
+/// `SecurityPolicy` (task 17b, antikythera vpc-security-groups
+/// Requirement 5) goes to every member server at the VPC's policy
+/// version: the groups with an enforced interface on that server and
+/// their rules (inbound then outbound, each sorted by its encoded bytes),
+/// the memberships of every attached enforced interface of the VPC (so a
+/// rule naming a group matches remote members), and the tracking settings
+/// of the server's own enforced interfaces. Its key `n/<vni>/groups` sorts
+/// after the config and before the map, so a server learns an
+/// interface's groups before the mapping that marks it enforced (a NIC
+/// enforced without its groups is denied everything). The network group
+/// checks every server's bounds before the commit, so encoding never
+/// fails on committed state. A VPC from before security groups (policy
+/// version 0) has none.
 ///
 /// A VPC without a subnet has no `VpcConfig` (the frame needs one), and
 /// none is needed: a server only hosts the VPC through an interface,
@@ -44,12 +60,14 @@
 #include <kythira/ec2/ec2_network_group.hpp>
 
 #include "proto/map_update.hpp"
+#include "proto/security_policy.hpp"
 #include "proto/vpc_config.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -97,6 +115,55 @@ namespace network_frames_detail {
     for (std::size_t i = 0; i < out.size(); ++i) {
         out.at(i) = static_cast<std::byte>((m >> (8U * (out.size() - 1 - i))) & 0xFFU);
     }
+    return out;
+}
+
+/// One rule as the frame carries it: ICMP's "any" is 0xFFFF, every
+/// protocol without ports has zeros.
+[[nodiscard]] inline auto security_rule(const security_group_rule& r) -> ak::proto::SecurityRule {
+    namespace p = ak::proto;
+    p::SecurityRule out;
+    if (r._all_protocols) {
+        out.flags = p::security_rule_all_protocols;
+    } else {
+        out.protocol = r._protocol;
+        const bool ports = r._protocol == k_protocol_tcp || r._protocol == k_protocol_udp;
+        const bool icmp = r._protocol == k_protocol_icmp || r._protocol == k_protocol_icmpv6;
+        if (ports || icmp) {
+            const auto field = [&](std::int32_t v) {
+                return v < 0 ? p::security_icmp_any : static_cast<std::uint16_t>(v);
+            };
+            out.from = field(r._from);
+            out.to = field(r._to);
+        }
+    }
+    if (r._family == k_peer_group) {
+        out.flags |= p::security_rule_peer_group;
+        out.family = p::security_family_group;
+        out.peer = p::security_group_peer(r._peer_group);
+    } else {
+        out.family = r._family;
+        out.length = r._length;
+        std::ranges::transform(r._prefix, out.peer.begin(),
+                               [](std::uint8_t b) { return static_cast<std::byte>(b); });
+    }
+    return out;
+}
+
+[[nodiscard]] inline auto security_rules(const security_group_record& g, rule_direction d)
+    -> std::vector<ak::proto::SecurityRule> {
+    std::vector<ak::proto::SecurityRule> out;
+    for (const auto& r : g._rules) {
+        if (r._direction == d) {
+            out.push_back(security_rule(r));
+        }
+    }
+    const auto bytes = [](const ak::proto::SecurityRule& r) {
+        return ak::proto::detail::security_rule_bytes(r);
+    };
+    std::ranges::sort(out, {}, bytes);
+    const auto [first, last] = std::ranges::unique(out, {}, bytes);
+    out.erase(first, last);
     return out;
 }
 
@@ -187,7 +254,7 @@ namespace network_frames_detail {
                              .mac = d::mac(i._mac),
                              .owner_vtep = d::v6(i._attachment->_vtep),
                              .source_dest_check = i._source_dest_check,
-                             .security_groups_enforced = false,
+                             .security_groups_enforced = i._enforced,
                              .subnet_id = i._subnet_id});
         for (const auto a : i._ipv4) {
             m.ipv4.push_back({.nic_id = i._id, .address = d::v4(a)});
@@ -199,6 +266,72 @@ namespace network_frames_detail {
     std::ranges::sort(m.ipv4, std::ranges::lexicographical_compare, &p::GuestIpv4::address);
     std::ranges::sort(m.ipv6, std::ranges::lexicographical_compare, &p::GuestIpv6::address);
     return m;
+}
+
+/// The VPC's `SecurityPolicy` for one server, unsigned (zero signature),
+/// or nullopt for a VPC from before security groups.
+[[nodiscard]] inline auto build_security_policy(const network_state_machine& sm,
+                                                const vpc_record& v, std::uint64_t server_id,
+                                                std::uint16_t key_id)
+    -> std::optional<ak::proto::SecurityPolicy> {
+    namespace d = network_frames_detail;
+    namespace p = ak::proto;
+    if (v._policy_version == 0) {
+        return std::nullopt;
+    }
+    p::SecurityPolicy f;
+    f.server_id = server_id;
+    f.key_id = key_id;
+    f.vni = v._vni;
+    f.policy_version = v._policy_version;
+    std::set<std::uint64_t> local;
+    for (const auto id : v._interfaces) {  // ascending: the frame's NIC order
+        const auto& i = sm.interfaces().at(id);
+        if (!i._attachment || !i._enforced) {
+            continue;
+        }
+        if (!i._groups.empty()) {
+            p::SecurityMember m{.nic_id = i._id, .groups = i._groups};
+            std::ranges::sort(m.groups);
+            m.groups.erase(std::ranges::unique(m.groups).begin(), m.groups.end());
+            f.members.push_back(std::move(m));
+        }
+        if (i._attachment->_server_id != server_id) {
+            continue;
+        }
+        local.insert(i._groups.begin(), i._groups.end());
+        const auto t = i._tracking.value_or(connection_tracking{});
+        f.tracking.push_back({.nic_id = i._id,
+                              .tcp_established = t._tcp_established,
+                              .udp_stream = t._udp_stream,
+                              .udp = t._udp});
+    }
+    for (const auto g : local) {
+        const auto* rec = sm.find_group(g);
+        if (rec == nullptr) {
+            continue;
+        }
+        f.groups.push_back({.group_id = g,
+                            .inbound = d::security_rules(*rec, rule_direction::ingress),
+                            .outbound = d::security_rules(*rec, rule_direction::egress)});
+    }
+    return f;
+}
+
+/// The encoded (unsigned) `SecurityPolicy`, or nullopt without one.
+[[nodiscard]] inline auto encode_security_policy_for(const network_state_machine& sm,
+                                                     const vpc_record& v, std::uint64_t server_id,
+                                                     std::uint16_t key_id)
+    -> std::optional<std::vector<std::byte>> {
+    auto f = build_security_policy(sm, v, server_id, key_id);
+    if (!f) {
+        return std::nullopt;
+    }
+    auto bytes = ak::proto::encode_security_policy(*f);
+    if (!bytes) {
+        return std::nullopt;
+    }
+    return std::move(*bytes);
 }
 
 /// The encoded (unsigned) `VpcConfig`, or nullopt without one; never fails

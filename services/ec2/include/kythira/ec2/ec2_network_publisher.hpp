@@ -31,9 +31,11 @@
 /// group's result named, and any server whose expected state still holds
 /// the VNI (a member that left, or every member of a deleted VPC). For a
 /// member it records `CREATE_NETWORK` when its expected state lacks the
-/// VNI, then stores the `VpcConfig` and then the `MapUpdate`; the outbox
-/// sends frames in key order, and `n/<vni>/config` sorts before
-/// `n/<vni>/map`, so a subnet is never mapped before it is configured. For
+/// VNI, then stores the `VpcConfig`, the `SecurityPolicy` and then the
+/// `MapUpdate`; the outbox sends frames in key order, and `n/<vni>/config`
+/// sorts before `n/<vni>/groups` before `n/<vni>/map`, so a subnet is
+/// never mapped before it is configured, nor an enforced interface before
+/// its groups. For
 /// a server that left it drops the VNI's frames and records
 /// `DELETE_NETWORK`. Then it signs what the server's outbox has pending.
 ///
@@ -307,6 +309,14 @@ private:
         if (!store(rec, network_frame_key(v._vni, "config"), p::RecordType::vpc_config,
                    v._config_version,
                    encode_vpc_config_for(sm, v, server, key._key_id, _ctx._frames), key, out)) {
+            return false;
+        }
+        // The groups before the map that marks interfaces enforced; a VPC
+        // from before security groups has no policy frame.
+        if (auto policy = encode_security_policy_for(sm, v, server, key._key_id);
+            policy &&
+            !store(rec, network_frame_key(v._vni, "groups"), p::RecordType::security_policy,
+                   v._policy_version, std::move(policy), key, out)) {
             return false;
         }
         if (!store(rec, network_frame_key(v._vni, "map"), p::RecordType::map_update, v._map_version,

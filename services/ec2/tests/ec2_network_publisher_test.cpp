@@ -16,6 +16,7 @@
 #include <kythira/ec2/ec2_network_publisher.hpp>
 
 #include "proto/map_update.hpp"
+#include "proto/security_policy.hpp"
 #include "proto/tunnel_peers.hpp"
 #include "proto/vpc_config.hpp"
 
@@ -179,19 +180,27 @@ auto verified(const ec2::outbox_frame& f) -> bool {
 
 }  // namespace
 
-BOOST_AUTO_TEST_CASE(a_member_gets_its_network_and_both_frames_once) {
+BOOST_AUTO_TEST_CASE(a_member_gets_its_network_and_its_frames_once) {
     world w;
     w.attach_on(11);
     const auto first = w.publish();
     BOOST_TEST(first._retry.empty());
     BOOST_TEST(first._commands == 1U);
-    BOOST_TEST(first._frames == 2U);
+    BOOST_TEST(first._frames == 3U);
     BOOST_TEST(w.commands(11) == std::vector<std::uint16_t>{k_create});
     BOOST_TEST(w.commands(12).empty());
 
     const auto& frames = w.record(11)._frames;
-    BOOST_REQUIRE(frames.size() == 2U);
+    BOOST_REQUIRE(frames.size() == 3U);
     const auto& config = frames.at(ec2::network_frame_key(k_vni, "config"));
+    // Task 17b: the interface's groups, between the config and the map.
+    const auto& policy = frames.at(ec2::network_frame_key(k_vni, "groups"));
+    BOOST_TEST(policy._type == static_cast<std::uint16_t>(p::RecordType::security_policy));
+    BOOST_TEST(verified(policy));
+    const auto groups = p::decode_security_policy(policy._payload);
+    BOOST_REQUIRE(groups.has_value());
+    BOOST_TEST(groups->server_id == 11U);
+    BOOST_TEST(groups->tracking.size() == 1U);
     const auto& map = frames.at(ec2::network_frame_key(k_vni, "map"));
     BOOST_TEST(config._type == static_cast<std::uint16_t>(p::RecordType::vpc_config));
     BOOST_TEST(map._type == static_cast<std::uint16_t>(p::RecordType::map_update));
@@ -263,7 +272,7 @@ BOOST_AUTO_TEST_CASE(lost_answers_converge_without_duplicates) {
             }
             BOOST_TEST(r._retry.empty());
             BOOST_TEST(w.commands(11) == std::vector<std::uint16_t>{k_create});
-            BOOST_TEST(w.record(11)._frames.size() == 2U);
+            BOOST_TEST(w.record(11)._frames.size() == 3U);
             BOOST_TEST(w.record(11)._expected._networks.contains(k_vni));
         }
     }
