@@ -1127,21 +1127,46 @@ private:
     };
     std::unordered_map<node_id_type, append_sent> _last_append_sent;
 
-    // The AppendEntries carrying entries that is in flight to each follower:
-    // the next index it was built from, and when it went. While one is
-    // outstanding and younger than an election timeout, a further send to
-    // that follower goes as a heartbeat (no entries) instead of a second copy
-    // of the same range. Every client command triggers a replication round,
-    // so without this a follower that falls behind during a burst of large
-    // entries (125 x 4 MiB chunks for a 500 MB upload) is sent the same
-    // megabytes once per command, each copy retried, until it runs out of
-    // connections and can only catch up by retries. Cleared on election and
-    // by the RPC's own completion; held for one election timeout at most.
+    // The AppendEntries carrying entries that are in flight to each follower,
+    // oldest first: the index each was built from, how many entries it
+    // carries, and when it went. The window holds at most
+    // raft_configuration::max_appends_in_flight() batches (1 by default) and
+    // always starts at the follower's acknowledged `_next_index`; each later
+    // batch starts where the one before it ends (pipelined replication).
+    // While the window is full and its oldest batch is younger than an
+    // election timeout, a further send to that follower goes as a heartbeat
+    // (no entries) instead of a second copy of the same range. Every client
+    // command triggers a replication round, so without this a follower that
+    // falls behind during a burst of large entries (125 x 4 MiB chunks for a
+    // 500 MB upload) is sent the same megabytes once per command, each copy
+    // retried, until it runs out of connections and can only catch up by
+    // retries. Cleared on election; a batch leaves it when its reply comes
+    // back, and a failed or rejected batch takes every later one with it
+    // (they cannot apply past its gap); the window is held for one election
+    // timeout at most. A batch is only sent behind one that was full (hit
+    // the entry or byte cap, `_full`): a backlog smaller than one batch
+    // waits for the reply and goes as one batch, as with a window of one.
     struct append_in_flight {
         log_index_type _next_index;
+        std::size_t _count;
         std::chrono::steady_clock::time_point _at;
+        bool _full{false};
     };
-    std::unordered_map<node_id_type, append_in_flight> _append_in_flight;
+    std::unordered_map<node_id_type, std::deque<append_in_flight>> _append_in_flight;
+
+    /// @brief Drop the batch to `target` that starts at `from`, and every
+    /// batch after it, from the follower's in-flight window. Caller holds
+    /// `_mutex`.
+    auto drop_appends_from_locked(node_id_type target, log_index_type from) -> void {
+        const auto it = _append_in_flight.find(target);
+        if (it == _append_in_flight.end()) {
+            return;
+        }
+        auto& window = it->second;
+        while (!window.empty() && window.back()._next_index >= from) {
+            window.pop_back();
+        }
+    }
 
     // Followers with a stand-in heartbeat (see _append_in_flight) in flight;
     // at most one each, so a follower that does not answer is held to the
@@ -9653,7 +9678,15 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
     append_entries_request_type request;
     std::chrono::milliseconds timeout;
     bool need_snapshot = false;
-    bool heartbeat_only = false;  // a stand-in while a batch is in flight
+    bool heartbeat_only = false;  // a stand-in while the window is full
+    // Pipelined: a batch built from the end of the one before it, sent while
+    // that one is still in flight (see _append_in_flight). `send_from` is the
+    // first index the request carries; `next_idx` the acknowledged one.
+    bool pipelined = false;
+    log_index_type send_from{};
+    // The window has room and the log has more past this batch: send the next
+    // one as soon as this one is dispatched.
+    bool fill_window = false;
     // Timed because this runs on the thread that sends to EVERY follower in
     // turn (see warn_if_slow_append_send): a send that stalls starves the
     // followers after it of heartbeats.
@@ -9681,34 +9714,59 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
             return;
         }
         next_idx = tracked->second;
+        send_from = next_idx;
         auto last_log_idx = get_last_log_index();
 
-        prev_log_index = next_idx - 1;
-        prev_log_term = term_id_type{0};
-
-        if (prev_log_index > 0) {
-            if (const auto term = term_at(prev_log_index)) {
-                prev_log_term = *term;
-            } else {
-                _logger.debug("Previous entry not in log, switching to snapshot",
-                              {{"node_id", node_id_to_string(_node_id)},
-                               {"target", node_id_to_string(target)},
-                               {"prev_log_index", std::to_string(prev_log_index)}});
-                need_snapshot = true;
-            }
+        std::size_t window_size = 1;
+        if constexpr (requires { _config.max_appends_in_flight(); }) {
+            window_size = std::max<std::size_t>(1, _config.max_appends_in_flight());
         }
 
-        // One entry-carrying AppendEntries in flight per follower; see
-        // _append_in_flight. The hold lasts one election timeout at most:
-        // a reply that is late, queued behind others or lost then costs
-        // that long, never the RPC's whole retry budget, and the range is
-        // resent at most once per election timeout instead of once per
-        // command.
+        // At most max_appends_in_flight() entry-carrying AppendEntries in
+        // flight per follower; see _append_in_flight. The hold lasts one
+        // election timeout at most: a reply that is late, queued behind
+        // others or lost then costs that long, never the RPC's whole retry
+        // budget, and the range is resent at most once per election timeout
+        // instead of once per command.
         if (const auto busy = _append_in_flight.find(target); busy != _append_in_flight.end()) {
             const auto hold = _config.election_timeout_max();
             const auto now = std::chrono::steady_clock::now();
-            heartbeat_only = busy->second._next_index == next_idx && now - busy->second._at < hold;
-            if (!heartbeat_only) {
+            auto& window = busy->second;
+            // Batches an acknowledgement already covered (a later batch's
+            // reply can overtake an earlier one's) are done.
+            while (!window.empty() &&
+                   window.front()._next_index + window.front()._count <= next_idx) {
+                window.pop_front();
+            }
+            // The window is good only while it starts at the acknowledged
+            // index (a rejection, a snapshot or a reset moved it otherwise)
+            // and its oldest batch is still young.
+            if (!window.empty() &&
+                (window.front()._next_index != next_idx || now - window.front()._at >= hold)) {
+                window.clear();
+            }
+            if (!window.empty()) {
+                const auto end = window.back()._next_index + window.back()._count;
+                // The next batch starts where the window ends, if the window
+                // has room, its last batch was full, there is something past
+                // it, and the entry before it is still in the log (not
+                // compacted under the window). Behind a batch that was not
+                // full the follower is sent nothing more until a reply: what
+                // arrives meanwhile goes as one batch then. Sending each
+                // small backlog at once instead (khold loopback bench, 4 KiB
+                // writes at queue depth 32, windows of 4 and 8) turned every
+                // few entries into a request of its own, each synced apart
+                // on the follower, and random writes fell from ~900 to as
+                // few as 28 IOPS.
+                if (window.size() < window_size && window.back()._full && end <= last_log_idx &&
+                    term_at(end - 1)) {
+                    send_from = end;
+                    pipelined = true;
+                } else {
+                    heartbeat_only = true;
+                }
+            }
+            if (window.empty()) {
                 _append_in_flight.erase(busy);
             }
             // At most one stand-in per half heartbeat interval. Every
@@ -9738,6 +9796,21 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
             }
         }
 
+        prev_log_index = send_from - 1;
+        prev_log_term = term_id_type{0};
+
+        if (prev_log_index > 0) {
+            if (const auto term = term_at(prev_log_index)) {
+                prev_log_term = *term;
+            } else {
+                _logger.debug("Previous entry not in log, switching to snapshot",
+                              {{"node_id", node_id_to_string(_node_id)},
+                               {"target", node_id_to_string(target)},
+                               {"prev_log_index", std::to_string(prev_log_index)}});
+                need_snapshot = true;
+            }
+        }
+
         if (!need_snapshot) {
             auto max_entries = heartbeat_only ? std::size_t{0} : _config.max_entries_per_append();
             // A byte cap too, where the configuration has one (see
@@ -9748,14 +9821,16 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                 max_bytes = _config.max_append_bytes();
             }
             std::size_t batch_bytes = 0;
+            bool batch_full = false;  // stopped by a cap, not by the log's end
             const bool target_is_witness = is_witness_locked(target);
-            for (log_index_type idx = next_idx;
+            for (log_index_type idx = send_from;
                  idx <= last_log_idx && entries_to_send.size() < max_entries; ++idx) {
                 auto entry = get_log_entry(idx);
                 if (entry.has_value()) {
                     const auto size = entry->command().size();
                     if (max_bytes != 0 && !entries_to_send.empty() &&
                         batch_bytes + size > max_bytes) {
+                        batch_full = true;
                         break;
                     }
                     batch_bytes += size;
@@ -9778,12 +9853,18 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
             // reply handler's capture, for every follower (GitHub issue
             // 942).
             entry_count = entries_to_send.size();
+            if (max_entries != 0 && entry_count >= max_entries) {
+                batch_full = true;
+            }
             request = append_entries_request_type{
                 _current_term, _node_id, prev_log_index, prev_log_term, std::move(entries_to_send),
                 _commit_index};
             if (entry_count != 0) {
-                _append_in_flight[target] =
-                    append_in_flight{next_idx, std::chrono::steady_clock::now()};
+                auto& window = _append_in_flight[target];
+                window.push_back(append_in_flight{send_from, entry_count,
+                                                  std::chrono::steady_clock::now(), batch_full});
+                fill_window = window_size > 1 && window.size() < window_size && batch_full &&
+                              send_from + entry_count <= last_log_idx;
             }
             _last_append_sent[target] = append_sent{prev_log_index + entry_count, _commit_index,
                                                     std::chrono::steady_clock::now()};
@@ -9857,8 +9938,9 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
 
         // Handle response asynchronously using thenTry to get folly::Try<response>
         std::move(response_future)
-            .thenTry([this, target, next_idx, entry_count, heartbeat_only, start_time, sent_term,
-                      sent_at, stop_flag = _stop_flag, scope = _async_scope](auto try_response) {
+            .thenTry([this, target, next_idx = send_from, entry_count, heartbeat_only, pipelined,
+                      start_time, sent_term, sent_at, stop_flag = _stop_flag,
+                      scope = _async_scope](auto try_response) {
                 // The ticket is what makes this guard load-bearing rather than
                 // advisory: while it is held, stop()'s drain cannot return, so
                 // `this` cannot be destroyed underneath the body below.
@@ -9877,10 +9959,28 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                 if (heartbeat_only) {
                     _standin_in_flight.erase(target);
                 }
+                // A batch that succeeded leaves the window alone; one that
+                // failed or was refused takes the batches after it too, since
+                // they cannot apply past its gap and are resent from the
+                // acknowledged index.
+                bool batch_succeeded = false;
+                if (!try_response.hasException()) {
+                    batch_succeeded = try_response.value().success();
+                }
                 if (entry_count != 0) {
                     if (const auto it = _append_in_flight.find(target);
-                        it != _append_in_flight.end() && it->second._next_index == next_idx) {
-                        _append_in_flight.erase(it);
+                        it != _append_in_flight.end()) {
+                        auto& window = it->second;
+                        if (batch_succeeded) {
+                            std::erase_if(window, [&](const append_in_flight& b) {
+                                return b._next_index == next_idx;
+                            });
+                        } else {
+                            drop_appends_from_locked(target, next_idx);
+                        }
+                        if (window.empty()) {
+                            _append_in_flight.erase(target);
+                        }
                     }
                 }
 
@@ -10033,6 +10133,28 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                             send_append_entries_to(target);
                         }
                     }
+                } else if (pipelined) {
+                    // A pipelined batch refused: the follower had not taken
+                    // the batch before it yet (requests to one follower can
+                    // arrive out of order) or that batch failed. It says
+                    // nothing about where the logs diverge, so next_index
+                    // stays; a real divergence shows on the batch sent from
+                    // next_index itself. Its window is already dropped from
+                    // here on. Resent at once only when every batch before it
+                    // has been acknowledged (the follower took them after
+                    // refusing this one); while an earlier batch is still out,
+                    // its own reply resends, since resending now only met the
+                    // same gap again, one refusal after another for as long
+                    // as that batch was lost and retrying.
+                    _logger.debug("Pipelined AppendEntries refused",
+                                  {{"node_id", node_id_to_string(_node_id)},
+                                   {"target", node_id_to_string(target)},
+                                   {"request_next_index", std::to_string(next_idx)},
+                                   {"next_index", std::to_string(_next_index[target])}});
+                    if (next_idx == _next_index[target]) {
+                        lock.unlock();
+                        send_append_entries_to(target);
+                    }
                 } else {
                     // A rejection of a request sent from a next_index that has
                     // since moved is stale: a newer reply already moved it on
@@ -10092,13 +10214,22 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                                                           {"error", e.what()}});
 
         _unresponsive_followers.insert(target);
-        // No reply handler will run to free the stand-in's slot.
+        // No reply handler will run to free the stand-in's slot, or the
+        // batch's place in the window.
+        const std::lock_guard<std::mutex> lock(_mutex);
         if (heartbeat_only) {
-            const std::lock_guard<std::mutex> lock(_mutex);
             _standin_in_flight.erase(target);
         }
+        if (entry_count != 0) {
+            drop_appends_from_locked(target, send_from);
+        }
+        fill_window = false;
     }
     warn_if_slow_append_send(target, send_entered, lock_acquired, start_time);
+    // Pipelined replication: keep the window full while the log has more.
+    if (fill_window) {
+        send_append_entries_to(target);
+    }
 }
 
 template<raft_types Types>

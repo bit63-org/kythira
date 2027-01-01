@@ -1032,6 +1032,23 @@ struct raft_configuration {
     /// of the same batch: the log never commits. The default sits well
     /// under the HTTP transports' 10 MB request limit, base64 included.
     std::size_t _max_append_bytes{4 * 1024 * 1024};
+    /// Entry-carrying AppendEntries the leader keeps in flight to one
+    /// follower at once (pipelined replication). 1, the default, is the
+    /// classic one-batch-per-round-trip behaviour: a deep queue of writes
+    /// waits a whole round trip for each batch. Above 1 the leader sends
+    /// the next batch, built from where the previous one ends, without
+    /// waiting for its reply, up to this many outstanding, but only behind
+    /// a full batch (one that reached max_entries_per_append() or
+    /// max_append_bytes()): a backlog smaller than one batch still waits
+    /// for the reply and goes as one batch, so small writes keep
+    /// coalescing. A window much deeper than what the follower can
+    /// absorb in one RPC timeout only queues requests there until they
+    /// time out and are retried (khold's loopback bench: 2 to 4 gained a
+    /// quarter on deep 1 MiB writes, 8 lost more than half). A batch that
+    /// fails or is rejected out of order drops the ones after it, and the
+    /// leader resends from the last acknowledged index, so a transport
+    /// that reorders requests costs resends, never correctness.
+    std::size_t _max_appends_in_flight{1};
     /// Command bytes applied since the last snapshot at which the node
     /// snapshots its state machine and compacts the log on its own. Every
     /// replica, leader or follower, counts and snapshots independently.
@@ -1221,6 +1238,9 @@ struct raft_configuration {
         return _max_entries_per_append;
     }
     [[nodiscard]] auto max_append_bytes() const -> std::size_t { return _max_append_bytes; }
+    [[nodiscard]] auto max_appends_in_flight() const -> std::size_t {
+        return _max_appends_in_flight;
+    }
     [[nodiscard]] auto snapshot_threshold_bytes() const -> std::size_t {
         return _snapshot_threshold_bytes;
     }
@@ -1346,6 +1366,10 @@ struct raft_configuration {
 
         if (_max_entries_per_append == 0) {
             errors.emplace_back("max_entries_per_append must be positive");
+        }
+
+        if (_max_appends_in_flight == 0) {
+            errors.emplace_back("max_appends_in_flight must be positive");
         }
 
         if (_snapshot_threshold_bytes == 0) {
