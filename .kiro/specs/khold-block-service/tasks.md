@@ -628,9 +628,14 @@ start at once). 30-31 close the spec.
     before and after rows from task 23's harness
   - Done so far: the node loop wakes on posted work and ticks Raft at
     the end of each pass (QD1 random read p50 4.7 ms to 0.35 ms; rows in
-    `services/khold/doc/measurements.md`). Left: pipelined replication
-    in the Raft core, `io_uring`, kernel TLS (needs a socket-BIO stream
-    instead of Asio's SSL stream); see the measurements doc
+    `services/khold/doc/measurements.md`); pipelined replication in the
+    Raft core (`_max_appends_in_flight`, only behind full batches),
+    which khold_node runs with 2 batches in flight. Left, waiting for
+    the first 25 GbE rows (decided 2027-01-01): `io_uring` (needs an
+    asynchronous apply path in the store, a `preadv`/`pwritev`
+    fallback and `liburing` as an optional dependency) and kernel TLS
+    (needs a socket-BIO stream instead of Asio's SSL stream, with a
+    user-space fallback); the measurements doc has what each needs
   - _Requirements: 12.4_
 
 - [x] 25. Documentation
