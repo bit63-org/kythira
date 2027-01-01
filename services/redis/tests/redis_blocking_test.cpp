@@ -571,6 +571,86 @@ BOOST_AUTO_TEST_CASE(xread_block_wakes_on_an_xadd, *boost::unit_test::timeout(12
     BOOST_TEST(c.blocked(1) == 0);
 }
 
+// XREADGROUP BLOCK (task 40b) waits for an entry past the group's
+// last-delivered ID; an XADD serves one waiter, a write that adds no entry
+// serves none, and destroying the group answers NOGROUP, as in Redis 7.4.
+// Waiting never writes: the consumers' seen times stay where they were.
+BOOST_AUTO_TEST_CASE(xreadgroup_block_waits_for_a_new_entry, *boost::unit_test::timeout(120)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_stream_group_level) {
+        return;
+    }
+    cluster c;
+    c.ready();
+    const auto level = std::to_string(gateway_type::k_node_format_level);
+    for (const auto& [group, key] : {std::pair<group_id_type, std::string>{1, "a"}, {2, "q"}}) {
+        resp_client peer(c.port(c.leader_of(group)));
+        BOOST_REQUIRE_EQUAL(peer.call({"AUTH", "kythira-internal", "internal-secret"}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(peer.call({"KYTHIRA.FORMAT", "GATE", level, key}), "+OK\r\n");
+    }
+    auto w = c.client(3);
+    BOOST_REQUIRE(c.await(
+        [&] { return w->call({"XGROUP", "CREATE", "qs", "g", "$", "MKSTREAM"}) == "+OK\r\n"; },
+        10s));
+    const auto entry = [](const std::string& id, const std::string& v) {
+        return arr({arr({bulk("qs"), arr({arr({bulk(id), arr({bulk("f"), bulk(v)})})})})});
+    };
+    {
+        blocked_call one(
+            c, 1,
+            {"XREADGROUP", "GROUP", "g", "c1", "COUNT", "1", "BLOCK", "0", "STREAMS", "qs", ">"});
+        BOOST_REQUIRE(c.await([&] { return c.blocked(1) == 1; }, 5s));
+        blocked_call two(
+            c, 1,
+            {"XREADGROUP", "GROUP", "g", "c2", "COUNT", "1", "BLOCK", "0", "STREAMS", "qs", ">"});
+        BOOST_REQUIRE(c.await([&] { return c.blocked(1) == 2; }, 5s));
+        // A write to the key that adds no entry wakes nobody for good.
+        BOOST_TEST(w->call({"XGROUP", "CREATECONSUMER", "qs", "g", "c9"}) == ":1\r\n");
+        std::this_thread::sleep_for(500ms);
+        BOOST_TEST(!one.ready());
+        BOOST_TEST(!two.ready());
+        // Neither waiter wrote its seen time while it waited.
+        const auto consumers = w->call({"XINFO", "CONSUMERS", "qs", "g"});
+        for (const std::string name : {"c1", "c2"}) {
+            const auto at = consumers.find("$2\r\n" + name + "\r\n");
+            BOOST_REQUIRE(at != std::string::npos);
+            const std::string field = "$4\r\nidle\r\n:";
+            const auto idle = consumers.find(field, at);
+            BOOST_REQUIRE(idle != std::string::npos);
+            BOOST_TEST(std::stoll(consumers.substr(idle + field.size())) >= 400);
+        }
+        BOOST_TEST(w->call({"XADD", "qs", "1-0", "f", "v"}) == bulk("1-0"));
+        BOOST_REQUIRE(c.await([&] { return one.ready() || two.ready(); }, 10s));
+        std::this_thread::sleep_for(300ms);
+        BOOST_TEST(one.ready() != two.ready());
+        BOOST_TEST(w->call({"XADD", "qs", "2-0", "f", "w"}) == bulk("2-0"));
+        const auto first = one.get();
+        const auto second = two.get();
+        BOOST_TEST(((first == entry("1-0", "v") && second == entry("2-0", "w")) ||
+                    (first == entry("2-0", "w") && second == entry("1-0", "v"))));
+    }
+    // A timeout answers null; a history ID answers at once.
+    auto cl = c.client(1);
+    BOOST_TEST(cl->call({"XREADGROUP", "GROUP", "g", "c1", "BLOCK", "100", "STREAMS", "qs", ">"}) ==
+               "*-1\r\n");
+    BOOST_TEST(cl->call({"XREADGROUP", "GROUP", "g", "c1", "BLOCK", "0", "STREAMS", "qs", "0"})
+                   .rfind("*1\r\n", 0) == 0);
+    // Destroying the group answers the waiter Redis's NOGROUP.
+    {
+        blocked_call gone(c, 1,
+                          {"XREADGROUP", "GROUP", "g", "c3", "BLOCK", "0", "STREAMS", "qs", ">"});
+        BOOST_REQUIRE(c.await([&] { return c.blocked(1) == 1; }, 5s));
+        BOOST_TEST(w->call({"XGROUP", "DESTROY", "qs", "g"}) == ":1\r\n");
+        BOOST_TEST(gone.get().rfind("-NOGROUP", 0) == 0);
+    }
+    // RESP3's null on a timeout.
+    BOOST_TEST(w->call({"XGROUP", "CREATE", "qs", "g", "$"}) == "+OK\r\n");
+    auto r3 = std::make_unique<resp_client>(c.port(1));
+    BOOST_TEST(r3->call({"HELLO", "3", "AUTH", "farm", "farm-secret"}).rfind('%', 0) == 0);
+    BOOST_TEST(r3->call({"XREADGROUP", "GROUP", "g", "c1", "BLOCK", "100", "STREAMS", "qs", ">"}) ==
+               "_\r\n");
+    BOOST_TEST(c.blocked(1) == 0);
+}
+
 BOOST_AUTO_TEST_CASE(a_client_that_disconnects_while_blocked_takes_nothing,
                      *boost::unit_test::timeout(120)) {
     cluster c;

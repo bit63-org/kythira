@@ -8047,7 +8047,45 @@ auto redis_front_end<Host, Logger, Metrics>::handle_stream_group(session& s,
                 }
             }
             // propose_exec answers RESP3's map of keys, relayed or not.
-            return propose(q._keys.front(), xreadgroup_args(q, max_bytes, max_count), true);
+            auto reply = propose(q._keys.front(), xreadgroup_args(q, max_bytes, max_count), true);
+            // Nothing new for the group (a history ID always answers its
+            // key, so every ID was `>`): with BLOCK the client waits for
+            // an entry, as Redis 7.4's XREADGROUP does (task 40b). Inside
+            // MULTI and scripts BLOCK never waits.
+            const bool nothing = reply == "*-1\r\n" || (version >= 3 && reply == "_\r\n");
+            if (!nothing || !q._block || s._txn_view != nullptr || s._internal) {
+                return reply;
+            }
+            if (!_config._blocking) {
+                return s._writer.error("ERR blocking reads are not built in");
+            }
+            if (!s._can_block) {
+                return s._writer.error(
+                    "ERR blocking commands are parked at the client's gateway, which "
+                    "must be upgraded to send them");
+            }
+            redis_blocking::request r;
+            r._id = redis_command_id::xreadgroup;
+            std::vector<std::string> attempt{"XREADGROUP", "GROUP", q._group, q._consumer};
+            if (q._count > 0) {
+                attempt.emplace_back("COUNT");
+                attempt.push_back(std::to_string(q._count));
+            }
+            if (q._noack) {
+                attempt.emplace_back("NOACK");
+            }
+            attempt.emplace_back("STREAMS");
+            attempt.insert(attempt.end(), q._keys.begin(), q._keys.end());
+            attempt.insert(attempt.end(), q._keys.size(), ">");
+            r._attempts.push_back(std::move(attempt));
+            r._keys = q._keys;
+            r._timeout = std::chrono::milliseconds{*q._block};
+            r._null_array = true;
+            auto client = std::make_shared<blocked_client>();
+            client->_session = &s;
+            client->_request = std::move(r);
+            s._block = std::move(client);
+            return {};
         }
         default:
             return s._writer.error("ERR unknown command id " + std::to_string(info.id));
@@ -10298,10 +10336,54 @@ auto redis_front_end<Host, Logger, Metrics>::block_attempt(session& s,
         if (info->group == "sortedset") {
             return handle_zset(s, *info, c);
         }
+        if (info->id == static_cast<std::uint16_t>(redis_command_id::xreadgroup)) {
+            return handle_stream_group(s, *info, c);
+        }
         if (info->group == "stream") {
             return handle_xread(s, c);
         }
         return handle_collection(s, *info, c);
+    };
+    // Whether XREADGROUP's group on `key` has an entry past its
+    // last-delivered ID, asked as reads before a retry: an empty
+    // XREADGROUP still writes (the consumer's seen time), and that write
+    // would wake every other client waiting on the key, which would write
+    // in turn. A missing key or group, or any error, retries, so the
+    // attempt answers Redis's error.
+    const auto group_has_new = [&](const std::string& group, const std::string& key) {
+        // Reply trees, whatever protocol the waiting client speaks.
+        auto info = stream_read(s, {"XINFO", "GROUPS", key});
+        auto* groups = std::get_if<redis_reply>(&info);
+        if (groups == nullptr || groups->_kind != redis_reply_kind::array) {
+            return true;
+        }
+        std::optional<redis_stream_id> delivered;
+        for (const auto& g : groups->_elements) {
+            for (std::size_t k = 0; k + 1 < g._elements.size(); k += 2) {
+                if (g._elements[k]._text == "name" && g._elements[k + 1]._text == group) {
+                    for (std::size_t j = 0; j + 1 < g._elements.size(); j += 2) {
+                        if (g._elements[j]._text == "last-delivered-id") {
+                            delivered =
+                                redis_stream_detail::parse_id(g._elements[j + 1]._text, 0, true);
+                        }
+                    }
+                }
+            }
+        }
+        if (!delivered) {
+            return true;
+        }
+        auto tail = stream_read(s, {"XREVRANGE", key, "+", "-", "COUNT", "1"});
+        auto* last = std::get_if<redis_reply>(&tail);
+        if (last == nullptr || last->_kind != redis_reply_kind::array) {
+            return true;
+        }
+        if (last->_elements.empty() || last->_elements[0]._elements.empty()) {
+            return false;
+        }
+        const auto top =
+            redis_stream_detail::parse_id(last->_elements[0]._elements[0]._text, 0, true);
+        return !top || *delivered < *top;
     };
     std::optional<std::string> transient;
     for (const auto& argv : r._attempts) {
@@ -10310,7 +10392,13 @@ auto redis_front_end<Host, Logger, Metrics>::block_attempt(session& s,
         // CROSSSLOT error), pop only when some key may hold an element; an
         // error such as WRONGTYPE is the pop's to report.
         std::vector<std::string> lists;
-        if (!probe || argv[0] == "XREAD") {
+        if (probe && argv[0] == "XREADGROUP") {
+            // GROUP g c ... STREAMS keys... ids...
+            if (std::ranges::none_of(
+                    r._keys, [&](const std::string& k) { return group_has_new(argv[2], k); })) {
+                continue;
+            }
+        } else if (!probe || argv[0] == "XREAD") {
             // An XREAD attempt is only reads.
         } else if (argv[0] == "LMPOP" || argv[0] == "ZMPOP") {
             lists = r._keys;
