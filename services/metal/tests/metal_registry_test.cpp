@@ -752,7 +752,7 @@ BOOST_AUTO_TEST_CASE(a_vm_host_image_carries_its_hull_descriptor_and_profile) {
     BOOST_TEST_REQUIRE((at != state.end()));
     // After the key: digest and PCR 11 (4 + 32 each), an empty PCR 13 (4).
     const auto descriptor_at = at + static_cast<std::ptrdiff_t>(key.size()) + 36 + 36 + 4;
-    state.erase(descriptor_at, descriptor_at + 4 + 128 + 4 + 32);
+    state.erase(descriptor_at, descriptor_at + 4 + 128 + 4 + 32 + 4);
     state[0] = std::byte{18};
     sm_type old;
     old.restore_from_snapshot(state, one.index);
@@ -760,6 +760,66 @@ BOOST_AUTO_TEST_CASE(a_vm_host_image_carries_its_hull_descriptor_and_profile) {
     BOOST_TEST(old.image(first)->descriptor.empty());
     BOOST_TEST(old.image(first)->profile_sha256.empty());
     BOOST_TEST(old.image(first)->name == img.name);
+}
+
+// antikythera storage-vm-nvme task 6d: a vm_host image may name the
+// storage VM image its release ships beside the hull; it needs the hull
+// descriptor, survives a snapshot, and a version 19 snapshot restores
+// without it.
+BOOST_AUTO_TEST_CASE(a_vm_host_image_may_carry_its_storage_vm_descriptor) {
+    harness h;
+    auto storage_vm = hull_descriptor(hash_of(9));
+    storage_vm[0x18] = m::host_image_kind_storage_vm;
+    m::put_image_command img{.name = "hull-41-r640",
+                             .role = m::host_role::vm_host,
+                             .kind = m::host_kind::antikythera,
+                             .s3_bucket = "images",
+                             .s3_key = "UNIQUEKEY",
+                             .digest = hash_of(1),
+                             .pcr11 = hash_of(2),
+                             .descriptor = hull_descriptor(hash_of(1)),
+                             .profile_sha256 = hash_of(5),
+                             .storage_vm_descriptor = storage_vm};
+    const auto bad = [&](auto change) {
+        auto c = img;
+        c.name = "bad";
+        change(c);
+        return h.run(c).status == m::registry_status::invalid_parameter;
+    };
+    BOOST_TEST(bad([](auto& c) { c.storage_vm_descriptor.pop_back(); }));
+    BOOST_TEST(bad([](auto& c) { c.storage_vm_descriptor[0] = 'X'; }));
+    BOOST_TEST(bad([](auto& c) { c.storage_vm_descriptor[6] = 0; }));           // no image key
+    BOOST_TEST(bad([&](auto& c) { c.storage_vm_descriptor = c.descriptor; }));  // a hull's
+    BOOST_TEST(bad([](auto& c) {
+        c.descriptor.clear();  // needs the hull's
+        c.profile_sha256.clear();
+    }));
+    auto r = h.run(img);
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    BOOST_TEST((h.sm.image(r.id)->storage_vm_descriptor == storage_vm));
+    BOOST_TEST(h.run(img).existing);
+    auto other = img;
+    other.storage_vm_descriptor[0x40] ^= 1;
+    BOOST_TEST((h.run(other).status == m::registry_status::image_exists));
+    sm_type copy;
+    copy.restore_from_snapshot(h.sm.get_state(), h.index);
+    BOOST_TEST((copy.image(r.id)->storage_vm_descriptor == storage_vm));
+    BOOST_TEST((copy.get_state() == h.sm.get_state()));
+    // A version 19 snapshot: no storage VM descriptor after the profile.
+    auto state = h.sm.get_state();
+    const std::string_view key = "UNIQUEKEY";
+    const auto at = std::search(state.begin(), state.end(), key.begin(), key.end(),
+                                [](std::byte b, char c) { return b == std::byte(c); });
+    BOOST_TEST_REQUIRE((at != state.end()));
+    // After the key: digest and PCR 11 (4 + 32 each), an empty PCR 13
+    // (4), the descriptor (4 + 128) and the profile (4 + 32).
+    const auto storage_at = at + static_cast<std::ptrdiff_t>(key.size()) + 36 + 36 + 4 + 132 + 36;
+    state.erase(storage_at, storage_at + 4 + 128);
+    state[0] = std::byte{19};
+    sm_type old;
+    old.restore_from_snapshot(state, h.index);
+    BOOST_TEST(old.image(r.id)->storage_vm_descriptor.empty());
+    BOOST_TEST((old.image(r.id)->descriptor == img.descriptor));
 }
 
 // Task 2b, Requirement 1.7: racks name a spine and a power domain; a host
@@ -1032,7 +1092,7 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
         BOOST_TEST((old.get_state() == current));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{20};
+    v1[0] = std::byte{21};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -1368,11 +1428,19 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                 older.insert(before_pcr);
             }
         } else if (const auto* pi = std::get_if<m::put_image_command>(&op)) {
-            // Before task 16c-3's descriptor and profile, and before task
+            // Before antikythera storage-vm task 6d's storage VM
+            // descriptor, task 16c-3's descriptor and profile, and task
             // 7c's PCR 13.
-            const bool hull = !pi->descriptor.empty() || !pi->profile_sha256.empty();
+            const bool storage_vm = !pi->storage_vm_descriptor.empty();
+            const bool hull = !pi->descriptor.empty() || !pi->profile_sha256.empty() || storage_vm;
+            const auto before_storage_vm =
+                bytes.size() - (storage_vm ? 4 + pi->storage_vm_descriptor.size() : 0);
+            if (storage_vm) {
+                older.insert(before_storage_vm);
+            }
             const auto before_descriptor =
-                bytes.size() - (hull ? 8 + pi->descriptor.size() + pi->profile_sha256.size() : 0);
+                before_storage_vm -
+                (hull ? 8 + pi->descriptor.size() + pi->profile_sha256.size() : 0);
             if (hull) {
                 older.insert(before_descriptor);
             }

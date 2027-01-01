@@ -784,6 +784,30 @@ BOOST_AUTO_TEST_CASE(a_vm_host_image_names_its_hull_descriptor_and_profile) {
     BOOST_TEST(o.at("ImageId").to_number<std::uint64_t>() == id);
     BOOST_TEST(o.at("Descriptor").as_string() == descriptor);
     BOOST_TEST(o.at("ProfileSha256").as_string() == std::string(64, 'c'));
+    BOOST_TEST(!o.contains("StorageVmDescriptor"));
+    // antikythera storage-vm-nvme task 6d: the storage VM image shipped
+    // beside the hull, kind storage_vm (7) at byte 0x18.
+    auto storage_vm = descriptor;
+    storage_vm.replace(0x18 * 2, 2, "07");
+    auto with = hull;
+    with["Name"] = "hull-41-r640-sv";
+    with["S3Key"] = "hull/41-sv.efi";
+    with["StorageVmDescriptor"] = "zz";
+    BOOST_TEST(f.send("PutImage", with).status == 400);
+    with["StorageVmDescriptor"] = descriptor;  // a hull's, not a storage VM's
+    BOOST_TEST(f.send("PutImage", with).status == 400);
+    with["StorageVmDescriptor"] = storage_vm;
+    r = f.send("PutImage", with);
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    r = f.send("DescribeImages", {});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    bool shown = false;
+    for (const auto& i : r.body.at("Images").as_array()) {
+        if (i.as_object().at("Name").as_string() == "hull-41-r640-sv") {
+            shown = i.as_object().at("StorageVmDescriptor").as_string() == storage_vm;
+        }
+    }
+    BOOST_TEST(shown);
 }
 
 #if KYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS
