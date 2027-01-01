@@ -20,6 +20,9 @@
 # - New commands take the next unused id, whatever their position.
 # - `status: planned` registers a command a later task ships, so its id is
 #   fixed now; the gateway still answers `-ERR unknown command` for it.
+# - `status: internal` is a log record's id that no client may send: the
+#   gateway answers `-ERR unknown command` for it, and `COMMAND` never lists
+#   it. Its flags and categories say what the record does.
 # - `flags`, `acl` and `keys` (first, last, step) are Redis's COMMAND INFO
 #   values; `path` is the design's column (R W M F A, L local); `task` is the
 #   spec task that ships the command (0: an earlier spec).
@@ -2787,5 +2790,19 @@ commands:
     keys: [1, 1, 1]
     path: W
     status: shipped
+    task: 42
+  # The leader's sweep of expired hash fields (task 42): an exec record
+  # `key deadline field [deadline field ...]` that deletes each field only
+  # if its deadline still is the one the sweep saw.
+  - name: KYTHIRA.HEXPIRED
+    id: 313
+    group: kythira
+    since: 7.0.0
+    arity: -4
+    flags: [write, fast]
+    acl: [write, hash, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: internal
     task: 42
 retired: []

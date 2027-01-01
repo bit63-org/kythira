@@ -490,6 +490,32 @@ private:
     std::uint64_t _next_deadline = 0;
 };
 
+/// A hash field past its deadline, as the leader's sweep collects it
+/// (task 42): the sweep's record deletes the field only if its deadline
+/// still is `_deadline`.
+struct redis_expired_field {
+    std::string _key;
+    std::string _field;
+    std::uint64_t _deadline = 0;
+};
+
+/// Appends `h`'s fields past their deadline at `now` to `out`, until it
+/// holds `max`.
+inline auto append_expired_fields(const std::string& key, const redis_hash& h, std::uint64_t now,
+                                  std::size_t max, std::vector<redis_expired_field>& out) -> void {
+    if (!h.expired_at(now)) {
+        return;
+    }
+    for (const auto& [field, at] : *h.deadlines()) {
+        if (out.size() >= max) {
+            return;
+        }
+        if (at <= now) {
+            out.push_back({key, field, at});
+        }
+    }
+}
+
 /// A set of members, in byte order (Requirement 9.3).
 class redis_set : public redis_sorted_chunks<std::string> {
 public:

@@ -1122,6 +1122,50 @@ public:
         return out;
     }
 
+    /// Hash fields past their deadline at `now_ms` (task 42), at most
+    /// `max`: the leader's field sweep. Only header and deadline rows are
+    /// decoded; a hash's deadline rows follow its field rows.
+    [[nodiscard]] auto collect_expired_fields(std::uint64_t now_ms, std::size_t max) const
+        -> std::vector<redis_expired_field> {
+        std::vector<redis_expired_field> out;
+        require_open();
+        if (max == 0 || _meta.level < k_redis_hash_ttl_level) {
+            return out;
+        }
+        namespace d = persistent_kv_detail;
+        std::optional<std::string> hash_key;  // the live hash whose rows follow
+        std::size_t hash_row_size = 0;
+        _engine->scan(
+            column_family::data, to_engine(_range), scan_direction::forward,
+            [&](std::string_view key, std::string_view stored) {
+                const auto rest = key.substr(_ns.size());
+                auto row = d::parse_row(rest, true);
+                if (row.kind == d::row_kind::header) {
+                    const auto h = d::collection_header::decode(stored);
+                    hash_key.reset();
+                    if (h.type == redis_value_type::hash &&
+                        (h.expire_at_ms == 0 || h.expire_at_ms > now_ms)) {
+                        hash_row_size = d::escape_key(row.key).size();
+                        hash_key = std::move(row.key);
+                    }
+                    return true;
+                }
+                if (row.kind != d::row_kind::element || !hash_key || row.key != *hash_key) {
+                    return true;
+                }
+                const auto suffix = rest.substr(hash_row_size);
+                if (suffix.substr(0, 2) != d::k_list_suffix || stored.size() != 8) {
+                    return true;
+                }
+                const auto at = d::get_u64(stored, 0);
+                if (at != 0 && at <= now_ms) {
+                    out.push_back({*hash_key, std::string(suffix.substr(2)), at});
+                }
+                return out.size() < max;
+            });
+        return out;
+    }
+
     /// Keys in `[from, to)` (`to` empty: no bound) in key order, for the
     /// SCAN family (task 12): `f(key, expire_at_ms, type)` returns whether
     /// to go on. Only the string and header rows are read, so a page over

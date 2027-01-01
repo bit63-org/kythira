@@ -971,3 +971,49 @@ BOOST_AUTO_TEST_CASE(the_daemon_default_applies_before_the_catalog,
     BOOST_CHECK_EQUAL(writer->call({"SET", "k1", "v"}), "+OK\r\n");
     BOOST_CHECK_EQUAL(sub->read().value_or("timeout"), message("__keyevent@0__:set", "k1"));
 }
+
+// Task 42: the leader's field sweep reclaims a hash field past its
+// deadline and raises Redis's `hexpired`, then `del` when the field was
+// the hash's last.
+BOOST_AUTO_TEST_CASE(expired_hash_fields_are_swept_with_hexpired, *boost::unit_test::timeout(180)) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_hash_ttl_level) {
+        return;
+    }
+    cluster c(options{.catalog = true, .notify = "Kgh"});
+    auto ops = c.client(1, "ops");
+    BOOST_REQUIRE_EQUAL(
+        ops->call({"KYTHIRA.FORMAT", "UPGRADE", std::to_string(kythira::k_redis_hash_ttl_level)}),
+        "+OK\r\n");
+    auto writer = c.client(1);
+    auto sub = c.client(3);
+    (void)sub->call({"SUBSCRIBE", "__keyspace@0__:a-h"});
+    BOOST_CHECK_EQUAL(writer->call({"HSET", "a-h", "f", "1", "g", "2"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(sub->read().value_or("timeout"), message("__keyspace@0__:a-h", "hset"));
+    BOOST_CHECK_EQUAL(writer->call({"HPEXPIRE", "a-h", "50", "FIELDS", "1", "f"}), "*1\r\n:1\r\n");
+    BOOST_CHECK_EQUAL(sub->read().value_or("timeout"), message("__keyspace@0__:a-h", "hexpire"));
+    std::this_thread::sleep_for(200ms);
+    std::optional<std::string> swept;
+    BOOST_CHECK(c.await(
+        [&] {
+            c.maintain();
+            swept = sub->read(200ms);
+            return swept.has_value();
+        },
+        10s));
+    BOOST_CHECK_EQUAL(swept.value_or("timeout"), message("__keyspace@0__:a-h", "hexpired"));
+    BOOST_CHECK_EQUAL(writer->call({"HGETALL", "a-h"}), "*2\r\n$1\r\ng\r\n$1\r\n2\r\n");
+    // The last field: hexpired, then del.
+    BOOST_CHECK_EQUAL(writer->call({"HPEXPIRE", "a-h", "50", "FIELDS", "1", "g"}), "*1\r\n:1\r\n");
+    BOOST_CHECK_EQUAL(sub->read().value_or("timeout"), message("__keyspace@0__:a-h", "hexpire"));
+    std::this_thread::sleep_for(200ms);
+    BOOST_CHECK(c.await(
+        [&] {
+            c.maintain();
+            swept = sub->read(200ms);
+            return swept.has_value();
+        },
+        10s));
+    BOOST_CHECK_EQUAL(swept.value_or("timeout"), message("__keyspace@0__:a-h", "hexpired"));
+    BOOST_CHECK_EQUAL(sub->read().value_or("timeout"), message("__keyspace@0__:a-h", "del"));
+    BOOST_CHECK_EQUAL(writer->call({"EXISTS", "a-h"}), ":0\r\n");
+}

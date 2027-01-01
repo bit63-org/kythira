@@ -348,7 +348,8 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
     using namespace redis_string_detail;
     using namespace redis_hash_detail;
     const auto id = static_cast<redis_command_id>(c._command_id);
-    if (!is_hash_write(id) && !is_hash_field_expiry_write(id)) {
+    if (!is_hash_write(id) && !is_hash_field_expiry_write(id) &&
+        id != redis_command_id::kythira_hexpired) {
         return std::nullopt;
     }
     const auto& a = c._args;
@@ -363,7 +364,47 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
     }
     using entry_type = std::remove_cvref_t<decltype(*live)>;
     if (live && redis_entry_type(*live) != redis_value_type::hash) {
-        return redis_reply::error(std::string(k_redis_wrongtype));
+        // The sweep's key was replaced by another type: nothing to reclaim.
+        return id == redis_command_id::kythira_hexpired
+                   ? redis_reply::integer(0)
+                   : redis_reply::error(std::string(k_redis_wrongtype));
+    }
+    if (id == redis_command_id::kythira_hexpired) {
+        // The leader's sweep: `key deadline field [deadline field ...]`.
+        // A field goes only if its deadline still is the one the sweep
+        // saw, and has passed: an HSET or a new deadline that landed in
+        // between keeps it. Fields past their deadline are already gone to
+        // every reader, so only the stored hash changes.
+        if (a.size() < 3 || (a.size() - 1) % 2 != 0) {
+            return syntax();
+        }
+        if (!live) {
+            return redis_reply::integer(0);
+        }
+        redis_hash next = *live->_hash;
+        std::int64_t removed = 0;
+        for (std::size_t i = 1; i + 1 < a.size(); i += 2) {
+            const auto at = parse_u64(a[i]);
+            if (!at || *at == 0 || *at > t || next.deadline(a[i + 1]) != *at) {
+                continue;
+            }
+            bool gone = false;
+            next = next.without(a[i + 1], gone);
+            removed += gone ? 1 : 0;
+        }
+        if (removed == 0) {
+            return redis_reply::integer(0);
+        }
+        if (next.empty()) {
+            (void)store.erase(key);
+        } else {
+            auto e = std::make_shared<entry_type>();
+            e->_type = redis_value_type::hash;
+            e->_expire_at_ms = live->_expire_at_ms;
+            e->_hash = std::make_shared<const redis_hash>(std::move(next));
+            store.put_entry(key, std::move(e));
+        }
+        return redis_reply::integer(removed);
     }
     // The fields a reader at `t` sees: one past its deadline is gone, and
     // this write drops it for good. A hash with none left is no key.

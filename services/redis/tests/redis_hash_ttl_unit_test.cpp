@@ -7,8 +7,8 @@
 ///        RESP2 and RESP3, to seeded runs of HSET, HEXPIRE, HPEXPIRE,
 ///        HEXPIREAT, HPEXPIREAT, HPERSIST, HINCRBY, HDEL and the reads)
 ///        replayed through the memory store, then deadlines surviving a
-///        snapshot, fields vanishing at their deadline, and the records
-///        waiting for format level 13.
+///        snapshot, fields vanishing at their deadline, the leader's field
+///        sweep, and the records waiting for format level 13.
 
 #define BOOST_TEST_MODULE redis_hash_ttl_unit_test
 #include <boost/test/unit_test.hpp>
@@ -234,13 +234,16 @@ BOOST_FIXTURE_TEST_CASE(deadlines_survive_a_snapshot, fixture) {
 BOOST_AUTO_TEST_CASE(field_expiry_waits_for_level_13) {
     fixture f(k_redis_hash_ttl_level - 1);
     (void)f.run({"HSET", "h", "a", "1"});
-    for (const auto id : {redis_command_id::hpexpire, redis_command_id::hpersist}) {
+    for (const auto id : {redis_command_id::hpexpire, redis_command_id::hpersist,
+                          redis_command_id::kythira_hexpired}) {
         redis_kv_exec_command c;
         c._key = "h";
         c._command_id = static_cast<std::uint16_t>(id);
         c._now_ms = f.now;
         c._args = id == redis_command_id::hpersist
                       ? std::vector<std::string>{"h", "FIELDS", "1", "a"}
+                  : id == redis_command_id::kythira_hexpired
+                      ? std::vector<std::string>{"h", "500", "a"}
                       : std::vector<std::string>{"h", "500", "FIELDS", "1", "a"};
         BOOST_CHECK(f.sm.apply(encode_redis_kv_command(c), ++f.index) ==
                     redis_v3_apply_result(redis_v3_apply_status::refused_before_gate));
@@ -250,4 +253,56 @@ BOOST_AUTO_TEST_CASE(field_expiry_waits_for_level_13) {
         static_cast<std::uint16_t>(redis_command_id::hexpireat)));
     BOOST_CHECK(
         !redis_command_needs_hash_ttl_level(static_cast<std::uint16_t>(redis_command_id::httl)));
+}
+
+// The leader's sweep: it collects fields past their deadline, and its
+// record deletes each only if the deadline still is the one it saw.
+BOOST_FIXTURE_TEST_CASE(the_field_sweep_deletes_only_what_it_saw, fixture) {
+    (void)run({"HSET", "h", "a", "1", "b", "2", "c", "3"});
+    (void)run({"HPEXPIREAT", "h", "1500", "FIELDS", "2", "a", "b"});
+    (void)run({"HSET", "k", "x", "1"});
+    (void)run({"HPEXPIREAT", "k", "1400", "FIELDS", "1", "x"});
+    BOOST_CHECK(sm.collect_expired_fields(1399, 10).empty());
+    const auto swept = sm.collect_expired_fields(1500, 10);
+    BOOST_REQUIRE_EQUAL(swept.size(), 3U);
+    BOOST_CHECK_EQUAL(swept[0]._key, "h");
+    BOOST_CHECK_EQUAL(swept[0]._field, "a");
+    BOOST_CHECK_EQUAL(swept[0]._deadline, 1500U);
+    BOOST_CHECK_EQUAL(swept[2]._key, "k");
+    BOOST_CHECK_EQUAL(sm.collect_expired_fields(1500, 2).size(), 2U);
+    // An HSET after the collection keeps b (and, writing what a reader
+    // sees, drops a itself).
+    now = 1600;
+    (void)run({"HSET", "h", "b", "9"});
+    BOOST_CHECK(exec(redis_command_id::kythira_hexpired, {"h", "1500", "a", "1500", "b"}) ==
+                redis_reply::integer(0));
+    BOOST_CHECK(run({"HGETALL", "h"}) ==
+                redis_reply::map({redis_reply::bulk("b"), redis_reply::bulk("9"),
+                                  redis_reply::bulk("c"), redis_reply::bulk("3")}));
+    BOOST_CHECK(sm.lookup("h")->_hash->size() == 2U);
+    // Untouched, the sweep deletes what it saw.
+    (void)run({"HSET", "h", "d", "4"});
+    (void)run({"HPEXPIREAT", "h", "1700", "FIELDS", "1", "d"});
+    now = 1800;
+    BOOST_CHECK(exec(redis_command_id::kythira_hexpired, {"h", "1700", "d"}) ==
+                redis_reply::integer(1));
+    BOOST_CHECK(sm.lookup("h")->_hash->size() == 2U);
+    // A deadline the sweep did not see, or not yet passed, stays.
+    (void)run({"HPEXPIREAT", "h", "5000", "FIELDS", "1", "c"});
+    BOOST_CHECK(exec(redis_command_id::kythira_hexpired, {"h", "1500", "c"}) ==
+                redis_reply::integer(0));
+    BOOST_CHECK(exec(redis_command_id::kythira_hexpired, {"h", "5000", "c"}) ==
+                redis_reply::integer(0));
+    // The last field takes the key; a key of another type is left alone.
+    BOOST_CHECK(exec(redis_command_id::kythira_hexpired, {"k", "1400", "x"}) ==
+                redis_reply::integer(1));
+    BOOST_CHECK(sm.lookup("k") == nullptr);
+    (void)exec(redis_command_id::set, {"s", "v"});
+    BOOST_CHECK(exec(redis_command_id::kythira_hexpired, {"s", "1400", "x"}) ==
+                redis_reply::integer(0));
+    BOOST_CHECK(exec(redis_command_id::kythira_hexpired, {"h", "1500"}).is_error());
+    // No client may send it.
+    const auto* info = find_redis_command("KYTHIRA.HEXPIRED");
+    BOOST_REQUIRE(info != nullptr);
+    BOOST_CHECK(info->status == redis_command_status::internal);
 }

@@ -677,6 +677,7 @@ BOOST_AUTO_TEST_CASE(hash_field_deadlines_match_the_single_version_store,
     const auto level_gate =
         encode_redis_kv_command(redis_kv_format_gate_command{"", k_redis_format_level});
     std::size_t with_deadlines = 0;
+    std::size_t sweeps = 0;
     for (std::uint64_t seed = 1; seed <= 10; ++seed) {
         std::mt19937_64 rng(seed);
         sm_type sm;
@@ -692,7 +693,20 @@ BOOST_AUTO_TEST_CASE(hash_field_deadlines_match_the_single_version_store,
             const std::string k = rng() % 2 == 0 ? "a" : "b";
             const auto f = std::string(1, static_cast<char>('a' + rng() % 6));
             std::vector<std::byte> cmd;
-            switch (rng() % 5) {
+            if (i % 7 == 0) {
+                // The leader's field sweep, collected from both stores.
+                const auto swept = mem.collect_expired_fields(now, 1);
+                BOOST_REQUIRE_EQUAL(sm.collect_expired_fields(now, 1).size(), swept.size());
+                if (!swept.empty()) {
+                    cmd = exec_cmd(
+                        redis_command_id::kythira_hexpired,
+                        {swept[0]._key, std::to_string(swept[0]._deadline), swept[0]._field}, now);
+                    ++sweeps;
+                }
+            }
+            switch (cmd.empty() ? rng() % 5 : 5) {
+                case 5:
+                    break;
                 case 0:
                     cmd =
                         exec_cmd(redis_command_id::hpexpireat,
@@ -730,6 +744,7 @@ BOOST_AUTO_TEST_CASE(hash_field_deadlines_match_the_single_version_store,
         }
     }
     BOOST_TEST(with_deadlines > 500U);
+    BOOST_TEST(sweeps > 10U);
 }
 
 // One element write makes a version that shares every untouched chunk with

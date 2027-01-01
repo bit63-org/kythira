@@ -1050,6 +1050,7 @@ BOOST_AUTO_TEST_CASE(hash_field_deadlines_match_the_in_memory_machine) {
     }
     const auto keys = typed_universe();
     std::size_t deadlines = 0;
+    std::size_t swept_fields = 0;
     for (std::uint64_t seed = 1; seed <= 10; ++seed) {
         std::mt19937_64 rng(seed);
         memory_kv_engine engine;
@@ -1070,6 +1071,24 @@ BOOST_AUTO_TEST_CASE(hash_field_deadlines_match_the_in_memory_machine) {
             ++index;
             BOOST_REQUIRE_MESSAGE(p->apply(cmd, index) == o.apply(cmd, index),
                                   "reply differs at seed " << seed << " step " << step);
+            if (step % 20 == 19) {
+                // The leader's field sweep: both stores collect the same
+                // fields, and its records apply the same.
+                const auto swept = o.collect_expired_fields(now, 1000);
+                const auto p_swept = p->collect_expired_fields(now, 1000);
+                BOOST_REQUIRE_EQUAL(p_swept.size(), swept.size());
+                for (std::size_t i = 0; i < swept.size(); ++i) {
+                    BOOST_REQUIRE_EQUAL(p_swept[i]._key, swept[i]._key);
+                    BOOST_REQUIRE_EQUAL(p_swept[i]._field, swept[i]._field);
+                    BOOST_REQUIRE_EQUAL(p_swept[i]._deadline, swept[i]._deadline);
+                    const auto sweep = exec_record(
+                        redis_command_id::kythira_hexpired,
+                        {swept[i]._key, std::to_string(swept[i]._deadline), swept[i]._field}, now);
+                    ++index;
+                    BOOST_REQUIRE(p->apply(sweep, index) == o.apply(sweep, index));
+                    ++swept_fields;
+                }
+            }
             if (step % 50 == 49) {
                 for (const auto& k : keys) {
                     const auto e = o.lookup(k);
@@ -1085,8 +1104,9 @@ BOOST_AUTO_TEST_CASE(hash_field_deadlines_match_the_in_memory_machine) {
             }
         }
     }
-    // Hashes did carry deadlines at the checks.
+    // Hashes did carry deadlines at the checks, and the sweep found some.
     BOOST_TEST(deadlines > 50U);
+    BOOST_TEST(swept_fields > 50U);
 }
 
 BOOST_AUTO_TEST_CASE(an_xadd_writes_one_entry_row_the_metadata_and_the_header) {

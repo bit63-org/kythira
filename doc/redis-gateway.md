@@ -1134,9 +1134,15 @@ own answers, which the unit test replays). The writes need format level
 - A hash with deadlines is written whole in each MVCC version rather
   than sharing chunks between versions; the engine store keeps each
   deadline in a row of its own beside the field's.
-- Fields that pass their deadline stay stored until the leader's sweep
-  reclaims them (task 42, in a later change), though no command sees
-  them. An RDB import (`KYTHIRA.MIGRATE`) still refuses a hash with field
+- The group leader's maintenance tick reclaims fields past their
+  deadline, with the key sweep's batch size: one `KYTHIRA.HEXPIRED` log
+  entry per hash names each field with the deadline it was collected at,
+  and deletes it only if that is still its deadline, so an `HSET` or a
+  new deadline in between keeps it. Each reclaimed hash raises
+  `hexpired` (class `h`), and `del` when its last field went, as in
+  Redis. `KYTHIRA.HEXPIRED` is a log record only: a client sending it
+  gets `unknown command`, and `COMMAND` does not list it.
+- An RDB import (`KYTHIRA.MIGRATE`) still refuses a hash with field
   expirations.
 
 A hash is stored in chunks of at most 128 fields. A write copies the one

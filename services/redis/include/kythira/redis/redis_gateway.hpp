@@ -1963,6 +1963,12 @@ protected:
     /// answered `result`. One flag check when notifications are off.
     auto notify_committed(const std::vector<std::byte>& entry, const std::vector<std::byte>& result)
         -> void;
+    /// The leader's sweep of hash fields past their deadline (task 42):
+    /// one `KYTHIRA.HEXPIRED` exec record per key, at most a sweep batch
+    /// of fields a tick. Answers the proposals made.
+    template<typename Desc>
+    auto sweep_expired_fields(const group_id_type& group, const Desc& desc, std::uint64_t now)
+        -> std::size_t;
     /// `name` (`expired`, `evicted`) for each key of `keys` gone from
     /// `group` on this replica.
     auto notify_gone(const group_id_type& group, const std::vector<std::string>& keys,

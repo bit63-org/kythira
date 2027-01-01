@@ -43,7 +43,7 @@ CATEGORIES = [
 ]
 PATHS = {"R": "read", "W": "write", "M": "multi_key", "F": "fan_out",
          "A": "admin", "L": "local"}
-STATUSES = ["shipped", "planned"]
+STATUSES = ["shipped", "planned", "internal"]
 COMMAND_KEYS = ["name", "id", "group", "since", "arity", "flags", "acl", "keys",
                 "path", "status", "task"]
 # Optional: Redis's COMMAND INFO tips, copied from the reference server.

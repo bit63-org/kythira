@@ -80,9 +80,13 @@ enum class redis_command_path : std::uint8_t {
 /// Whether this build accepts the command yet. A planned command answers
 /// `-ERR unknown command` exactly as an unregistered one does
 /// (Requirement 1.1); it is registered early only so that its id is fixed.
+/// An internal one is a log record's id that no client may send (the
+/// leader's sweep of expired hash fields): it answers as a planned one, and
+/// `COMMAND` never lists it.
 enum class redis_command_status : std::uint8_t {
     shipped,
     planned,
+    internal,
 };
 
 /// One registry entry. `arity` follows Redis: positive is exact, negative

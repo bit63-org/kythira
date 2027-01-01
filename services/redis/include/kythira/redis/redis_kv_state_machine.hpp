@@ -798,6 +798,23 @@ public:
         return out;
     }
 
+    /// Hash fields past their deadline at `now_ms` (task 42), key by key,
+    /// at most `max`: the leader's field sweep. A key past its own
+    /// deadline is the key sweep's.
+    [[nodiscard]] auto collect_expired_fields(std::uint64_t now_ms, std::size_t max) const
+        -> std::vector<redis_expired_field> {
+        std::vector<redis_expired_field> out;
+        for (const auto& [key, entry] : _store) {
+            if (out.size() >= max) {
+                break;
+            }
+            if (entry->_hash && (entry->_expire_at_ms == 0 || entry->_expire_at_ms > now_ms)) {
+                append_expired_fields(key, *entry->_hash, now_ms, max, out);
+            }
+        }
+        return out;
+    }
+
     /// Every key in order; for INFO/DBSIZE-style diagnostics and the leader's
     /// eviction bookkeeping when it has to seed an advisory LRU.
     template<typename F> auto for_each_key(F&& f) const -> void {

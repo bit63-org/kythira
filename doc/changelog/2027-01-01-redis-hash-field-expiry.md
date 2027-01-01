@@ -6,5 +6,6 @@
   `HLEN` included (D24). The writes need format level 13
   (`KYTHIRA.FORMAT UPGRADE 13`). `DUMP` of such a hash answers RDB 12
   and `RESTORE` takes Redis 7.4's; MULTI and scripts run the commands
-  too. Reclaiming expired fields in the background, RDB imports of
-  field deadlines and Redis 8's `HGETDEL`, `HGETEX` and `HSETEX` follow.
+  too. The group leader reclaims expired fields in the background and
+  raises `hexpired`. RDB imports of field deadlines and Redis 8's
+  `HGETDEL`, `HGETEX` and `HSETEX` follow.

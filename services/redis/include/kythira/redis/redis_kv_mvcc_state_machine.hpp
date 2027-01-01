@@ -431,6 +431,23 @@ public:
         return out;
     }
 
+    /// Hash fields past their deadline in the newest versions (task 42),
+    /// at most `max`: the leader's field sweep.
+    [[nodiscard]] auto collect_expired_fields(std::uint64_t now_ms, std::size_t max) const
+        -> std::vector<redis_expired_field> {
+        std::vector<redis_expired_field> out;
+        for (const auto& [key, versions] : _store) {
+            if (out.size() >= max) {
+                break;
+            }
+            const auto& e = versions.front()._entry;
+            if (e && e->_hash && (e->_expire_at_ms == 0 || e->_expire_at_ms > now_ms)) {
+                append_expired_fields(key, *e->_hash, now_ms, max, out);
+            }
+        }
+        return out;
+    }
+
     /// Every live key in order, with its newest value.
     template<typename F> auto for_each_key(F&& f) const -> void {
         for (const auto& [key, versions] : _store) {

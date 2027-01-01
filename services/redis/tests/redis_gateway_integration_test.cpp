@@ -3556,6 +3556,18 @@ BOOST_AUTO_TEST_CASE(hash_field_expiry_commands, *boost::unit_test::timeout(180)
                       "*2\r\n:-1\r\n:4000000000000\r\n");
     BOOST_CHECK_EQUAL(call({"HGETALL", "a/r"}),
                       "*4\r\n$1\r\nf\r\n$1\r\n1\r\n$1\r\ng\r\n$1\r\n2\r\n");
+    // The leader's sweep reclaims a field past its deadline: one record.
+    BOOST_CHECK_EQUAL(call({"HSET", "sccache/sw", "f", "1", "g", "2"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(call({"HPEXPIRE", "sccache/sw", "20", "FIELDS", "1", "f"}), "*1\r\n:1\r\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    const auto leader = c->leader_of(k_sccache_group);
+    const auto before = c->gateway(leader).stats()._expirations.load();
+    BOOST_CHECK_GE(c->maintain(k_sccache_group), 1U);
+    BOOST_CHECK_EQUAL(c->gateway(leader).stats()._expirations.load(), before + 1);
+    BOOST_CHECK_EQUAL(call({"HGETALL", "sccache/sw"}), "*2\r\n$1\r\ng\r\n$1\r\n2\r\n");
+    // The leader's field sweep record is no client's to send.
+    BOOST_CHECK(
+        call({"KYTHIRA.HEXPIRED", "sccache/r", "1", "f"}).starts_with("-ERR unknown command"));
 }
 
 // Task 39: streams from a follower, with Redis 7.4's bytes. IDs given as

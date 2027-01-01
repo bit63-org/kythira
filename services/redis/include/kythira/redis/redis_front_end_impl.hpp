@@ -5431,6 +5431,14 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
             }
         }
 
+        // Hash fields past their deadline (task 42): one exec record per
+        // key, each field named with the deadline it was collected at, so
+        // a field an HSET or a new deadline kept in the meantime stays.
+        // Readers already see none of them; this frees their bytes.
+        if (!replica) {
+            proposals += sweep_expired_fields(group, *desc, now);
+        }
+
         // Eviction: only when the shard is over its budget. Over-budget is a
         // metric and a log line; it is never a reason to refuse a write.
         // A replica leaves eviction to its primary, as it leaves expiry
@@ -13384,6 +13392,76 @@ auto redis_front_end<Host, Logger, Metrics>::notify_committed(const std::vector<
         }
     }
     notify_publish(events);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+template<typename Desc>
+auto redis_front_end<Host, Logger, Metrics>::sweep_expired_fields(const group_id_type& group,
+                                                                  const Desc& desc,
+                                                                  std::uint64_t now)
+    -> std::size_t {
+    auto* node = data().local_replica(group);
+    if (node == nullptr) {
+        return 0;
+    }
+    auto fields = node->with_state_machine([&](auto& sm) {
+        const auto& kv = redis_gateway_detail::kv_of(sm);
+        std::vector<redis_expired_field> out;
+        if constexpr (requires { kv.collect_expired_fields(now, std::size_t{0}); }) {
+            if (kv.format_level() < k_redis_hash_ttl_level) {
+                return out;
+            }
+            out = kv.collect_expired_fields(now, _config._sweep_batch);
+            if constexpr (k_transactional) {
+                // A key a transaction holds is the transaction's to finish.
+                std::erase_if(out,
+                              [&sm](const auto& e) { return sm.intent_on(e._key).has_value(); });
+            }
+        }
+        return out;
+    });
+    std::size_t proposals = 0;
+    std::vector<redis_notify::event> events;
+    std::vector<std::string> emptied;
+    for (std::size_t i = 0; i < fields.size();) {
+        const auto& key = fields[i]._key;
+        std::vector<std::string> args{key};
+        for (; i < fields.size() && fields[i]._key == key; ++i) {
+            args.push_back(std::to_string(fields[i]._deadline));
+            args.push_back(fields[i]._field);
+        }
+        auto record = make_redis_exec_record(
+            key, static_cast<std::uint16_t>(redis_command_id::kythira_hexpired), std::move(args),
+            now, false, false);
+        try {
+            auto f = data().propose_to(group, desc.epoch(), encode_redis_kv_command(record),
+                                       _config._command_timeout);
+            if (!f.wait(_config._command_timeout)) {
+                continue;
+            }
+            const auto result = std::move(f).get();
+            ++proposals;
+            if (result.size() == 1) {
+                continue;  // an apply status (refused before the gate), no reply
+            }
+            const auto reply = decode_redis_reply(result);
+            if (reply._kind == redis_reply_kind::integer && reply._integer > 0) {
+                _stats._expirations += static_cast<std::uint64_t>(reply._integer);
+                emit("redis.expirations", "field_sweep", reply._integer);
+                events.push_back({redis_notify::hash, "hexpired", key});
+                emptied.push_back(key);
+            }
+        } catch (const std::exception& e) {
+            _logger.log(log_level::debug, "redis gateway: field sweep proposal failed",
+                        {{"error", e.what()}});
+        }
+    }
+    if (_notify_flags.load(std::memory_order_relaxed) != 0 && !events.empty()) {
+        notify_publish(events);
+        // The last field gone takes the key, as Redis's `del` after it.
+        notify_gone(group, emptied, redis_notify::generic, "del");
+    }
+    return proposals;
 }
 
 template<typename Host, typename Logger, typename Metrics>
