@@ -293,6 +293,8 @@ jobs:
           # python3-jwt/python3-cryptography: ca_cluster_node_test verifies an
           # OIDC token with PyJWT, a library that shares no code with ours
           # (iam-compatible-auth task 2); without them that check is skipped.
+          # gdb: kythira_node_cluster_test prints every thread's stack of a
+          # node that ignores SIGTERM, and only gdb can show where it hangs.
           for attempt in 1 2 3; do
             if timeout 300 sudo apt-get update -q \
                  && timeout 600 sudo apt-get install -y --no-install-recommends \
@@ -309,7 +311,8 @@ jobs:
                  libtool \
                  mold \
                  python3-jwt \
-                 python3-cryptography; then
+                 python3-cryptography \
+                 gdb; then
               exit 0
             fi
             echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."

@@ -31,6 +31,10 @@
 #include <string_view>
 #include <variant>
 
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+
 namespace {
 
 namespace sn = kythira::service_node;
@@ -46,6 +50,22 @@ auto env_lookup() -> sn::env_lookup {
     };
 }
 
+/// `KYTHIRA_NODE_ALLOW_PTRACE=1`: any process of this user may attach a
+/// debugger, not only an ancestor. Yama's default ptrace_scope of 1 lets
+/// only an ancestor trace a process, so a test that finds a node stuck
+/// cannot run gdb on it (gdb is the test's child, not the node's
+/// ancestor), and a hang leaves nothing but wait channels behind. For
+/// test fixtures only; never set it on a production node.
+void allow_ptrace_if_asked(const sn::env_lookup& env) {
+#if defined(__linux__) && defined(PR_SET_PTRACER)
+    if (env("KYTHIRA_NODE_ALLOW_PTRACE").value_or("") == "1") {
+        (void)::prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+    }
+#else
+    (void)env;
+#endif
+}
+
 auto usage() -> std::string {
     auto& catalog = sn::module_catalog<host_type>::global();
     std::string out =
@@ -53,7 +73,8 @@ auto usage() -> std::string {
         "\n"
         "Runs the services named in KYTHIRA_SERVICES on one Raft listener.\n"
         "\n"
-        "  KYTHIRA_SERVICES                 comma-separated services to run (required)\n" +
+        "  KYTHIRA_SERVICES                 comma-separated services to run (required)\n"
+        "  KYTHIRA_NODE_ALLOW_PTRACE=1      let any debugger attach (test fixtures only)\n" +
         sn::node_config_usage() + "\nCompiled-in services and their settings:\n";
     const auto names = catalog.names();
     if (names.empty()) {
@@ -79,6 +100,7 @@ auto stderr_log() -> sn::log_sink {
 auto run() -> int {
     const auto log = stderr_log();
     const auto env = env_lookup();
+    allow_ptrace_if_asked(env);
     auto parsed = sn::node_config_from_env(env);
     if (auto* e = std::get_if<std::string>(&parsed)) {
         std::cerr << "kythira_node: " << *e << '\n';
