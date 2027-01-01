@@ -43,6 +43,7 @@
 #include <kythira/redis/redis_multi_key_exec.hpp>
 #include <kythira/redis/redis_string_exec.hpp>
 #include <kythira/redis/redis_string_read.hpp>
+#include <kythira/redis/redis_stream_value.hpp>
 #include <kythira/redis/redis_value.hpp>
 #include <kythira/redis/redis_zset_exec.hpp>
 #include <raft/shard_types.hpp>
@@ -91,6 +92,8 @@ struct redis_kv_value_entry {
     std::shared_ptr<const redis_list> _list;
     /// The sorted set when `_type` is `zset` (task 37).
     std::shared_ptr<const redis_zset> _zset;
+    /// The stream when `_type` is `stream` (task 39).
+    std::shared_ptr<const redis_stream> _stream;
 };
 
 /// The bytes an entry counts for size accounting (key excluded).
@@ -104,6 +107,8 @@ struct redis_kv_value_entry {
             return e._list ? e._list->bytes() : 0;
         case redis_value_type::zset:
             return e._zset ? e._zset->bytes() : 0;
+        case redis_value_type::stream:
+            return e._stream ? e._stream->bytes() : 0;
         default:
             return e._value.size();
     }
@@ -191,12 +196,98 @@ template<typename Chunk, typename Bytes>
                 same_type && newer->_zset ? &newer->_zset->chunks() : nullptr,
                 [](const auto& e) { return e._member.size() + sizeof(double); });
         }
+        case redis_value_type::stream: {
+            if (!older._stream || (same_type && newer->_stream == older._stream)) {
+                return 0;
+            }
+            return redis_kv_detail::unshared_chunk_bytes(
+                older._stream->chunks(),
+                same_type && newer->_stream ? &newer->_stream->chunks() : nullptr,
+                [](const redis_stream_entry& e) { return e.bytes(); });
+        }
         default:
             return older._value.size();
     }
 }
 
 namespace redis_kv_detail {
+
+/// A stream's metadata as snapshots and engine rows carry it: the last
+/// ID, entries added, the largest deleted ID, the recorded first ID (each
+/// ID as two `u64 BE`) and the next ordinal.
+inline auto put_stream_meta(std::vector<std::byte>& out, const redis_stream_meta& m) -> void {
+    put_u64(out, m._last_id._ms);
+    put_u64(out, m._last_id._seq);
+    put_u64(out, m._entries_added);
+    put_u64(out, m._max_deleted_id._ms);
+    put_u64(out, m._max_deleted_id._seq);
+    put_u64(out, m._first_id._ms);
+    put_u64(out, m._first_id._seq);
+    put_u64(out, m._next_ordinal);
+}
+
+inline auto read_stream_meta(reader& in) -> redis_stream_meta {
+    redis_stream_meta m;
+    m._last_id._ms = in.u64();
+    m._last_id._seq = in.u64();
+    m._entries_added = in.u64();
+    m._max_deleted_id._ms = in.u64();
+    m._max_deleted_id._seq = in.u64();
+    m._first_id._ms = in.u64();
+    m._first_id._seq = in.u64();
+    m._next_ordinal = in.u64();
+    return m;
+}
+
+/// A stream's body: its metadata, `u32 BE` consumer groups (none until
+/// task 40), `u32 BE n`, then each entry as its ID, ordinal, `u32 BE`
+/// string count and the strings as `u32 BE len, bytes`.
+inline auto put_stream_body(std::vector<std::byte>& out, const redis_stream& s) -> void {
+    put_stream_meta(out, s.meta());
+    put_u32(out, 0);
+    put_u32(out, static_cast<std::uint32_t>(s.size()));
+    for (const auto& c : s.chunks()) {
+        for (const auto& x : *c) {
+            put_u64(out, x._id._ms);
+            put_u64(out, x._id._seq);
+            put_u64(out, x._ordinal);
+            put_u32(out, static_cast<std::uint32_t>(x._fields.size()));
+            for (const auto& f : x._fields) {
+                put_u32(out, static_cast<std::uint32_t>(f.size()));
+                put_string(out, f);
+            }
+        }
+    }
+}
+
+/// Reads `put_stream_body`'s body; refuses entries out of order, odd field
+/// counts and consumer groups (which this build does not hold yet).
+inline auto read_stream_body(reader& in) -> redis_stream {
+    const auto meta = read_stream_meta(in);
+    if (in.u32() != 0) {
+        throw redis_kv_codec_error("stream consumer groups in a state blob");
+    }
+    const auto n = in.u32();
+    std::vector<redis_stream_entry> entries;
+    entries.reserve(std::min<std::size_t>(n, in.remaining() / 28));
+    for (std::uint32_t j = 0; j < n; ++j) {
+        redis_stream_entry x;
+        x._id._ms = in.u64();
+        x._id._seq = in.u64();
+        x._ordinal = in.u64();
+        const auto count = in.u32();
+        x._fields.reserve(std::min<std::size_t>(count, in.remaining() / 4));
+        for (std::uint32_t k = 0; k < count; ++k) {
+            x._fields.push_back(in.string(in.u32()));
+        }
+        entries.push_back(std::move(x));
+    }
+    auto s = redis_stream::from_entries(meta, std::move(entries));
+    if (!s) {
+        throw redis_kv_codec_error("a malformed stream in a state blob");
+    }
+    return std::move(*s);
+}
 
 /// A collection's body, as snapshots and transactional reads carry it:
 /// `u32 BE n`, then each element as `u32 BE len, bytes` in the collection's
@@ -234,6 +325,9 @@ inline auto put_collection_body(std::vector<std::byte>& out, const redis_kv_valu
                 put_text(z._member);
                 put_u64(out, std::bit_cast<std::uint64_t>(z._score));
             });
+            break;
+        case redis_value_type::stream:
+            put_stream_body(out, *e._stream);
             break;
         default:
             throw redis_kv_codec_error("a value type this build cannot store");
@@ -325,6 +419,10 @@ inline auto read_collection_body(reader& in, std::uint8_t tag, redis_kv_value_en
             e._zset = std::make_shared<const redis_zset>(std::move(z));
             return;
         }
+        case redis_value_type::stream:
+            e._type = redis_value_type::stream;
+            e._stream = std::make_shared<const redis_stream>(read_stream_body(in));
+            return;
         default:
             throw redis_kv_codec_error("unknown value type " + std::to_string(tag) +
                                        " in a state blob");

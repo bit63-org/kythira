@@ -698,6 +698,11 @@ private:
             default:
                 break;
         }
+        // Streams reach scripts with task 39b; until then a stream command
+        // is refused rather than falling through to the generic readers.
+        if (info.group == "stream") {
+            return redis_reply::error(std::string(k_redis_script_not_allowed));
+        }
         if (auto r = zset(info, a)) {
             return std::move(*r);
         }

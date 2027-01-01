@@ -553,6 +553,25 @@ auto describe(const kythira::redis_kv_value_entry& e) -> std::string {
             });
             out += "#" + std::to_string(e._zset->bytes());
             break;
+        case kythira::redis_value_type::stream: {
+            const auto& m = e._stream->meta();
+            out += m._last_id.text() + "/" + std::to_string(m._entries_added) + "/" +
+                   m._max_deleted_id.text() + "/" + m._first_id.text() + "/" +
+                   std::to_string(m._next_ordinal) + ":";
+            for (const auto& c : e._stream->chunks()) {
+                out += "[";
+                for (const auto& x : *c) {
+                    out += x._id.text() + "@" + std::to_string(x._ordinal);
+                    for (const auto& f : x._fields) {
+                        out += "," + f;
+                    }
+                    out += ";";
+                }
+                out += "]";
+            }
+            out += "#" + std::to_string(e._stream->bytes());
+            break;
+        }
     }
     return out;
 }
@@ -821,6 +840,142 @@ BOOST_AUTO_TEST_CASE(an_element_write_rewrites_one_row_and_the_header) {
     BOOST_TEST(*reopened.lookup("h")->_hash->find("f7") == "w");
     BOOST_TEST(reopened.lookup("h")->_hash->find("f9") == nullptr);
     BOOST_TEST(reopened.lookup("s")->_set->contains("new"));
+}
+
+/// A random stream write (task 39) in the front end's normal form:
+/// `XADD` with auto or `<ms>-*` IDs and sometimes a trim, `XDEL`, `XTRIM`
+/// and `XSETID`.
+auto random_stream_command(std::mt19937_64& rng, const std::vector<std::string>& keys,
+                           std::uint64_t now) -> std::vector<std::byte> {
+    const auto& key = keys[rng() % keys.size()];
+    const auto trim = [&](std::vector<std::string>& args) {
+        switch (rng() % 3) {
+            case 0:
+                args.insert(args.end(), {"none", "0", "="});
+                break;
+            case 1:
+                args.insert(args.end(), {"maxlen", std::to_string(rng() % 300),
+                                         rng() % 2 == 0 ? std::string("=") : std::string("~50")});
+                break;
+            default:
+                args.insert(args.end(), {"minid", std::to_string(now - rng() % 200) + "-0",
+                                         rng() % 2 == 0 ? std::string("=") : std::string("~0")});
+                break;
+        }
+    };
+    switch (rng() % 8) {
+        case 0:
+        case 1:
+        case 2:
+        case 3: {
+            std::vector<std::string> args{key, k_max_bytes, k_max_count, "0",
+                                          rng() % 3 == 0 ? std::to_string(now) + "-*" : "*"};
+            if (rng() % 4 == 0) {
+                trim(args);
+            } else {
+                args.insert(args.end(), {"none", "0", "="});
+            }
+            args.insert(args.end(), {"f", std::to_string(rng() % 100)});
+            return exec_record(redis_command_id::xadd, std::move(args), now);
+        }
+        case 4: {
+            std::vector<std::string> args{key};
+            for (int i = 0; i < 3; ++i) {
+                args.push_back(std::to_string(now - rng() % 60) + "-" + std::to_string(rng() % 3));
+            }
+            return exec_record(redis_command_id::xdel, std::move(args), now);
+        }
+        case 5: {
+            std::vector<std::string> args{key};
+            trim(args);
+            if (args[1] == "none") {
+                args = {key, "maxlen", "100", "="};
+            }
+            return exec_record(redis_command_id::xtrim, std::move(args), now);
+        }
+        case 6:
+            return exec_record(redis_command_id::xsetid,
+                               {key, std::to_string(now + 1000) + "-0", "-", "0-0"}, now);
+        default:
+            return del(key);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(stream_workloads_match_the_in_memory_machine) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_stream_level) {
+        return;
+    }
+    const auto keys = typed_universe();
+    for (std::uint64_t seed = 1; seed <= 10; ++seed) {
+        std::mt19937_64 rng(seed);
+        memory_kv_engine engine;
+        auto p = std::make_unique<psm>("ns/");
+        p->open(engine, k_everything);
+        oracle o;
+        std::uint64_t index = 0;
+        for (const std::uint16_t level : {std::uint16_t{3}, kythira::k_redis_stream_level}) {
+            const auto g =
+                kythira::encode_redis_kv_command(kythira::redis_kv_format_gate_command{"", level});
+            ++index;
+            BOOST_REQUIRE(p->apply(g, index) == o.apply(g, index));
+        }
+        std::uint64_t now = 1000;
+        for (int step = 0; step < 600; ++step) {
+            now += rng() % 3;
+            const auto cmd = random_stream_command(rng, keys, now);
+            ++index;
+            const auto rp = p->apply(cmd, index);
+            const auto ro = o.apply(cmd, index);
+            BOOST_REQUIRE_MESSAGE(rp == ro, "reply differs at seed " << seed << " step " << step);
+            if (step % 50 == 49) {
+                check_same_typed(*p, o, keys, now);
+                // A restart rebuilds every stream, chunks included, from rows.
+                p = std::make_unique<psm>("ns/");
+                p->open(engine, k_everything);
+                check_same_typed(*p, o, keys, now);
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(an_xadd_writes_one_entry_row_the_metadata_and_the_header) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_stream_level) {
+        return;
+    }
+    memory_kv_engine engine;
+    psm p("ns/");
+    p.open(engine, k_everything);
+    std::uint64_t index = 0;
+    p.apply(gate(), ++index);
+    p.apply(kythira::encode_redis_kv_command(
+                kythira::redis_kv_format_gate_command{"", kythira::k_redis_stream_level}),
+            ++index);
+    const auto xadd = [&](const std::string& id) {
+        return exec_record(redis_command_id::xadd,
+                           {"s", k_max_bytes, k_max_count, "0", id, "none", "0", "=", "f", "v"});
+    };
+    for (int i = 1; i <= 500; ++i) {
+        p.apply(xadd(std::to_string(i) + "-0"), ++index);
+    }
+    const auto ops_of = [&](std::vector<std::byte> cmd) {
+        kythira::write_batch batch;
+        (void)p.stage(cmd, batch);
+        p.commit_staged(batch, ++index);
+        return batch.operations().size() - 1;  // less the meta record
+    };
+    BOOST_TEST(ops_of(xadd("600-0")) == 3U);
+    BOOST_TEST(ops_of(exec_record(redis_command_id::xdel, {"s", "7-0"})) == 3U);
+    // An exact trim of 10 rewrites 10 rows, whatever the stream's length.
+    BOOST_TEST(ops_of(exec_record(redis_command_id::xtrim, {"s", "maxlen", "490", "="})) == 12U);
+
+    psm reopened("ns/");
+    reopened.open(engine, k_everything);
+    const auto s = reopened.lookup("s");
+    BOOST_REQUIRE(s != nullptr);
+    BOOST_TEST(s->_stream->size() == 490U);
+    BOOST_TEST(s->_stream->first()->_id.text() == "12-0");
+    BOOST_TEST(s->_stream->meta()._max_deleted_id.text() == "7-0");
+    BOOST_TEST(s->_stream->meta()._entries_added == 501U);
 }
 
 BOOST_AUTO_TEST_CASE(the_gate_escapes_nul_keys_and_a_newer_reader_is_needed_after_it) {

@@ -264,6 +264,11 @@ template<typename Entry>
             }
             return rdb_value::make_zset(std::move(members));
         }
+        case redis_value_type::stream:
+            // The stream listpack encoding comes with XREAD and XINFO (task
+            // 39's second part); until then DUMP and RDB writers refuse it.
+            throw rdb_error(rdb_error_kind::unsupported_type, 0,
+                            "streams have no RDB encoding in this build");
     }
     return rdb_value::make_string(std::string(string_bytes));
 }

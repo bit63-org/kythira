@@ -698,6 +698,16 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"BZPOPMIN", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZPOPMAX", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZMPOP", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
+        // Phase 3 task 39: streams get their shapes with XREAD and XINFO
+        // (generator version 5); until then redis_stream_exec_unit_test
+        // holds Redis 7.4's answers.
+        {"XADD", "phase 3 streams; shapes come with generator version 5"},
+        {"XRANGE", "phase 3 streams; shapes come with generator version 5"},
+        {"XREVRANGE", "phase 3 streams; shapes come with generator version 5"},
+        {"XLEN", "phase 3 streams; shapes come with generator version 5"},
+        {"XDEL", "phase 3 streams; shapes come with generator version 5"},
+        {"XTRIM", "phase 3 streams; shapes come with generator version 5"},
+        {"XSETID", "phase 3 streams; shapes come with generator version 5"},
     };
     return table;
 }
