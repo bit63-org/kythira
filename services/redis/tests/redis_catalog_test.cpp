@@ -1588,4 +1588,114 @@ BOOST_AUTO_TEST_CASE(config_set_reaches_every_gateway, *boost::unit_test::timeou
                "-ERR unknown subcommand 'NOPE'. Try CONFIG HELP.\r\n");
 }
 
+// Memory policies (task 47, Requirement 46): with maxmemory set, each
+// leader keeps its groups within their share of the node's budget by the
+// policy: LRU keeps what was read, volatile policies take only keys with
+// a deadline, and the LFU policies answer OBJECT FREQ.
+BOOST_AUTO_TEST_CASE(maxmemory_evicts_by_the_policy, *boost::unit_test::timeout(240)) {
+    data_cluster c;
+    BOOST_REQUIRE(c.await([&] { return !c.voters_of(1).empty() && !c.voters_of(2).empty(); }, 20s));
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE", "4"}), "+OK\r\n");
+    auto one = admin(c, 1);
+    const std::string value(1000, 'v');
+    for (int i = 0; i < 100; ++i) {
+        BOOST_REQUIRE_EQUAL(one->call({"SET", "a" + std::to_string(i), value}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(one->call({"SET", "z" + std::to_string(i), value}), "+OK\r\n");
+    }
+    const auto dbsize = [&] {
+        const auto r = one->call({"DBSIZE"});
+        return std::stol(r.substr(1));
+    };
+    const auto tick = [&] {
+        for (node_id_t id = 1; id <= 3; ++id) {
+            (void)c.gateway(id).run_maintenance();
+        }
+    };
+    BOOST_TEST(dbsize() == 200);
+    // No policy: nothing goes, however far over.
+    BOOST_TEST(one->call({"CONFIG", "SET", "maxmemory", "30000"}) == "+OK\r\n");
+    tick();
+    BOOST_TEST(dbsize() == 200);
+    BOOST_TEST(one->call({"INFO", "memory"})
+                   .find("maxmemory:30000\r\nmaxmemory_human:29.30K\r\n"
+                         "maxmemory_policy:noeviction\r\n") != std::string::npos);
+
+    // allkeys-lru: the keys read last stay. The reads go to the group's
+    // leader's gateway, whose statistics choose.
+    const auto leader_of = [&](std::uint64_t g) -> node_id_t {
+        for (node_id_t id = 1; id <= 3; ++id) {
+            auto* n = c.host(id).group_node(g);
+            if (n != nullptr && n->is_leader()) {
+                return id;
+            }
+        }
+        return 1;
+    };
+    auto lead = admin(c, leader_of(1));
+    for (int i = 0; i < 5; ++i) {
+        BOOST_TEST(lead->call({"GET", "a" + std::to_string(i)}).size() > 1000U);
+    }
+    BOOST_TEST(one->call({"CONFIG", "SET", "maxmemory-policy", "allkeys-lru"}) == "+OK\r\n");
+    BOOST_REQUIRE(c.await(
+        [&] {
+            tick();
+            return dbsize() <= 60;
+        },
+        60s));
+    for (int i = 0; i < 5; ++i) {
+        BOOST_TEST(one->call({"EXISTS", "a" + std::to_string(i)}) == ":1\r\n", i);
+    }
+    // Counted where the leader evicted.
+    long evicted = 0;
+    for (node_id_t id = 1; id <= 3; ++id) {
+        const auto info = admin(c, id)->call({"INFO", "stats"});
+        evicted += std::stol(info.substr(info.find("evicted_keys:") + 13));
+    }
+    BOOST_TEST(evicted >= 140);
+    BOOST_TEST(one->call({"OBJECT", "FREQ", "a1"}) ==
+               "-ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please "
+               "note that when switching between policies at runtime LRU and LFU data will take "
+               "some time to adjust.\r\n");
+
+    // volatile-ttl: keys without a deadline are never taken; the nearest
+    // deadline goes first.
+    BOOST_TEST(one->call({"CONFIG", "SET", "maxmemory", "0"}) == "+OK\r\n");
+    for (int i = 0; i < 100; ++i) {
+        (void)one->call({"DEL", "a" + std::to_string(i)});
+        (void)one->call({"DEL", "z" + std::to_string(i)});
+    }
+    BOOST_TEST(dbsize() == 0);
+    for (int i = 0; i < 40; ++i) {
+        const auto k = "t" + std::to_string(i);
+        BOOST_REQUIRE_EQUAL(one->call({"SET", k, value, "EX", std::to_string(1000 + i)}),
+                            "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(one->call({"SET", "p" + std::to_string(i), value}), "+OK\r\n");
+    }
+    BOOST_TEST(one->call({"CONFIG", "SET", "maxmemory", "60000", "maxmemory-policy",
+                          "volatile-ttl"}) == "+OK\r\n");
+    BOOST_REQUIRE(c.await(
+        [&] {
+            tick();
+            return dbsize() < 80;
+        },
+        60s));
+    for (int i = 0; i < 40; ++i) {
+        BOOST_TEST(one->call({"EXISTS", "p" + std::to_string(i)}) == ":1\r\n", i);
+    }
+    BOOST_TEST(one->call({"EXISTS", "t39"}) == ":1\r\n");
+
+    // allkeys-lfu: OBJECT FREQ answers the counter, IDLETIME is refused.
+    BOOST_TEST(one->call({"CONFIG", "SET", "maxmemory-policy", "allkeys-lfu"}) == "+OK\r\n");
+    auto plead = admin(c, leader_of(2));
+    BOOST_TEST(plead->call({"GET", "p1"}).size() > 1000U);
+    const auto freq = plead->call({"OBJECT", "FREQ", "p1"});
+    BOOST_TEST((freq.starts_with(":") && std::stol(freq.substr(1)) >= 5), freq);
+    BOOST_TEST(plead->call({"OBJECT", "IDLETIME", "p1"}) ==
+               "-ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that "
+               "when switching between policies at runtime LRU and LFU data will take some time "
+               "to adjust.\r\n");
+    BOOST_TEST(one->call({"CONFIG", "SET", "maxmemory", "0", "maxmemory-policy", "noeviction"}) ==
+               "+OK\r\n");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -841,9 +841,19 @@ auto redis_front_end<Host, Logger, Metrics>::touch_lru(group_id_type group, cons
         static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                        std::chrono::steady_clock::now().time_since_epoch())
                                        .count());
+    thread_local std::mt19937_64 rng{std::random_device{}()};
+    const double draw = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+    const auto minute = redis_memory::minutes(static_cast<std::int64_t>(now_ms()));
     std::lock_guard<std::mutex> lock(_lru_mutex);
     auto& lru = _lru[group];
     lru._touched_ms[key] = now;
+    // updateLFU; a key first seen starts at LFU_INIT_VAL, as a new one does.
+    if (auto f = lru._lfu.find(key); f != lru._lfu.end()) {
+        f->second = redis_memory::accessed(f->second, minute, _live._lfu_decay_time.load(),
+                                           _live._lfu_log_factor.load(), draw);
+    } else {
+        lru._lfu.emplace(key, redis_memory::lfu{redis_memory::k_lfu_init, minute});
+    }
     auto it = lru._index.find(key);
     if (it != lru._index.end()) {
         lru._order.splice(lru._order.begin(), lru._order, it->second);
@@ -851,6 +861,28 @@ auto redis_front_end<Host, Logger, Metrics>::touch_lru(group_id_type group, cons
     }
     lru._order.push_front(key);
     lru._index.emplace(key, lru._order.begin());
+    lru.add_key(key);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::access_frequency(const std::string& key)
+    -> std::int64_t {
+    const auto desc = _data.route(key);
+    if (!desc) {
+        return redis_memory::k_lfu_init;
+    }
+    std::lock_guard<std::mutex> lock(_lru_mutex);
+    const auto g = _lru.find(desc->group_id());
+    if (g == _lru.end()) {
+        return redis_memory::k_lfu_init;
+    }
+    const auto it = g->second._lfu.find(key);
+    if (it == g->second._lfu.end()) {
+        return redis_memory::k_lfu_init;
+    }
+    return redis_memory::decayed(it->second,
+                                 redis_memory::minutes(static_cast<std::int64_t>(now_ms())),
+                                 _live._lfu_decay_time.load());
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -897,12 +929,7 @@ auto redis_front_end<Host, Logger, Metrics>::forget_lru(group_id_type group, con
     if (g == _lru.end()) {
         return;
     }
-    g->second._touched_ms.erase(key);
-    auto it = g->second._index.find(key);
-    if (it != g->second._index.end()) {
-        g->second._order.erase(it->second);
-        g->second._index.erase(it);
-    }
+    g->second.forget(key);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -990,7 +1017,8 @@ auto redis_front_end<Host, Logger, Metrics>::submit(
             // A write committed here, so this node led the group: wake the
             // front ends watching its keys (task 24).
             if ((_watched_keys.load(std::memory_order_relaxed) != 0 ||
-                 _track_registrations.load(std::memory_order_relaxed) != 0) &&
+                 _track_registrations.load(std::memory_order_relaxed) != 0 ||
+                 _live._maxmemory.load(std::memory_order_relaxed) != 0) &&
                 !data().remote_for(key)) {
                 note_written(keys != nullptr ? *keys : std::vector<std::string>{key}, s._client_id);
             }
@@ -2487,6 +2515,26 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
                     : 0)
             << "\r\n";
         out << "used_memory_dataset:" << bytes << "\r\n";
+        // bytesToHuman, for the budget (task 47).
+        const auto maxmemory = _live._maxmemory.load();
+        const auto human = [](std::uint64_t n) {
+            constexpr std::array units{'K', 'M', 'G', 'T', 'P'};
+            if (n < 1024) {
+                return std::to_string(n) + "B";
+            }
+            auto d = static_cast<double>(n) / 1024.0;
+            std::size_t u = 0;
+            while (d >= 1024.0 && u + 1 < units.size()) {
+                d /= 1024.0;
+                ++u;
+            }
+            std::array<char, 32> buf{};
+            std::snprintf(buf.data(), buf.size(), "%.2f%c", d, units[u]);
+            return std::string(buf.data());
+        };
+        out << "maxmemory:" << maxmemory << "\r\n"
+            << "maxmemory_human:" << human(maxmemory) << "\r\n"
+            << "maxmemory_policy:" << redis_memory::name(_live._maxmemory_policy.load()) << "\r\n";
         std::lock_guard lock(_scripts_mu);
         out << "number_of_cached_scripts:" << _scripts.size() << "\r\n"
             << "used_memory_scripts_eval:" << _scripts_bytes << "\r\n";
@@ -5614,6 +5662,27 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
     }
     std::size_t proposals = run_copier();
     const auto now = now_ms();
+    // maxmemory (task 47): the node's budget is split among the groups it
+    // leads in proportion to their size, so their total is needed first.
+    const auto maxmemory = _live._maxmemory.load();
+    const auto policy = _live._maxmemory_policy.load();
+    const bool policed = maxmemory > 0 && policy != redis_memory::policy::noeviction;
+    std::uint64_t led_bytes = 0;
+    if (policed) {
+        for (const auto& group : data().local_groups()) {
+            auto* node = data().local_replica(group);
+            if (node != nullptr && node->is_leader()) {
+                led_bytes += node->with_state_machine([](auto& sm) -> std::uint64_t {
+                    const auto& kv = redis_gateway_detail::kv_of(sm);
+                    if constexpr (requires { kv.live_size_bytes(); }) {
+                        return kv.live_size_bytes();
+                    } else {
+                        return kv.approximate_size_bytes();
+                    }
+                });
+            }
+        }
+    }
     for (const auto& group : data().local_groups()) {
         auto* node = data().local_replica(group);
         if (node == nullptr || !node->is_leader()) {
@@ -5713,7 +5782,13 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
         // this shard holds over it, to be freed from this shard.
         const std::uint64_t excess =
             _cache_hooks._excess_bytes ? _cache_hooks._excess_bytes(group, desc->voters()) : 0;
-        if ((bytes <= _config._max_shard_bytes && excess == 0) || key_count == 0) {
+        // With a policy, the group's share of maxmemory caps the budget too.
+        const std::uint64_t budget =
+            policed
+                ? std::min<std::uint64_t>(_config._max_shard_bytes,
+                                          redis_memory::group_budget(maxmemory, bytes, led_bytes))
+                : _config._max_shard_bytes;
+        if ((bytes <= budget && excess == 0) || key_count == 0) {
             continue;
         }
         ++_stats._over_budget_ticks;
@@ -5721,25 +5796,56 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
         _logger.log(log_level::warning, "redis gateway: shard over budget, evicting",
                     {{"group", std::to_string(group)},
                      {"bytes", std::to_string(bytes)},
-                     {"budget", std::to_string(_config._max_shard_bytes)},
+                     {"budget", std::to_string(budget)},
                      {"disk_excess", std::to_string(excess)}});
 
         std::vector<std::string> victims;
         {
             std::lock_guard<std::mutex> lock(_lru_mutex);
             auto& lru = _lru[group];
-            if (lru._order.empty()) {
+            if (!lru._seeded) {
                 // Fresh leadership: seed from the shard itself so eviction can
-                // proceed. Key order is arbitrary as an LRU, which is fine —
-                // any order beats refusing to evict.
+                // proceed. Keys nobody read since go behind the ones read, in
+                // arbitrary order, which is fine as an LRU: any order beats
+                // refusing to evict.
+                lru._seeded = true;
                 node->with_state_machine([&](auto& sm) {
                     redis_gateway_detail::kv_of(sm).for_each_key(
                         [&](const std::string& key, const entry_type&) {
+                            if (lru._index.contains(key)) {
+                                return;
+                            }
                             lru._order.push_back(key);
                             lru._index.emplace(key, std::prev(lru._order.end()));
+                            lru.add_key(key);
                         });
                 });
             }
+            // A key's size, what evicting it frees on disk, and its
+            // deadline (0: none); size 0 when the shard no longer holds it.
+            struct facts {
+                std::uint64_t _size = 0;
+                std::uint64_t _reclaim = 0;
+                std::uint64_t _expire_at = 0;
+            };
+            const auto facts_of = [&](const std::string& key) {
+                return node->with_state_machine([&key](auto& sm) {
+                    auto& kv = redis_gateway_detail::kv_of(sm);
+                    auto entry = kv.lookup(key);
+                    facts f;
+                    if (!entry) {
+                        return f;
+                    }
+                    f._size = key.size() + value_access::size(*entry);
+                    f._expire_at = entry->_expire_at_ms;
+                    if constexpr (requires { kv.reclaimable_bytes(key); }) {
+                        f._reclaim = kv.reclaimable_bytes(key);
+                    } else {
+                        f._reclaim = f._size;
+                    }
+                    return f;
+                });
+            };
             // Walk from the least recently read end. Against the shard budget
             // every key counts its full size. Against the disk excess a key
             // counts only the bytes evicting it frees on disk: a key whose
@@ -5752,36 +5858,104 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
             std::uint64_t disk_freed = 0;
             std::size_t scanned = 0;
             const std::size_t max_scan = _config._sweep_batch * evict_scan_factor;
-            auto it = lru._order.end();
-            while (it != lru._order.begin() && victims.size() < _config._sweep_batch &&
-                   scanned < max_scan) {
-                const bool shard_over = freed < bytes && bytes - freed > _config._max_shard_bytes;
-                if (!shard_over && disk_freed >= excess) {
-                    break;
-                }
-                --it;
-                ++scanned;
-                const std::string key = *it;
-                auto [size, reclaim] = node->with_state_machine([&key](auto& sm) {
-                    auto& kv = redis_gateway_detail::kv_of(sm);
-                    auto entry = kv.lookup(key);
-                    const std::uint64_t sz = key.size() + (entry ? value_access::size(*entry) : 0);
-                    if constexpr (requires { kv.reclaimable_bytes(key); }) {
-                        return std::pair<std::uint64_t, std::uint64_t>{sz,
-                                                                       kv.reclaimable_bytes(key)};
-                    } else {
-                        return std::pair<std::uint64_t, std::uint64_t>{sz, sz};
+            const bool volatile_only = policed && redis_memory::volatile_only(policy);
+            const auto shard_over = [&] { return freed < bytes && bytes - freed > budget; };
+            if (!policed || redis_memory::uses_lru(policy)) {
+                auto it = lru._order.end();
+                while (it != lru._order.begin() && victims.size() < _config._sweep_batch &&
+                       scanned < max_scan) {
+                    const bool over = shard_over();
+                    if (!over && disk_freed >= excess) {
+                        break;
                     }
-                });
-                if (!shard_over && reclaim == 0) {
-                    continue;
+                    --it;
+                    ++scanned;
+                    const std::string key = *it;
+                    const auto f = facts_of(key);
+                    if (f._size == 0) {
+                        // Gone from the shard: evicting it frees nothing.
+                        lru._index.erase(key);
+                        lru._touched_ms.erase(key);
+                        lru._lfu.erase(key);
+                        lru.remove_key(key);
+                        it = lru._order.erase(it);
+                        continue;
+                    }
+                    if ((!over && f._reclaim == 0) || (volatile_only && f._expire_at == 0)) {
+                        continue;
+                    }
+                    freed += f._size;
+                    disk_freed += f._reclaim;
+                    victims.push_back(key);
+                    lru._index.erase(key);
+                    lru._touched_ms.erase(key);
+                    lru._lfu.erase(key);
+                    lru.remove_key(key);
+                    it = lru._order.erase(it);
                 }
-                freed += size;
-                disk_freed += reclaim;
-                victims.push_back(key);
-                lru._index.erase(key);
-                lru._touched_ms.erase(key);
-                it = lru._order.erase(it);
+            } else {
+                // LFU, random and TTL: each victim is the best of
+                // maxmemory-samples keys drawn at random, as Redis's
+                // eviction pool approximates.
+                thread_local std::mt19937_64 rng{std::random_device{}()};
+                const auto samples = static_cast<std::size_t>(
+                    std::max<std::int64_t>(1, _live._maxmemory_samples.load()));
+                const auto minute = redis_memory::minutes(static_cast<std::int64_t>(now));
+                const auto decay = _live._lfu_decay_time.load();
+                while (!lru._keys.empty() && victims.size() < _config._sweep_batch &&
+                       scanned < max_scan) {
+                    const bool over = shard_over();
+                    if (!over && disk_freed >= excess) {
+                        break;
+                    }
+                    std::optional<std::string> best;
+                    facts best_facts;
+                    std::uint64_t best_rank = 0;
+                    // Keys a volatile policy cannot take do not count as
+                    // samples, within a bound on the draws.
+                    std::size_t found = 0;
+                    for (std::size_t draws = 0;
+                         found < samples && draws < samples * 8 && !lru._keys.empty(); ++draws) {
+                        ++scanned;
+                        const auto key = lru._keys[rng() % lru._keys.size()];
+                        const auto f = facts_of(key);
+                        if (f._size == 0) {
+                            lru.forget(key);  // gone from the shard
+                            continue;
+                        }
+                        if ((!over && f._reclaim == 0) || (volatile_only && f._expire_at == 0)) {
+                            continue;
+                        }
+                        ++found;
+                        // Lower ranks go first: the counter, the deadline,
+                        // or the draw itself.
+                        std::uint64_t rank = 0;
+                        if (redis_memory::uses_lfu(policy)) {
+                            const auto l = lru._lfu.find(key);
+                            rank = l == lru._lfu.end()
+                                       ? redis_memory::k_lfu_init
+                                       : redis_memory::decayed(l->second, minute, decay);
+                        } else if (policy == redis_memory::policy::volatile_ttl) {
+                            rank = f._expire_at;
+                        }
+                        if (!best || rank < best_rank) {
+                            best = key;
+                            best_facts = f;
+                            best_rank = rank;
+                        }
+                        if (policy == redis_memory::policy::allkeys_random ||
+                            policy == redis_memory::policy::volatile_random) {
+                            break;
+                        }
+                    }
+                    if (!best) {
+                        continue;
+                    }
+                    freed += best_facts._size;
+                    disk_freed += best_facts._reclaim;
+                    victims.push_back(*best);
+                    lru.forget(*best);
+                }
             }
         }
         if constexpr (k_transactional) {
@@ -7535,8 +7709,15 @@ auto redis_front_end<Host, Logger, Metrics>::handle_object(session& s, const res
     if (!r._entry || is_expired(*r._entry)) {
         return s._writer.null();
     }
+    const auto policy = _live._maxmemory_policy.load();
     if (sub == "FREQ") {
-        return s._writer.error(std::string(k_redis_object_freq_error));
+        if (!redis_memory::uses_lfu(policy)) {
+            return s._writer.error(std::string(k_redis_object_freq_error));
+        }
+        return s._writer.integer(access_frequency(key));
+    }
+    if (sub == "IDLETIME" && redis_memory::uses_lfu(policy)) {
+        return s._writer.error(std::string(redis_memory::k_idletime_error));
     }
     if (sub == "IDLETIME") {
         // Leader-local access statistics (Requirement 44.3): reads go to
@@ -11808,6 +11989,15 @@ auto redis_front_end<Host, Logger, Metrics>::note_written(const std::vector<std:
     if (_track_registrations.load(std::memory_order_relaxed) != 0) {
         note_tracked(&keys, origin);
     }
+    if (_live._maxmemory.load(std::memory_order_relaxed) != 0) {
+        // A write is an access for the memory policies, as Redis's
+        // lookupKeyWrite counts it, and makes a new key a candidate.
+        for (const auto& k : keys) {
+            if (const auto group = data().group_of(k)) {
+                touch_lru(*group, k);
+            }
+        }
+    }
     if (_watched_keys.load(std::memory_order_relaxed) == 0) {
         return;
     }
@@ -11827,7 +12017,8 @@ template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::note_written_entry(const std::vector<std::byte>& entry)
     -> void {
     if (_watched_keys.load(std::memory_order_relaxed) == 0 &&
-        _track_registrations.load(std::memory_order_relaxed) == 0) {
+        _track_registrations.load(std::memory_order_relaxed) == 0 &&
+        _live._maxmemory.load(std::memory_order_relaxed) == 0) {
         return;
     }
     if (is_redis_fenced_record(entry)) {
@@ -14522,6 +14713,18 @@ auto redis_front_end<Host, Logger, Metrics>::refresh_notify_flags(bool force) ->
     if (!st || !st->get(redis_catalog::section::setting, "timeout")) {
         _live._idle_timeout_ms = static_cast<std::int64_t>(_config._idle_timeout.count());
     }
+    // Memory policies (task 47): CONFIG SET prints maxmemory in bytes.
+    _live._maxmemory = number("maxmemory", std::uint64_t{0});
+    auto policy = redis_memory::policy::noeviction;
+    if (st) {
+        if (const auto v = st->get(redis_catalog::section::setting, "maxmemory-policy")) {
+            policy = redis_memory::parse(*v).value_or(redis_memory::policy::noeviction);
+        }
+    }
+    _live._maxmemory_policy = policy;
+    _live._maxmemory_samples = number("maxmemory-samples", std::int64_t{5});
+    _live._lfu_log_factor = number("lfu-log-factor", std::int64_t{10});
+    _live._lfu_decay_time = number("lfu-decay-time", std::int64_t{1});
 }
 
 /// Reads the pause again when the catalog moved on (or `force`).

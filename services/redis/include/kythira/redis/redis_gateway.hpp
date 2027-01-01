@@ -28,6 +28,7 @@
 #include <kythira/redis/redis_client_pause.hpp>
 #include <kythira/redis/redis_notify.hpp>
 #include <kythira/redis/redis_pubsub.hpp>
+#include <kythira/redis/redis_memory_policy.hpp>
 #include <kythira/redis/redis_tracking.hpp>
 #include <kythira/redis/redis_admin_answer.hpp>
 #include <kythira/redis/redis_auth_limiter.hpp>
@@ -1621,6 +1622,9 @@ protected:
     auto is_own_endpoint(const std::string& host, std::uint16_t port) -> bool;
     /// Seconds since this leader last saw `key` touched, 0 when unknown.
     auto idle_seconds(const std::string& key) -> std::int64_t;
+    /// `OBJECT FREQ`: the key's decayed LFU counter, on this node's
+    /// statistics (task 47).
+    auto access_frequency(const std::string& key) -> std::int64_t;
     auto handle_ttl(session& s, const resp_command& cmd) -> std::string;
     auto handle_set(session& s, const resp_command& cmd, bool with_expiry) -> std::string;
     auto handle_del(session& s, const resp_command& cmd) -> std::string;
@@ -2126,6 +2130,12 @@ protected:
         std::atomic<std::uint64_t> _max_clients{1024};
         /// 0: no idle timeout.
         std::atomic<std::int64_t> _idle_timeout_ms{300000};
+        /// Task 47: the node's `maxmemory` (0: none) and its policy.
+        std::atomic<std::uint64_t> _maxmemory{0};
+        std::atomic<redis_memory::policy> _maxmemory_policy{redis_memory::policy::noeviction};
+        std::atomic<std::int64_t> _maxmemory_samples{5};
+        std::atomic<std::int64_t> _lfu_log_factor{10};
+        std::atomic<std::int64_t> _lfu_decay_time{1};
     };
     live_settings _live;
     std::uint64_t _notify_catalog_seen = 0;
@@ -2332,6 +2342,43 @@ protected:
         /// When each key in `_order` was last touched (steady ms), for
         /// `OBJECT IDLETIME` (task 43).
         std::unordered_map<std::string, std::uint64_t> _touched_ms;
+        /// Each key's LFU counter (task 47), kept whatever the policy so a
+        /// switch to an LFU policy starts from what was read.
+        std::unordered_map<std::string, redis_memory::lfu> _lfu;
+        /// Whether the shard's keys were added once this leadership: reads
+        /// before the first eviction must not hide the keys nobody read.
+        bool _seeded = false;
+        /// The keys of `_order` again, for picking at random.
+        std::vector<std::string> _keys;
+        std::unordered_map<std::string, std::size_t> _pos;
+        auto add_key(const std::string& key) -> void {
+            if (_pos.emplace(key, _keys.size()).second) {
+                _keys.push_back(key);
+            }
+        }
+        auto remove_key(const std::string& key) -> void {
+            auto it = _pos.find(key);
+            if (it == _pos.end()) {
+                return;
+            }
+            const auto at = it->second;
+            _pos.erase(it);
+            if (at + 1 != _keys.size()) {
+                _keys[at] = std::move(_keys.back());
+                _pos[_keys[at]] = at;
+            }
+            _keys.pop_back();
+        }
+        /// Drops `key` from every statistic.
+        auto forget(const std::string& key) -> void {
+            _touched_ms.erase(key);
+            _lfu.erase(key);
+            remove_key(key);
+            if (auto it = _index.find(key); it != _index.end()) {
+                _order.erase(it->second);
+                _index.erase(it);
+            }
+        }
     };
     std::mutex _lru_mutex;
     std::map<group_id_type, lru_state> _lru;

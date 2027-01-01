@@ -2347,8 +2347,8 @@ watch the gateway, without a client walking the keyspace.
     `slowlog-max-len` (the slow log; defaults from
     `KYTHIRA_REDIS_SLOWLOG_*`), and `latency-monitor-threshold` take effect
     at once. `maxmemory`, `maxmemory-policy`, `maxmemory-samples`,
-    `lfu-log-factor` and `lfu-decay-time` are stored now and honoured by the
-    memory policies (task 47).
+    `lfu-log-factor` and `lfu-decay-time` drive eviction (*Memory
+    policies*).
   - **inert**: everything else (`save`, `appendonly`, `appendfsync`,
     `hz`, the listpack sizes, ...): accepted, stored and reported, with no
     effect. Kythira keeps data in Raft logs and snapshots, not in
@@ -2446,8 +2446,8 @@ watch the gateway, without a client walking the keyspace.
   where it has one (process id, port, clock, CPU time, allocator and
   resident memory, the start time as `rdb_last_save_time`), and Redis's
   value on an idle server with nothing configured where the field has no
-  meaning here (`aof_enabled:0`, `maxmemory_policy:noeviction`, no
-  background save). `latencystats` gives each command's p50, p99 and p99.9
+  meaning here (`aof_enabled:0`, no background save); `maxmemory`,
+  `maxmemory_human` and `maxmemory_policy` are the configured ones. `latencystats` gives each command's p50, p99 and p99.9
   as the bound of the histogram bucket that reaches it. `server` carries `arch_bits` and `cluster` carries
   `cluster_enabled` (1 only in the Cluster compatibility mode), because
   client libraries and their test suites read both without checking.
@@ -2873,6 +2873,37 @@ and counters `kythira_pubsub_published`, `kythira_pubsub_forwarded` and
 `kythira_pubsub_received`, `kythira_pubsub_dropped`,
 `kythira_pubsub_slow_disconnects`, `kythira_pubsub_revoked` and
 `kythira_notify_events` (keyspace events this node raised).
+
+### Memory policies
+
+`CONFIG SET maxmemory <bytes>` with a `maxmemory-policy` other than
+`noeviction` makes each node keep the data of the groups it leads within
+its `maxmemory`, evicting by the policy: `allkeys-lru`, `volatile-lru`,
+`allkeys-lfu`, `volatile-lfu`, `allkeys-random`, `volatile-random` and
+`volatile-ttl`, with `maxmemory-samples`, `lfu-log-factor` and
+`lfu-decay-time` meaning what they mean to Redis. Evicted keys count in
+`evicted_keys` on the node that evicted them and raise `evicted`
+notifications. `OBJECT FREQ` answers the key's LFU counter under an LFU
+policy and `OBJECT IDLETIME` is refused there, as in Redis.
+
+- **The budget is per node, split among its groups** in proportion to
+  their size (D20), so each group is over its share exactly when the node
+  is over its budget. Only leaders evict; a node that leads nothing uses
+  none of its budget.
+- **Eviction runs on the policy tick** (`KYTHIRA_POLICY_INTERVAL_MS`), a
+  bounded batch at a time, so a burst of writes can pass the budget for a
+  while where Redis would evict before each command. The victims are an
+  `evict` entry the leader proposes, so every replica drops the same keys.
+- **The statistics are the leader's.** LRU order and LFU counters follow
+  the reads and writes the leader sees, and start over on a new leader,
+  with the keys nobody read behind the ones read; LFU counters decay on
+  the leader's clock. The LRU policies walk an exact order; LFU, random
+  and TTL take the best of `maxmemory-samples` keys drawn at random, as
+  Redis's sampling approximates.
+- **`KYTHIRA_REDIS_MAX_SHARD_BYTES` still applies**: a group over it is
+  trimmed least-recently-used first whatever the policy, and
+  `noeviction` or no `maxmemory` leaves only that rule, under which
+  writes keep being accepted.
 
 ### Client-side caching
 

@@ -804,6 +804,20 @@ tick: victims come from leader-local LRU clocks and LFU counters (Redis's
 logarithmic counter and decay), fed by the leader's own reads and by
 followers' batched `touch` reports, and are proposed as `evict` entries.
 
+As built (task 47, first part): the eviction policies. `maxmemory` and
+the policy parameters are catalog settings every node reads when the
+catalog moves on. The leader's statistics (redis_memory_policy.hpp) keep,
+per group, the existing exact LRU order, Redis's 8-bit LFU counter with
+its decay, and the keys again in a vector for random draws; reads and,
+while `maxmemory` is set, writes update them, and a new leader seeds the
+keys nobody touched behind the ones touched. The LRU policies walk the
+order from its cold end; LFU, random and TTL take the best of
+`maxmemory-samples` random keys per victim (keys a volatile policy cannot
+take are drawn again, within a bound). A group's budget is
+`min(KYTHIRA_REDIS_MAX_SHARD_BYTES, its share of maxmemory)`, so the old
+shard budget keeps working alongside. `noeviction`'s refusal in `apply()`
+comes with the budget entry in the next part.
+
 ### Component 21: Server surface
 
 `CONFIG` parameters live in a generated table
