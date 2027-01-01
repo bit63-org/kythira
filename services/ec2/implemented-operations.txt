@@ -9,10 +9,13 @@
 AssociateRouteTable
 AssociateSubnetCidrBlock
 AssociateVpcCidrBlock
+AttachInternetGateway
 AuthorizeSecurityGroupEgress
 AuthorizeSecurityGroupIngress
 CreateDefaultSubnet
 CreateDefaultVpc
+CreateEgressOnlyInternetGateway
+CreateInternetGateway
 CreateKeyPair
 CreateNetworkInterface
 CreateRoute
@@ -20,6 +23,8 @@ CreateRouteTable
 CreateSecurityGroup
 CreateSubnet
 CreateVpc
+DeleteEgressOnlyInternetGateway
+DeleteInternetGateway
 DeleteKeyPair
 DeleteNetworkInterface
 DeleteRoute
@@ -28,7 +33,9 @@ DeleteSecurityGroup
 DeleteSubnet
 DeleteVpc
 DescribeAvailabilityZones
+DescribeEgressOnlyInternetGateways
 DescribeInstanceTypes
+DescribeInternetGateways
 DescribeKeyPairs
 DescribeNetworkInterfaces
 DescribeRegions
@@ -37,6 +44,7 @@ DescribeSecurityGroupRules
 DescribeSecurityGroups
 DescribeSubnets
 DescribeVpcs
+DetachInternetGateway
 DisassociateRouteTable
 DisassociateSubnetCidrBlock
 DisassociateVpcCidrBlock

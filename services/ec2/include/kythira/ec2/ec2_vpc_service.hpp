@@ -49,6 +49,7 @@
 #include <kythira/ec2/ec2_front_end.hpp>
 #include <kythira/ec2/ec2_ids.hpp>
 #include <kythira/ec2/ec2_network_group.hpp>
+#include <kythira/ec2/ec2_gateway_service.hpp>
 #include <kythira/ec2/ec2_network_store.hpp>
 #include <kythira/ec2/ec2_security_group_service.hpp>
 #include <kythira/ec2/ec2_region.hpp>
@@ -84,6 +85,8 @@ struct vpc_service_config {
     /// Task 17b's quotas (rules per group, groups per interface, groups
     /// per region), settable per account.
     security_group_config _security_groups{};
+    /// Task 17a's quotas (internet gateways per region), per account.
+    gateway_config _gateways{};
 };
 
 class vpc_service {
@@ -98,7 +101,15 @@ public:
           _groups(
               store, _region, _sealer,
               [this](std::string_view account) { return ensure_default_vpc(account); },
-              _config._security_groups) {}
+              _config._security_groups) {
+        // The gateway operations (task 17a) need the region's edge group.
+        if (auto* edge = store.edge_group()) {
+            _gateways = std::make_unique<gateway_service>(
+                store, *edge, _sealer,
+                [this](std::string_view account) { return ensure_default_vpc(account); },
+                _config._gateways);
+        }
+    }
 
     template<class FrontEnd> void register_with(FrontEnd& fe) {
         const auto bind = [this](auto prep, auto exec) -> operation_handler {
@@ -155,6 +166,9 @@ public:
         // The security group operations (task 17b) ride on the same store,
         // so whatever serves VPCs serves groups.
         _groups.register_with(fe);
+        if (_gateways) {
+            _gateways->register_with(fe);
+        }
     }
 
     /// The account's default VPC ID, made on first use. The catalog keeps
@@ -175,6 +189,7 @@ private:
     std::shared_ptr<const aws_query::marker_sealer> _sealer;
     vpc_service_config _config;
     security_group_service _groups;
+    std::unique_ptr<gateway_service> _gateways;
 
     using result_xml = aws_ec2::result<std::string>;
     using plan_result = aws_ec2::result<authz_plan>;
@@ -2011,21 +2026,47 @@ private:
             return c;
         }
         for (const auto* name :
-             {"GatewayId", "NatGatewayId", "EgressOnlyInternetGatewayId", "TransitGatewayId",
-              "LocalGatewayId", "CarrierGatewayId", "VpcPeeringConnectionId", "VpcEndpointId",
-              "CoreNetworkArn", "OdbNetworkArn"}) {
+             {"NatGatewayId", "TransitGatewayId", "LocalGatewayId", "CarrierGatewayId",
+              "VpcPeeringConnectionId", "VpcEndpointId", "CoreNetworkArn", "OdbNetworkArn"}) {
             if (p.has(name)) {
                 return vpc_detail::unsupported(std::string(name) +
                                                " route targets are not supported yet; route to "
-                                               "a network interface or an instance.");
+                                               "a network interface, an instance or a gateway.");
             }
         }
         const auto nic = p.get("NetworkInterfaceId");
         const auto inst = p.get("InstanceId");
-        if (nic.has_value() == inst.has_value()) {
+        const auto gateway = p.get("GatewayId");
+        const auto egress = p.get("EgressOnlyInternetGatewayId");
+        const int targets = (nic ? 1 : 0) + (inst ? 1 : 0) + (gateway ? 1 : 0) + (egress ? 1 : 0);
+        if (targets != 1) {
             return aws_ec2::make_error(aws_ec2::codes::invalid_parameter_combination,
-                                       "Exactly one of NetworkInterfaceId and InstanceId must be "
-                                       "given.");
+                                       "Exactly one route target must be given.");
+        }
+        // Task 17a: the VPC's internet gateway or egress-only gateway.
+        if (gateway) {
+            if (!gateway->starts_with("igw-")) {
+                return vpc_detail::unsupported(
+                    "Only internet gateways (igw-) are supported as "
+                    "a GatewayId route target.");
+            }
+            auto id = vpc_detail::required_id(p, "GatewayId", id_kind::internet_gateway);
+            if (!id) {
+                return id.err();
+            }
+            c._gateway_kind = route_target::internet_gateway;
+            c._gateway_id = *id;
+            return c;
+        }
+        if (egress) {
+            auto id = vpc_detail::required_id(p, "EgressOnlyInternetGatewayId",
+                                              id_kind::egress_only_internet_gateway);
+            if (!id) {
+                return id.err();
+            }
+            c._gateway_kind = route_target::egress_only_internet_gateway;
+            c._gateway_id = *id;
+            return c;
         }
         if (nic) {
             auto id = vpc_detail::required_id(p, "NetworkInterfaceId", id_kind::network_interface);
@@ -2053,6 +2094,25 @@ private:
         }
         auto c = *in;
         c._replace = replace;
+        // An internet gateway's record is regional: a route to one that
+        // does not exist is EC2's NotFound, not the network group's
+        // "different networks".
+        if (c._gateway_kind == route_target::internet_gateway) {
+            auto* edge = _store.edge_group();
+            if (edge == nullptr) {
+                return vpc_detail::unsupported("Internet gateways are not served here yet.");
+            }
+            bool found = false;
+            edge->read_edge([&](const edge_state_machine& sm) {
+                found = sm.find_internet_gateway(c._gateway_id, ctx._principal.account) != nullptr;
+            });
+            if (!found) {
+                return aws_ec2::make_error("InvalidInternetGatewayID.NotFound",
+                                           "The internet gateway ID '" +
+                                               render_id(id_kind::internet_gateway, c._gateway_id) +
+                                               "' does not exist");
+            }
+        }
         auto r = submit(c);
         if (!r) {
             return r.err();
