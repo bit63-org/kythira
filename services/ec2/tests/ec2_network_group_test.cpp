@@ -13,6 +13,7 @@
 #define BOOST_TEST_MODULE ec2_network_group_test
 #include <boost/test/unit_test.hpp>
 
+#include <kythira/ec2/ec2_ids.hpp>
 #include <kythira/ec2/ec2_network_group.hpp>
 
 #include <cstdint>
@@ -221,8 +222,17 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_through_the_codec) {
                                           std::vector<std::uint64_t>{20},
                                           ec2::connection_tracking{60, 60, 30},
                                           {10, 3}},
+        ec2::attach_internet_gateway_command{k_account, 1, 30},
+        ec2::detach_internet_gateway_command{k_account, 1, 30},
+        ec2::create_egress_gateway_command{k_account, 1, 31, {{"k", "v"}}},
+        ec2::delete_egress_gateway_command{k_account, 31},
     };
     BOOST_REQUIRE(all.size() == std::variant_size_v<ec2::network_command>);
+    // A gateway route carries its target's kind and ID.
+    auto to_gateway = route(9, 0, 0, 0);
+    to_gateway._gateway_kind = ec2::route_target::internet_gateway;
+    to_gateway._gateway_id = 30;
+    all.push_back(to_gateway);
     for (const auto& c : all) {
         const auto bytes = ec2::encode_command(c);
         const auto back = ec2::decode_network_command(bytes);
@@ -777,4 +787,92 @@ BOOST_AUTO_TEST_CASE(random_sequences_keep_the_invariants_across_leader_changes)
                                        << c.leader.associations().size() << " associations");
         }
     }
+}
+
+BOOST_AUTO_TEST_CASE(routes_to_gateways_go_blackhole_when_the_gateway_goes) {
+    cluster c;
+    ids id;
+    const auto v = make_vpc(c, id, 4100, {ip(10, 0, 0, 0), 16}, v6({0xfd, 0x4b, 0x59, 0, 0, 4}));
+    const auto igw = id();
+    const auto config = [&] { return c.leader.vpcs().at(v._vpc_id)._config_version; };
+    const auto before = config();
+    BOOST_TEST(c.run(ec2::attach_internet_gateway_command{k_account, v._vpc_id, igw}).ok());
+    BOOST_TEST(config() > before);
+    // A retried attach changes nothing; a second gateway is refused.
+    const auto attached = config();
+    BOOST_TEST(c.run(ec2::attach_internet_gateway_command{k_account, v._vpc_id, igw}).ok());
+    BOOST_TEST(config() == attached);
+    BOOST_TEST(c.run(ec2::attach_internet_gateway_command{k_account, v._vpc_id, id()})._code ==
+               "Resource.AlreadyAssociated");
+    // Routes: any destination to the internet gateway, IPv6 only to the
+    // egress-only one; a gateway that is not the VPC's is refused.
+    auto to_igw = route(v._main_table_id, 0, 0, 0);
+    to_igw._gateway_kind = ec2::route_target::internet_gateway;
+    to_igw._gateway_id = igw;
+    BOOST_TEST(c.run(to_igw).ok());
+    auto elsewhere = route(v._main_table_id, ip(1, 0, 0, 0), 8, 0);
+    elsewhere._gateway_kind = ec2::route_target::internet_gateway;
+    elsewhere._gateway_id = igw + 100;
+    BOOST_TEST(c.run(elsewhere)._code == "InvalidParameterValue");
+    const auto eigw = id();
+    BOOST_TEST(c.run(ec2::create_egress_gateway_command{k_account, v._vpc_id, eigw, {}}).ok());
+    BOOST_TEST(c.run(ec2::create_egress_gateway_command{k_account, v._vpc_id, id(), {}})._code ==
+               "Resource.AlreadyAssociated");
+    auto to_eigw = route(v._main_table_id, 0, 0, 0);
+    to_eigw._family = 6;
+    to_eigw._prefix = {};
+    to_eigw._gateway_kind = ec2::route_target::egress_only_internet_gateway;
+    to_eigw._gateway_id = eigw;
+    BOOST_TEST(c.run(to_eigw).ok());
+    auto eigw4 = to_eigw;
+    eigw4._family = 4;
+    eigw4._prefix = v4route(ip(8, 0, 0, 0));
+    eigw4._length = 8;
+    BOOST_TEST(c.run(eigw4)._code == "InvalidParameterValue");
+    BOOST_TEST(c.run(ec2::tag_resource_command{
+                         k_account,
+                         ec2::render_id(ec2::id_kind::egress_only_internet_gateway, eigw),
+                         {{"k", std::string("v")}},
+                         false})
+                   .ok());
+    const auto state = [&](std::uint8_t family) {
+        const auto& vpc = c.leader.vpcs().at(v._vpc_id);
+        for (const auto& r : c.leader.tables().at(v._main_table_id)._routes) {
+            if (r._family == family && r._length == 0) {
+                return c.leader.route_active(r, vpc);
+            }
+        }
+        BOOST_FAIL("no default route");
+        return false;
+    };
+    BOOST_TEST(state(4));
+    BOOST_TEST(state(6));
+    c.take_snapshot();
+    c.change_leader();
+    BOOST_TEST(c.leader.find_egress_gateway(eigw)->_tags.at("k") == "v");
+    // The VPC cannot go while either gateway is there.
+    BOOST_TEST(c.run(ec2::delete_vpc_command{k_account, v._vpc_id})._code == "DependencyViolation");
+    BOOST_TEST(c.run(ec2::detach_internet_gateway_command{k_account, v._vpc_id, igw + 1})._code ==
+               "Gateway.NotAttached");
+    BOOST_TEST(c.run(ec2::detach_internet_gateway_command{k_account, v._vpc_id, igw}).ok());
+    BOOST_TEST(c.run(ec2::delete_egress_gateway_command{k_account, eigw}).ok());
+    BOOST_TEST(c.run(ec2::delete_egress_gateway_command{k_account, eigw})._code ==
+               "InvalidEgressOnlyInternetGatewayId.NotFound");
+    BOOST_TEST(!state(4));
+    BOOST_TEST(!state(6));
+    c.change_leader();
+    // Attaching the same gateway again brings its routes back.
+    BOOST_TEST(c.run(ec2::attach_internet_gateway_command{k_account, v._vpc_id, igw}).ok());
+    BOOST_TEST(state(4));
+    BOOST_TEST(c.run(ec2::detach_internet_gateway_command{k_account, v._vpc_id, igw}).ok());
+    BOOST_TEST(c.run(ec2::delete_vpc_command{k_account, v._vpc_id}).ok());
+}
+
+BOOST_AUTO_TEST_CASE(a_route_command_from_before_gateways_targets_an_interface) {
+    auto r = route(9, 0, 0, 12);
+    auto bytes = ec2::encode_command(r);
+    bytes.resize(bytes.size() - 9);  // no kind and gateway ID
+    const auto back = std::get<ec2::put_route_command>(ec2::decode_network_command(bytes));
+    BOOST_TEST((back._gateway_kind == ec2::route_target::network_interface));
+    BOOST_TEST(back._interface_id == 12U);
 }

@@ -5,7 +5,8 @@
 
 /// @file ec2_network_frames.hpp
 /// @brief The frames a VPC's member servers get: `VpcConfig` (version 3,
-///        without gateways until task 17a) and `MapUpdate` (version 4),
+///        with the VPC's internet and egress-only gateways; NAT gateways
+///        come with task 17a's edge group) and `MapUpdate` (version 4),
 ///        built from the network group's committed state
 ///        (`.kiro/specs/ec2-compatible-api/` task 10, design "VPCs, subnets
 ///        and route tables", Requirements 11.7, 11.9 and 11.10).
@@ -167,6 +168,28 @@ namespace network_frames_detail {
     return out;
 }
 
+/// A route's kind in the frame. A gateway route whose gateway is detached
+/// or deleted (`blackhole`) goes as an interface route to the gateway's ID:
+/// the frame must not name an unlisted gateway, and no interface holds
+/// that ID (the two share one never-reused ID space), so the role drops
+/// what matches it, as EC2 does, instead of falling through to a shorter
+/// route as leaving it out would.
+[[nodiscard]] inline auto route_kind(const network_state_machine& sm, const vpc_record& v,
+                                     const route_record& r) -> ak::proto::RouteKind {
+    namespace p = ak::proto;
+    switch (r._target) {
+        case route_target::local:
+            return p::RouteKind::local;
+        case route_target::network_interface:
+            return p::RouteKind::nic;
+        case route_target::internet_gateway:
+            return sm.route_active(r, v) ? p::RouteKind::igw : p::RouteKind::nic;
+        case route_target::egress_only_internet_gateway:
+            return sm.route_active(r, v) ? p::RouteKind::eigw : p::RouteKind::nic;
+    }
+    return p::RouteKind::nic;
+}
+
 }  // namespace network_frames_detail
 
 /// The VPC's `VpcConfig` for one server, unsigned (zero signature), or
@@ -222,7 +245,7 @@ namespace network_frames_detail {
         out.main = t._main;
         for (const auto& r : t._routes) {
             out.routes.push_back(
-                {.kind = r._target == route_target::local ? p::RouteKind::local : p::RouteKind::nic,
+                {.kind = d::route_kind(sm, v, r),
                  .family = r._family == 4 ? p::RouteFamily::ipv4 : p::RouteFamily::ipv6,
                  .length = r._length,
                  .prefix = d::v6(r._prefix),
@@ -231,6 +254,15 @@ namespace network_frames_detail {
         f.tables.push_back(std::move(out));
     }
     std::ranges::sort(f.tables, {}, &p::VpcRouteTable::table);
+    // Task 17a: the attached internet gateway and the egress-only gateway,
+    // IDs ascending.
+    if (v._internet_gateway_id != 0) {
+        f.gateways.push_back({.gateway_id = v._internet_gateway_id, .kind = p::GatewayKind::igw});
+    }
+    if (v._egress_gateway_id != 0) {
+        f.gateways.push_back({.gateway_id = v._egress_gateway_id, .kind = p::GatewayKind::eigw});
+    }
+    std::ranges::sort(f.gateways, {}, &p::VpcGateway::gateway_id);
     return f;
 }
 

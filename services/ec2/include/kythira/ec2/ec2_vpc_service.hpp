@@ -948,6 +948,11 @@ private:
                       vpc_detail::route_destination(r));
             if (r._target == route_target::local) {
                 x.element("gatewayId", "local");
+            } else if (r._target == route_target::internet_gateway) {
+                x.element("gatewayId", render_id(id_kind::internet_gateway, r._interface_id));
+            } else if (r._target == route_target::egress_only_internet_gateway) {
+                x.element("egressOnlyInternetGatewayId",
+                          render_id(id_kind::egress_only_internet_gateway, r._interface_id));
             } else {
                 if (r._instance_id != 0) {
                     x.element("instanceId", render_id(id_kind::instance, r._instance_id))
@@ -956,7 +961,7 @@ private:
                 x.element("networkInterfaceId",
                           render_id(id_kind::network_interface, r._interface_id));
             }
-            x.element("state", sm.route_active(r) ? "active" : "blackhole")
+            x.element("state", sm.route_active(r, v) ? "active" : "blackhole")
                 .element("origin", r._origin == route_origin::create_route_table
                                        ? "CreateRouteTable"
                                        : "CreateRoute");
@@ -1320,8 +1325,15 @@ private:
                     out.push_back(render_id(id_kind::instance, r._instance_id));
                 } else if (n == "route.gateway-id" && r._target == route_target::local) {
                     out.emplace_back("local");
+                } else if (n == "route.gateway-id" && r._target == route_target::internet_gateway) {
+                    out.push_back(render_id(id_kind::internet_gateway, r._interface_id));
+                } else if (n == "route.egress-only-internet-gateway-id" &&
+                           r._target == route_target::egress_only_internet_gateway) {
+                    out.push_back(
+                        render_id(id_kind::egress_only_internet_gateway, r._interface_id));
                 } else if (n == "route.state") {
-                    out.emplace_back(sm.route_active(r) ? "active" : "blackhole");
+                    out.emplace_back(sm.route_active(r, sm.vpcs().at(t._vpc_id)) ? "active"
+                                                                                 : "blackhole");
                 } else if (n == "route.origin") {
                     out.emplace_back(r._origin == route_origin::create_route_table
                                          ? "CreateRouteTable"
@@ -1336,8 +1348,9 @@ private:
             {"association.main", "association.route-table-association-id",
              "association.route-table-id", "association.subnet-id", "owner-id", "route-table-id",
              "route.destination-cidr-block", "route.destination-ipv6-cidr-block",
-             "route.gateway-id", "route.instance-id", "route.network-interface-id", "route.origin",
-             "route.state", "tag:", "tag-key", "tag-value", "vpc-id"},
+             "route.egress-only-internet-gateway-id", "route.gateway-id", "route.instance-id",
+             "route.network-interface-id", "route.origin", "route.state", "tag:", "tag-key",
+             "tag-value", "vpc-id"},
             100,
             [](const network_state_machine& sm) {
                 std::vector<const route_table_record*> out;

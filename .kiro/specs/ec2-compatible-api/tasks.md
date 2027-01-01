@@ -687,6 +687,23 @@ is one PR unless noted.
     gap
   - This is antikythera vpc-internet-gateways task 13
   - _Requirements: 14.1, 19.1-19.12_
+  - Part done (January 1, 2027): gateways in the VPC's network group
+    (`ec2_network_group.hpp`): the attached internet gateway (the
+    gateway's own record is regional and comes with the edge group; at
+    most one per VPC, `Resource.AlreadyAssociated` for a second, detach
+    of another one `Gateway.NotAttached`), egress-only gateways made and
+    deleted in their VPC (one per VPC, as antikythera's frame allows),
+    routes to either (`GatewayId` on an attached gateway of the VPC, the
+    egress-only one IPv6 only) that read `blackhole` while the gateway is
+    gone and come back when it returns, `DeleteVpc` refused while either
+    is there, and network snapshot version 4. `VpcConfig` version 3 now
+    lists both gateways and their routes (`ec2_network_frames.hpp`); a
+    route to a gone gateway goes as an interface route to the gateway's
+    ID, which no interface holds, so it keeps dropping what it matches.
+    `DescribeRouteTables` shows `gatewayId` / `egressOnlyInternetGatewayId`
+    and filters by them. Still open: the regional edge group with the
+    internet gateway records and the gateway operations, public pools,
+    Elastic IPs, NAT gateways, edge peers in `TunnelPeers`, metering.
 
 - [ ] 17b. Security groups
   - Group and rule model in the VPC's network group: `CreateSecurityGroup`,

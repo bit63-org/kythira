@@ -244,13 +244,15 @@ struct ipv6_block {
     friend auto operator==(const ipv6_block&, const ipv6_block&) -> bool = default;
 };
 
-/// Where a route sends traffic. Gateways (task 17a) add kinds.
+/// Where a route sends traffic. Values are stored: never renumber.
 enum class route_target : std::uint8_t {
     local,
     network_interface,
+    internet_gateway,              ///< the VPC's attached `igw-` (task 17a)
+    egress_only_internet_gateway,  ///< the VPC's `eigw-`, IPv6 only (task 17a)
 };
 inline constexpr std::uint8_t k_max_route_target =
-    static_cast<std::uint8_t>(route_target::network_interface);
+    static_cast<std::uint8_t>(route_target::egress_only_internet_gateway);
 
 /// How a route was made, as `DescribeRouteTables` shows it (`Origin`).
 enum class route_origin : std::uint8_t {
@@ -265,8 +267,10 @@ struct route_record {
     ipv6_address _prefix{};    ///< IPv4 in the first four bytes, the rest zero
     std::uint8_t _length = 0;
     route_target _target = route_target::local;
-    std::uint64_t _interface_id = 0;  ///< the target interface; 0 for local
-    std::uint64_t _instance_id = 0;   ///< when made with InstanceId, for display
+    /// The target interface, or the target gateway for a gateway route (the
+    /// two share the catalog's never-reused ID space); 0 for local.
+    std::uint64_t _interface_id = 0;
+    std::uint64_t _instance_id = 0;  ///< when made with InstanceId, for display
     route_origin _origin = route_origin::create_route_table;
     friend auto operator==(const route_record&, const route_record&) -> bool = default;
 };
@@ -419,7 +423,23 @@ struct vpc_record {
     std::uint64_t _default_group_id = 0;
     /// Derived: its groups.
     std::set<std::uint64_t> _groups{};
+    /// Task 17a: the attached internet gateway (0: none). The gateway's own
+    /// record is regional (the edge group); only the attachment is here.
+    std::uint64_t _internet_gateway_id = 0;
+    /// Derived: its egress-only internet gateway (0: none).
+    std::uint64_t _egress_gateway_id = 0;
     friend auto operator==(const vpc_record&, const vpc_record&) -> bool = default;
+};
+
+/// An egress-only internet gateway: made in one VPC and never moved, so it
+/// lives in that VPC's network group (task 17a, Requirement 19.3).
+struct egress_gateway_record {
+    std::uint64_t _id = 0;  ///< eigw-
+    std::uint64_t _vpc_id = 0;
+    std::string _account{};
+    tag_map _tags{};
+    friend auto operator==(const egress_gateway_record&, const egress_gateway_record&)
+        -> bool = default;
 };
 
 // ---- commands ---------------------------------------------------------------
@@ -528,6 +548,12 @@ struct put_route_command {
     std::uint64_t _interface_id = 0;
     std::uint64_t _instance_id = 0;
     bool _replace = false;
+    /// Task 17a: a gateway target instead of an interface
+    /// (`internet_gateway` or `egress_only_internet_gateway`, with its ID
+    /// in `_gateway_id`); `network_interface` for an interface route. A
+    /// command from before gateways decodes as an interface route.
+    route_target _gateway_kind = route_target::network_interface;
+    std::uint64_t _gateway_id = 0;
 };
 struct delete_route_command {
     std::string _account{};
@@ -652,6 +678,31 @@ struct set_interface_groups_command {
     security_group_limits _limits{};
 };
 
+/// AttachInternetGateway: the regional record already names the VPC (the
+/// edge group commits first); this puts the gateway in the VPC's frames.
+struct attach_internet_gateway_command {
+    std::string _account{};
+    std::uint64_t _vpc_id = 0;
+    std::uint64_t _gateway_id = 0;
+};
+/// DetachInternetGateway: routes to it stay and read `blackhole`.
+struct detach_internet_gateway_command {
+    std::string _account{};
+    std::uint64_t _vpc_id = 0;
+    std::uint64_t _gateway_id = 0;
+};
+struct create_egress_gateway_command {
+    std::string _account{};
+    std::uint64_t _vpc_id = 0;
+    std::uint64_t _gateway_id = 0;
+    tag_map _tags{};
+};
+/// DeleteEgressOnlyInternetGateway: routes to it stay and read `blackhole`.
+struct delete_egress_gateway_command {
+    std::string _account{};
+    std::uint64_t _gateway_id = 0;
+};
+
 using network_command = std::variant<
     create_vpc_command, delete_vpc_command, associate_vpc_cidr_command,
     disassociate_vpc_cidr_command, create_subnet_command, delete_subnet_command,
@@ -662,7 +713,9 @@ using network_command = std::variant<
     attach_interface_command, detach_interface_command, modify_interface_command,
     tag_resource_command, map_applied_command, create_security_group_command,
     delete_security_group_command, authorize_rules_command, revoke_rules_command,
-    modify_rules_command, rule_descriptions_command, set_interface_groups_command>;
+    modify_rules_command, rule_descriptions_command, set_interface_groups_command,
+    attach_internet_gateway_command, detach_internet_gateway_command, create_egress_gateway_command,
+    delete_egress_gateway_command>;
 
 /// What a command did. An empty `_code` is success.
 struct network_result {
@@ -847,6 +900,7 @@ inline constexpr std::uint8_t k_network_command_version = 1;
                 w.str(v._account).u64(v._table_id).u8(v._family);
                 put(w, v._prefix);
                 w.u8(v._length).u64(v._interface_id).u64(v._instance_id).boolean(v._replace);
+                w.u8(static_cast<std::uint8_t>(v._gateway_kind)).u64(v._gateway_id);
             } else if constexpr (std::is_same_v<T, delete_route_command>) {
                 w.str(v._account).u64(v._table_id).u8(v._family);
                 put(w, v._prefix);
@@ -918,6 +972,14 @@ inline constexpr std::uint8_t k_network_command_version = 1;
                 }
                 security_codec::put(w, v._tracking);
                 security_codec::put(w, v._limits);
+            } else if constexpr (std::is_same_v<T, attach_internet_gateway_command> ||
+                                 std::is_same_v<T, detach_internet_gateway_command>) {
+                w.str(v._account).u64(v._vpc_id).u64(v._gateway_id);
+            } else if constexpr (std::is_same_v<T, create_egress_gateway_command>) {
+                w.str(v._account).u64(v._vpc_id).u64(v._gateway_id);
+                put(w, v._tags);
+            } else if constexpr (std::is_same_v<T, delete_egress_gateway_command>) {
+                w.str(v._account).u64(v._gateway_id);
             }
         },
         c);
@@ -932,7 +994,8 @@ inline constexpr std::uint8_t k_network_command_version = 1;
         throw ec2_codec_error("ec2 codec: unknown network command version");
     }
     network_command out;
-    switch (r.u8()) {
+    const auto index = r.u8();
+    switch (index) {
         case 0: {
             create_vpc_command c;
             c._account = r.str();
@@ -1074,6 +1137,10 @@ inline constexpr std::uint8_t k_network_command_version = 1;
             c._interface_id = r.u64();
             c._instance_id = r.u64();
             c._replace = r.boolean();
+            if (r.remaining() > 0) {
+                c._gateway_kind = r.enumeration<route_target>(k_max_route_target);
+                c._gateway_id = r.u64();
+            }
             out = std::move(c);
             break;
         }
@@ -1237,6 +1304,34 @@ inline constexpr std::uint8_t k_network_command_version = 1;
             out = std::move(c);
             break;
         }
+        case 30:
+        case 31: {
+            const auto account = r.str();
+            const auto vpc = r.u64();
+            const auto gateway = r.u64();
+            if (index == 30) {
+                out = attach_internet_gateway_command{account, vpc, gateway};
+            } else {
+                out = detach_internet_gateway_command{account, vpc, gateway};
+            }
+            break;
+        }
+        case 32: {
+            create_egress_gateway_command c;
+            c._account = r.str();
+            c._vpc_id = r.u64();
+            c._gateway_id = r.u64();
+            c._tags = get_tags(r);
+            out = std::move(c);
+            break;
+        }
+        case 33: {
+            delete_egress_gateway_command c;
+            c._account = r.str();
+            c._gateway_id = r.u64();
+            out = std::move(c);
+            break;
+        }
         default:
             throw ec2_codec_error("ec2 codec: unknown network command");
     }
@@ -1339,6 +1434,13 @@ public:
     [[nodiscard]] auto find_group(std::uint64_t id) const -> const security_group_record* {
         return find(_groups, id);
     }
+    [[nodiscard]] auto egress_gateways() const
+        -> const std::map<std::uint64_t, egress_gateway_record>& {
+        return _egress_gateways;
+    }
+    [[nodiscard]] auto find_egress_gateway(std::uint64_t id) const -> const egress_gateway_record* {
+        return find(_egress_gateways, id);
+    }
     /// The VPC's group called `name`, if any.
     [[nodiscard]] auto group_named(const vpc_record& v, std::string_view name) const
         -> const security_group_record* {
@@ -1395,9 +1497,23 @@ public:
 
     /// `DescribeRouteTables`' state: an interface route is `blackhole` while
     /// its interface is detached or gone (Requirement 11.8).
+    /// A gateway route is `blackhole` while its gateway is detached or
+    /// deleted (Requirement 19.4).
+    [[nodiscard]] auto route_active(const route_record& r, const vpc_record& v) const -> bool {
+        if (r._target == route_target::internet_gateway) {
+            return v._internet_gateway_id != 0 && v._internet_gateway_id == r._interface_id;
+        }
+        if (r._target == route_target::egress_only_internet_gateway) {
+            return v._egress_gateway_id != 0 && v._egress_gateway_id == r._interface_id;
+        }
+        return route_active(r);
+    }
     [[nodiscard]] auto route_active(const route_record& r) const -> bool {
         if (r._target == route_target::local) {
             return true;
+        }
+        if (r._target != route_target::network_interface) {
+            return false;  // a gateway route: ask with its VPC
         }
         const auto* i = find_interface(r._interface_id);
         return i != nullptr && i->_attachment.has_value();
@@ -1430,8 +1546,9 @@ private:
     /// Version 2 added each VPC's incarnation and MAC counter and free list
     /// (ec2-controller-scale task 6); version 3 security groups, each VPC's
     /// policy version and default group, and each interface's groups,
-    /// tracking and enforcement (task 17b).
-    static constexpr std::uint8_t k_snapshot_version = 3;
+    /// tracking and enforcement (task 17b); version 4 each VPC's internet
+    /// gateway and the egress-only gateways (task 17a).
+    static constexpr std::uint8_t k_snapshot_version = 4;
 
     std::map<std::uint64_t, vpc_record> _vpcs{};
     std::map<std::uint64_t, subnet_record> _subnets{};
@@ -1439,6 +1556,7 @@ private:
     std::map<std::uint64_t, route_table_association> _associations{};
     std::map<std::uint64_t, interface_record> _interfaces{};
     std::map<std::uint64_t, security_group_record> _groups{};
+    std::map<std::uint64_t, egress_gateway_record> _egress_gateways{};
     std::uint64_t _last_applied = 0;
 
     template<class M>
@@ -1773,6 +1891,10 @@ private:
     auto apply_one(const modify_rules_command& c) -> network_result;
     auto apply_one(const rule_descriptions_command& c) -> network_result;
     auto apply_one(const set_interface_groups_command& c) -> network_result;
+    auto apply_one(const attach_internet_gateway_command& c) -> network_result;
+    auto apply_one(const detach_internet_gateway_command& c) -> network_result;
+    auto apply_one(const create_egress_gateway_command& c) -> network_result;
+    auto apply_one(const delete_egress_gateway_command& c) -> network_result;
 
     auto check_vpc_block(const vpc_record* v, const ipv4_cidr& c) const
         -> std::optional<aws_ec2::error>;
@@ -1922,7 +2044,8 @@ inline auto network_state_machine::apply_one(const delete_vpc_command& c) -> net
     // Its default group goes with it (Requirement 20.5); any other group
     // is a dependency, as on EC2.
     if (!v->_subnets.empty() || !v->_interfaces.empty() || v->_tables.size() > 1 ||
-        v->_groups.size() > (v->_default_group_id != 0 ? 1U : 0U)) {
+        v->_groups.size() > (v->_default_group_id != 0 ? 1U : 0U) || v->_internet_gateway_id != 0 ||
+        v->_egress_gateway_id != 0) {
         return fail("DependencyViolation", "The vpc '" + id_text("vpc-", v->_id) +
                                                "' has dependencies and cannot be deleted.");
     }
@@ -2324,8 +2447,11 @@ inline auto network_state_machine::apply_one(const put_route_command& c) -> netw
     r._family = c._family;
     r._prefix = c._prefix;
     r._length = c._length;
-    r._target = route_target::network_interface;
+    r._target = c._gateway_kind;
     r._origin = route_origin::create_route;
+    if (c._gateway_kind == route_target::local) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The route target is invalid.");
+    }
     if ((c._family != 4 && c._family != 6) || (c._family == 4 && c._length > 32) ||
         c._length > 128) {
         return fail(aws_ec2::codes::invalid_parameter_value, "The destination is invalid.");
@@ -2351,9 +2477,28 @@ inline auto network_state_machine::apply_one(const put_route_command& c) -> netw
                         "The route matches a local route of the VPC and cannot be changed.");
         }
     }
-    // The target: an interface in the VPC, or the one interface of an instance.
+    // The target: a gateway of the VPC, an interface in the VPC, or the one
+    // interface of an instance.
     std::uint64_t target = c._interface_id;
-    if (c._instance_id != 0) {
+    if (c._gateway_kind == route_target::internet_gateway) {
+        if (c._gateway_id == 0 || v._internet_gateway_id != c._gateway_id) {
+            return fail(aws_ec2::codes::invalid_parameter_value,
+                        "route table " + id_text("rtb-", t->_id) + " and network gateway " +
+                            id_text("igw-", c._gateway_id) + " belong to different networks");
+        }
+        target = c._gateway_id;
+    } else if (c._gateway_kind == route_target::egress_only_internet_gateway) {
+        if (c._gateway_id == 0 || v._egress_gateway_id != c._gateway_id) {
+            return fail("InvalidEgressOnlyInternetGatewayId.NotFound",
+                        "The egress-only internet gateway '" + id_text("eigw-", c._gateway_id) +
+                            "' does not exist in the VPC of " + id_text("rtb-", t->_id));
+        }
+        if (c._family != 6) {
+            return fail(aws_ec2::codes::invalid_parameter_value,
+                        "An egress-only internet gateway takes IPv6 destinations only.");
+        }
+        target = c._gateway_id;
+    } else if (c._instance_id != 0) {
         std::vector<std::uint64_t> found;
         for (const auto id : v._interfaces) {
             const auto& i = _interfaces.at(id);
@@ -2753,6 +2898,11 @@ inline auto network_state_machine::apply_one(const tag_resource_command& c) -> n
             tags = &r->_tags;
             v = &_vpcs.at(r->_vpc_id);
         }
+    } else if (const auto eid = parse("eigw-")) {
+        if (auto* r = owned(find(_egress_gateways, *eid), c._account)) {
+            tags = &r->_tags;
+            v = &_vpcs.at(r->_vpc_id);
+        }
     }
     if (tags == nullptr) {
         return fail("InvalidID", "The ID '" + c._resource + "' is not valid");
@@ -3115,6 +3265,86 @@ inline auto network_state_machine::apply_one(const set_interface_groups_command&
     return policy_changed(v);
 }
 
+// ---- apply: gateways (task 17a) -------------------------------------------------------
+
+inline auto network_state_machine::apply_one(const attach_internet_gateway_command& c)
+    -> network_result {
+    auto* v = vpc_of(c._vpc_id, c._account);
+    if (v == nullptr) {
+        return vpc_not_found(c._vpc_id);
+    }
+    if (c._gateway_id == 0) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The gateway is missing an ID.");
+    }
+    if (v->_internet_gateway_id == c._gateway_id) {
+        return unchanged(*v, true);  // the retried proposal
+    }
+    if (v->_internet_gateway_id != 0) {
+        return fail("Resource.AlreadyAssociated",
+                    "The VPC '" + id_text("vpc-", v->_id) + "' already has internet gateway '" +
+                        id_text("igw-", v->_internet_gateway_id) + "' attached.");
+    }
+    v->_internet_gateway_id = c._gateway_id;
+    return config_changed(*v);
+}
+
+inline auto network_state_machine::apply_one(const detach_internet_gateway_command& c)
+    -> network_result {
+    auto* v = vpc_of(c._vpc_id, c._account);
+    if (v == nullptr) {
+        return vpc_not_found(c._vpc_id);
+    }
+    if (v->_internet_gateway_id != c._gateway_id || c._gateway_id == 0) {
+        return fail("Gateway.NotAttached", "resource " + id_text("igw-", c._gateway_id) +
+                                               " is not attached to network " +
+                                               id_text("vpc-", v->_id));
+    }
+    // Routes to it stay and read blackhole; public addresses and NAT
+    // gateways (which refuse the detach, Requirement 19.3) come with the
+    // edge group.
+    v->_internet_gateway_id = 0;
+    return config_changed(*v);
+}
+
+inline auto network_state_machine::apply_one(const create_egress_gateway_command& c)
+    -> network_result {
+    if (const auto* g = find(_egress_gateways, c._gateway_id)) {
+        return unchanged(_vpcs.at(g->_vpc_id), true);
+    }
+    auto* v = vpc_of(c._vpc_id, c._account);
+    if (v == nullptr) {
+        return vpc_not_found(c._vpc_id);
+    }
+    if (c._gateway_id == 0) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The gateway is missing an ID.");
+    }
+    // antikythera's VpcConfig carries one egress-only gateway per VPC.
+    if (v->_egress_gateway_id != 0) {
+        return fail("Resource.AlreadyAssociated",
+                    "The VPC '" + id_text("vpc-", v->_id) +
+                        "' already has egress-only internet gateway '" +
+                        id_text("eigw-", v->_egress_gateway_id) + "'.");
+    }
+    _egress_gateways.emplace(c._gateway_id,
+                             egress_gateway_record{c._gateway_id, v->_id, c._account, c._tags});
+    v->_egress_gateway_id = c._gateway_id;
+    return config_changed(*v);
+}
+
+inline auto network_state_machine::apply_one(const delete_egress_gateway_command& c)
+    -> network_result {
+    const auto* g = owned(find(_egress_gateways, c._gateway_id), c._account);
+    if (g == nullptr) {
+        return fail("InvalidEgressOnlyInternetGatewayId.NotFound",
+                    "The egress-only internet gateway '" + id_text("eigw-", c._gateway_id) +
+                        "' does not exist");
+    }
+    auto& v = _vpcs.at(g->_vpc_id);
+    _egress_gateways.erase(c._gateway_id);
+    v._egress_gateway_id = 0;
+    return config_changed(v);
+}
+
 // ---- snapshots ----------------------------------------------------------------------------
 
 inline auto network_state_machine::get_state() const -> std::vector<std::byte> {
@@ -3146,6 +3376,7 @@ inline auto network_state_machine::get_state() const -> std::vector<std::byte> {
             w.u64(h);
         }
         w.u64(v._policy_version).u64(v._default_group_id);
+        w.u64(v._internet_gateway_id);
     }
     w.u32(static_cast<std::uint32_t>(_subnets.size()));
     for (const auto& [_, s] : _subnets) {
@@ -3199,6 +3430,11 @@ inline auto network_state_machine::get_state() const -> std::vector<std::byte> {
         security_codec::put(w, g._rules);
         put(w, g._tags);
     }
+    w.u32(static_cast<std::uint32_t>(_egress_gateways.size()));
+    for (const auto& [_, g] : _egress_gateways) {
+        w.u64(g._id).u64(g._vpc_id).str(g._account);
+        put(w, g._tags);
+    }
     return w.take();
 }
 
@@ -3250,6 +3486,9 @@ inline auto network_state_machine::restore_from_snapshot(const std::vector<std::
         if (version >= 3) {
             v._policy_version = r.u64();
             v._default_group_id = r.u64();
+        }
+        if (version >= 4) {
+            v._internet_gateway_id = r.u64();
         }
         vpcs.emplace(v._id, std::move(v));
     }
@@ -3341,7 +3580,25 @@ inline auto network_state_machine::restore_from_snapshot(const std::vector<std::
             groups.emplace(g._id, std::move(g));
         }
     }
+    std::map<std::uint64_t, egress_gateway_record> egress;
+    if (version >= 4) {
+        for (auto n = r.count(24); n > 0; --n) {
+            egress_gateway_record g;
+            g._id = r.u64();
+            g._vpc_id = r.u64();
+            g._account = r.str();
+            g._tags = get_tags(r);
+            egress.emplace(g._id, std::move(g));
+        }
+    }
     r.expect_end("network snapshot");
+    for (const auto& [id, g] : egress) {
+        const auto v = vpcs.find(g._vpc_id);
+        if (v == vpcs.end() || v->second._egress_gateway_id != 0) {
+            throw ec2_codec_error("ec2 codec: a network snapshot egress gateway is misplaced");
+        }
+        v->second._egress_gateway_id = id;
+    }
     for (const auto& [id, g] : groups) {
         const auto v = vpcs.find(g._vpc_id);
         if (v == vpcs.end()) {
@@ -3385,6 +3642,7 @@ inline auto network_state_machine::restore_from_snapshot(const std::vector<std::
     _associations = std::move(associations);
     _interfaces = std::move(interfaces);
     _groups = std::move(groups);
+    _egress_gateways = std::move(egress);
     _last_applied = index;
 }
 
