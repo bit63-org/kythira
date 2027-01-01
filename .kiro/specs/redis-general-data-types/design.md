@@ -102,7 +102,7 @@ transaction or `-CROSSSLOT`), **F** a front-end fan-out across groups,
 | D10 | `-MOVED` is off by default in cluster mode | every gateway can serve every key |
 | D11 | the immutable-value rule refuses mutations outside mutable prefixes | compile-cache poisoning defence (redis-compatible-kv Req 11) |
 | D12 | `GEOSEARCHSTORE` (and `GEORADIUS … STORE`) stores what the front end read, not a log-point result; scripts refuse the geo commands that measure distances; members at exactly the same distance may be ordered otherwise after `COUNT` | `libm` trigonometry is not bit-identical across platforms, so it cannot run in `apply()` (where scripts run too); Redis's partial quicksort leaves ties in its own order |
-| D13 | approximate stream trimming (`~`) trims at Kythira's chunk boundaries | Redis trims at its radix-tree node boundaries; both are "at least N" |
+| D13 | approximate stream trimming (`~`) trims at Kythira's chunk boundaries, and `XINFO STREAM` reports those chunks as its `radix-tree-keys` and `radix-tree-nodes` | Redis trims at its radix-tree node boundaries; both are "at least N", and the differential harness ignores the two radix-tree counts |
 | D14 | `PFCOUNT` never writes its cached cardinality back | a read that writes would need a log entry per count |
 | D15 | `SORT … BY/GET` with patterns across groups needs transactions or answers `-CROSSSLOT` | undeclared keys on other groups |
 | D16 | `OBJECT ENCODING` reports the encoding Redis would choose, not Kythira's layout | tools branch on Redis's names |

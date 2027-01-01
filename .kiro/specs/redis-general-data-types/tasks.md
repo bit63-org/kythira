@@ -500,7 +500,7 @@ is extended as the rest land.
     scripts; the differential generator's geo shapes (version 4) and the
     client suites' geo tests (redis-py's 30, go-redis's 14).
 
-- [ ] 39. Streams
+- [x] 39. Streams
   - `stream` type, `XADD` IDs from command time, `XRANGE`, `XREVRANGE`,
     `XLEN`, `XDEL`, `XTRIM` (D13), `XSETID`, `XREAD` with `BLOCK`, `XINFO
     STREAM`
@@ -512,8 +512,11 @@ is extended as the rest land.
     `XREAD` (with `BLOCK`, parked as the blocking pops are) and `XINFO`,
     and streams in `MULTI` and scripts. Then RDB types 15, 19 and 21 in
     `DUMP`, `RESTORE`, imports, key copies and the verifier, byte for byte
-    as every reference server writes them without LZF. Left: the
-    differential shapes and client suites.
+    as every reference server writes them without LZF. Then the
+    differential generator's stream shapes (version 5, recorded against
+    Redis 7.2 and Valkey 8) and the client suites' stream tests (redis-py's
+    12, go-redis's 14) at level 9; the tests that need consumer groups
+    wait for task 40.
 
 - [ ] 40. Stream consumer groups
   - `XGROUP …`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`,
