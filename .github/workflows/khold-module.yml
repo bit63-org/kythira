@@ -374,7 +374,10 @@ jobs:
       # Task 27f: snapshots under load through the controller, an S3
       # stand-in for the store; each must read back as one point in time
       # of the load, and a deleted one's sweep must keep the others whole.
-      - name: Snapshots under load, one deleted (${{ matrix.runtime }})
+      # Task 28d: then a clone and a restore while the source is
+      # overwritten, each reading back the snapshot's pass, and a fast
+      # restore that attaches only once hydrated.
+      - name: Snapshots under load, restores and a clone (${{ matrix.runtime }})
         env:
           KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
         run: src/services/khold/docker/cluster/run.sh bin snapshot
