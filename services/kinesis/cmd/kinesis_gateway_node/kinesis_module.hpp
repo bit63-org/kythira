@@ -80,6 +80,7 @@
 #include <raft/future_default.hpp>
 #include <raft/json_serializer.hpp>
 #include <raft/kms_https_client.hpp>
+#include <raft/layer_revocation.hpp>
 #include <raft/metrics.hpp>
 #include <raft/module_interfaces.hpp>
 #include <raft/module_registry.hpp>
@@ -96,6 +97,7 @@
 #include <raft/service_module.hpp>
 #include <raft/static_key_authorizer.hpp>
 #include <raft/static_or_iam_authorizer.hpp>
+#include <raft/tls_material_source.hpp>
 #include <raft/txn_state_machine.hpp>
 
 #include <algorithm>
@@ -464,6 +466,7 @@ public:
         hc.client_ca_path = layer_client_ca_path();
         hc.max_body_bytes = _opt._max_body_bytes;
         hc.max_connections = _opt._max_connections;
+        hc.tls_source = listener_tls_source();
         // AWS SDKs subscribe to shards over HTTP/2 (task 13).
         hc.http2 = true;
         _server = std::make_unique<https::server>(
@@ -903,6 +906,7 @@ private:
         hc.client_ca_path = layer_client_ca_path();
         hc.max_body_bytes = _opt._max_body_bytes;
         hc.max_connections = _opt._max_connections;
+        hc.tls_source = listener_tls_source();
         _server = std::make_unique<https::server>(
             hc,
             [this](const https::request& req, const https::request_context& ctx) {
@@ -1671,6 +1675,20 @@ private:
                 kythira::host_node_id_text(_opt._node_id), _opt._roles)) {
             return fault;
         }
+        // Requirement 7.5: an identity the CA revoked is refused on its
+        // next request, whatever route it calls.
+        std::function<bool(std::string_view)> revoked;
+        if (!_opt._layer_crl_path.empty()) {
+            try {
+                auto crl = std::make_shared<const kythira::layers::revocation_list>(
+                    _opt._layer_crl_path, read_file(_opt._peer_ca_path, "KINESIS_PEER_CA"),
+                    std::chrono::seconds{1},
+                    [this](const std::string& m) { log_warning("kinesis layer identity: " + m); });
+                revoked = [crl](std::string_view serial) { return crl->revoked(serial); };
+            } catch (const std::invalid_argument& e) {
+                return "KINESIS_LAYER_CRL: " + std::string(e.what());
+            }
+        }
         _layer_guard = std::make_shared<const kythira::layers::route_guard>(
             kythira::layers::route_guard_options{
                 .service = std::string(kinesis::k_layer_service),
@@ -1678,9 +1696,34 @@ private:
                 .rules =
                     kinesis::layer_route_rules(kinesis::k_segment_path, kinesis::k_volume_path),
                 .forward_secret = {},
-                .revoked = {},
+                .revoked = std::move(revoked),
             });
         return std::nullopt;
+    }
+
+    /// Where every listener takes its certificate from (Requirement 7.5):
+    /// over TLS with `KINESIS_TLS_RELOAD_MS`, the files, polled, so a
+    /// certificate replaced on disk serves the next handshake with no
+    /// restart; otherwise none (the files, read once at start). One source
+    /// for all of the node's listeners. A replacement that does not load (a
+    /// key that does not match the chain, a half-written file) keeps the
+    /// current certificate and is logged.
+    [[nodiscard]] auto listener_tls_source() -> std::shared_ptr<kythira::tls_material_source> {
+        if (_opt._allow_plaintext || _opt._tls_reload.count() == 0) {
+            return nullptr;
+        }
+        if (!_tls_files) {
+            _tls_files = std::make_shared<kythira::file_tls_material_source>(
+                kythira::tls_material_paths{
+                    .certificate_chain_path = _opt._tls_cert_path,
+                    .private_key_path = _opt._tls_key_path,
+                    .root_certificates_path = {},
+                },
+                _opt._tls_reload, [this](std::string_view m) {
+                    log_warning("kinesis listener certificate: " + std::string(m));
+                });
+        }
+        return _tls_files;
     }
 
     void build_migration_admin() {
@@ -2177,6 +2220,9 @@ private:
     void log_info(const std::string& message) {
         _logger->log(kythira::log_level::info, message, {});
     }
+    void log_warning(const std::string& message) {
+        _logger->log(kythira::log_level::warning, message, {});
+    }
 
     bool _standalone;
     node_options _opt;
@@ -2241,6 +2287,8 @@ private:
     std::unique_ptr<kythira::segment_volume_service> _volumes;
     /// Set with KINESIS_LAYER_CLUSTER: who may call each internal route.
     std::shared_ptr<const kythira::layers::route_guard> _layer_guard;
+    /// The listeners' certificate, polled on disk (`listener_tls_source`).
+    std::shared_ptr<kythira::file_tls_material_source> _tls_files;
     std::unique_ptr<kinesis::peer_client> _peers;
     std::vector<std::string> _other_gateways;
     kythira::segment_store::fetch_transport _transport;

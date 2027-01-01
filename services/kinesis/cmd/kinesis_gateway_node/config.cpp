@@ -186,7 +186,12 @@ void read_roles(const reader& r, node_options& o) {
 /// in kythira_node) is the explicit opt-out tests on loopback use.
 void read_layer_identity(const reader& r, node_options& o) {
     o._layer_cluster = r.opt("KINESIS_LAYER_CLUSTER", "");
+    o._tls_reload = r.ms("KINESIS_TLS_RELOAD_MS", "30000");
     if (o._layer_cluster.empty()) {
+        if (r.set("KINESIS_LAYER_CRL")) {
+            fail(
+                "KINESIS_LAYER_CRL lists revoked layer identities: it needs KINESIS_LAYER_CLUSTER");
+        }
         if (!o._allow_plaintext && o._roles != kythira::layers::role_set::all()) {
             fail("KINESIS_ROLES=" + o._roles.to_string() +
                  " talks to nodes of other layers, which must prove their roles: set "
@@ -206,6 +211,15 @@ void read_layer_identity(const reader& r, node_options& o) {
     if (o._peer_ca_path.empty()) {
         fail("KINESIS_LAYER_CLUSTER needs KINESIS_PEER_CA: the CA the peers' identities chain to");
     }
+    // Only a data node is in a Raft group.
+    o._raft_tls = o._roles.has(kythira::layers::role::data);
+    for (const auto& [id, url] : o._raft_tls ? o._peers : decltype(o._peers){}) {
+        if (!url.starts_with("https://")) {
+            fail("KYTHIRA_PEERS: with KINESIS_LAYER_CLUSTER, Raft RPC is mutual TLS, so peer " +
+                 kythira::host_node_id_text(id) + "'s URL must be https://, not '" + url + "'");
+        }
+    }
+    o._layer_crl_path = r.opt("KINESIS_LAYER_CRL", "");
 }
 
 void read_segment_layer(const reader& r, node_options& o) {
@@ -327,11 +341,14 @@ void read_raft_side(const reader& r, node_options& o) {
     o._allow_plaintext_raft = r.flag("KYTHIRA_ALLOW_PLAINTEXT_RAFT", "false");
     const bool segment_node = is_segment_node(o._roles);
     const bool voter = o._roles.has(kythira::layers::role::data);
-    if (voter && !o._allow_plaintext_raft && !is_loopback_address(o._bind_address)) {
+    // With a layer cluster, Raft is mutual TLS (read_layer_identity checks
+    // the rest), so the plaintext guard has nothing to guard.
+    const bool raft_tls = r.set("KINESIS_LAYER_CLUSTER");
+    if (voter && !raft_tls && !o._allow_plaintext_raft && !is_loopback_address(o._bind_address)) {
         fail("refusing to serve plaintext, unauthenticated Raft RPC on KYTHIRA_RAFT_BIND=" +
              o._bind_address +
-             " (set KYTHIRA_RAFT_BIND to a loopback address, or "
-             "KYTHIRA_ALLOW_PLAINTEXT_RAFT=true on a network you trust)");
+             " (set KINESIS_LAYER_CLUSTER for mutual TLS, KYTHIRA_RAFT_BIND to a loopback "
+             "address, or KYTHIRA_ALLOW_PLAINTEXT_RAFT=true on a network you trust)");
     }
     // A segment node is not a voter: KYTHIRA_PEERS names the data voters
     // whose volumes it holds. A front end without data needs none
@@ -887,7 +904,10 @@ auto describe(const node_options& o) -> std::string {
     out << "node_id=" << kythira::host_node_id_text(o._node_id) << '\n'
         << "roles=" << o._roles.to_string() << '\n'
         << "raft=" << o._bind_address << ':' << o._raft_port
-        << (o._allow_plaintext_raft ? " (plaintext allowed)" : "") << '\n'
+        << (o._raft_tls               ? " (mutual TLS, layer identities)"
+            : o._allow_plaintext_raft ? " (plaintext allowed)"
+                                      : "")
+        << '\n'
         << "voters=" << (o._roles.has(kythira::layers::role::data) ? o._voters.size() : 0);
     if (o._roles.has(kythira::layers::role::data) && o._voters.size() != o._peers.size()) {
         // KINESIS_VOTERS names fewer than the peers: list them, and say
@@ -914,6 +934,15 @@ auto describe(const node_options& o) -> std::string {
     if (!o._layer_cluster.empty()) {
         out << "layer_identity=kythira://kinesis/" << o._layer_cluster << '/'
             << kythira::host_node_id_text(o._node_id) << "?roles=" << o._roles.to_string() << '\n';
+        if (!o._layer_crl_path.empty()) {
+            out << "layer_crl=" << o._layer_crl_path << '\n';
+        }
+    }
+    if (!o._allow_plaintext) {
+        out << "tls_reload="
+            << (o._tls_reload.count() == 0 ? std::string("off")
+                                           : std::to_string(o._tls_reload.count()) + "ms")
+            << '\n';
     }
     out << "region=" << o._region << " partition=" << o._partition << '\n'
         << "data_dir=" << o._data_dir.string() << '\n'
@@ -1025,7 +1054,8 @@ auto usage() -> std::string {
            "  KYTHIRA_PEERS                    id=http://host:port,... for every voter, self "
            "included (required)\n"
            "  KYTHIRA_RAFT_BIND, KYTHIRA_RAFT_PORT   Raft listener (0.0.0.0, 7000)\n"
-           "  KYTHIRA_ALLOW_PLAINTEXT_RAFT     required off loopback: Raft RPC is plaintext\n"
+           "  KYTHIRA_ALLOW_PLAINTEXT_RAFT     required off loopback without\n"
+           "                                   KINESIS_LAYER_CLUSTER: Raft RPC is plaintext\n"
            "  KYTHIRA_SHARD_CUTS               initial group boundaries, comma-separated\n"
            "  KYTHIRA_TICK_INTERVAL_MS, KYTHIRA_ELECTION_TIMEOUT_{MIN,MAX}_MS,\n"
            "  KYTHIRA_HEARTBEAT_INTERVAL_MS, KYTHIRA_RPC_TIMEOUT_MS, KYTHIRA_POLICY_INTERVAL_MS,\n"
@@ -1051,7 +1081,12 @@ auto usage() -> std::string {
            "  KINESIS_PEER_GATEWAYS            id=host:port,... (default: Raft host, own port)\n"
            "  KINESIS_PEER_CA                  CA bundle for peer gateways (system store)\n"
            "  KINESIS_LAYER_CLUSTER            cluster in this node's layer identity: mutual TLS\n"
-           "                                   and per-route role checks between layers\n"
+           "                                   and per-route role checks between layers,\n"
+           "                                   and Raft RPC over mutual TLS (https peers)\n"
+           "  KINESIS_LAYER_CRL                PEM CRLs signed by KINESIS_PEER_CA: revoked\n"
+           "                                   layer identities, re-read when it changes\n"
+           "  KINESIS_TLS_RELOAD_MS            how often to look for a new certificate and\n"
+           "                                   key on disk (30000; 0: only at start)\n"
            "  KINESIS_COMPAT                   cluster compatibility settings, k=v,...\n"
            "  KINESIS_MAX_BODY_BYTES           request body limit (8388608)\n"
            "  KINESIS_MAX_CONNECTIONS          concurrent API connections, a thread each (256)\n"

@@ -48,7 +48,7 @@ every role (7, 8, 10).
     Within run-to-run noise except DescribeStreamSummary, which now
     copies the account's channels to count them (+0.26 us).
 
-- [ ] 3. Layer identity
+- [x] 3. Layer identity
   - `include/raft/layer_identity.hpp`: role set in the SAN URI, issued by
     the CA (`issuing_tls_material_source`) or supplied; per-route role
     checks on the Beast server; reload without restart
@@ -65,9 +65,20 @@ every role (7, 8, 10).
     node with fewer than all four roles refuses to start without it
     (7.3). Tests: `kinesis_layer_rules_test`, the gateway case
     `with_a_layer_cluster_every_internal_route_needs_an_identity`, the
-    config cases. Open: Raft RPC under layer TLS (7.1's second half),
-    reloading the listener's certificate from disk without restart and a
-    revocation list (7.5)
+    config cases. Raft RPC is under it too (7.1's second half): with
+    `KINESIS_LAYER_CLUSTER` the daemon's Raft listener and client speak
+    mutual TLS with the node's certificate and take only the data node a
+    request names as its sender (`raft_peer_allowed`, the Beast server's
+    peer binding and the client's peer check); `kythira_node`'s Raft is the
+    node's own mutual TLS. Every listener reloads its certificate from disk
+    every `KINESIS_TLS_RELOAD_MS` through a `file_tls_material_source`, and
+    `KINESIS_LAYER_CRL` (core `raft/layer_revocation.hpp`: PEM CRLs signed
+    by `KINESIS_PEER_CA`, read again when the file changes) revokes
+    identities on every listener and the Raft client (7.5). Tests: the
+    config cases `a_layer_cluster_puts_raft_under_mutual_tls` and
+    `the_crl_and_the_reload_interval_are_read`, and
+    `kinesis_layer_rules_test`'s `only_the_named_data_node_speaks_raft` and
+    `a_revoked_identity_is_refused_once_the_crl_names_it`
   - _Requirements: 7.1-7.5_
 
 - [x] 4. `KINESIS_ROLES` and role validation

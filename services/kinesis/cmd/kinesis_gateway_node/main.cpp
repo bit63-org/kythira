@@ -185,7 +185,7 @@ auto main(int argc, char** argv) -> int {
     }
 
     const kythira::process_init process_init(argv[0]);
-    if (!kn::is_loopback_address(opt._bind_address)) {
+    if (!opt._raft_tls && !kn::is_loopback_address(opt._bind_address)) {
         std::cerr << "kinesis_gateway_node: WARNING: Raft RPC is PLAINTEXT and UNAUTHENTICATED on "
                   << opt._bind_address << ":" << opt._raft_port
                   << " (KYTHIRA_ALLOW_PLAINTEXT_RAFT)\n";

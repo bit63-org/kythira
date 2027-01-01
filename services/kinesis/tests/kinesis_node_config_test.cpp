@@ -987,3 +987,73 @@ BOOST_AUTO_TEST_CASE(a_split_node_over_tls_names_its_layer_cluster) {
     vars["KINESIS_LAYER_CLUSTER"] = "prod-east";
     BOOST_TEST(refused_naming(kn::composite_env(lookup(vars)), "KINESIS_LAYER_CLUSTER needs TLS"));
 }
+
+// Task 3, Requirement 7.1's second half: with a layer cluster the daemon's
+// Raft RPC is mutual TLS under the layer identity, so it needs no plaintext
+// opt-out off loopback, and every peer must be dialled over https.
+namespace {
+
+auto raft_tls_vars() -> std::map<std::string, std::string> {
+    return {
+        {"KYTHIRA_NODE_ID", "2"},
+        {"KYTHIRA_PEERS", "1=https://kin-1:7000,2=https://kin-2:7000,3=https://kin-3:7000"},
+        {"KYTHIRA_RAFT_BIND", "0.0.0.0"},
+        {"KINESIS_TLS_CERT", "/etc/kinesis/node.pem"},
+        {"KINESIS_TLS_KEY", "/etc/kinesis/node.key"},
+        {"KINESIS_PEER_CA", "/etc/kinesis/ca.pem"},
+        {"KINESIS_LAYER_CLUSTER", "prod"},
+        {"KINESIS_DATA_DIR", "/var/lib/kinesis"},
+        {"KINESIS_STATIC_KEYS_FILE", "/etc/kinesis/keys"},
+        {"KINESIS_FORWARD_SECRET", "0123456789abcdef0123"},
+    };
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_layer_cluster_puts_raft_under_mutual_tls) {
+    auto vars = raft_tls_vars();
+    const auto o = kn::from_env(lookup(vars));
+    BOOST_TEST(o._raft_tls);
+    BOOST_TEST(!o._allow_plaintext_raft);
+    BOOST_TEST(kn::describe(o).find("raft=0.0.0.0:7000 (mutual TLS, layer identities)") !=
+               std::string::npos);
+    // A plaintext peer URL would send Raft in the clear: refused, naming it.
+    vars["KYTHIRA_PEERS"] = "1=https://kin-1:7000,2=https://kin-2:7000,3=http://kin-3:7000";
+    BOOST_TEST(refused_naming(vars, "peer 3's URL must be https://"));
+    // Without the cluster, today's guard: plaintext off loopback needs the
+    // explicit opt-out, and the way out names the cluster too.
+    vars = raft_tls_vars();
+    vars.erase("KINESIS_LAYER_CLUSTER");
+    vars["KYTHIRA_PEERS"] = "1=http://kin-1:7000,2=http://kin-2:7000,3=http://kin-3:7000";
+    BOOST_TEST(refused_naming(vars, "set KINESIS_LAYER_CLUSTER for mutual TLS"));
+    vars["KYTHIRA_ALLOW_PLAINTEXT_RAFT"] = "true";
+    const auto plain = kn::from_env(lookup(vars));
+    BOOST_TEST(!plain._raft_tls);
+    // A node with no data role is in no Raft group, whatever it lists.
+    vars = raft_tls_vars();
+    vars["KINESIS_ROLES"] = "segments";
+    vars["KYTHIRA_PEERS"] = "1=http://kin-1:7000,2=http://kin-2:7000";
+    vars["KINESIS_SEGMENT_NODES"] = "2=kin-2:4567,4=kin-4:4567";
+    BOOST_TEST(!kn::from_env(lookup(vars))._raft_tls);
+}
+
+// Requirement 7.5: revoked identities come from a CRL file, which only means
+// something with a layer cluster; certificates are re-read from disk every
+// KINESIS_TLS_RELOAD_MS, or only at start with 0.
+BOOST_AUTO_TEST_CASE(the_crl_and_the_reload_interval_are_read) {
+    auto vars = raft_tls_vars();
+    auto o = kn::from_env(lookup(vars));
+    BOOST_TEST(o._layer_crl_path.empty());
+    BOOST_TEST(o._tls_reload.count() == 30000);
+    BOOST_TEST(kn::describe(o).find("tls_reload=30000ms") != std::string::npos);
+    vars["KINESIS_LAYER_CRL"] = "/etc/kinesis/layers.crl";
+    vars["KINESIS_TLS_RELOAD_MS"] = "0";
+    o = kn::from_env(lookup(vars));
+    BOOST_TEST(o._layer_crl_path == "/etc/kinesis/layers.crl");
+    BOOST_TEST(o._tls_reload.count() == 0);
+    BOOST_TEST(kn::describe(o).find("layer_crl=/etc/kinesis/layers.crl") != std::string::npos);
+    BOOST_TEST(kn::describe(o).find("tls_reload=off") != std::string::npos);
+    vars.erase("KINESIS_LAYER_CLUSTER");
+    vars["KYTHIRA_ALLOW_PLAINTEXT_RAFT"] = "true";
+    BOOST_TEST(refused_naming(vars, "KINESIS_LAYER_CRL lists revoked layer identities"));
+}

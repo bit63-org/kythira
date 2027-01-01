@@ -17,7 +17,17 @@
 #include <raft/certificate_provider.hpp>
 #include <raft/layer_identity.hpp>
 
+#include <raft/layer_revocation.hpp>
+
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace kin = kythira::kinesis;
@@ -53,15 +63,48 @@ auto may_call(const layers::route_guard& g, std::string_view roles, std::string 
     return g.check(req, ctx).permitted();
 }
 
-auto cert_for(raft::testing::certificate_authority& ca, const layers::identity& who)
-    -> std::string {
+auto issue_for(raft::testing::certificate_authority& ca, const layers::identity& who)
+    -> raft::testing::pem_material {
     raft::testing::leaf_certificate_options leaf;
     leaf.subject.common_name = "node-" + who.node_id;
     auto csr = raft::testing::generate_key_and_csr(leaf);
     raft::testing::csr_signing_options o;
     o.dns_names = {"localhost"};
     layers::add_layer_identity(o, who);
-    return ca.sign_csr(csr.csr_pem, o).chain_pem;
+    return ca.sign_csr(csr.csr_pem, o);
+}
+
+auto cert_for(raft::testing::certificate_authority& ca, const layers::identity& who)
+    -> std::string {
+    return issue_for(ca, who).chain_pem;
+}
+
+using x509_ptr = std::unique_ptr<X509, decltype(&X509_free)>;
+
+/// The leaf of a PEM chain.
+auto leaf_of(const std::string& pem) -> x509_ptr {
+    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+    x509_ptr cert(PEM_read_bio_X509(bio, nullptr, nullptr, nullptr), &X509_free);
+    BIO_free(bio);
+    return cert;
+}
+
+auto data_node(std::string id) -> layers::identity {
+    return layers::identity{.service = "kinesis",
+                            .cluster = "c1",
+                            .node_id = std::move(id),
+                            .roles = role_set{role::data}};
+}
+
+/// A file under the test's temporary directory, replaced the way a CA's
+/// publisher does: written beside it, then renamed over it.
+void replace_file(const std::filesystem::path& path, const std::string& text) {
+    const auto tmp = path.string() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << text;
+    }
+    std::filesystem::rename(tmp, path);
 }
 
 }  // namespace
@@ -138,4 +181,93 @@ BOOST_AUTO_TEST_CASE(a_node_starts_only_with_its_own_identity) {
     BOOST_TEST(fault("c1", "7", role_set{role::data}).find("not all of KINESIS_ROLES=data") !=
                std::string::npos);
     BOOST_TEST(kin::own_identity_fault("not a pem", "c1", "7", front_end).has_value());
+}
+
+// Task 3, Requirement 7.1's second half: a Raft peer is the data node its
+// certificate names, in this cluster. A gateway or front end of the same CA,
+// a data node speaking as another, or another cluster's data node is not.
+BOOST_AUTO_TEST_CASE(only_the_named_data_node_speaks_raft) {
+    raft::testing::certificate_authority ca;
+    const auto two = leaf_of(cert_for(ca, data_node("2")));
+    BOOST_TEST(kin::raft_peer_allowed(two.get(), "c1", "2"));
+    BOOST_TEST(!kin::raft_peer_allowed(two.get(), "c1", "3"));
+    BOOST_TEST(!kin::raft_peer_allowed(two.get(), "c2", "2"));
+    BOOST_TEST(!kin::raft_peer_allowed(nullptr, "c1", "2"));
+    const auto front_end =
+        leaf_of(cert_for(ca, layers::identity{.service = "kinesis",
+                                              .cluster = "c1",
+                                              .node_id = "2",
+                                              .roles = role_set{role::gateway, role::front_end}}));
+    BOOST_TEST(!kin::raft_peer_allowed(front_end.get(), "c1", "2"));
+    // A co-located node holds data among its roles: it is a Raft member.
+    const auto all = leaf_of(cert_for(
+        ca, layers::identity{
+                .service = "kinesis", .cluster = "c1", .node_id = "2", .roles = role_set::all()}));
+    BOOST_TEST(kin::raft_peer_allowed(all.get(), "c1", "2"));
+    // DynamoDB's data node 2 in the same cluster is not Kinesis's.
+    const auto ddb = leaf_of(cert_for(ca, layers::identity{.service = "dynamodb",
+                                                           .cluster = "c1",
+                                                           .node_id = "2",
+                                                           .roles = role_set{role::data}}));
+    BOOST_TEST(!kin::raft_peer_allowed(ddb.get(), "c1", "2"));
+    // The revocation hook has the last word.
+    BOOST_TEST(!kin::raft_peer_allowed(two.get(), "c1", "2", [](X509*) { return true; }));
+}
+
+// Requirement 7.5: the CA's CRL names what no listener accepts, read again
+// when the file is replaced; a CRL the peers' CA did not sign is refused at
+// start and, later, leaves the last good list in place.
+BOOST_AUTO_TEST_CASE(a_revoked_identity_is_refused_once_the_crl_names_it) {
+    raft::testing::certificate_authority ca;
+    raft::testing::certificate_authority other;
+    const auto two = issue_for(ca, data_node("2"));
+    const auto three = issue_for(ca, data_node("3"));
+    const auto dir =
+        std::filesystem::temp_directory_path() / ("kinesis-crl-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const auto path = dir / "layers.crl";
+    replace_file(path, ca.crl_pem());
+
+    std::vector<std::string> warnings;
+    const layers::revocation_list crl(path.string(), ca.root_certificate_pem(),
+                                      std::chrono::milliseconds{0},
+                                      [&](const std::string& m) { warnings.push_back(m); });
+    const auto leaf_two = leaf_of(two.chain_pem);
+    const auto leaf_three = leaf_of(three.chain_pem);
+    BOOST_TEST(crl.size() == 0U);
+    BOOST_TEST(!crl.revoked(leaf_two.get()));
+
+    ca.revoke(two);
+    replace_file(path, ca.crl_pem());
+    BOOST_TEST(crl.revoked(leaf_two.get()));
+    BOOST_TEST(crl.revoked(layers::certificate_serial(leaf_two.get())));
+    BOOST_TEST(!crl.revoked(leaf_three.get()));
+    BOOST_TEST(kin::raft_peer_allowed(leaf_three.get(), "c1", "3",
+                                      [&](X509* c) { return crl.revoked(c); }));
+    BOOST_TEST(!kin::raft_peer_allowed(leaf_two.get(), "c1", "2",
+                                       [&](X509* c) { return crl.revoked(c); }));
+
+    // The same serial text the HTTPS server reports for a client.
+    BOOST_TEST(layers::certificate_serial(leaf_two.get()) ==
+               kythira::https::detail::serial_hex(leaf_two.get()));
+
+    // A CRL from another CA replaces nothing: the last good list stays, and
+    // the fault is reported once.
+    replace_file(path, other.crl_pem());
+    BOOST_TEST(crl.revoked(leaf_two.get()));
+    BOOST_TEST(crl.revoked(leaf_two.get()));
+    BOOST_TEST(warnings.size() == 1U);
+    BOOST_TEST(warnings.front().find("not signed by a certificate in the CA bundle") !=
+               std::string::npos);
+
+    // At start, the same faults refuse the list.
+    BOOST_CHECK_THROW(layers::revocation_list(path.string(), ca.root_certificate_pem()),
+                      std::invalid_argument);
+    replace_file(path, "");
+    BOOST_CHECK_THROW(layers::revocation_list(path.string(), ca.root_certificate_pem()),
+                      std::invalid_argument);
+    BOOST_CHECK_THROW(
+        layers::revocation_list((dir / "missing.crl").string(), ca.root_certificate_pem()),
+        std::invalid_argument);
+    std::filesystem::remove_all(dir);
 }

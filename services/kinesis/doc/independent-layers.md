@@ -127,12 +127,35 @@ identity**:
   any split node joins. That means a rolling restart with
   `KINESIS_LAYER_CLUSTER` and identity certificates. A node with an
   identity refuses calls from a node that has none.
-- **Not covered yet:**
-  - Raft RPC between data nodes still runs on its own settings
-    (`KYTHIRA_ALLOW_PLAINTEXT_RAFT`).
-  - A listener reads its certificate only at start, though a client reads
-    it again at every connection.
-  - There is no revocation list.
+- **Raft RPC.** With `KINESIS_LAYER_CLUSTER`, `kinesis_gateway_node`'s
+  Raft listener and client speak mutual TLS with the same certificate, key
+  and `KINESIS_PEER_CA`, and `KYTHIRA_PEERS` must name `https://` URLs
+  (the plaintext opt-out `KYTHIRA_ALLOW_PLAINTEXT_RAFT` is then not
+  needed off loopback). Each Raft request names its sender, and the
+  listener takes it only if the caller's identity is that data node, in
+  this cluster, with the `data` role; the client talks only to a server
+  whose identity is the data node it dialled. So a gateway or front end
+  certificate from the same CA is no Raft member, and no data node can
+  vote or append as another. The identity stands in for a host name match,
+  so compose service names need no DNS SAN. In `kythira_node`, Raft is the
+  node's shared listener and its own mutual TLS, which this does not
+  change.
+- **Replacing a certificate.** Every listener (the API, the internal
+  listener, a segment node's, and the daemon's Raft listener and client)
+  looks for a new `KINESIS_TLS_CERT` and `KINESIS_TLS_KEY` every
+  `KINESIS_TLS_RELOAD_MS` (30 s; 0 reads them only at start) and serves
+  the new one from the next handshake, with no restart. Write the pair
+  with a rename over the old files. A pair that does not load (a key that
+  does not match the chain) keeps the current certificate and is logged.
+  Peer clients read the files again at every connection.
+- **Revoking an identity.** `KINESIS_LAYER_CRL` names a file of PEM CRLs,
+  each signed by a certificate in `KINESIS_PEER_CA`. No listener accepts
+  an identity whose serial a CRL lists, from its next request on, and the
+  Raft client will not talk to one. The file is read again when it
+  changes (checked once a second). A node refuses to start with a CRL it
+  cannot read or that the CA did not sign; a later bad file keeps the
+  last good list and is logged. Publish a new CRL before its `nextUpdate`
+  as you would for any CA: the node does not refuse a stale one.
 
 A gateway passes the caller's verified identity to the front end inside the
 call. The front end does not verify SigV4 again: it trusts the gateway.
