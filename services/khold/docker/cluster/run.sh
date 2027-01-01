@@ -41,7 +41,10 @@
 # Bench (task 23, Requirement 20.6) prints measurement rows instead:
 # random 4 KiB reads and writes and sequential 1 MiB reads and writes at
 # queue depths 1 and 32, co-located and then split (khold-4 the gateway),
-# over the loopback of one host. Rows go to stdout and, when set, to
+# over the loopback of one host, then the queue-depth-32 rows again with
+# KHOLD_BENCH_VOLUMES volumes (4) on the same servers at once, one
+# initiator each: the row sums their IOPS and MiB/s and takes the worst
+# volume's p50 and p99. Rows go to stdout and, when set, to
 # $KHOLD_BENCH_OUT; KHOLD_BENCH_SECONDS sets each row's window (10).
 #
 # Controller (task 11) hands the volume to the controller library
@@ -506,6 +509,47 @@ if [[ "$mode" == bench ]]; then
     }
     log "bench: co-located"
     matrix co-located
+    # Many volumes on the same servers, each with its own groups (first
+    # group volume << 6) and initiator, all measured at once.
+    nvol=${KHOLD_BENCH_VOLUMES:-4}
+    cp "$work/layouts/initiator.vlay" "$work/layouts/initiator-$volume.vlay"
+    vols=("$volume")
+    for ((v = volume + 1; v < volume + nvol; v++)); do
+        volume=$v layout 1 >/dev/null
+        cp "$work/layouts/initiator.vlay" "$work/layouts/initiator-$v.vlay"
+        vols+=("$v")
+    done
+    # -f: initiator.vlay belongs to the containers' user, so the runner
+    # cannot open it for writing; it may still replace it in the shared
+    # directory.
+    cp -f "$work/layouts/initiator-$volume.vlay" "$work/layouts/initiator.vlay"
+    for v in "${vols[@]:1}"; do
+        log "bench: filling volume $v"
+        testctl load "${load_args[@]/initiator.vlay/initiator-$v.vlay}" --rounds 1
+    done
+    # One row per pattern: IOPS and MiB/s summed, p50 and p99 the worst.
+    many() {
+        local pattern=$1 io=$2 v
+        local -a pids=()
+        for v in "${vols[@]}"; do
+            testctl bench "${bench_args[@]/initiator.vlay/initiator-$v.vlay}" \
+                --label many --pattern "$pattern" --io-blocks "$io" --qd 32 \
+                >"$work/many-$v.row" &
+            pids+=($!)
+        done
+        wait "${pids[@]}"
+        cat "$work"/many-*.row | awk -F'|' -v n="${#vols[@]}" '
+            { iops += $6; mib += $7; if ($8 > p50) p50 = $8; if ($9 > p99) p99 = $9
+              pat = $3; kib = $4 }
+            END { printf "| %d volumes |%s|%s| 32 | %d | %.1f | %d | %d |\n",
+                  n, pat, kib, iops, mib, p50, p99 }'
+        rm -f "$work"/many-*.row
+    }
+    log "bench: $nvol volumes"
+    rows+=$(many randread 1)$'\n'
+    rows+=$(many randwrite 1)$'\n'
+    rows+=$(many seqread 256)$'\n'
+    rows+=$(many seqwrite 256)$'\n'
     layout 2 --gateway "4=${prefix}-4"
     testctl load "${load_args[@]}" --rounds 1 --mode read  # sessions follow the split
     log "bench: split"

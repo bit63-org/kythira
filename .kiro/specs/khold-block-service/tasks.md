@@ -602,7 +602,8 @@ start at once). 30-31 close the spec.
     25 GbE `provisioned` case (one leader cannot carry it; `G` ≥ 3 can)
   - Loopback done: `khold_testctl bench`, `docker/cluster/run.sh bench`
     (co-located and split, on the khold Module job summary), first rows
-    in `services/khold/doc/measurements.md`. Left: many volumes, khold
+    in `services/khold/doc/measurements.md`; many volumes at once (the
+    queue-depth-32 rows on 4 volumes, `KHOLD_BENCH_VOLUMES`). Left: khold
     beside hold, hardware rows (Clark's go) and the two settlements,
     which need them
   - _Requirements: 12.3, 20.6_
