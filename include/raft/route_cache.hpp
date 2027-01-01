@@ -417,6 +417,22 @@ public:
         }
     }
 
+    /// Replaces the seeds (the data nodes a layer membership group lists,
+    /// kinesis-independent-layers task 11). Routes already learned stay;
+    /// an empty list is ignored, so the configured seeds stay the fallback.
+    void set_seeds(std::vector<std::string> seeds) {
+        if (seeds.empty()) {
+            return;
+        }
+        const std::lock_guard lock(_mu);
+        _seeds = std::move(seeds);
+    }
+
+    [[nodiscard]] auto seeds() const -> std::vector<std::string> {
+        const std::lock_guard lock(_mu);
+        return _seeds;
+    }
+
     /// Asks data nodes for the routes of `range`: known nodes that are not
     /// suspect first, then the seeds, then suspect nodes. The first answer
     /// is merged. Returns whether any node answered.
