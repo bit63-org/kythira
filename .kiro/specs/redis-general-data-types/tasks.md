@@ -518,10 +518,19 @@ is extended as the rest land.
     12, go-redis's 14) at level 9; the tests that need consumer groups
     wait for task 40.
 
-- [ ] 40. Stream consumer groups
+- [x] 40. Stream consumer groups
   - `XGROUP …`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`,
     `XINFO GROUPS|CONSUMERS`; PEL with command-time idle; blocking reads
   - _Requirements: 40.2, 40.4, 40.6_
+  - Done (2027-01-01): groups at format level 10, held inside the stream
+    value in every store, snapshot, `MULTI`, script, `DUMP`/`RESTORE` and
+    RDB type (15, 19, 21; a Kythira `DUMP` restores unchanged on all nine
+    reference servers), with deliveries and claims at the log entry's
+    command time. `XREADGROUP BLOCK` parks as `XREAD` does and reads
+    before it retries, so waiting consumers never wake each other. The
+    differential generator's group shapes (version 6, the `idle` rule)
+    and the client suites' group tests (redis-py's 18, go-redis's 13) at
+    level 10; the rest skip themselves below Redis 8.2.
 
 - [ ] 41. Bitmaps, bitfields, HyperLogLog
   - Bit commands on strings; Redis's `HYLL` format byte for byte;
