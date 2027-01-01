@@ -8504,7 +8504,31 @@ auto redis_front_end<Host, Logger, Metrics>::handle_geo(session& s, const redis_
             break;
     }
     const auto& src = form == geo::search_form::search_store ? a[2] : a[1];
-    if (auto e = authorize(s, upper, {src}, redis_key_access::read)) {
+    // Every key the call names, as Redis's ACL finds them before the
+    // command runs: GEOSEARCHSTORE's destination then its source, and
+    // GEORADIUS*'s source then the last STORE or STOREDIST key from the
+    // fifth argument on (Redis's georadiusGetKeys). A destination the user
+    // may not write is refused even when the search itself would fail.
+    std::vector<std::string_view> acl_keys;
+    if (form == geo::search_form::search_store) {
+        acl_keys = {a[1], a[2]};
+    } else {
+        acl_keys = {src};
+        if (id == c::georadius || id == c::georadiusbymember) {
+            std::optional<std::string_view> stored;
+            for (std::size_t i = 5; i + 1 < a.size(); ++i) {
+                const auto word = resp_to_upper(a[i]);
+                if (word == "STORE" || word == "STOREDIST") {
+                    stored = a[++i];
+                }
+            }
+            if (stored) {
+                acl_keys.push_back(*stored);
+            }
+        }
+    }
+    if (auto e = acl_keys.size() == 1 ? authorize(s, upper, acl_keys, redis_key_access::read)
+                                      : authorize(s, upper, acl_keys)) {
         return *e;
     }
     // GEODIST checks its unit before the key's type, as Redis does.
