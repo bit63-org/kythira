@@ -861,7 +861,8 @@ BOOST_AUTO_TEST_CASE(multi_exec_and_discard, *boost::unit_test::timeout(180)) {
         // A refused command dooms the EXEC, and nothing applies.
         BOOST_CHECK_EQUAL(client.call({"MULTI"}), "+OK\r\n");
         BOOST_CHECK_EQUAL(client.call({"DEL", "a/m" + n}), "+QUEUED\r\n");
-        BOOST_CHECK(starts_with(client.call({"INFO"}), "-ERR INFO is not supported inside MULTI"));
+        BOOST_CHECK(
+            starts_with(client.call({"DBSIZE"}), "-ERR DBSIZE is not supported inside MULTI"));
         BOOST_CHECK_EQUAL(client.call({"SET", "a/x"}),
                           "-ERR wrong number of arguments for 'set' command\r\n");
         BOOST_CHECK_EQUAL(client.call({"EXEC"}),
@@ -1237,7 +1238,7 @@ BOOST_AUTO_TEST_CASE(a_gateway_apart_holds_the_connection_state, *boost::unit_te
 
     BOOST_CHECK_EQUAL(client.call({"MULTI"}), "+OK\r\n");
     BOOST_CHECK_EQUAL(client.call({"DEL", "a/g"}), "+QUEUED\r\n");
-    BOOST_CHECK(starts_with(client.call({"INFO"}), "-ERR INFO is not supported inside MULTI"));
+    BOOST_CHECK(starts_with(client.call({"DBSIZE"}), "-ERR DBSIZE is not supported inside MULTI"));
     BOOST_CHECK_EQUAL(client.call({"EXEC"}),
                       "-EXECABORT Transaction discarded because of previous errors.\r\n");
     BOOST_CHECK_EQUAL(client.call({"GET", "a/g"}), bulk("1"));
@@ -1612,4 +1613,33 @@ BOOST_AUTO_TEST_CASE(monitor_shows_a_transaction_as_exec_runs_it, *boost::unit_t
                                         "\"MULTI\"\r\n",          "\"EXEC\"\r\n",
                                         "\"ECHO\" \"done\"\r\n"};
     BOOST_CHECK_EQUAL_COLLECTIONS(seen.begin(), seen.end(), want.begin(), want.end());
+}
+
+// Task 45: the server commands that only read the node's own state queue
+// in MULTI and answer at EXEC (ioredis queues INFO and CONFIG GET while it
+// connects); CONFIG SET does not queue.
+BOOST_AUTO_TEST_CASE(server_reads_queue_in_multi, *boost::unit_test::timeout(180)) {
+    redis_gateway_config cfg;
+    cfg._immutable_values = false;
+    cluster c(cfg);
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    resp_client r(c.port(1));
+    BOOST_REQUIRE_EQUAL(r.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    for (const std::vector<std::string>& q : {std::vector<std::string>{"INFO", "server"},
+                                              {"CONFIG", "GET", "maxmemory"},
+                                              {"TIME"},
+                                              {"COMMAND", "COUNT"},
+                                              {"SET", "a/srv", "1"}}) {
+        BOOST_CHECK_EQUAL(r.call(q), "+QUEUED\r\n");
+    }
+    const auto replies = r.call({"EXEC"});
+    BOOST_CHECK(replies.starts_with("*5\r\n$"));
+    BOOST_CHECK(replies.find("# Server\r\n") != std::string::npos);
+    BOOST_CHECK(replies.find("*2\r\n$9\r\nmaxmemory\r\n$1\r\n0\r\n") != std::string::npos);
+    BOOST_CHECK(replies.ends_with("\r\n+OK\r\n"));
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    BOOST_CHECK(r.call({"CONFIG", "SET", "maxmemory", "1"})
+                    .starts_with("-ERR CONFIG is not supported inside MULTI"));
+    BOOST_CHECK(r.call({"EXEC"}).starts_with("-EXECABORT"));
 }

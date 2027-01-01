@@ -2766,10 +2766,50 @@ auto redis_front_end<Host, Logger, Metrics>::handle_command(session& s, const re
         if (sub == "COUNT" && cmd._argv.size() == 2) {
             return w.integer(static_cast<std::int64_t>(all.size()));
         }
-        if (sub == "LIST" && cmd._argv.size() == 2) {
+        if (sub == "LIST") {
+            // COMMAND LIST [FILTERBY MODULE name | ACLCAT cat | PATTERN glob]
+            // as Redis parses it: the last FILTERBY wins, anything else is a
+            // syntax error. No command comes from a module; an unknown
+            // category matches nothing.
+            enum class filter_kind : std::uint8_t {
+                none,
+                module,
+                aclcat,
+                pattern
+            };
+            filter_kind kind = filter_kind::none;
+            std::string arg;
+            for (std::size_t i = 2; i < cmd._argv.size(); ++i) {
+                if (resp_to_upper(cmd._argv[i]) != "FILTERBY" || cmd._argv.size() - 1 - i != 2) {
+                    return w.error("ERR syntax error");
+                }
+                const auto type = resp_to_upper(cmd._argv[i + 1]);
+                if (type == "MODULE") {
+                    kind = filter_kind::module;
+                } else if (type == "ACLCAT") {
+                    kind = filter_kind::aclcat;
+                } else if (type == "PATTERN") {
+                    kind = filter_kind::pattern;
+                } else {
+                    return w.error("ERR syntax error");
+                }
+                arg = cmd._argv[i + 2];
+                i += 2;
+            }
+            const auto category = kind == filter_kind::aclcat
+                                      ? parse_redis_acl_category(arg)
+                                      : decltype(parse_redis_acl_category(arg)){};
             std::vector<std::string> out;
             for (const auto* c : all) {
-                out.push_back(w.bulk(lower(c->name)));
+                const auto name = lower(c->name);
+                const bool keep =
+                    kind == filter_kind::none ||
+                    (kind == filter_kind::aclcat && category &&
+                     (c->acl_categories & *category) != 0U) ||
+                    (kind == filter_kind::pattern && redis_glob_match(arg, name, true));
+                if (keep) {
+                    out.push_back(w.bulk(name));
+                }
             }
             return w.array(out);
         }
@@ -4164,9 +4204,16 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
     // PING and ECHO touch no data and answer the same inside EXEC; Redis
     // queues them, and clients put them in a transaction to check the
     // connection (go-redis's TxPipeline "supports custom command"). Redis
-    // queues MONITOR too, for EXEC to refuse (task 45).
-    const bool keyless = info != nullptr && !k_string_only_store &&
-                         (upper == "PING" || upper == "ECHO" || upper == "MONITOR");
+    // queues MONITOR too, for EXEC to refuse (task 45). The server
+    // commands that only read this node's state (INFO, TIME, CONFIG GET,
+    // COMMAND, LOLWUT) answer at EXEC as they would outside it; ioredis
+    // queues INFO and CONFIG GET while it connects.
+    const bool config_get =
+        upper == "CONFIG" && cmd._argv.size() >= 2 && resp_to_upper(cmd._argv[1]) == "GET";
+    const bool keyless =
+        info != nullptr && !k_string_only_store &&
+        (upper == "PING" || upper == "ECHO" || upper == "MONITOR" || upper == "INFO" ||
+         upper == "TIME" || upper == "COMMAND" || upper == "LOLWUT" || config_get);
     const bool queueable =
         script || keyless ||
         (keyed_group && serves(info) && (info->flags & redis_command_flag::no_multi) == 0 &&

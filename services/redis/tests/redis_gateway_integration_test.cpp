@@ -1199,6 +1199,20 @@ BOOST_AUTO_TEST_CASE(authentication_and_authorization, *boost::unit_test::timeou
                    cmd.name != "KYTHIRA.TXN";
         });
         BOOST_CHECK_EQUAL(ops.call({"COMMAND", "COUNT"}), ":" + std::to_string(shipped) + "\r\n");
+        // COMMAND LIST FILTERBY, parsed as Redis parses it.
+        BOOST_CHECK(
+            ops.call({"COMMAND", "LIST"}).starts_with("*" + std::to_string(shipped) + "\r\n"));
+        const auto getters = ops.call({"COMMAND", "LIST", "FILTERBY", "PATTERN", "*GETRANGE"});
+        BOOST_CHECK_EQUAL(getters, "*1\r\n$8\r\ngetrange\r\n");
+        const auto admin = ops.call({"COMMAND", "LIST", "FILTERBY", "ACLCAT", "admin"});
+        BOOST_CHECK(admin.find("$6\r\nconfig\r\n") != std::string::npos);
+        BOOST_CHECK(admin.find("$3\r\nget\r\n") == std::string::npos);
+        BOOST_CHECK_EQUAL(ops.call({"COMMAND", "LIST", "FILTERBY", "ACLCAT", "nope"}), "*0\r\n");
+        BOOST_CHECK_EQUAL(ops.call({"COMMAND", "LIST", "FILTERBY", "MODULE", "m"}), "*0\r\n");
+        BOOST_CHECK_EQUAL(ops.call({"COMMAND", "LIST", "FILTERBY", "ACLCAT"}),
+                          "-ERR syntax error\r\n");
+        BOOST_CHECK_EQUAL(ops.call({"COMMAND", "LIST", "FILTERBY", "NAME", "x"}),
+                          "-ERR syntax error\r\n");
         BOOST_CHECK(ops.call({"COMMAND", "INFO", "incr", "nosuch"})
                         .starts_with("*2\r\n*10\r\n$4\r\nincr\r\n:2\r\n"));
         // Redis 7.2's tips, bulk strings as Redis sends them: go-redis
