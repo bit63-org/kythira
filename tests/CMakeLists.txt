@@ -1412,6 +1412,13 @@ add_raft_completion_test(raft_known_leader_race_test
 add_raft_completion_test(raft_standin_heartbeat_test
     raft_standin_heartbeat_test.cpp)
 
+# Pipelined replication (raft_configuration::max_appends_in_flight): a window
+# of 1 keeps one batch in flight per follower, a larger window sends that
+# many contiguous batches before any reply, and replies that come back newest
+# first still replicate everything, without a snapshot.
+add_raft_completion_test(raft_pipelined_replication_test
+    raft_pipelined_replication_test.cpp)
+
 # Leader group commit over the object store, at the raft level
 # (.kiro/specs/object-store-group-commit/ task 3): a three-node cluster on
 # write-behind object-store engines over the mock store. Concurrent commands
