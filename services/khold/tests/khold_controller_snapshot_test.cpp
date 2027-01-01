@@ -52,7 +52,16 @@ struct FakeTransport final : kc::Transport {
     auto send_volume_deleted(std::uint64_t, std::uint64_t) -> void override {}
     auto send_volume_key(const kc::KeyGrant&) -> void override {}
     auto destroy_lineage_key(std::uint64_t l) -> void override { destroyed.push_back(l); }
-    auto send_volume_op(const proto::VolumeOp& op) -> void override { ops.push_back(op); }
+    // Every op must go on the wire as sent: a field the encoder refuses
+    // would stop it at the host's signer, never reaching a server.
+    auto send_volume_op(const proto::VolumeOp& op) -> void override {
+        auto signed_op = op;
+        signed_op.key_id = signed_op.key_id == 0 ? 1 : signed_op.key_id;
+        BOOST_REQUIRE_MESSAGE(proto::encode_volume_op(signed_op).has_value(),
+                              "an op of kind " << static_cast<int>(proto::volume_op_kind(op.args))
+                                               << " does not encode");
+        ops.push_back(op);
+    }
     auto assemble_manifest(const kc::AssembleRequest& r) -> void override {
         assembles.push_back(r);
     }
