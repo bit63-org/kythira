@@ -2897,4 +2897,37 @@ commands:
     path: L
     status: shipped
     task: 45
+  - name: SHUTDOWN
+    id: 322
+    group: server
+    since: 1.0.0
+    arity: -1
+    flags: [admin, noscript, loading, stale, no_multi, allow_busy]
+    acl: [admin, slow, dangerous]
+    keys: [0, 0, 0]
+    path: L
+    status: shipped
+    task: 45
+  - name: FAILOVER
+    id: 323
+    group: server
+    since: 6.2.0
+    arity: -1
+    flags: [admin, noscript, stale]
+    acl: [admin, slow, dangerous]
+    keys: [0, 0, 0]
+    path: A
+    status: shipped
+    task: 45
+  - name: DEBUG
+    id: 324
+    group: server
+    since: 1.0.0
+    arity: -2
+    flags: [admin, noscript, loading, stale]
+    acl: [admin, slow, dangerous]
+    keys: [0, 0, 0]
+    path: L
+    status: shipped
+    task: 45
 retired: []

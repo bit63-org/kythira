@@ -1384,6 +1384,12 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         }
         return finish(handle_monitor(s));
     }
+    if (upper == "SHUTDOWN" && !s._in_multi && !s._internal) {
+        return finish(handle_shutdown(s, cmd));
+    }
+    if (upper == "FAILOVER" && !s._in_multi && !s._internal) {
+        return finish(handle_failover(s, cmd));
+    }
     if (upper == "CLIENT") {
         return finish(handle_client(s, cmd));
     }
@@ -1946,6 +1952,184 @@ auto redis_gateway<Host, Logger, Metrics>::handle_monitor(session& s) -> std::st
     lock.unlock();
     audit(s, "MONITOR", "started");
     return {};
+}
+
+/// `SHUTDOWN [NOSAVE|SAVE] [NOW] [FORCE] [ABORT]`, parsed as Redis 7.4
+/// parses it. Every write is in the Raft log before its reply, so SAVE and
+/// NOSAVE change nothing and there is nothing to abort: the node stops as
+/// its stop signal stops it (it drains its connections, then stops), and
+/// the connection closes without a reply, as Redis's does.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::handle_shutdown(session& s, const resp_command& cmd)
+    -> std::string {
+    if (auto e = authorize(s, "SHUTDOWN", {})) {
+        return *e;
+    }
+    bool save = false;
+    bool nosave = false;
+    bool other = false;
+    bool abort = false;
+    for (std::size_t i = 1; i < cmd._argv.size(); ++i) {
+        const auto opt = resp_to_upper(cmd._argv[i]);
+        if (opt == "NOSAVE") {
+            nosave = true;
+        } else if (opt == "SAVE") {
+            save = true;
+        } else if (opt == "NOW" || opt == "FORCE") {
+            other = true;
+        } else if (opt == "ABORT") {
+            abort = true;
+        } else {
+            return s._writer.error("ERR syntax error");
+        }
+    }
+    if ((abort && (save || nosave || other)) || (save && nosave)) {
+        return s._writer.error("ERR syntax error");
+    }
+    if (abort) {
+        return s._writer.error("ERR No shutdown in progress.");
+    }
+    if (!_config._shutdown) {
+        _logger.log(log_level::warning,
+                    "redis gateway: SHUTDOWN refused: the process this gateway runs in stops it",
+                    {{"source", s._source}});
+        return s._writer.error("ERR Errors trying to SHUTDOWN. Check logs.");
+    }
+    audit(s, "SHUTDOWN", "stopping this node");
+    _logger.log(log_level::warning, "redis gateway: SHUTDOWN: stopping this node",
+                {{"source", s._source}});
+    _config._shutdown();
+    s._closing = true;
+    return {};
+}
+
+/// `FAILOVER [TO host port [FORCE]] [ABORT] [TIMEOUT ms]`, parsed as Redis
+/// 7.4 parses it. Each group this node leads hands its leadership to
+/// another voter (the one at `TO`'s address where it is a voter), within
+/// the timeout (5 seconds by default); it answers once all have moved.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::handle_failover(session& s, const resp_command& cmd)
+    -> std::string {
+    if (auto e = authorize(s, "FAILOVER", {})) {
+        return *e;
+    }
+    const auto& a = cmd._argv;
+    if (a.size() == 2 && resp_to_upper(a[1]) == "ABORT") {
+        return s._writer.error("ERR No failover in progress.");
+    }
+    long long timeout_ms = 0;
+    std::optional<std::string> target;
+    bool force = false;
+    for (std::size_t j = 1; j < a.size(); ++j) {
+        const auto opt = resp_to_upper(a[j]);
+        if (opt == "TIMEOUT" && j + 1 < a.size() && timeout_ms == 0) {
+            char* end = nullptr;
+            errno = 0;
+            const auto v = std::strtoll(a[j + 1].c_str(), &end, 10);
+            if (a[j + 1].empty() || *end != '\0' || errno != 0) {
+                return s._writer.error("ERR value is not an integer or out of range");
+            }
+            if (v <= 0) {
+                return s._writer.error("ERR FAILOVER timeout must be greater than 0");
+            }
+            timeout_ms = v;
+            ++j;
+        } else if (opt == "TO" && j + 2 < a.size() && !target) {
+            char* end = nullptr;
+            errno = 0;
+            (void)std::strtol(a[j + 2].c_str(), &end, 10);
+            if (a[j + 2].empty() || *end != '\0' || errno != 0) {
+                return s._writer.error("ERR value is not an integer or out of range");
+            }
+            target = a[j + 1] + ":" + a[j + 2];
+            j += 2;
+        } else if (opt == "FORCE" && !force) {
+            force = true;
+        } else {
+            return s._writer.error("ERR syntax error");
+        }
+    }
+    if constexpr (!requires(Host& h, const group_id_type& g, const node_id_type& n) {
+                      h.transfer_leadership(g, n, std::chrono::milliseconds{1});
+                  }) {
+        return s._writer.error("ERR FAILOVER is not built in on this node");
+    } else {
+        if (this->_data.remote() != nullptr) {
+            return s._writer.error("ERR FAILOVER is not valid on a node that holds no data.");
+        }
+        if (force && (timeout_ms == 0 || !target)) {
+            return s._writer.error(
+                "ERR FAILOVER with force option requires both a timeout and target HOST and IP.");
+        }
+        auto& d = this->data();
+        // What this node leads, and who else votes in each.
+        std::vector<std::pair<group_id_type, std::vector<node_id_type>>> led;
+        std::set<node_id_type> voters;
+        for (const auto& r : d.all_routes()) {
+            auto* node = d.local_replica(r.group_id());
+            if (node == nullptr || !node->is_leader()) {
+                continue;
+            }
+            std::vector<node_id_type> others;
+            for (const auto& v : node->current_membership().voters) {
+                if (v != d.self()) {
+                    others.push_back(v);
+                    voters.insert(v);
+                }
+            }
+            led.emplace_back(r.group_id(), std::move(others));
+        }
+        std::optional<node_id_type> to;
+        if (target) {
+            for (const auto& v : voters) {
+                if (this->forward_endpoint(v) == *target) {
+                    to = v;
+                }
+            }
+            if (!to) {
+                return s._writer.error("ERR FAILOVER target HOST and PORT is not a replica.");
+            }
+        }
+        if (!led.empty() && voters.empty()) {
+            return s._writer.error("ERR FAILOVER requires connected replicas.");
+        }
+        audit(s, "FAILOVER", std::to_string(led.size()) + " groups");
+        const auto budget = std::chrono::milliseconds{timeout_ms == 0 ? 5000 : timeout_ms};
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        std::size_t moved = 0;
+        std::size_t turn = 0;
+        for (const auto& [g, others] : led) {
+            if (others.empty()) {
+                continue;
+            }
+            // The named replica where it votes, else the voters in turn, so
+            // the groups do not all land on one node.
+            const auto next = to && std::ranges::find(others, *to) != others.end()
+                                  ? *to
+                                  : others[turn++ % others.size()];
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            if (left.count() <= 0) {
+                break;
+            }
+            try {
+                auto f = d.host().transfer_leadership(g, next, left);
+                if (f.wait(left)) {
+                    std::ignore = std::move(f).get();
+                    ++moved;
+                }
+            } catch (const std::exception& e) {
+                _logger.log(log_level::warning, "redis gateway: FAILOVER: a group kept its leader",
+                            {{"group", std::to_string(g)}, {"error", e.what()}});
+            }
+        }
+        if (moved != led.size()) {
+            return s._writer.error("ERR FAILOVER moved the leadership of " + std::to_string(moved) +
+                                   " of the " + std::to_string(led.size()) +
+                                   " groups this node leads; see the log");
+        }
+        return s._writer.simple_string("OK");
+    }
 }
 
 /// `RESET` ends monitoring, as Redis's does; a closed connection leaves

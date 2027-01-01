@@ -872,6 +872,16 @@ and time order only within one collection. The commands a script calls
 run at the data node's applier, not at a gateway, and are not shown
 (Redis shows them as `[0 lua]`).
 
+As built (task 45, fifth part): `SHUTDOWN` calls a hook the node's
+`main` sets to its stop signal, so it stops exactly as `SIGTERM` stops
+it; where the Redis module runs inside another host process the hook is
+unset and `SHUTDOWN` is refused. `FAILOVER` asks the host for a
+leadership transfer of each group the node leads (Raft's `TimeoutNow`),
+to the voters in turn, and waits for each within the timeout. `DEBUG`
+follows D19 with a table of Redis 7.4's subcommands, each served, inert
+or refused (redis_debug.hpp); `OBJECT` builds Redis's line from
+`OBJECT ENCODING`, `OBJECT IDLETIME` and `DUMP`'s length.
+
 ### Component 22: Redis 8 types
 
 Each type is a command family registered in the command registry with its

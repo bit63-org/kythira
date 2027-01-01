@@ -865,6 +865,13 @@ BOOST_AUTO_TEST_CASE(monitor_streams_every_gateways_commands, *boost::unit_test:
     auto mon = c.client(1, "ops");
     auto farm = c.client(1);
     auto ops = c.client(1, "ops");
+    // DEBUG is off by default, as Redis 7's enable-debug-command; SHUTDOWN
+    // needs the node's hook, which this in-process cluster has not set.
+    BOOST_TEST(ops->call({"DEBUG", "SLEEP", "0"}) ==
+               "-ERR DEBUG command not allowed. If the enable-debug-command option is set to "
+               "\"local\", you can run it from a local connection, otherwise you need to set "
+               "this option in the configuration file, and then restart the server.\r\n");
+    BOOST_TEST(ops->call({"SHUTDOWN"}) == "-ERR Errors trying to SHUTDOWN. Check logs.\r\n");
     BOOST_TEST(farm->call({"MONITOR"}).rfind("-NOPERM", 0) == 0);
     BOOST_TEST(mon->call({"MONITOR"}) == "+OK\r\n");
     // The next line naming `needle`, skipping others (the cluster's own

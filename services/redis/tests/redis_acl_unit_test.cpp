@@ -138,7 +138,7 @@ BOOST_AUTO_TEST_CASE(authorize_by_role_and_prefix, *boost::unit_test::timeout(30
     BOOST_CHECK(redis_acl::authorize(nokeys, "GET", {""}) == acl_decision::deny_key);
 
     // Commands outside the closure are command denials.
-    BOOST_CHECK(redis_acl::authorize(ops, "SHUTDOWN", {}) == acl_decision::deny_command);
+    BOOST_CHECK(redis_acl::authorize(ops, "PFSELFTEST", {}) == acl_decision::deny_command);
 }
 
 BOOST_AUTO_TEST_CASE(parse_rejects_malformed_lines, *boost::unit_test::timeout(30)) {
@@ -337,8 +337,8 @@ BOOST_AUTO_TEST_CASE(later_command_rules_win, *boost::unit_test::timeout(30)) {
     // naming one that Redis knows is accepted and matches nothing (a line
     // written for another server parses, Requirement 25.3); a name no
     // server knows is refused at parse time.
-    const auto w = only_user("admin * allcommands +shutdown");
-    BOOST_CHECK(redis_acl::authorize(w, "SHUTDOWN", {}) == acl_decision::deny_command);
+    const auto w = only_user("admin * allcommands +pfselftest");
+    BOOST_CHECK(redis_acl::authorize(w, "PFSELFTEST", {}) == acl_decision::deny_command);
     BOOST_CHECK_THROW(redis_acl::parse("user w disabled admin * allcommands +shutdwon\n"),
                       redis_acl_parse_error);
     // Categories with no command yet are accepted and match nothing.

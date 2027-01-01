@@ -837,6 +837,9 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"LATENCY", "timing-dependent"},
         {"WAITAOF", "counts replicas (D18); a reference server has no AOF on"},
         {"MONITOR", "a stream of timestamped lines; checked by the blocking test"},
+        {"SHUTDOWN", "stops the server"},
+        {"FAILOVER", "moves leaders; a reference server has no replicas"},
+        {"DEBUG", "off on reference servers (enable-debug-command)"},
     };
     return table;
 }

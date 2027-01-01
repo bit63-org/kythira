@@ -185,6 +185,7 @@ The Redis front end:
 | `KYTHIRA_REDIS_MAX_CURSORS` | `100000` | Cursors one node holds at once; past it the least recently used is forgotten |
 | `KYTHIRA_REDIS_KEYS_LIMIT` | `10000` | Most keys `KEYS` returns; past it `KEYS` answers an error rather than a truncated list |
 | `KYTHIRA_REDIS_ALLOW_FLUSH` | `false` | Let admins run `FLUSHDB` and `FLUSHALL`. Off, both answer an error and the refusal is audited |
+| `KYTHIRA_REDIS_ENABLE_DEBUG` | `off` | Redis 7's `enable-debug-command`: `on` lets admins run `DEBUG`, `local` only from loopback connections; off, `DEBUG` answers Redis's refusal. `CONFIG GET enable-debug-command` shows it |
 | `KYTHIRA_REDIS_RANGE_DELETE_KEYS` | `1000` | Most keys one log entry of `KYTHIRA.DELPREFIX` or a flush deletes (1 to 1000000); a larger range takes several entries |
 | `KYTHIRA_REDIS_SLOWLOG_SLOWER_THAN_US` | `10000` | Commands slower than this many microseconds go to `SLOWLOG`; negative disables it, `0` logs everything. `CONFIG SET slowlog-log-slower-than` replaces it on every node |
 | `KYTHIRA_REDIS_SLOWLOG_MAX_LEN` | `128` | Entries `SLOWLOG` keeps; the oldest is dropped past it. `CONFIG SET slowlog-max-len` replaces it on every node |
@@ -2377,6 +2378,30 @@ watch the gateway, without a client walking the keyspace.
   policies). `CLIENT PAUSE` is cluster-wide (*Copying keys in from a
   server*). `GETREDIR`, `TRACKINGINFO` and `CACHING` describe a connection
   that is not tracking; `CLIENT TRACKING` comes with client-side caching.
+- `SHUTDOWN [NOSAVE|SAVE] [NOW] [FORCE]` (admin) stops the node that
+  received it as its stop signal does: it drains its connections, then
+  stops, and the connection closes without a reply, as Redis's does.
+  Every write is in the Raft log before its reply, so `SAVE` and `NOSAVE`
+  change nothing and `SHUTDOWN ABORT` always answers that no shutdown is
+  in progress. Inside a node that hosts the Redis module, the host process
+  owns the stop and `SHUTDOWN` answers an error.
+- `FAILOVER [TO host port [FORCE]] [TIMEOUT ms]` (admin) hands the
+  leadership of every group the node leads to another voter, spread over
+  the voters, or to the voter at `TO`'s gateway address where it holds
+  the group, and answers `+OK` once all have moved (within `TIMEOUT`, 5
+  seconds by default), or an error naming how many moved. Redis's
+  parsing and errors apply; there is nothing to `ABORT`.
+- `DEBUG` (admin) is off unless `KYTHIRA_REDIS_ENABLE_DEBUG` is on (D19).
+  `SLEEP` (this connection only; Redis stops the whole server),
+  `OBJECT` (Redis's line; the address is 0 and `serializedlength` is the
+  uncompressed RDB length, so it differs from Redis for long
+  compressible strings), `PROTOCOL`, `ERROR`, `LOG` and `HELP` answer as
+  Redis 7.4 does; `SET-ACTIVE-EXPIRE`, `QUICKLIST-PACKED-THRESHOLD` and
+  the other tuning subcommands answer `OK` and change nothing; those that
+  crash, reload or diverge a node on purpose (`SEGFAULT`, `RELOAD`,
+  `CHANGE-REPL-ID`, `REPLICATE`, `POPULATE`, ...) and those that describe
+  Redis's own memory layout (`DIGEST`, `SDSLEN`, `LISTPACK`, ...) are
+  refused.
 - `MONITOR` (admin role) streams a line for every command any gateway
   in the cluster runs, in Redis 7.4's form (`+<time> [0 <client
   address>] "arg" ...`, with Redis's escaping). As in Redis, `AUTH`'s

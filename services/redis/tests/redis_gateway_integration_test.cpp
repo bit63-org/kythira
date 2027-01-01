@@ -7107,6 +7107,103 @@ BOOST_AUTO_TEST_CASE(server_surface_commands, *boost::unit_test::timeout(180)) {
     BOOST_CHECK(ops.call({"MEMORY", "STATS"}).starts_with("%"));
 }
 
+// Task 45 (Requirement 45.7, 45.8): DEBUG behind its switch, with the
+// answers Redis 7.4.12 gave for the same requests; FAILOVER moving this
+// node's leaders; SHUTDOWN stopping the node through its hook.
+BOOST_AUTO_TEST_CASE(debug_failover_and_shutdown, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level) {
+        return;
+    }
+    std::atomic<int> shutdowns{0};
+    redis_gateway_config cfg;
+    cfg._enable_debug_command = "yes";
+    cfg._shutdown = [&shutdowns] { ++shutdowns; };
+    auto c = typed_cluster(cfg);
+    const auto leader = c->leader_of(1);
+    BOOST_REQUIRE_NE(leader, 0U);
+    resp_client ops(c->port(leader));
+    BOOST_REQUIRE_EQUAL(ops.auth("ops", "ops-secret"), "+OK\r\n");
+    resp_client farm(c->port(leader));
+    BOOST_REQUIRE_EQUAL(farm.auth("farm", "farm-secret"), "+OK\r\n");
+
+    // DEBUG: admin only; the subcommands client suites use.
+    BOOST_CHECK(farm.call({"DEBUG", "SLEEP", "0"}).starts_with("-NOPERM"));
+    BOOST_CHECK_EQUAL(ops.call({"DEBUG", "SLEEP", "0"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"DEBUG", "SLEEP", "x"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"DEBUG", "SLEEP"}),
+                      "-ERR unknown subcommand or wrong number of arguments for 'SLEEP'. Try "
+                      "DEBUG HELP.\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"DEBUG"}),
+                      "-ERR wrong number of arguments for 'debug' command\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"DEBUG", "ERROR", "boom"}), "-boom\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"DEBUG", "PROTOCOL", "bignum"}),
+                      "$37\r\n1234567999999999999999999999999999999\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"DEBUG", "PROTOCOL", "push"}),
+                      "-ERR RESP2 is not supported by this command\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"DEBUG", "SET-ACTIVE-EXPIRE", "0"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(
+        ops.call({"DEBUG", "QUICKLIST-PACKED-THRESHOLD", "-1"}),
+        "-ERR argument must be a memory value bigger than 1 and smaller than 4gb\r\n");
+    BOOST_CHECK(ops.call({"DEBUG", "RELOAD"}).starts_with("-ERR DEBUG RELOAD is refused"));
+    BOOST_CHECK(ops.call({"DEBUG", "SEGFAULT"}).starts_with("-ERR DEBUG SEGFAULT is refused"));
+    BOOST_CHECK(ops.call({"DEBUG", "DIGEST"}).starts_with("-ERR DEBUG DIGEST is not supported"));
+    BOOST_CHECK(ops.call({"DEBUG", "NOSUCH"}).starts_with("-ERR unknown subcommand"));
+    BOOST_CHECK(ops.call({"DEBUG", "HELP"}).starts_with("*110\r\n+DEBUG <subcommand>"));
+    BOOST_CHECK_EQUAL(ops.call({"SET", "s", "ab"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"SET", "n", "123"}), "+OK\r\n");
+    const auto s = ops.call({"DEBUG", "OBJECT", "s"});
+    BOOST_CHECK_MESSAGE(
+        s.starts_with("+Value at:0x0 refcount:1 encoding:embstr serializedlength:3 lru:"), s);
+    const auto n = ops.call({"DEBUG", "OBJECT", "n"});
+    BOOST_CHECK_MESSAGE(
+        n.starts_with("+Value at:0x0 refcount:2147483647 encoding:int serializedlength:2 lru:0 "
+                      "lru_seconds_idle:"),
+        n);
+    BOOST_CHECK_EQUAL(ops.call({"DEBUG", "OBJECT", "nokey"}), "-ERR no such key\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"CONFIG", "GET", "enable-debug-command"}),
+                      "*2\r\n" + bulk("enable-debug-command") + bulk("yes"));
+    {
+        resp_client three(c->port(leader));
+        BOOST_REQUIRE_EQUAL(three.auth("ops", "ops-secret"), "+OK\r\n");
+        BOOST_REQUIRE(three.call({"HELLO", "3"}).starts_with("%"));
+        BOOST_CHECK_EQUAL(three.call({"DEBUG", "PROTOCOL", "map"}),
+                          "%3\r\n:0\r\n#f\r\n:1\r\n#t\r\n:2\r\n#f\r\n");
+        // An attribute comes ahead of its reply, as its own RESP value.
+        BOOST_CHECK_EQUAL(three.call({"DEBUG", "PROTOCOL", "attrib"}),
+                          "|1\r\n$14\r\nkey-popularity\r\n*2\r\n$7\r\nkey:123\r\n:90\r\n");
+        BOOST_CHECK_EQUAL(three.read_reply(), "$39\r\nSome real reply following the attribute\r\n");
+    }
+
+    // FAILOVER: Redis's parsing, then the leader hands group 1 on.
+    BOOST_CHECK_EQUAL(farm.call({"FAILOVER"}).substr(0, 7), "-NOPERM");
+    BOOST_CHECK_EQUAL(ops.call({"FAILOVER", "ABORT"}), "-ERR No failover in progress.\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"FAILOVER", "TIMEOUT", "0"}),
+                      "-ERR FAILOVER timeout must be greater than 0\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"FAILOVER", "FORCE"}),
+                      "-ERR FAILOVER with force option requires both a timeout and target HOST "
+                      "and IP.\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"FAILOVER", "TO", "192.0.2.1", "1"}),
+                      "-ERR FAILOVER target HOST and PORT is not a replica.\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"FAILOVER", "NOW"}), "-ERR syntax error\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"FAILOVER", "TIMEOUT", "8000"}), "+OK\r\n");
+    // The old leader steps down once the new one's election is won.
+    const auto moved_by = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (c->leader_of(1) == leader && std::chrono::steady_clock::now() < moved_by) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+    BOOST_CHECK_NE(c->leader_of(1), leader);
+
+    // SHUTDOWN: Redis's parsing, then the hook, and the connection closes.
+    BOOST_CHECK_EQUAL(ops.call({"SHUTDOWN", "ABORT"}), "-ERR No shutdown in progress.\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"SHUTDOWN", "SAVE", "NOSAVE"}), "-ERR syntax error\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"SHUTDOWN", "LATER"}), "-ERR syntax error\r\n");
+    BOOST_CHECK(farm.call({"SHUTDOWN"}).starts_with("-NOPERM"));
+    BOOST_CHECK_EQUAL(shutdowns.load(), 0);
+    ops.send_raw(resp_client::encode({"SHUTDOWN", "NOW"}));
+    BOOST_CHECK(ops.wait_closed(std::chrono::seconds{10}));
+    BOOST_CHECK_EQUAL(shutdowns.load(), 1);
+}
+
 // Requirement 5.4: the rule is decided in apply(), so writers racing to
 // create one key cannot both pass: exactly one INCR creates it and every
 // other one finds it existing. In a mutable prefix every INCR counts.

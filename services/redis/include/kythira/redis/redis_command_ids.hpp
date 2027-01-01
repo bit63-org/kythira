@@ -278,9 +278,12 @@ enum class redis_command_id : std::uint16_t {
     latency = 319,
     waitaof = 320,
     monitor = 321,
+    shutdown = 322,
+    failover = 323,
+    debug = 324,
 };
 
-inline constexpr std::array<redis_command_info, 255> k_redis_commands{{
+inline constexpr std::array<redis_command_info, 258> k_redis_commands{{
     {"ACL", 142, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "server", "6.0.0", 31, ""},
     {"APPEND", 41, 3, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::string | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "2.0.0", 3, ""},
     {"ASKING", 146, 1, redis_command_flag::fast, redis_acl_category::fast | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "cluster", "3.0.0", 32, ""},
@@ -304,6 +307,7 @@ inline constexpr std::array<redis_command_info, 255> k_redis_commands{{
     {"CONFIG", 148, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "server", "2.0.0", 30, ""},
     {"COPY", 57, -3, redis_command_flag::write | redis_command_flag::denyoom, redis_acl_category::keyspace | redis_acl_category::write | redis_acl_category::slow, 1, 2, 1, redis_command_path::multi_key, redis_command_status::shipped, "generic", "6.2.0", 6, ""},
     {"DBSIZE", 19, 1, redis_command_flag::readonly | redis_command_flag::fast, redis_acl_category::keyspace | redis_acl_category::read | redis_acl_category::fast, 0, 0, 0, redis_command_path::fan_out, redis_command_status::shipped, "server", "1.0.0", 0, "request_policy:all_shards response_policy:agg_sum"},
+    {"DEBUG", 324, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "server", "1.0.0", 45, ""},
     {"DECR", 32, 2, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::string | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "1.0.0", 3, ""},
     {"DECRBY", 34, 3, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::string | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "1.0.0", 3, ""},
     {"DEL", 4, -2, redis_command_flag::write, redis_acl_category::keyspace | redis_acl_category::write | redis_acl_category::slow, 1, -1, 1, redis_command_path::multi_key, redis_command_status::shipped, "generic", "1.0.0", 0, "request_policy:multi_shard response_policy:agg_sum"},
@@ -319,6 +323,7 @@ inline constexpr std::array<redis_command_info, 255> k_redis_commands{{
     {"EXPIRE", 47, -3, redis_command_flag::write | redis_command_flag::fast, redis_acl_category::keyspace | redis_acl_category::write | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "generic", "1.0.0", 4, ""},
     {"EXPIREAT", 49, -3, redis_command_flag::write | redis_command_flag::fast, redis_acl_category::keyspace | redis_acl_category::write | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "generic", "1.2.0", 4, ""},
     {"EXPIRETIME", 53, 2, redis_command_flag::readonly | redis_command_flag::fast, redis_acl_category::keyspace | redis_acl_category::read | redis_acl_category::fast, 1, 1, 1, redis_command_path::read, redis_command_status::shipped, "generic", "7.0.0", 4, ""},
+    {"FAILOVER", 323, -1, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "server", "6.2.0", 45, ""},
     {"FCALL", 131, -3, redis_command_flag::noscript | redis_command_flag::stale | redis_command_flag::movablekeys, redis_acl_category::slow, 0, 0, 0, redis_command_path::multi_key, redis_command_status::shipped, "scripting", "7.0.0", 28, ""},
     {"FCALL_RO", 132, -3, redis_command_flag::noscript | redis_command_flag::stale | redis_command_flag::movablekeys, redis_acl_category::slow, 0, 0, 0, redis_command_path::multi_key, redis_command_status::shipped, "scripting", "7.0.0", 28, ""},
     {"FLUSHALL", 115, -1, redis_command_flag::write, redis_acl_category::keyspace | redis_acl_category::write | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "server", "1.0.0", 13, "request_policy:all_shards response_policy:all_succeeded"},
@@ -455,6 +460,7 @@ inline constexpr std::array<redis_command_info, 255> k_redis_commands{{
     {"SETEX", 3, 4, redis_command_flag::write | redis_command_flag::denyoom, redis_acl_category::write | redis_acl_category::string | redis_acl_category::slow, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "2.0.0", 0, ""},
     {"SETNX", 36, 3, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::string | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "1.0.0", 3, ""},
     {"SETRANGE", 42, 4, redis_command_flag::write | redis_command_flag::denyoom, redis_acl_category::write | redis_acl_category::string | redis_acl_category::slow, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "2.2.0", 3, ""},
+    {"SHUTDOWN", 322, -1, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale | redis_command_flag::no_multi | redis_command_flag::allow_busy, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "server", "1.0.0", 45, ""},
     {"SINTER", 83, -2, redis_command_flag::readonly, redis_acl_category::read | redis_acl_category::set | redis_acl_category::slow, 1, -1, 1, redis_command_path::multi_key, redis_command_status::shipped, "set", "1.0.0", 8, "nondeterministic_output_order"},
     {"SINTERCARD", 86, -3, redis_command_flag::readonly | redis_command_flag::movablekeys, redis_acl_category::read | redis_acl_category::set | redis_acl_category::slow, 0, 0, 0, redis_command_path::multi_key, redis_command_status::shipped, "set", "7.0.0", 8, ""},
     {"SINTERSTORE", 87, -3, redis_command_flag::write | redis_command_flag::denyoom, redis_acl_category::write | redis_acl_category::set | redis_acl_category::slow, 1, -1, 1, redis_command_path::multi_key, redis_command_status::shipped, "set", "1.0.0", 8, ""},

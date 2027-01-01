@@ -1645,6 +1645,12 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         }
         return handle_memory(s, cmd);
     }
+    if (upper == "DEBUG") {
+        if (auto e = arity(2, std::numeric_limits<std::size_t>::max())) {
+            return *e;
+        }
+        return handle_debug(s, cmd);
+    }
     if (upper == "MONITOR") {
         // Reached only from EXEC (the gateway answers a client's own
         // MONITOR; scripts refuse it): Redis refuses it there, as a client
@@ -10738,6 +10744,120 @@ auto redis_front_end<Host, Logger, Metrics>::handle_usage(session& s, const resp
 /// (task 45, Requirement 45.6) answer for this node: its groups' data and
 /// its allocator, with Redis's zero values where a field has no meaning
 /// here (no replication backlog, AOF buffer or cluster bus).
+/// `DEBUG` (task 45, Requirement 45.8, D19): off unless
+/// `enable-debug-command` allows the connection, as Redis 7's; then the
+/// subcommands client test suites use, answered as Redis 7.4 answers them,
+/// the tuning ones accepted as inert, and those that would crash, reload
+/// or diverge a replica on purpose refused. `SLEEP` holds this connection
+/// only (Redis stops the whole server).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_debug(session& s, const resp_command& cmd)
+    -> std::string {
+    if (auto e = authorize(s, "DEBUG", {})) {
+        return *e;
+    }
+    const auto& mode = _config._enable_debug_command;
+    const auto loopback = [&] {
+        const auto colon = s._source.rfind(':');
+        const auto host = s._source.substr(0, colon == std::string::npos ? 0 : colon);
+        return host.starts_with("127.") || host == "::1" || host == "[::1]";
+    };
+    if (!(mode == "yes" || (mode == "local" && (s._internal || loopback())))) {
+        return s._writer.error(std::string(redis_debug::k_not_allowed));
+    }
+    const auto& a = cmd._argv;
+    const auto sub = resp_to_upper(a[1]);
+    const auto* e = redis_debug::find(sub);
+    if (e == nullptr || a.size() < e->min || a.size() > e->max) {
+        return s._writer.error(redis_debug::unknown_error(a[1]));
+    }
+    switch (e->what) {
+        case redis_debug::kind::refused:
+            audit(s, "DEBUG", "refused " + sub);
+            return s._writer.error("ERR DEBUG " + sub +
+                                   " is refused: it would crash, reload or diverge a replica of a "
+                                   "replicated store on purpose");
+        case redis_debug::kind::unsupported:
+            return s._writer.error("ERR DEBUG " + sub +
+                                   " is not supported: it describes Redis's own memory layout");
+        case redis_debug::kind::inert:
+            if (sub == "QUICKLIST-PACKED-THRESHOLD") {
+                const auto v = redis_config::detail::memtoull(a[2]);
+                if (!v || *v > (std::uint64_t{1} << 32U) - (std::uint64_t{1} << 20U)) {
+                    return s._writer.error(
+                        "ERR argument must be a memory value bigger than 1 and smaller than 4gb");
+                }
+            }
+            return s._writer.simple_string("OK");
+        case redis_debug::kind::served:
+            break;
+    }
+    if (sub == "HELP") {
+        std::vector<std::string> lines;
+        lines.reserve(redis_debug::k_help.size());
+        for (const auto* l : redis_debug::k_help) {
+            lines.push_back(s._writer.simple_string(l));
+        }
+        return s._writer.array(lines);
+    }
+    if (sub == "SLEEP") {
+        // Redis: strtod, so "x" sleeps 0.
+        const auto seconds = std::strtod(a[2].c_str(), nullptr);
+        if (seconds > 0) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+        }
+        return s._writer.simple_string("OK");
+    }
+    if (sub == "ERROR") {
+        // As Redis's addReplyErrorSdsSafe: line breaks become spaces.
+        auto text = a[2];
+        std::ranges::replace_if(text, [](char c) { return c == '\r' || c == '\n'; }, ' ');
+        return "-" + text + "\r\n";
+    }
+    if (sub == "LOG") {
+        _logger.log(log_level::warning, "DEBUG LOG", {{"message", a[2].substr(0, 1024)}});
+        return s._writer.simple_string("OK");
+    }
+    if (sub == "PROTOCOL") {
+        if (auto r = redis_debug::protocol_reply(a[2], s._writer.version())) {
+            return *r;
+        }
+        return s._writer.error(std::string(redis_debug::k_protocol_error));
+    }
+    // OBJECT <key>: the key's encoding, idle time and RDB length, read
+    // with the same commands a client would use.
+    const auto& key = a[2];
+    const auto encoding =
+        parse_resp2_reply(execute_command(s, "OBJECT", {{"OBJECT", "ENCODING", key}}));
+    if (!encoding || encoding->_kind != redis_reply_kind::bulk) {
+        return encoding && encoding->_kind == redis_reply_kind::error
+                   ? "-" + encoding->_text + "\r\n"
+                   : s._writer.error("ERR no such key");
+    }
+    const auto idle =
+        parse_resp2_reply(execute_command(s, "OBJECT", {{"OBJECT", "IDLETIME", key}}));
+    const auto dump = parse_resp2_reply(execute_command(s, "DUMP", {{"DUMP", key}}));
+    std::string value;
+    if (encoding->_text == "int") {
+        if (auto v = parse_resp2_reply(execute_command(s, "GET", {{"GET", key}}));
+            v && v->_kind == redis_reply_kind::bulk) {
+            value = v->_text;
+        }
+    }
+    // A DUMP payload is the type byte, the value, the RDB version (2
+    // bytes) and the CRC (8): Redis's serializedlength is the value alone.
+    const std::uint64_t serialized =
+        dump && dump->_kind == redis_reply_kind::bulk && dump->_text.size() > 11
+            ? dump->_text.size() - 11
+            : 0;
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    return s._writer.simple_string(redis_debug::object_line(
+        encoding->_text, value, serialized,
+        idle && idle->_kind == redis_reply_kind::integer ? idle->_integer : 0, now));
+}
+
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::handle_memory(session& s, const resp_command& cmd)
     -> std::string {
@@ -13801,6 +13921,9 @@ auto redis_front_end<Host, Logger, Metrics>::config_value(const redis_config_par
     }
     if (n == "tls-ca-cert-file") {
         return _config._tls_ca_path;
+    }
+    if (n == "enable-debug-command") {
+        return _config._enable_debug_command;
     }
     if (n == "tls-auth-clients") {
         return _config._require_client_cert ? "yes" : "no";

@@ -14,6 +14,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/redis/redis_client_info.hpp>
+#include <kythira/redis/redis_debug.hpp>
 #include <kythira/redis/redis_info_fields.hpp>
 #include <kythira/redis/redis_latency.hpp>
 #include <kythira/redis/redis_lolwut.hpp>
@@ -346,4 +347,54 @@ BOOST_AUTO_TEST_CASE(monitor_backlog_keeps_each_collectors_lines) {
     BOOST_CHECK(b.take("a", 100, t0 + std::chrono::seconds{6}).at(0) == "x");
     b.forget("a");
     BOOST_CHECK(!b.any());
+}
+
+// DEBUG (task 45): the answers Redis 7.4.12 gave, recorded with
+// enable-debug-command yes.
+BOOST_AUTO_TEST_CASE(debug_answers_are_redis_answers) {
+    namespace d = kythira::redis_debug;
+    const std::map<std::string, std::pair<std::string, std::string>> want{
+        {"string", {"$11\r\nHello World\r\n", "$11\r\nHello World\r\n"}},
+        {"integer", {":12345\r\n", ":12345\r\n"}},
+        {"double", {"$5\r\n3.141\r\n", ",3.141\r\n"}},
+        {"null", {"$-1\r\n", "_\r\n"}},
+        {"array", {"*3\r\n:0\r\n:1\r\n:2\r\n", "*3\r\n:0\r\n:1\r\n:2\r\n"}},
+        {"set", {"*3\r\n:0\r\n:1\r\n:2\r\n", "~3\r\n:0\r\n:1\r\n:2\r\n"}},
+        {"map",
+         {"*6\r\n:0\r\n:0\r\n:1\r\n:1\r\n:2\r\n:0\r\n",
+          "%3\r\n:0\r\n#f\r\n:1\r\n#t\r\n:2\r\n#f\r\n"}},
+        {"push",
+         {"-ERR RESP2 is not supported by this command\r\n",
+          "$40\r\nSome real reply following the push reply\r\n>2\r\n$16\r\nserver-cpu-usage\r\n:"
+          "42\r\n"}},
+        {"verbatim",
+         {"$25\r\nThis is a verbatim\nstring\r\n", "=29\r\ntxt:This is a verbatim\nstring\r\n"}},
+        {"true", {":1\r\n", "#t\r\n"}},
+        {"false", {":0\r\n", "#f\r\n"}},
+    };
+    for (const auto& [type, replies] : want) {
+        BOOST_CHECK_EQUAL(d::protocol_reply(type, 2).value_or("?"), replies.first);
+        BOOST_CHECK_EQUAL(d::protocol_reply(type, 3).value_or("?"), replies.second);
+    }
+    BOOST_CHECK(!d::protocol_reply("x", 2));
+    BOOST_CHECK_EQUAL(d::protocol_reply("BIGNUM", 3).value_or("?"),
+                      "(1234567999999999999999999999999999999\r\n");
+    // Bounds and kinds.
+    BOOST_REQUIRE(d::find("SLEEP") != nullptr);
+    BOOST_CHECK(d::find("SLEEP")->min == 3 && d::find("SLEEP")->max == 3);
+    BOOST_CHECK(d::find("RELOAD")->what == d::kind::refused);
+    BOOST_CHECK(d::find("CHANGE-REPL-ID")->what == d::kind::refused);
+    BOOST_CHECK(d::find("SET-ACTIVE-EXPIRE")->what == d::kind::inert);
+    BOOST_CHECK(d::find("JMAP") == nullptr);
+    BOOST_CHECK_EQUAL(d::k_help.size(), 110U);
+    // OBJECT's line: Redis's fields; shared integers below 10000.
+    const std::int64_t now = 1798833607;
+    BOOST_CHECK_EQUAL(d::object_line("embstr", "", 3, 0, now),
+                      "Value at:0x0 refcount:1 encoding:embstr serializedlength:3 lru:" +
+                          std::to_string(now & 0xFFFFFF) + " lru_seconds_idle:0");
+    BOOST_CHECK_EQUAL(d::object_line("int", "123", 2, 5, now),
+                      "Value at:0x0 refcount:2147483647 encoding:int serializedlength:2 lru:0 "
+                      "lru_seconds_idle:" +
+                          std::to_string(now & 0xFFFFFF));
+    BOOST_CHECK(d::object_line("int", "10000", 3, 0, now).find("refcount:1 ") != std::string::npos);
 }

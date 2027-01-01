@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
@@ -718,6 +719,23 @@ auto from_env() -> node_options {
                get_opt("KYTHIRA_REDIS_LATENCY_MONITOR_THRESHOLD_MS", "0"));
     g._allow_flush =
         to_bool("KYTHIRA_REDIS_ALLOW_FLUSH", get_opt("KYTHIRA_REDIS_ALLOW_FLUSH", "false"));
+    {
+        // DEBUG (task 45, D19): Redis 7's enable-debug-command.
+        auto v = get_opt("KYTHIRA_REDIS_ENABLE_DEBUG", "off");
+        std::ranges::transform(v, v.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (v == "on" || v == "yes" || v == "true" || v == "1") {
+            g._enable_debug_command = "yes";
+        } else if (v == "off" || v == "no" || v == "false" || v == "0") {
+            g._enable_debug_command = "no";
+        } else if (v == "local") {
+            g._enable_debug_command = "local";
+        } else {
+            throw std::invalid_argument(
+                "redis_gateway_node: KYTHIRA_REDIS_ENABLE_DEBUG must be on, off or local, got '" +
+                v + "'");
+        }
+    }
 #if defined(KYTHIRA_REDIS_GATEWAY_NO_DATA_TYPES)
     // CONFIG_REDIS_GATEWAY_DATA_TYPES=n: the commands from before the
     // redis-general-data-types spec only, at format level 2.

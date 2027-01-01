@@ -64,6 +64,7 @@
 #include <kythira/redis/redis_bulk_copy.hpp>
 #include <kythira/redis/redis_psync.hpp>
 #include <kythira/redis/redis_client_info.hpp>
+#include <kythira/redis/redis_debug.hpp>
 #include <kythira/redis/redis_monitor.hpp>
 #include <kythira/redis/redis_config_params.hpp>
 #include <kythira/redis/redis_latency.hpp>
@@ -219,6 +220,15 @@ struct redis_gateway_config {
     /// many milliseconds are latency samples; 0, as Redis's default
     /// `latency-monitor-threshold`, records none.
     std::uint64_t _latency_monitor_threshold_ms = 0;
+    /// `DEBUG` (task 45, Requirement 45.8, D19): Redis 7's
+    /// `enable-debug-command`, `no` (the default), `yes`, or `local` for
+    /// loopback connections only (KYTHIRA_REDIS_ENABLE_DEBUG).
+    std::string _enable_debug_command = "no";
+    /// `SHUTDOWN` (task 45, Requirement 45.7): stops the process this
+    /// gateway runs in the way its stop signal does (the node drains,
+    /// then stops); unset where the host process owns the stop, in which
+    /// case SHUTDOWN answers an error.
+    std::function<void()> _shutdown;
     /// `FLUSHDB` and `FLUSHALL` refuse unless this is on (task 13,
     /// Requirement 8.3): a typed accident on a shared cache is an outage.
     bool _allow_flush = false;
@@ -1246,6 +1256,8 @@ protected:
     auto handle_usage(session& s, const resp_command& cmd) -> std::string;
     auto handle_internal_usage(session& s, const resp_command& cmd) -> std::string;
     auto handle_memory(session& s, const resp_command& cmd) -> std::string;
+    /// `DEBUG` (task 45): see redis_debug.hpp.
+    auto handle_debug(session& s, const resp_command& cmd) -> std::string;
     /// `MEMORY STATS|DOCTOR|MALLOC-STATS|PURGE|HELP` (task 45).
     auto memory_report(session& s, const std::string& sub) -> std::string;
     /// This node's replicas' keys, keys with a deadline and value bytes.
@@ -2556,6 +2568,11 @@ private:
     /// `KYTHIRA.CLIENTS MONITOR <token>`, which also keeps this gateway's
     /// backlog there alive.
     auto handle_monitor(session& s) -> std::string;
+    /// `SHUTDOWN` and `FAILOVER` (Requirement 45.7), as Redis 7.4 parses
+    /// them: SHUTDOWN stops this node through `_shutdown`; FAILOVER moves
+    /// the leadership of every group this node leads to another voter.
+    auto handle_shutdown(session& s, const resp_command& cmd) -> std::string;
+    auto handle_failover(session& s, const resp_command& cmd) -> std::string;
     auto monitor_stop(session& s) -> void;
     [[nodiscard]] auto monitoring() const -> bool {
         return _monitor_count.load(std::memory_order_relaxed) != 0 || _monitor_backlog.any();

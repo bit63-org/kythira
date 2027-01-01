@@ -83,6 +83,7 @@ struct gateway_env {
         "KYTHIRA_REDIS_SLOWLOG_SLOWER_THAN_US",
         "KYTHIRA_REDIS_SLOWLOG_MAX_LEN",
         "KYTHIRA_REDIS_LATENCY_MONITOR_THRESHOLD_MS",
+        "KYTHIRA_REDIS_ENABLE_DEBUG",
         "KYTHIRA_WIRE_SERIALIZER",
         "KYTHIRA_CACHE_PERSISTENCE",
         "KYTHIRA_CACHE_DATA_DIR",
@@ -188,6 +189,19 @@ BOOST_AUTO_TEST_CASE(opt_in_false_is_refused) {
 BOOST_AUTO_TEST_CASE(malformed_opt_in_is_refused) {
     gateway_env env;
     ::setenv("KYTHIRA_ALLOW_PLAINTEXT_RAFT", "maybe", 1);
+    BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
+}
+
+// DEBUG (task 45): off by default, as Redis 7's enable-debug-command.
+BOOST_AUTO_TEST_CASE(enable_debug_is_off_unless_asked) {
+    gateway_env env;
+    ::setenv("KYTHIRA_RAFT_BIND", "127.0.0.1", 1);
+    BOOST_TEST(from_env()._gateway._enable_debug_command == "no");
+    ::setenv("KYTHIRA_REDIS_ENABLE_DEBUG", "on", 1);
+    BOOST_TEST(from_env()._gateway._enable_debug_command == "yes");
+    ::setenv("KYTHIRA_REDIS_ENABLE_DEBUG", "LOCAL", 1);
+    BOOST_TEST(from_env()._gateway._enable_debug_command == "local");
+    ::setenv("KYTHIRA_REDIS_ENABLE_DEBUG", "sometimes", 1);
     BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
 }
 

@@ -132,6 +132,8 @@ auto main(int argc, char** argv) -> int {
     std::signal(SIGINT, kythira::redis_node::on_signal);
     std::signal(SIGTERM, kythira::redis_node::on_signal);
     std::signal(SIGPIPE, SIG_IGN);
+    // SHUTDOWN (task 45) stops the node as SIGTERM does.
+    opt._gateway._shutdown = [] { kythira::redis_node::on_signal(SIGTERM); };
 
     try {
         switch (opt._serializer) {
