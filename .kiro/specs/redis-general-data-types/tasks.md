@@ -412,7 +412,7 @@ is extended as the rest land.
     harness)
   - _Requirements: 34.1-34.5, 34.7_
 
-- [ ] 33. Keyspace migration
+- [x] 33. Keyspace migration
   - `KYTHIRA.KEYSPACE MIGRATE TO slot|ordered`: catalog state, dual
     reads, transactional writes and batched copy, cut-over; tests in both
     directions under a workload, on co-located and split clusters

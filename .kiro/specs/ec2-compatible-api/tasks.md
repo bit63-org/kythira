@@ -52,7 +52,7 @@ is one PR unless noted.
     (GCC 13+, Clang 19+). Still open: Terraform's recording, which needs a
     much larger stub and joins task 18's Terraform suite.
 
-- [ ] 2. EC2 query protocol codec
+- [x] 2. EC2 query protocol codec
   - Core `aws_ec2_protocol.hpp`: `Name.N` flattening, EC2 response and
     error documents, reusing the query codec's form decoder, XML writer
     and marker sealer; unit tests against the recorded evidence and a
@@ -272,7 +272,7 @@ is one PR unless noted.
     `lease_grant` record, KMS-wrapped volume keys), and the fleet drain
     repeating `reconnecting` to each new leader until its deadline.
 
-- [ ] 10. VPCs, subnets, route tables and network interfaces
+- [x] 10. VPCs, subnets, route tables and network interfaces
   - `CreateVpc` / `DeleteVpc` with VNIs and `CREATE_NETWORK` /
     `DELETE_NETWORK`; primary and secondary IPv4 blocks and one IPv6 /56
     (`AssociateVpcCidrBlock`, `DisassociateVpcCidrBlock`); default VPC
@@ -521,6 +521,9 @@ is one PR unless noted.
   - `CreateSnapshots` (an instance's volumes at one cut) and
     `CreateImage` (`NoReboot` as a crash-consistent cut), moved from
     task 12 on December 31, 2026
+  - The network publisher (task 10) called from the launch workflow's
+    attach and detach steps and from `AttachNetworkInterface` /
+    `DetachNetworkInterface`, moved from task 10 on January 1, 2027
   - The refusals of Requirement 14 and the empty describes for refused
     features
   - _Requirements: 5.6, 7.1-7.8, 8.2, 9.2, 14.1, 14.2_

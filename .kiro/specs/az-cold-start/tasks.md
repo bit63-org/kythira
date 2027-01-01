@@ -83,7 +83,7 @@ noted.
     BIOS `AcPwrRcvryDelay` attributes are not used: a vendor path for
     BMCs without `PowerOnDelaySeconds` can follow if real hosts need it
 
-- [ ] 4. LKG boot for Kythira host image hosts
+- [x] 4. LKG boot for Kythira host image hosts
   - Boot-cache partition, LKG promotion after quote and checks, keep two;
     boot LKG when unchanged or boot layer unreachable for 30 s; amend
     metal Requirement 4 in its spec

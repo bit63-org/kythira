@@ -92,12 +92,12 @@ Reference material to read before starting:
   - Closed December 12, 2026: Clark chose not to adopt -O1 on the g++
     legs alone, so the Test step is not measured.
 
-- [ ] 3. (Not needed: no level adopted.) Tests that fail only at the lower level (Requirement 4)
+- [x] 3. (Not needed: no level adopted.) Tests that fail only at the lower level (Requirement 4)
   - Investigate each; fix real races and undefined behaviour; opt back only
     tests that genuinely need speed, with a comment.
   - _Requirements: 4.1, 4.2_
 
-- [ ] 4. (Not needed: the gate failed.) Adopt in CI, if the gate passed (Requirement 5.1, 5.2, 3.2)
+- [x] 4. (Not needed: the gate failed.) Adopt in CI, if the gate passed (Requirement 5.1, 5.2, 3.2)
   - Pass the level in `Build & Test`, `no-folly`, `config-variants`,
     `future-backend-compat` (keeping one `future-backend-compat` leg at
     `default` if the matrix allows); `--expect` it in
@@ -113,7 +113,7 @@ Reference material to read before starting:
   - Done December 12, 2026: "Test optimization level" in
     `doc/ci_build_cache.md`; outcome in `doc/TODO.md`; spec closed here.
 
-- [ ] 6. (Not needed: nothing adopted.) Confirm on `main`
+- [x] 6. (Not needed: nothing adopted.) Confirm on `main`
   - First warm `main` run after adoption: Build and Test step times per leg
     against the run before the switch; record here.
   - _Requirements: 1.5_
