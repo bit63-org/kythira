@@ -518,6 +518,59 @@ BOOST_AUTO_TEST_CASE(sorted_set_pops_wake_on_a_write, *boost::unit_test::timeout
     BOOST_TEST(c.blocked(1) == 0);
 }
 
+// XREAD BLOCK (task 39) parks as the pops do, with `$` resolved when it
+// arrives; streams need format level 9 on both groups.
+BOOST_AUTO_TEST_CASE(xread_block_wakes_on_an_xadd, *boost::unit_test::timeout(120)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_stream_level) {
+        return;
+    }
+    cluster c;
+    c.ready();
+    const auto level = std::to_string(gateway_type::k_node_format_level);
+    for (const auto& [group, key] : {std::pair<group_id_type, std::string>{1, "a"}, {2, "q"}}) {
+        resp_client peer(c.port(c.leader_of(group)));
+        BOOST_REQUIRE_EQUAL(peer.call({"AUTH", "kythira-internal", "internal-secret"}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(peer.call({"KYTHIRA.FORMAT", "GATE", level, key}), "+OK\r\n");
+    }
+    for (node_id_t n = 1; n <= k_nodes; ++n) {
+        auto r = c.client(n);
+        for (const std::string key : {"a", "q"}) {
+            BOOST_REQUIRE(c.await([&] { return r->call({"XLEN", key}) == ":0\r\n"; }, 10s));
+        }
+    }
+    auto w = c.client(3);
+    BOOST_TEST(w->call({"XADD", "qs", "1-0", "f", "old"}) == bulk("1-0"));
+    {
+        // `$` is what "qs" held when XREAD arrived; "ka" is on group 1.
+        blocked_call b(c, 1, {"XREAD", "BLOCK", "0", "STREAMS", "ka", "qs", "$", "$"});
+        BOOST_REQUIRE(c.await([&] { return c.blocked(1) == 1; }, 5s));
+        std::this_thread::sleep_for(200ms);
+        BOOST_TEST(!b.ready());
+        BOOST_TEST(w->call({"XADD", "qs", "2-0", "f", "new"}) == bulk("2-0"));
+        BOOST_TEST(
+            b.get() ==
+            arr({arr({bulk("qs"), arr({arr({bulk("2-0"), arr({bulk("f"), bulk("new")})})})})}));
+    }
+    // Entries already past the ID answer at once.
+    BOOST_TEST(w->call({"XREAD", "BLOCK", "0", "STREAMS", "qs", "1-0"}) ==
+               arr({arr({bulk("qs"), arr({arr({bulk("2-0"), arr({bulk("f"), bulk("new")})})})})}));
+    // A timeout answers null; a type error does not wait.
+    auto cl = c.client(1);
+    BOOST_TEST(cl->call({"XREAD", "BLOCK", "100", "STREAMS", "qs", "$"}) == "*-1\r\n");
+    BOOST_TEST(cl->call({"SET", "str", "v"}) == "+OK\r\n");
+    BOOST_TEST(cl->call({"XREAD", "BLOCK", "0", "STREAMS", "str", "$"}).rfind("-WRONGTYPE", 0) ==
+               0);
+    BOOST_TEST(cl->call({"XREAD", "BLOCK", "-1", "STREAMS", "qs", "$"}) ==
+               "-ERR timeout is negative\r\n");
+    // RESP3: a map of streams, and RESP3's null on a timeout.
+    auto r3 = std::make_unique<resp_client>(c.port(1));
+    BOOST_TEST(r3->call({"HELLO", "3", "AUTH", "farm", "farm-secret"}).rfind('%', 0) == 0);
+    BOOST_TEST(r3->call({"XREAD", "BLOCK", "100", "STREAMS", "qs", "$"}) == "_\r\n");
+    BOOST_TEST(r3->call({"XREAD", "STREAMS", "qs", "1-0"}) ==
+               "%1\r\n$2\r\nqs\r\n*1\r\n*2\r\n$3\r\n2-0\r\n*2\r\n$1\r\nf\r\n$3\r\nnew\r\n");
+    BOOST_TEST(c.blocked(1) == 0);
+}
+
 BOOST_AUTO_TEST_CASE(a_client_that_disconnects_while_blocked_takes_nothing,
                      *boost::unit_test::timeout(120)) {
     cluster c;

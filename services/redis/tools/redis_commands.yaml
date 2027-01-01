@@ -2453,7 +2453,7 @@ commands:
     acl: [read, stream, slow, blocking]
     keys: [0, 0, 0]
     path: M
-    status: planned
+    status: shipped
     task: 39
   - name: XINFO
     id: 268
@@ -2464,6 +2464,6 @@ commands:
     acl: [slow]
     keys: [0, 0, 0]
     path: R
-    status: planned
+    status: shipped
     task: 39
 retired: []

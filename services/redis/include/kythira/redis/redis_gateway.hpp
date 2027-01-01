@@ -1260,6 +1260,13 @@ protected:
     /// evaluated on the entry handle.
     auto handle_stream(session& s, const redis_command_info& info, const resp_command& cmd)
         -> std::string;
+    /// `XREAD` (task 39): each stream read where it lives, and with
+    /// `BLOCK` parked as the blocking pops are, its `$` resolved first.
+    auto handle_xread(session& s, const resp_command& cmd) -> std::string;
+    /// One single-key stream read (`argv`), here or at the key's node, as
+    /// a reply tree; the string is an error reply already rendered.
+    auto stream_read(session& s, const std::vector<std::string>& argv)
+        -> std::variant<redis_reply, std::string>;
     /// The geo commands (task 38, Requirement 39): `GEOADD` as the `ZADD`
     /// of its geohash scores; reads and searches computed here on the set
     /// as this front end reads it; the stores proposed as an explicit store

@@ -180,6 +180,9 @@ BOOST_AUTO_TEST_CASE(typed_commands_need_their_level_inside_a_script,
     (void)sm.apply(gate(k_redis_zset_level), ++index);
     BOOST_CHECK(run("return redis.pcall('ZADD', KEYS[1], 1, 'm')") == redis_reply::integer(1));
     BOOST_CHECK(run("return redis.pcall('XLEN', 'k')") == refusal);
+    (void)sm.apply(gate(k_redis_stream_level), ++index);
+    BOOST_CHECK(run("return redis.pcall('XADD', 'x', '1-1', 'f', 'v')").is_error());
+    BOOST_CHECK(run("return redis.pcall('XLEN', KEYS[1])")._text.starts_with("WRONGTYPE"));
 }
 
 BOOST_AUTO_TEST_CASE(redis_call_runs_the_appliers, *boost::unit_test::timeout(30)) {

@@ -1367,16 +1367,49 @@ BOOST_AUTO_TEST_CASE(sorted_sets_in_multi_across_groups_and_in_scripts,
                         "'a/undeclared')",
                         "1", "a/geo"})
                     .find("non local key") != std::string::npos);
-    // Streams (task 39a) reach MULTI and scripts with task 39b; until then
-    // both refuse them outright.
+    // Streams (task 39) in MULTI, across both groups as one transaction,
+    // and in scripts, with Redis 7.4.12's replies.
     if constexpr (kythira::k_redis_format_level >= kythira::k_redis_stream_level) {
         BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
-        BOOST_CHECK_EQUAL(r.call({"XADD", "a/s", "1-1", "f", "v"}),
-                          "-ERR XADD is not supported inside MULTI on this gateway\r\n");
-        BOOST_CHECK(r.call({"EXEC"}).starts_with("-EXECABORT"));
-        BOOST_CHECK(
-            r.call({"EVAL", "return redis.call('XADD', KEYS[1], '1-1', 'f', 'v')", "1", "a/s"})
-                .find("not allowed from script") != std::string::npos);
-        BOOST_CHECK_EQUAL(r.call({"EXISTS", "a/s"}), ":0\r\n");
+        for (const std::vector<std::string>& queued :
+             {std::vector<std::string>{"XADD", "a/s", "1-1", "f", "v"},
+              {"XADD", "z/s", "2-0", "g", "w"},
+              {"XRANGE", "a/s", "-", "+"},
+              {"XREAD", "STREAMS", "a/s", "z/s", "0", "0"},
+              {"XLEN", "z/s"},
+              {"XINFO", "STREAM", "z/s"}}) {
+            BOOST_CHECK_EQUAL(r.call(queued), "+QUEUED\r\n");
+        }
+        BOOST_CHECK_EQUAL(
+            r.call({"EXEC"}),
+            "*6\r\n$3\r\n1-1\r\n$3\r\n2-0\r\n*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$1\r\nv"
+            "\r\n*2\r\n*2\r\n$3\r\na/s\r\n*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n*2"
+            "\r\n$3\r\nz/s\r\n*1\r\n*2\r\n$3\r\n2-0\r\n*2\r\n$1\r\ng\r\n$1\r\nw\r\n:1\r\n*20\r\n$6"
+            "\r\nlength\r\n:1\r\n$15\r\nradix-tree-keys\r\n:1\r\n$16\r\nradix-tree-nodes\r\n:2\r\n$"
+            "17"
+            "\r\nlast-generated-id\r\n$3\r\n2-0\r\n$20\r\nmax-deleted-entry-id\r\n$3\r\n0-0\r\n$"
+            "13\r\n"
+            "entries-added\r\n:1\r\n$23\r\nrecorded-first-entry-id\r\n$3\r\n2-0\r\n$"
+            "6\r\ngroups\r\n:0"
+            "\r\n$11\r\nfirst-entry\r\n*2\r\n$3\r\n2-0\r\n*2\r\n$1\r\ng\r\n$1\r\nw\r\n$10\r\nlast-"
+            "entry\r\n*2\r\n$3\r\n2-0\r\n*2\r\n$1\r\ng\r\n$1\r\nw\r\n");
+        BOOST_CHECK_EQUAL(r.call({"XLEN", "z/s"}), ":1\r\n");
+        BOOST_CHECK_EQUAL(
+            r.call({"EVAL",
+                    "redis.call('XADD', KEYS[1], '5-0', 'x', 'y') "
+                    "return redis.call('XREAD', 'STREAMS', KEYS[1], '1-1')",
+                    "1", "a/s"}),
+            "*1\r\n*2\r\n$3\r\na/s\r\n*1\r\n*2\r\n$3\r\n5-0\r\n*2\r\n$1\r\nx\r\n$1\r\ny\r\n");
+        // `*` takes the script record's command time, the same on every
+        // replica.
+        BOOST_CHECK_EQUAL(
+            r.call({"EVAL",
+                    "return redis.call('XADD', KEYS[1], 'MAXLEN', '1', '*', 'x', 'y') ~= false",
+                    "1", "a/s"}),
+            ":1\r\n");
+        BOOST_CHECK_EQUAL(r.call({"EVAL", "return redis.call('XLEN', KEYS[1])", "1", "a/s"}),
+                          ":1\r\n");
+        BOOST_CHECK(r.call({"EVAL", "return redis.call('XINFO', 'STREAM', KEYS[1])", "1", "a/s"})
+                        .starts_with("*20\r\n$6\r\nlength\r\n:1\r\n"));
     }
 }

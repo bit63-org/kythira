@@ -282,3 +282,113 @@ BOOST_AUTO_TEST_CASE(stream_records_wait_for_level_9) {
                 redis_v3_apply_result(redis_v3_apply_status::refused_before_gate));
     BOOST_CHECK(f.sm.lookup("s") == nullptr);
 }
+
+// XINFO's checks before the key (subcommand, arity, HELP) and its answers
+// on a stream, RESP2-flat where Redis's map is; every text from Redis 7.4.
+BOOST_AUTO_TEST_CASE(xinfo_answers_as_redis_does) {
+    fixture f;
+    BOOST_TEST((f.run({"XADD", "s", "1-1", "a", "1"}) == redis_reply::bulk("1-1")));
+    BOOST_TEST((f.run({"XADD", "s", "2-1", "b", "2", "c", "3"}) == redis_reply::bulk("2-1")));
+    BOOST_TEST((f.run({"XDEL", "s", "1-1"}) == redis_reply::integer(1)));
+    const auto pre = [](std::vector<std::string> a) {
+        return redis_stream_detail::xinfo_precheck(a);
+    };
+    BOOST_TEST(!pre({"XINFO", "STREAM", "s"}).has_value());
+    BOOST_TEST(!pre({"XINFO", "groups", "s"}).has_value());
+    BOOST_TEST(
+        (*pre({"XINFO", "NOPE", "s"}) == error("ERR unknown subcommand 'NOPE'. Try XINFO HELP.")));
+    BOOST_TEST((*pre({"XINFO", "STREAM"}) ==
+                error("ERR wrong number of arguments for 'xinfo|stream' command")));
+    BOOST_TEST((*pre({"XINFO", "help", "x"}) ==
+                error("ERR wrong number of arguments for 'xinfo|help' command")));
+    BOOST_TEST(pre({"XINFO", "HELP"})->_elements.size() == 9U);
+
+    const auto info = [&](std::vector<std::string> args) {
+        return f.sm.evaluate_read(redis_command_id::xinfo, args[1], args, 1000);
+    };
+    const auto entry = [](std::string id, std::vector<std::string> fields) {
+        std::vector<redis_reply> fs;
+        for (auto& x : fields) {
+            fs.push_back(redis_reply::bulk(std::move(x)));
+        }
+        return redis_reply::array({redis_reply::bulk(std::move(id)), redis_reply::array(fs)});
+    };
+    const auto head = [](std::int64_t len) {
+        return std::vector<redis_reply>{redis_reply::bulk("length"),
+                                        redis_reply::integer(len),
+                                        redis_reply::bulk("radix-tree-keys"),
+                                        redis_reply::integer(1),
+                                        redis_reply::bulk("radix-tree-nodes"),
+                                        redis_reply::integer(2),
+                                        redis_reply::bulk("last-generated-id"),
+                                        redis_reply::bulk("2-1"),
+                                        redis_reply::bulk("max-deleted-entry-id"),
+                                        redis_reply::bulk("1-1"),
+                                        redis_reply::bulk("entries-added"),
+                                        redis_reply::integer(2),
+                                        redis_reply::bulk("recorded-first-entry-id"),
+                                        redis_reply::bulk("2-1")};
+    };
+    auto basic = head(1);
+    for (const auto& r : {redis_reply::bulk("groups"), redis_reply::integer(0),
+                          redis_reply::bulk("first-entry"), entry("2-1", {"b", "2", "c", "3"}),
+                          redis_reply::bulk("last-entry"), entry("2-1", {"b", "2", "c", "3"})}) {
+        basic.push_back(r);
+    }
+    BOOST_TEST((info({"STREAM", "s"}) == redis_reply::map(basic)));
+    auto full = head(1);
+    for (const auto& r :
+         {redis_reply::bulk("entries"), redis_reply::array({entry("2-1", {"b", "2", "c", "3"})}),
+          redis_reply::bulk("groups"), redis_reply::array({})}) {
+        full.push_back(r);
+    }
+    BOOST_TEST((info({"STREAM", "s", "FULL"}) == redis_reply::map(full)));
+    BOOST_TEST((info({"STREAM", "s", "full", "count", "-1"}) == redis_reply::map(full)));
+    BOOST_TEST((info({"STREAM", "s", "FULL", "COUNT", "x"}) ==
+                error("ERR value is not an integer or out of range")));
+    BOOST_TEST((info({"STREAM", "s", "COUNT", "1"}) ==
+                error("ERR unknown subcommand or wrong number of arguments for 'STREAM'. Try "
+                      "XINFO HELP.")));
+    BOOST_TEST((info({"STREAM", "none"}) == error("ERR no such key")));
+    BOOST_TEST((info({"GROUPS", "s"}) == redis_reply::array({})));
+    BOOST_TEST((info({"CONSUMERS", "s", "g"}) ==
+                error("NOGROUP No such consumer group 'g' for key name 's'")));
+}
+
+// XREAD's argument errors in Redis's order, and its IDs.
+BOOST_AUTO_TEST_CASE(xread_parses_as_redis_does) {
+    using namespace redis_stream_detail;
+    const auto parse = [](std::vector<std::string> a) { return parse_xread(a); };
+    const auto err = [&](std::vector<std::string> a) {
+        auto p = parse(std::move(a));
+        return std::holds_alternative<redis_reply>(p) ? std::get<redis_reply>(p)._text
+                                                      : std::string("(parsed)");
+    };
+    auto ok = parse({"XREAD", "count", "-5", "BLOCK", "0", "STREAMS", "a", "b", "$", "1"});
+    BOOST_REQUIRE(std::holds_alternative<xread_query>(ok));
+    const auto& q = std::get<xread_query>(ok);
+    BOOST_TEST(q._count == 0);
+    BOOST_TEST(q._block.value_or(-1) == 0);
+    BOOST_TEST((q._keys == std::vector<std::string>{"a", "b"}));
+    BOOST_TEST((q._ids == std::vector<std::string>{"$", "1"}));
+    BOOST_TEST(err({"XREAD", "STREAMS", "a", "b", "0"}) ==
+               "ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be "
+               "specified.");
+    BOOST_TEST(err({"XREAD", "COUNT", "x", "STREAMS", "a", "0"}) ==
+               "ERR value is not an integer or out of range");
+    BOOST_TEST(err({"XREAD", "BLOCK", "-1", "STREAMS", "a", "0"}) == "ERR timeout is negative");
+    BOOST_TEST(err({"XREAD", "BLOCK", "1.5", "STREAMS", "a", "0"}) ==
+               "ERR timeout is not an integer or out of range");
+    BOOST_TEST(err({"XREAD", "GROUP", "g", "c", "STREAMS", "a", "0"}) ==
+               "ERR The GROUP option is only supported by XREADGROUP. You called XREAD instead.");
+    BOOST_TEST(err({"XREAD", "NOACK", "STREAMS", "a", "0"}) ==
+               "ERR The NOACK option is only supported by XREADGROUP. You called XREAD instead.");
+    BOOST_TEST(err({"XREAD", "FOO", "STREAMS", "a", "0"}) == "ERR syntax error");
+    BOOST_TEST(err({"XREAD", "COUNT", "1", "a", "0"}) == "ERR syntax error");
+    BOOST_TEST(std::get<redis_reply>(parse_xread_id(">"))._text ==
+               "ERR The > ID can be specified only when calling XREADGROUP using the GROUP "
+               "<group> <consumer> option.");
+    BOOST_TEST(std::get<redis_reply>(parse_xread_id("x"))._text == k_invalid_id);
+    BOOST_TEST(std::get<redis_reply>(parse_xread_id("-"))._text == k_invalid_id);
+    BOOST_TEST(std::get<redis_stream_id>(parse_xread_id("5")).text() == "5-0");
+}

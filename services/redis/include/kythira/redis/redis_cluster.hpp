@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <iterator>
 #include <cstddef>
 #include <cstdint>
@@ -64,7 +65,8 @@ template<typename Range>
 /// numkeys key...`, `LMPOP`/`SINTERCARD` and the sorted-set `ZMPOP`,
 /// `ZUNION`, `ZINTER`, `ZDIFF` and `ZINTERCARD numkeys key...`, and the
 /// `Z*STORE destination numkeys key...` forms, and `GEORADIUS` and
-/// `GEORADIUSBYMEMBER` (the source and any `STORE` key). Another movable
+/// `GEORADIUSBYMEMBER` (the source and any `STORE` key), and `XREAD`'s
+/// streams (the first half of what follows `STREAMS`). Another movable
 /// command names no keys here. A malformed count names none either: the
 /// command's own parser refuses it.
 [[nodiscard]] inline auto command_keys(const redis_command_info& info,
@@ -79,6 +81,25 @@ template<typename Range>
         }
         if (const auto at = redis_geo::radius_store_key(argv)) {
             keys.emplace_back(argv[*at]);
+        }
+        return keys;
+    }
+    // The keys after `STREAMS`: the first half of what follows (task 39).
+    if (info.name == "XREAD") {
+        for (std::size_t i = 1; i < argv.size(); ++i) {
+            std::string word = argv[i];
+            for (auto& c : word) {
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            }
+            if (word == "STREAMS") {
+                const auto rest = argv.size() - i - 1;
+                if (rest % 2 == 0) {
+                    for (std::size_t k = i + 1; k <= i + rest / 2; ++k) {
+                        keys.emplace_back(argv[k]);
+                    }
+                }
+                break;
+            }
         }
         return keys;
     }

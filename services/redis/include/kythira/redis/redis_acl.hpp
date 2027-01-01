@@ -255,7 +255,8 @@ enum class acl_decision : std::uint8_t {
         std::string_view name;
         std::uint32_t bits;
     };
-    static constexpr std::array<entry, 21> k_subcommands{{
+    constexpr std::uint32_t xinfo_read = c::read | c::stream | c::slow;
+    static constexpr std::array<entry, 25> k_subcommands{{
         {"CLIENT|KILL", client_admin},
         {"CLIENT|LIST", client_admin},
         {"CLIENT|NO-EVICT", client_admin},
@@ -277,6 +278,10 @@ enum class acl_decision : std::uint8_t {
         {"SLOWLOG|HELP", c::slow},
         {"SLOWLOG|LEN", slowlog_admin},
         {"SLOWLOG|RESET", slowlog_admin},
+        {"XINFO|CONSUMERS", xinfo_read},
+        {"XINFO|GROUPS", xinfo_read},
+        {"XINFO|HELP", c::stream | c::slow},
+        {"XINFO|STREAM", xinfo_read},
     }};
     for (const auto& e : k_subcommands) {
         if (e.name == upper) {
