@@ -1645,6 +1645,18 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         }
         return handle_memory(s, cmd);
     }
+    if (upper == "MONITOR") {
+        // Reached only from EXEC (the gateway answers a client's own
+        // MONITOR; scripts refuse it): Redis refuses it there, as a client
+        // that must get a reply per command cannot stream.
+        if (auto e = arity(1, 1)) {
+            return *e;
+        }
+        if (auto e = authorize(s, upper, {})) {
+            return *e;
+        }
+        return s._writer.error("ERR MONITOR isn't allowed for DENY BLOCKING client");
+    }
     if (upper == "TIME") {
         if (auto e = arity(1, 1)) {
             return *e;
@@ -4145,9 +4157,10 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
                          info->id == static_cast<std::uint16_t>(redis_command_id::fcall_ro));
     // PING and ECHO touch no data and answer the same inside EXEC; Redis
     // queues them, and clients put them in a transaction to check the
-    // connection (go-redis's TxPipeline "supports custom command").
-    const bool keyless =
-        info != nullptr && !k_string_only_store && (upper == "PING" || upper == "ECHO");
+    // connection (go-redis's TxPipeline "supports custom command"). Redis
+    // queues MONITOR too, for EXEC to refuse (task 45).
+    const bool keyless = info != nullptr && !k_string_only_store &&
+                         (upper == "PING" || upper == "ECHO" || upper == "MONITOR");
     const bool queueable =
         script || keyless ||
         (keyed_group && serves(info) && (info->flags & redis_command_flag::no_multi) == 0 &&

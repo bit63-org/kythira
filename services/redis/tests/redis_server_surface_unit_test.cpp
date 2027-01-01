@@ -17,6 +17,8 @@
 #include <kythira/redis/redis_info_fields.hpp>
 #include <kythira/redis/redis_latency.hpp>
 #include <kythira/redis/redis_lolwut.hpp>
+#include <kythira/redis/redis_monitor.hpp>
+#include <kythira/redis/redis_command_ids.hpp>
 
 #include <array>
 #include <cstdint>
@@ -272,4 +274,76 @@ BOOST_AUTO_TEST_CASE(client_kill_parses_as_redis_does) {
     BOOST_CHECK(!redis_client_info::valid_name("a b"));
     BOOST_CHECK_EQUAL(redis_client_info::full_name({"CLIENT", "Info"}), "client|info");
     BOOST_CHECK_EQUAL(redis_client_info::full_name({"GET", "k"}), "get");
+}
+
+// MONITOR (task 45): the lines Redis 7.4.12 wrote for the same commands
+// (recorded against redis:7.4.12 with the times and address replaced).
+BOOST_AUTO_TEST_CASE(monitor_lines_are_redis_lines) {
+    namespace m = kythira::redis_monitor;
+    const auto at =
+        std::chrono::system_clock::time_point{std::chrono::microseconds{1798829065453064}};
+    BOOST_CHECK_EQUAL(
+        m::line(at, 0, "172.17.0.1:37722", "SET", {"SET", "k", "a b\"\n\x01\xc3\xa9"}),
+        "+1798829065.453064 [0 172.17.0.1:37722] \"SET\" \"k\" "
+        "\"a b\\\"\\n\\x01\\xc3\\xa9\"\r\n");
+    const auto at2 = std::chrono::system_clock::time_point{std::chrono::microseconds{5000007}};
+    BOOST_CHECK_EQUAL(m::line(at2, 0, "c:1", "AUTH", {"AUTH", "x", "y"}),
+                      "+5.000007 [0 c:1] \"AUTH\" \"(redacted)\" \"(redacted)\"\r\n");
+    BOOST_CHECK_EQUAL(m::line(at2, 0, "c:1", "AUTH", {"AUTH", "x"}),
+                      "+5.000007 [0 c:1] \"AUTH\" \"(redacted)\"\r\n");
+    BOOST_CHECK_EQUAL(
+        m::line(at2, 0, "c:1", "HELLO", {"HELLO", "3", "auth", "default", "pw", "SETNAME", "n"}),
+        "+5.000007 [0 c:1] \"HELLO\" \"3\" \"auth\" \"(redacted)\" \"(redacted)\" "
+        "\"SETNAME\" \"n\"\r\n");
+    BOOST_CHECK_EQUAL(m::quote("\t\r\a\b\\\x7f~"), "\"\\t\\r\\a\\b\\\\\\x7f~\"");
+    const auto hide = m::redacted(
+        "MIGRATE", {"MIGRATE", "h", "1", "", "0", "5", "COPY", "AUTH2", "u", "p", "KEYS", "a"});
+    BOOST_CHECK(!hide[7] && hide[8] && hide[9] && !hide[10] && !hide[11]);
+    BOOST_CHECK_EQUAL(m::line_time("+1798829065.453064 [0 x] \"PING\"\r\n"), 1798829065453064);
+    BOOST_CHECK_EQUAL(m::line_time("junk"), 0);
+
+    // What Redis hides: admin commands and admin subcommands.
+    const auto* client = kythira::find_redis_command("CLIENT");
+    BOOST_CHECK(m::shown("CLIENT", {"CLIENT", "setname", "n"}, client));
+    BOOST_CHECK(!m::shown("CLIENT", {"CLIENT", "kill", "ID", "1"}, client));
+    BOOST_CHECK(
+        !m::shown("CONFIG", {"CONFIG", "GET", "hz"}, kythira::find_redis_command("CONFIG")));
+    BOOST_CHECK(m::shown("ACL", {"ACL", "WHOAMI"}, kythira::find_redis_command("ACL")));
+    BOOST_CHECK(!m::shown("MONITOR", {"MONITOR"}, kythira::find_redis_command("MONITOR")));
+    BOOST_CHECK(m::shown("GET", {"GET", "k"}, kythira::find_redis_command("GET")));
+    BOOST_CHECK(!m::shown("NOSUCH", {"NOSUCH"}, nullptr));
+    // What a monitor may still run.
+    BOOST_CHECK(m::refused_while_monitoring("GET", kythira::find_redis_command("GET")));
+    BOOST_CHECK(m::refused_while_monitoring("PUBLISH", kythira::find_redis_command("PUBLISH")));
+    BOOST_CHECK(m::refused_while_monitoring("DBSIZE", kythira::find_redis_command("DBSIZE")));
+    BOOST_CHECK(!m::refused_while_monitoring("PING", kythira::find_redis_command("PING")));
+    BOOST_CHECK(!m::refused_while_monitoring("SCRIPT", kythira::find_redis_command("SCRIPT")));
+    BOOST_CHECK(
+        !m::refused_while_monitoring("SUBSCRIBE", kythira::find_redis_command("SUBSCRIBE")));
+}
+
+BOOST_AUTO_TEST_CASE(monitor_backlog_keeps_each_collectors_lines) {
+    using clock = kythira::redis_monitor::backlog::clock;
+    kythira::redis_monitor::backlog b(10, std::chrono::seconds{5});
+    const auto t0 = clock::now();
+    BOOST_CHECK(!b.any());
+    b.put("lost", t0);  // no collector yet
+    BOOST_CHECK(b.take("a", 100, t0).empty());
+    BOOST_CHECK(b.any());
+    b.put("1234", t0);
+    b.put("5678", t0);
+    BOOST_CHECK(b.take("b", 100, t0).empty());
+    b.put("9abc", t0);  // a now holds 12 bytes, past 10: the oldest goes
+    BOOST_CHECK_EQUAL(b.dropped(), 1U);
+    const auto a = b.take("a", 4, t0);
+    BOOST_REQUIRE_EQUAL(a.size(), 1U);
+    BOOST_CHECK_EQUAL(a[0], "5678");
+    BOOST_CHECK_EQUAL(b.take("a", 100, t0).at(0), "9abc");
+    BOOST_CHECK_EQUAL(b.take("b", 100, t0).at(0), "9abc");
+    // A collector that stops collecting is dropped after the lease.
+    b.take("a", 100, t0 + std::chrono::seconds{6});
+    b.put("x", t0 + std::chrono::seconds{6});
+    BOOST_CHECK(b.take("a", 100, t0 + std::chrono::seconds{6}).at(0) == "x");
+    b.forget("a");
+    BOOST_CHECK(!b.any());
 }

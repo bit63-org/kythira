@@ -124,6 +124,23 @@ public:
         boost::asio::write(_socket, boost::asio::buffer(out));
     }
 
+    /// The next reply, for a connection that streams (MONITOR).
+    auto read() -> std::string {
+        std::size_t len = 0;
+        while ((len = kythira::resp_reply_length(_buffer)) == 0) {
+            std::array<char, 65536> chunk{};
+            boost::system::error_code ec;
+            const auto n = _socket.read_some(boost::asio::buffer(chunk), ec);
+            if (ec) {
+                throw std::runtime_error("connection closed: " + ec.message());
+            }
+            _buffer.append(chunk.data(), n);
+        }
+        auto reply = _buffer.substr(0, len);
+        _buffer.erase(0, len);
+        return reply;
+    }
+
     /// Hangs up, waking a call blocked in a read on another thread.
     void hang_up() {
         boost::system::error_code ec;
@@ -837,6 +854,85 @@ BOOST_AUTO_TEST_CASE(client_list_kill_and_unblock_span_the_gateways,
     BOOST_TEST(q->call({"CLIENT", "GETREDIR"}) == ":-1\r\n");
     BOOST_TEST(q->call({"CLIENT", "NOPE"}) ==
                "-ERR unknown subcommand 'NOPE'. Try CLIENT HELP.\r\n");
+}
+
+// MONITOR (task 45, Requirement 45.4): a monitor on one gateway sees the
+// commands every gateway runs, as Redis 7.4 writes them, with secrets
+// redacted and admin commands hidden, and may no longer touch keys.
+BOOST_AUTO_TEST_CASE(monitor_streams_every_gateways_commands, *boost::unit_test::timeout(120)) {
+    cluster c;
+    c.ready();
+    auto mon = c.client(1, "ops");
+    auto farm = c.client(1);
+    auto ops = c.client(1, "ops");
+    BOOST_TEST(farm->call({"MONITOR"}).rfind("-NOPERM", 0) == 0);
+    BOOST_TEST(mon->call({"MONITOR"}) == "+OK\r\n");
+    // The next line naming `needle`, skipping others (the cluster's own
+    // probes), with the line's time and address checked and cut off.
+    const auto next = [&](const std::string& needle) {
+        for (int i = 0; i < 200; ++i) {
+            const auto l = mon->read();
+            if (l.find(needle) == std::string::npos) {
+                continue;
+            }
+            BOOST_TEST(l.starts_with("+"), l);
+            const auto close = l.find("] ");
+            BOOST_TEST(l.find(" [0 127.0.0.1:") != std::string::npos, l);
+            return l.substr(close + 2);
+        }
+        return std::string{"(not seen)"};
+    };
+    BOOST_TEST(farm->call({"SET", "mk", "a b\"\n\x01"}) == "+OK\r\n");
+    BOOST_TEST(next("\"mk\"") == "\"SET\" \"mk\" \"a b\\\"\\n\\x01\"\r\n");
+    BOOST_TEST(farm->call({"AUTH", "farm", "farm-secret"}) == "+OK\r\n");
+    BOOST_TEST(next("AUTH") == "\"AUTH\" \"(redacted)\" \"(redacted)\"\r\n");
+    // Admin commands and rejected ones are not shown: the next line is GET.
+    BOOST_TEST(ops->call({"CONFIG", "GET", "hz"}).starts_with("*2"));
+    BOOST_TEST(farm->call({"NOSUCH"}).starts_with("-ERR unknown command"));
+    BOOST_TEST(farm->call({"GET"}).starts_with("-ERR wrong number"));
+    BOOST_TEST(farm->call({"GET", "mk"}).starts_with("$"));
+    BOOST_TEST(next("\"") == "\"GET\" \"mk\"\r\n");
+    // Another gateway's commands reach this monitor.
+    auto far = c.client(3);
+    BOOST_TEST(far->call({"SET", "far-key", "v"}) == "+OK\r\n");
+    BOOST_TEST(next("far-key") == "\"SET\" \"far-key\" \"v\"\r\n");
+    // A monitor on node 2 sees node 1's commands too, and both see each
+    // of them once.
+    auto mon2 = c.client(2, "ops");
+    BOOST_TEST(mon2->call({"MONITOR"}) == "+OK\r\n");
+    // Node 1's backlog for node 2 exists from node 2's first collection.
+    std::this_thread::sleep_for(500ms);
+    BOOST_TEST(farm->call({"SET", "both", "1"}) == "+OK\r\n");
+    BOOST_TEST(next("both") == "\"SET\" \"both\" \"1\"\r\n");
+    for (int i = 0; i < 200; ++i) {
+        const auto l = mon2->read();
+        if (l.find("both") != std::string::npos) {
+            BOOST_TEST(l.ends_with("\"SET\" \"both\" \"1\"\r\n"), l);
+            break;
+        }
+    }
+    BOOST_TEST(farm->call({"SET", "once", "1"}) == "+OK\r\n");
+    BOOST_TEST(farm->call({"SET", "after", "1"}) == "+OK\r\n");
+    BOOST_TEST(next("once") == "\"SET\" \"once\" \"1\"\r\n");
+    BOOST_TEST(next("\"") == "\"SET\" \"after\" \"1\"\r\n");
+
+    // The monitor itself: its own command after its reply, keys refused,
+    // a second MONITOR answered with nothing, and flagged O.
+    BOOST_TEST(mon->call({"PING"}) == "+PONG\r\n");
+    BOOST_TEST(next("PING") == "\"PING\"\r\n");
+    BOOST_TEST(mon->call({"GET", "mk"}) == "-ERR Replica can't interact with the keyspace\r\n");
+    BOOST_TEST(mon->call({"PUBLISH", "c", "m"}) ==
+               "-ERR Replica can't interact with the keyspace\r\n");
+    mon->send({"MONITOR"});
+    BOOST_TEST(mon->call({"CLIENT", "SETNAME", "watcher"}) == "+OK\r\n");
+    BOOST_TEST(next("SETNAME") == "\"CLIENT\" \"SETNAME\" \"watcher\"\r\n");
+    const auto list = ops->call({"CLIENT", "LIST"});
+    BOOST_TEST(list.find("name=watcher age=") != std::string::npos, list);
+    BOOST_TEST(list.find(" flags=O db=0 ") != std::string::npos, list);
+    // RESET ends monitoring: keys are back, and nothing more streams.
+    BOOST_TEST(mon->call({"RESET"}) == "+RESET\r\n");
+    BOOST_TEST(mon->call({"AUTH", "ops", "ops-secret"}) == "+OK\r\n");
+    BOOST_TEST(mon->call({"GET", "mk"}).starts_with("$"));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

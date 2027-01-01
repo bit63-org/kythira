@@ -2377,6 +2377,22 @@ watch the gateway, without a client walking the keyspace.
   policies). `CLIENT PAUSE` is cluster-wide (*Copying keys in from a
   server*). `GETREDIR`, `TRACKINGINFO` and `CACHING` describe a connection
   that is not tracking; `CLIENT TRACKING` comes with client-side caching.
+- `MONITOR` (admin role) streams a line for every command any gateway
+  in the cluster runs, in Redis 7.4's form (`+<time> [0 <client
+  address>] "arg" ...`, with Redis's escaping). As in Redis, `AUTH`'s
+  and `HELLO AUTH`'s credentials print as `(redacted)`, commands and
+  subcommands flagged admin (`CONFIG`, `ACL SETUSER`, `CLIENT KILL`, ...)
+  and commands refused before running are not shown, `MULTI`'s commands
+  are shown when `EXEC` runs them, and the monitoring connection may no
+  longer read or write keys, publish or run scripts until `RESET`. A
+  monitor sees its own gateway's commands at once; every tenth of a
+  second its gateway collects the other gateways' lines (internal
+  `KYTHIRA.CLIENTS MONITOR`), each of which keeps up to 16 MiB of lines
+  for a monitoring gateway that collected within the last 5 seconds,
+  dropping the oldest past that. Lines from different gateways are in
+  time order within one collection, not across collections, and lines
+  for the commands a script calls are not streamed: scripts run where
+  the data is, not at a gateway.
 - `TIME` is this node's clock. `LOLWUT` draws Redis 5's and 6's pictures
   for `VERSION 5` and `VERSION 6` (the same drawing code, ported) and
   otherwise prints the version line; the version it names is the

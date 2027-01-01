@@ -137,6 +137,19 @@ public:
         return reply;
     }
 
+    /// The next reply, for a connection that streams (MONITOR).
+    auto read() -> std::string {
+        std::size_t len = 0;
+        while ((len = resp_reply_length(_buffer)) == 0) {
+            std::array<char, 65536> chunk{};
+            auto n = _socket.read_some(boost::asio::buffer(chunk));
+            _buffer.append(chunk.data(), n);
+        }
+        auto reply = _buffer.substr(0, len);
+        _buffer.erase(0, len);
+        return reply;
+    }
+
 private:
     boost::asio::io_context _io;
     boost::asio::ip::tcp::socket _socket;
@@ -1561,4 +1574,42 @@ BOOST_AUTO_TEST_CASE(hash_field_expiry_in_multi_across_groups, *boost::unit_test
                       "4000000000002\r\n:-2\r\n");
     BOOST_CHECK_EQUAL(r.call({"HPEXPIRETIME", "z/h", "FIELDS", "1", "f"}), "*1\r\n:-1\r\n");
     BOOST_CHECK_EQUAL(r.call({"HGETALL", "a/h"}), "*2\r\n$1\r\nn\r\n$1\r\nv\r\n");
+}
+
+// MONITOR (task 45): a transaction on another gateway shows as Redis
+// shows it, MULTI, then each command as EXEC runs it, then EXEC; MONITOR
+// inside MULTI is refused by EXEC.
+BOOST_AUTO_TEST_CASE(monitor_shows_a_transaction_as_exec_runs_it, *boost::unit_test::timeout(180)) {
+    redis_gateway_config cfg;
+    cfg._immutable_values = false;
+    cluster c(cfg);
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    resp_client mon(c.port(1));
+    BOOST_REQUIRE_EQUAL(mon.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(mon.call({"MONITOR"}), "+OK\r\n");
+    resp_client r(c.port(2));
+    BOOST_REQUIRE_EQUAL(r.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "a/mon", "1"}), "+QUEUED\r\n");
+    BOOST_CHECK_EQUAL(r.call({"INCR", "z/mon"}), "+QUEUED\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EXEC"}), "*2\r\n+OK\r\n:1\r\n");
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"MONITOR"}), "+QUEUED\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EXEC"}),
+                      "*1\r\n-ERR MONITOR isn't allowed for DENY BLOCKING client\r\n");
+    BOOST_CHECK_EQUAL(r.call({"ECHO", "done"}), "$4\r\ndone\r\n");
+    std::vector<std::string> seen;
+    for (int i = 0; i < 100 && (seen.empty() || seen.back() != "\"ECHO\" \"done\"\r\n"); ++i) {
+        const auto l = mon.read();
+        const auto at = l.find("] ");
+        BOOST_REQUIRE(at != std::string::npos);
+        if (l.find("\"AUTH\"") == std::string::npos) {
+            seen.push_back(l.substr(at + 2));
+        }
+    }
+    const std::vector<std::string> want{"\"MULTI\"\r\n",          "\"SET\" \"a/mon\" \"1\"\r\n",
+                                        "\"INCR\" \"z/mon\"\r\n", "\"EXEC\"\r\n",
+                                        "\"MULTI\"\r\n",          "\"EXEC\"\r\n",
+                                        "\"ECHO\" \"done\"\r\n"};
+    BOOST_CHECK_EQUAL_COLLECTIONS(seen.begin(), seen.end(), want.begin(), want.end());
 }

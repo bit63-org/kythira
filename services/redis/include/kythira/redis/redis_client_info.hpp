@@ -59,6 +59,8 @@ struct record {
     std::int64_t _age_s = 0;
     std::int64_t _idle_s = 0;
     bool _replica = false;
+    /// `MONITOR`: Redis flags a monitor `O` in place of a replica's `S`.
+    bool _monitor = false;
     bool _pubsub = false;
     bool _multi = false;
     bool _blocked = false;
@@ -91,7 +93,9 @@ struct record {
 /// catClientInfoString's flags, in its order.
 [[nodiscard]] inline auto flags(const record& r) -> std::string {
     std::string out;
-    if (r._replica) {
+    if (r._monitor) {
+        out += 'O';
+    } else if (r._replica) {
         out += 'S';
     }
     if (r._pubsub) {

@@ -836,6 +836,7 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"LOLWUT", "random art; checked against Redis's own code by the server surface unit test"},
         {"LATENCY", "timing-dependent"},
         {"WAITAOF", "counts replicas (D18); a reference server has no AOF on"},
+        {"MONITOR", "a stream of timestamped lines; checked by the blocking test"},
     };
     return table;
 }

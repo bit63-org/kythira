@@ -857,6 +857,21 @@ cluster, so an id names one connection. Each connection keeps a record
 of what its last command left (name, user, protocol, `MULTI` and `WATCH`
 counts, flags), refreshed around each command, which any thread reads.
 
+As built (task 45, fourth part): `MONITOR` lines are made at the
+connection's gateway, where every client command ends, rather than at
+each front end, so a command forwarded to a front end on another node is
+shown once, with the client's own address. Each gateway writes its lines
+to its own monitors at once and keeps a bounded backlog (16 MiB, oldest
+dropped) per monitoring gateway, which collects it with `KYTHIRA.CLIENTS
+MONITOR <token>` ten times a second while it has monitors; a backlog
+nobody collected for 5 seconds is dropped, so a gateway that stops
+monitoring or goes away costs the others nothing. Pulling needs no
+address for the monitoring gateway and no registration protocol; the
+price is up to a tenth of a second of delay for other gateways' lines,
+and time order only within one collection. The commands a script calls
+run at the data node's applier, not at a gateway, and are not shown
+(Redis shows them as `[0 lua]`).
+
 ### Component 22: Redis 8 types
 
 Each type is a command family registered in the command registry with its

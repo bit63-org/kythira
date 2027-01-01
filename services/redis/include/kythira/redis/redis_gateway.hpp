@@ -64,6 +64,7 @@
 #include <kythira/redis/redis_bulk_copy.hpp>
 #include <kythira/redis/redis_psync.hpp>
 #include <kythira/redis/redis_client_info.hpp>
+#include <kythira/redis/redis_monitor.hpp>
 #include <kythira/redis/redis_config_params.hpp>
 #include <kythira/redis/redis_latency.hpp>
 #include <kythira/redis/redis_lolwut.hpp>
@@ -929,6 +930,11 @@ protected:
         bool _reply_off = false;
         bool _reply_skip = false;
         bool _reply_skip_next = false;
+        /// `MONITOR` (task 45): the connection streams every command.
+        bool _monitor = false;
+        /// This connection's own command's monitor line, written after its
+        /// reply, as Redis writes it.
+        std::string _monitor_echo;
         bool _closing = false;
         /// `KYTHIRA.ISOLATION`; unset means the configured default.
         std::optional<txn_isolation> _isolation;
@@ -2544,6 +2550,21 @@ private:
     /// `CLIENT LIST` and `KILL` span every gateway. The low 12 bits name
     /// this node.
     auto next_client_id() -> std::uint64_t;
+    /// `MONITOR` (task 45, Requirement 45.4): the connection streams the
+    /// commands every gateway runs. This gateway's monitors get its lines
+    /// at once; the monitor thread collects the other gateways' lines with
+    /// `KYTHIRA.CLIENTS MONITOR <token>`, which also keeps this gateway's
+    /// backlog there alive.
+    auto handle_monitor(session& s) -> std::string;
+    auto monitor_stop(session& s) -> void;
+    [[nodiscard]] auto monitoring() const -> bool {
+        return _monitor_count.load(std::memory_order_relaxed) != 0 || _monitor_backlog.any();
+    }
+    auto monitor_feed(session& s, std::string_view upper, const resp_command& cmd,
+                      const std::string& reply, const std::vector<std::vector<std::string>>& exec)
+        -> void;
+    auto monitor_deliver(const std::string& line, session* own) -> void;
+    auto monitor_loop() -> void;
     /// `CLUSTER`, `READONLY`, `READWRITE` and `ASKING` (task 32), answered
     /// by the gateway the client reached, which names itself.
     auto handle_cluster(session& s, std::string_view upper, const resp_command& cmd) -> std::string;
@@ -2671,6 +2692,22 @@ private:
     std::mutex _connections_mutex;
     std::unordered_map<connection*, std::weak_ptr<connection>> _connections;
     std::atomic<std::size_t> _inflight_bytes{0};
+
+    /// `MONITOR` (task 45): this gateway's monitoring connections, the
+    /// lines waiting for other gateways' monitors, and the thread that
+    /// collects theirs for these.
+    std::mutex _monitor_mu;
+    std::condition_variable _monitor_cv;
+    std::vector<std::weak_ptr<connection>> _monitors;
+    std::atomic<std::size_t> _monitor_count{0};
+    redis_monitor::backlog _monitor_backlog{16U * 1024U * 1024U, std::chrono::seconds{5}};
+    std::string _monitor_token;
+    std::thread _monitor_thread;
+    bool _monitor_stopping = false;
+    /// Collection rounds the monitor thread finished.
+    std::uint64_t _monitor_rounds = 0;
+    /// MONITORs waiting for their first collection round.
+    std::size_t _monitor_joining = 0;
 
     redis_auth_limiter _auth_limiter;
 };

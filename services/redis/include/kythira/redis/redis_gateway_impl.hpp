@@ -593,6 +593,12 @@ private:
             if (!reply.empty()) {
                 queue_reply(reply);
             }
+            // A monitor sees its own command after the command's reply
+            // (task 45), unless its replies are off.
+            if (auto echo = std::exchange(_session._monitor_echo, {});
+                !echo.empty() && !_session._reply_off) {
+                queue_reply(std::move(echo));
+            }
             if (_session._closing) {
                 _close_after_flush = true;
             }
@@ -788,6 +794,7 @@ private:
         _info._no_evict = _session._no_evict;
         _info._no_touch = _session._no_touch;
         _info._replica = _session._feed_replica != nullptr;
+        _info._monitor = _session._monitor;
     }
 
     redis_gateway& _gw;
@@ -1062,6 +1069,14 @@ auto redis_gateway<Host, Logger, Metrics>::stop() -> void {
     // Before the connections close: no parked client is resumed after.
     this->stop_blocking();
     this->stop_pubsub();
+    {
+        std::lock_guard lock(_monitor_mu);
+        _monitor_stopping = true;
+    }
+    _monitor_cv.notify_all();
+    if (_monitor_thread.joinable()) {
+        _monitor_thread.join();
+    }
     this->stop_migration_workers();
     this->stop_feed_streams();
     if constexpr (k_transactional) {
@@ -1287,10 +1302,20 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         }
         return std::nullopt;
     };
+    // EXEC's queue, for the monitors, before EXEC empties it.
+    std::vector<std::vector<std::string>> exec_queue;
+    if (upper == "EXEC" && !s._internal && monitoring()) {
+        for (const auto& q : s._queued) {
+            exec_queue.push_back(q._argv);
+        }
+    }
     auto finish = [&](std::string reply) {
         const auto elapsed = std::chrono::steady_clock::now() - started;
         emit_duration("redis.command.latency", upper, elapsed);
         record_command(s, upper, cmd, reply, elapsed);
+        if (!s._internal && monitoring()) {
+            monitor_feed(s, upper, cmd, reply, exec_queue);
+        }
         return reply;
     };
 
@@ -1302,6 +1327,7 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
     if (upper == "RESET") {
         // Leaves every subscription, as Redis's RESET does (task 29).
         this->pubsub_forget(s._subscriber);
+        monitor_stop(s);
         s._in_multi = false;
         s._multi_failed = false;
         s._multi_slot.reset();
@@ -1348,6 +1374,16 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         return finish(s._writer.error("NOAUTH Authentication required."));
     }
 
+    // A monitor is a replica to Redis: it may not touch the keyspace.
+    if (s._monitor && redis_monitor::refused_while_monitoring(upper, find_redis_command(upper))) {
+        return finish(s._writer.error("ERR Replica can't interact with the keyspace"));
+    }
+    if (upper == "MONITOR" && !s._in_multi && !s._internal) {
+        if (auto e = arity(1, 1)) {
+            return finish(std::move(*e));
+        }
+        return finish(handle_monitor(s));
+    }
     if (upper == "CLIENT") {
         return finish(handle_client(s, cmd));
     }
@@ -1842,7 +1878,248 @@ auto redis_gateway<Host, Logger, Metrics>::handle_internal_clients(session& s,
         }
         return s._writer.integer(static_cast<std::int64_t>(client_kill(s, std::get<0>(f), false)));
     }
+    if (sub == "MONITOR" && a.size() == 3) {
+        // The caller's monitors' lines since its last call; the call keeps
+        // its backlog here for the backlog's lease.
+        std::vector<std::string> lines;
+        for (auto& l : _monitor_backlog.take(a[2], std::size_t{1} << 20U)) {
+            lines.push_back(s._writer.bulk(l));
+        }
+        return s._writer.array(lines);
+    }
     return s._writer.error("ERR unknown subcommand for 'kythira.clients'");
+}
+
+/// `MONITOR`, as Redis 7.4 answers it: `+OK` (written here, ahead of any
+/// line), then a line for every
+/// command any gateway runs; a second `MONITOR` answers nothing; inside
+/// `MULTI` it is queued and refused by `EXEC` (the front end answers it).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::handle_monitor(session& s) -> std::string {
+    if (auto e = authorize(s, "MONITOR", {})) {
+        return *e;
+    }
+    if (s._monitor) {
+        return {};
+    }
+    std::shared_ptr<connection> mine;
+    {
+        std::lock_guard<std::mutex> lock(_connections_mutex);
+        for (auto& [ptr, weak] : _connections) {
+            if (auto c = weak.lock(); c && c->is_session(&s)) {
+                mine = std::move(c);
+                break;
+            }
+        }
+    }
+    if (!mine) {
+        return s._writer.error("ERR MONITOR needs a connection");
+    }
+    s._monitor = true;
+    std::unique_lock lock(_monitor_mu);
+    if (!_monitor_thread.joinable() && !_monitor_stopping && this->can_call_peers()) {
+        std::random_device rd;
+        std::ostringstream o;
+        o << std::hex << ((std::uint64_t{rd()} << 32U) | rd());
+        _monitor_token = o.str();
+        _monitor_thread = std::thread([this] { monitor_loop(); });
+    }
+    std::erase_if(_monitors, [](const auto& w) { return w.expired(); });
+    if (_monitors.empty() && _monitor_thread.joinable()) {
+        // The other gateways keep lines for this one from its first
+        // collection: wait for one before answering, so the commands they
+        // run once MONITOR has answered are all shown.
+        ++_monitor_joining;
+        const auto seen = _monitor_rounds;
+        _monitor_cv.notify_all();
+        _monitor_cv.wait_for(lock, std::chrono::seconds{5},
+                             [&] { return _monitor_rounds != seen || _monitor_stopping; });
+        --_monitor_joining;
+    }
+    // The +OK goes out before the first line: once the connection is in
+    // the list, lines reach it from other threads.
+    if (!s._reply_off && !s._reply_skip) {
+        mine->push(s._writer.simple_string("OK"));
+    }
+    _monitors.push_back(mine);
+    _monitor_count.store(_monitors.size());
+    lock.unlock();
+    audit(s, "MONITOR", "started");
+    return {};
+}
+
+/// `RESET` ends monitoring, as Redis's does; a closed connection leaves
+/// the list when the next line finds it gone.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::monitor_stop(session& s) -> void {
+    if (!std::exchange(s._monitor, false)) {
+        return;
+    }
+    std::lock_guard lock(_monitor_mu);
+    std::erase_if(_monitors, [&](const auto& w) {
+        auto c = w.lock();
+        return !c || c->is_session(&s);
+    });
+    _monitor_count.store(_monitors.size());
+}
+
+/// One command's lines, after it ran: none for a command Redis rejects
+/// before running it (unknown, arity, authentication, permission, a
+/// context that forbids it, a redirect) or one `MULTI` queued; `EXEC`'s
+/// queued commands first, when it ran them, as Redis runs them inside it.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::monitor_feed(
+    session& s, std::string_view upper, const resp_command& cmd, const std::string& reply,
+    const std::vector<std::vector<std::string>>& exec) -> void {
+    constexpr std::string_view k_rejections[] = {"-NOAUTH",
+                                                 "-NOPERM",
+                                                 "-ERR wrong number of arguments",
+                                                 "-ERR unknown command",
+                                                 "-ERR unknown subcommand",
+                                                 "-ERR Replica can't interact",
+                                                 "-ERR Can't execute '",
+                                                 "-MOVED",
+                                                 "-ASK ",
+                                                 "-CROSSSLOT",
+                                                 "-CLUSTERDOWN",
+                                                 "-TRYAGAIN",
+                                                 "-LOADING",
+                                                 "-BUSY",
+                                                 "-OOM",
+                                                 "-READONLY",
+                                                 "-NOREPLICAS",
+                                                 "-MISCONF"};
+    for (const auto r : k_rejections) {
+        if (reply.starts_with(r)) {
+            return;
+        }
+    }
+    if (s._in_multi && reply == "+QUEUED\r\n") {
+        return;
+    }
+    const auto now = std::chrono::system_clock::now();
+    constexpr int k_db = 0;
+    if (upper == "EXEC" && reply.starts_with('*') && reply != "*-1\r\n") {
+        for (const auto& argv : exec) {
+            const auto q = resp_to_upper(argv[0]);
+            if (redis_monitor::shown(q, argv, find_redis_command(q))) {
+                monitor_deliver(redis_monitor::line(now, k_db, s._source, q, argv), &s);
+            }
+        }
+    }
+    if (redis_monitor::shown(upper, cmd._argv, find_redis_command(upper))) {
+        monitor_deliver(redis_monitor::line(now, k_db, s._source, upper, cmd._argv), &s);
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::monitor_deliver(const std::string& line, session* own)
+    -> void {
+    if (_monitor_backlog.any()) {
+        _monitor_backlog.put(line);
+    }
+    if (_monitor_count.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::vector<std::shared_ptr<connection>> to;
+    {
+        std::lock_guard lock(_monitor_mu);
+        for (const auto& w : _monitors) {
+            if (auto c = w.lock()) {
+                to.push_back(std::move(c));
+            }
+        }
+        if (to.size() != _monitors.size()) {
+            std::erase_if(_monitors, [](const auto& w) { return w.expired(); });
+            _monitor_count.store(_monitors.size());
+        }
+    }
+    for (const auto& c : to) {
+        if (own != nullptr && c->is_session(own)) {
+            // Written after the command's own reply (the connection's
+            // worker is running this command, so only it touches this).
+            own->_monitor_echo += line;
+        } else {
+            c->push(line);
+        }
+    }
+}
+
+/// The monitor thread: while this gateway has monitors, collects every
+/// other gateway's lines about ten times a second and hands them to them,
+/// in time order within a round. A gateway that does not answer is left
+/// alone for a few seconds, so one that is down does not slow the rest.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::monitor_loop() -> void {
+    constexpr std::chrono::milliseconds k_round{100};
+    constexpr std::chrono::milliseconds k_budget{500};
+    constexpr std::chrono::seconds k_rest{3};
+    std::map<std::string, std::chrono::steady_clock::time_point> resting;
+    for (;;) {
+        std::string token;
+        {
+            std::unique_lock lock(_monitor_mu);
+            _monitor_cv.wait_for(lock, k_round, [&] { return _monitor_stopping; });
+            if (_monitor_stopping) {
+                return;
+            }
+            if (_monitor_count.load() == 0 && _monitor_joining == 0) {
+                continue;
+            }
+            token = _monitor_token;
+        }
+        std::vector<std::string> lines;
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto& peer : this->pubsub_peers()) {
+            if (auto it = resting.find(peer); it != resting.end()) {
+                if (now < it->second) {
+                    continue;
+                }
+                resting.erase(it);
+            }
+            const auto r = this->exchange({"KYTHIRA.CLIENTS", "MONITOR", token}, peer, k_budget);
+            if (r._kind != front_end::exchange_result::kind::answered) {
+                resting[peer] = now + k_rest;
+                continue;
+            }
+            auto tree = parse_resp2_reply(r._reply);
+            if (!tree || tree->_kind != redis_reply_kind::array) {
+                continue;
+            }
+            for (auto& e : tree->_elements) {
+                if (e._kind == redis_reply_kind::bulk) {
+                    lines.push_back(std::move(e._text));
+                }
+            }
+        }
+        {
+            std::lock_guard lock(_monitor_mu);
+            ++_monitor_rounds;
+        }
+        _monitor_cv.notify_all();
+        if (lines.empty()) {
+            continue;
+        }
+        std::stable_sort(lines.begin(), lines.end(), [](const auto& x, const auto& y) {
+            return redis_monitor::line_time(x) < redis_monitor::line_time(y);
+        });
+        std::vector<std::shared_ptr<connection>> to;
+        {
+            std::lock_guard lock(_monitor_mu);
+            for (const auto& w : _monitors) {
+                if (auto c = w.lock()) {
+                    to.push_back(std::move(c));
+                }
+            }
+        }
+        std::string joined;
+        for (const auto& l : lines) {
+            joined += l;
+        }
+        for (const auto& c : to) {
+            c->push(joined);
+        }
+    }
 }
 
 template<typename Host, typename Logger, typename Metrics>

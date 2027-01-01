@@ -2886,4 +2886,15 @@ commands:
     tips: [request_policy:all_shards, response_policy:agg_min]
     status: shipped
     task: 45
+  - name: MONITOR
+    id: 321
+    group: server
+    since: 1.0.0
+    arity: 1
+    flags: [admin, noscript, loading, stale]
+    acl: [admin, slow, dangerous]
+    keys: [0, 0, 0]
+    path: L
+    status: shipped
+    task: 45
 retired: []
