@@ -70,6 +70,8 @@ struct fake_relay {
     std::optional<std::string> layout;  ///< what ServiceVmLayout stored
     std::uint64_t generation = 0;
     std::optional<boost::json::object> boot;  ///< what BootImage stored
+    /// Every BootImage call's Descriptor and ProfileSha256, in order.
+    std::vector<std::pair<std::string, boost::json::value>> boot_calls_made;
     std::uint64_t boot_version = 0;
     int layout_calls = 0;
     int boot_calls = 0;
@@ -196,6 +198,8 @@ struct fake_relay {
         }
         if (op == "BootImage") {
             ++boot_calls;
+            boot_calls_made.emplace_back(std::string(o.at("Descriptor").as_string()),
+                                         o.at("ProfileSha256"));
             if (!can_sign) {
                 return {503, R"({"Error":"Unavailable","Message":"no signing key"})"};
             }
@@ -685,6 +689,54 @@ BOOST_AUTO_TEST_CASE(the_records_agent_gives_helm_its_layout_and_hull_image) {
     BOOST_TEST(agent.tick(now + 612'000) == 1U);
     BOOST_TEST(relay.boot_version == 3U);
     BOOST_TEST(relay.generation == 2U);
+}
+
+// antikythera storage-vm-nvme task 6d: the storage VM image the release
+// ships with the hull is assigned too, as its own kind, with no profile.
+BOOST_AUTO_TEST_CASE(the_records_agent_assigns_the_storage_vm_image_beside_the_hull) {
+    m::local_registry r;
+    std::int64_t now = 1000;
+    fake_relay relay;
+    relay.server = register_kvm(r, now);
+    m::helm_relay client(relay.transport());
+    m::helm_records_agent agent(r, client, 600'000, 5'000);
+    auto storage_vm = hull_descriptor(0x77);
+    storage_vm[0x18] = m::host_image_kind_storage_vm;
+    const auto res = r.propose({.now_ms = ++now,
+                                .actor = "operator",
+                                .op = m::put_image_command{.name = "hull-41-r640",
+                                                           .role = m::host_role::vm_host,
+                                                           .kind = m::host_kind::antikythera,
+                                                           .s3_bucket = "images",
+                                                           .s3_key = "hull-41-r640",
+                                                           .digest = m::bytes(32, 0x41),
+                                                           .pcr11 = m::bytes(32, 2),
+                                                           .descriptor = hull_descriptor(0x41),
+                                                           .profile_sha256 = m::bytes(32, 0xCC),
+                                                           .storage_vm_descriptor = storage_vm}});
+    BOOST_TEST_REQUIRE(res.has_value());
+    BOOST_TEST_REQUIRE(res->ok(), res->detail);
+    m::update_host_command u{.host_id = relay.server};
+    u.image_id = res->id;
+    update(r, now, u);
+    BOOST_TEST(agent.tick(now) == 1U);
+    BOOST_TEST_REQUIRE(relay.boot_calls_made.size() == 2U);
+    BOOST_TEST(relay.boot_calls_made[0].first == m::helm_detail::hex(hull_descriptor(0x41)));
+    BOOST_TEST(relay.boot_calls_made[0].second.as_string() == std::string(64, 'c'));
+    BOOST_TEST(relay.boot_calls_made[1].first == m::helm_detail::hex(storage_vm));
+    BOOST_TEST(relay.boot_calls_made[1].second.is_null());
+    // Nothing changed: no call until the refresh.
+    BOOST_TEST(agent.tick(now + 1000) == 0U);
+    BOOST_TEST(relay.boot_calls_made.size() == 2U);
+    // A failed storage VM assignment is an error for the host, tried again.
+    relay.can_sign = false;
+    BOOST_TEST(agent.tick(now + 700'000) == 0U);
+    BOOST_TEST(!agent.last_error(relay.server).empty());
+    relay.can_sign = true;
+    BOOST_TEST(agent.tick(now + 706'000) == 1U);
+    // The refused layout stopped the first try; the retry sent both.
+    BOOST_TEST_REQUIRE(relay.boot_calls_made.size() == 4U);
+    BOOST_TEST(relay.boot_calls_made[3].first == m::helm_detail::hex(storage_vm));
 }
 
 BOOST_AUTO_TEST_CASE(only_antikythera_hosts_get_records_and_only_vm_hosts_a_layout) {

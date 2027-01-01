@@ -915,6 +915,10 @@ struct helm_records {
     std::optional<std::string> layout;
     bytes descriptor;
     bytes profile_sha256;
+    /// The storage VM image the release ships with that hull (antikythera
+    /// storage-vm-nvme task 6d), sent as a `boot_image` of its own kind
+    /// and with no profile; empty for none.
+    bytes storage_vm_descriptor;
 
     friend auto operator==(const helm_records&, const helm_records&) -> bool = default;
 };
@@ -933,6 +937,7 @@ struct helm_records {
         image != nullptr && !image->descriptor.empty()) {
         r.descriptor = image->descriptor;
         r.profile_sha256 = image->profile_sha256;
+        r.storage_vm_descriptor = image->storage_vm_descriptor;
     }
     return r;
 }
@@ -943,7 +948,10 @@ struct helm_records {
 /// EC2 module's relay: the `service_vm_layout` record of a `vm_host`
 /// (cardless or card, helm writes its lines into the next boot's frame)
 /// and the `boot_image` assignment of the hull image the host's image
-/// record describes, version 2 when that record names a model profile.
+/// record describes, version 2 when that record names a model profile,
+/// and of the storage VM image the record names beside it, if any
+/// (antikythera storage-vm-nvme task 6d: helm writes it into the boot
+/// slot with the hull).
 ///
 /// The relay stores a new generation or assignment only when what it is
 /// given changed, so a call costs one round trip. A host is sent its
@@ -1015,6 +1023,14 @@ private:
         }
         if (!want.descriptor.empty()) {
             if (auto r = _relay.boot_image(id, want.descriptor, want.profile_sha256); !r) {
+                _errors[id] = r.error();
+                return false;
+            }
+        }
+        // The relay keeps one assignment per image kind, so this one
+        // stands beside the hull's rather than replacing it.
+        if (!want.storage_vm_descriptor.empty()) {
+            if (auto r = _relay.boot_image(id, want.storage_vm_descriptor, {}); !r) {
                 _errors[id] = r.error();
                 return false;
             }

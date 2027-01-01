@@ -716,7 +716,14 @@ is one PR unless noted.
     36. EC2 also refuses the BlueField-2 mailbox MAC 02:41:4b:4d:42:01
     for an interface, chosen or allocated. Not here: the release
     pipeline registering those image records (it registers metal's own
-    kinds only), and a per-host model apart from its image record
+    kinds only), and a per-host model apart from its image record.
+    Later (antikythera storage-vm-nvme task 6d): a `vm_host` image
+    record may also carry the signed `HostImage` descriptor of the
+    storage VM image its release ships beside the hull (kind
+    storage_vm 7, its own digest; `PutImage` `StorageVmDescriptor`,
+    needs `Descriptor`; snapshot v20), and the agent sends it as a
+    second `BootImage`, with no profile, which the relay keeps beside
+    the hull's because it keys assignments by image kind
 
 - [ ] 17. Real hardware run
   - One Redfish host through the whole lifecycle on Clark's go

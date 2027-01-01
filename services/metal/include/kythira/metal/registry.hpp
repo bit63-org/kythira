@@ -1214,6 +1214,7 @@ struct rack_record {
 /// image key's signature.
 inline constexpr std::size_t host_image_descriptor_size = 0x80;
 inline constexpr std::uint8_t host_image_kind_hull = 1;
+inline constexpr std::uint8_t host_image_kind_storage_vm = 7;
 
 /// Why `descriptor` is not a hull descriptor of the image `digest`
 /// names, or nothing (also for an empty descriptor).
@@ -1233,6 +1234,26 @@ inline constexpr std::uint8_t host_image_kind_hull = 1;
     if (digest.size() != 32 ||
         !std::equal(digest.begin(), digest.end(), descriptor.begin() + 0x20)) {
         return "the descriptor names another image than the record's digest";
+    }
+    return std::nullopt;
+}
+
+/// Why `descriptor` is not antikythera's descriptor of a storage VM image
+/// (storage-vm-nvme task 6: kind storage_vm, shipped beside the hull in
+/// the helm disk's boot slot), or nothing (also for an empty one). Its
+/// digest is the storage VM image's own, not the record's.
+[[nodiscard]] inline auto storage_vm_descriptor_fault(const bytes& descriptor)
+    -> std::optional<std::string> {
+    if (descriptor.empty()) {
+        return std::nullopt;
+    }
+    if (descriptor.size() != host_image_descriptor_size || descriptor[0] != 'A' ||
+        descriptor[1] != 'K' || descriptor[2] != 'H' || descriptor[3] != 'I' ||
+        descriptor[4] != 1 || descriptor[5] != 0 || (descriptor[6] == 0 && descriptor[7] == 0)) {
+        return "a storage VM descriptor is antikythera's 128-byte signed HostImage";
+    }
+    if (descriptor[0x18] != host_image_kind_storage_vm) {
+        return "the storage VM descriptor is not a storage VM image's";
     }
     return std::nullopt;
 }
@@ -1261,6 +1282,12 @@ struct image_record {
     /// image record per release and model. Empty for a hull with a baked
     /// config (a version 1 `boot_image`).
     bytes profile_sha256;
+    /// With a descriptor only (antikythera storage-vm-nvme task 6d): the
+    /// signed `HostImage` descriptor (0x80 bytes, kind storage_vm) of the
+    /// storage VM image the release ships with this hull, which the EC2
+    /// module puts in the host's `boot_image` record of that kind. Empty
+    /// for none: helm keeps whatever storage VM image it has.
+    bytes storage_vm_descriptor;
     std::int64_t created_ms = 0;
 
     friend auto operator==(const image_record&, const image_record&) -> bool = default;
@@ -1612,6 +1639,9 @@ struct put_image_command {
     /// PCR 13 and written only when either is set (task 16c-3).
     bytes descriptor;
     bytes profile_sha256;
+    /// As `image_record::storage_vm_descriptor`; appended after the
+    /// profile and written only when set.
+    bytes storage_vm_descriptor;
 
     friend auto operator==(const put_image_command&, const put_image_command&) -> bool = default;
 };
@@ -2099,12 +2129,16 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                     .str(c.s3_key)
                     .octets(c.digest)
                     .octets(c.pcr11);
-                const bool hull = !c.descriptor.empty() || !c.profile_sha256.empty();
+                const bool storage_vm = !c.storage_vm_descriptor.empty();
+                const bool hull = !c.descriptor.empty() || !c.profile_sha256.empty() || storage_vm;
                 if (!c.pcr13.empty() || hull) {
                     w.octets(c.pcr13);
                 }
                 if (hull) {
                     w.octets(c.descriptor).octets(c.profile_sha256);
+                }
+                if (storage_vm) {
+                    w.octets(c.storage_vm_descriptor);
                 }
             } else if constexpr (std::is_same_v<T, delete_image_command>) {
                 w.u64(c.image_id);
@@ -2330,6 +2364,9 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             if (!r.rest().empty()) {
                 c.descriptor = r.octets(host_image_descriptor_size);
                 c.profile_sha256 = r.octets(registry_limits::hash);
+            }
+            if (!r.rest().empty()) {
+                c.storage_vm_descriptor = r.octets(host_image_descriptor_size);
             }
             return c;
         }
@@ -2706,6 +2743,7 @@ public:
                 .octets(i.pcr13)
                 .octets(i.descriptor)
                 .octets(i.profile_sha256)
+                .octets(i.storage_vm_descriptor)
                 .i64(i.created_ms);
         }
         w.u32(static_cast<std::uint32_t>(_boot_nodes.size()));
@@ -2890,7 +2928,7 @@ private:
     /// 17 added each host's power-on tier, domain, inrush and BMC report
     /// (az-cold-start task 2) after its helm report, and the power domain
     /// section after the racks; older hosts take their role's tier.
-    static constexpr std::uint8_t snapshot_version = 19;
+    static constexpr std::uint8_t snapshot_version = 20;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -4258,6 +4296,13 @@ private:
             return fail(registry_status::invalid_parameter,
                         "a model profile is a non-zero SHA-256 and needs the image's descriptor");
         }
+        if (!op.storage_vm_descriptor.empty() && op.descriptor.empty()) {
+            return fail(registry_status::invalid_parameter,
+                        "a storage VM descriptor needs the image's hull descriptor");
+        }
+        if (auto f = storage_vm_descriptor_fault(op.storage_vm_descriptor)) {
+            return fail(registry_status::invalid_parameter, *f);
+        }
         if (auto f = placement_fault(host_class::storage, op.role, op.kind)) {
             return fail(registry_status::invalid_parameter, *f);
         }
@@ -4266,7 +4311,8 @@ private:
                 if (i.role == op.role && i.kind == op.kind && i.s3_bucket == op.s3_bucket &&
                     i.s3_key == op.s3_key && i.digest == op.digest && i.pcr11 == op.pcr11 &&
                     i.pcr13 == op.pcr13 && i.descriptor == op.descriptor &&
-                    i.profile_sha256 == op.profile_sha256) {
+                    i.profile_sha256 == op.profile_sha256 &&
+                    i.storage_vm_descriptor == op.storage_vm_descriptor) {
                     return {.id = id, .existing = true};
                 }
                 auto r = fail(registry_status::image_exists,
@@ -4286,6 +4332,7 @@ private:
                        .pcr13 = op.pcr13,
                        .descriptor = op.descriptor,
                        .profile_sha256 = op.profile_sha256,
+                       .storage_vm_descriptor = op.storage_vm_descriptor,
                        .created_ms = _clock_ms};
         const auto id = i.image_id;
         _images.emplace(id, std::move(i));
@@ -5097,6 +5144,9 @@ private:
             if (version >= 19) {
                 i.descriptor = r.octets(host_image_descriptor_size);
                 i.profile_sha256 = r.octets(registry_limits::hash);
+            }
+            if (version >= 20) {
+                i.storage_vm_descriptor = r.octets(host_image_descriptor_size);
             }
             i.created_ms = r.i64();
             const auto id = i.image_id;

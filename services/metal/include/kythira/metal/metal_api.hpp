@@ -1553,6 +1553,7 @@ private:
         const auto pcr13_hex = c.in.string("Pcr13", false);
         const auto descriptor_hex = c.in.string("Descriptor", false);
         const auto profile_hex = c.in.string("ProfileSha256", false);
+        const auto storage_vm_hex = c.in.string("StorageVmDescriptor", false);
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);
         }
@@ -1594,6 +1595,13 @@ private:
             }
             op.profile_sha256 = std::move(*profile);
         }
+        if (!storage_vm_hex.empty()) {
+            auto storage_vm = api_detail::unhex(storage_vm_hex);
+            if (!storage_vm) {
+                return invalid("StorageVmDescriptor is antikythera's signed HostImage in hex");
+            }
+            op.storage_vm_descriptor = std::move(*storage_vm);
+        }
         return commit(c, std::move(op), "", [](const registry_result& r) {
             return boost::json::object{{"ImageId", r.id}, {"Existing", r.existing}};
         });
@@ -1623,6 +1631,9 @@ private:
                     }
                     if (!i.profile_sha256.empty()) {
                         o["ProfileSha256"] = api_detail::hex(i.profile_sha256);
+                    }
+                    if (!i.storage_vm_descriptor.empty()) {
+                        o["StorageVmDescriptor"] = api_detail::hex(i.storage_vm_descriptor);
                     }
                     out.push_back(std::move(o));
                 }
