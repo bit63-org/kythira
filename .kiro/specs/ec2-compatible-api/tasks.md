@@ -586,6 +586,22 @@ is one PR unless noted.
   - The refusals of Requirement 14 and the empty describes for refused
     features
   - _Requirements: 5.6, 7.1-7.8, 8.2, 9.2, 14.1, 14.2_
+  - Part done (January 1, 2027): the instance records
+    (`ec2_instances.hpp`: the instance group's state machine, with
+    transitions that name the phases they may start from, so a late or
+    repeated workflow step changes nothing once another moved the
+    instance on; reservation IDs are the call's first instance ID under
+    `r-`; terminated instances shown for an hour) and
+    `ec2_instance_service.hpp`: `DescribeInstances` (reservations, the
+    network group's addresses, filters, pages of whole instances),
+    `DescribeInstanceStatus` (both checks from the server's link and
+    inventory, Requirement 5.6), `DescribeInstanceAttribute` and
+    `ModifyInstanceAttribute` (type and user data only while stopped;
+    `SourceDestCheck`, groups, kernel and device mappings refused with
+    UnsupportedOperation). Tested by `ec2_instances_test`. Nothing
+    creates instances yet: the launch, stop, start and terminate
+    workflows come next, and `ec2_node` serves none of it until it hosts
+    the instance group (kind 6, parts 20 and 21).
 
 - [ ] 13a. Hydration and local ↔ network conversion
   - Per-replica `total_bytes` / `hydrated_bytes` from `replica_status`
