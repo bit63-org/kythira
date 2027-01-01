@@ -155,6 +155,33 @@ BOOST_AUTO_TEST_CASE(a_script_is_refused_before_its_gate, *boost::unit_test::tim
     BOOST_CHECK(decode_redis_reply(sm.apply(record, 5)) == redis_reply::integer(1));
 }
 
+// A script record needs only level 5, so the commands whose values need
+// more refuse inside it until the group has that level: sorted sets and
+// geo 8, streams 9. Without this a script could write a value an older
+// replica of the group cannot apply or snapshot.
+BOOST_AUTO_TEST_CASE(typed_commands_need_their_level_inside_a_script,
+                     *boost::unit_test::timeout(30)) {
+    if constexpr (k_redis_format_level < k_redis_stream_level) {
+        return;
+    }
+    mem_sm sm;
+    std::uint64_t index = 0;
+    const auto run = [&](std::string body) {
+        return decode_redis_reply(
+            sm.apply(encode_redis_kv_command(script(std::move(body), {"k"})), ++index));
+    };
+    const auto refusal = redis_reply::error(std::string(k_redis_format_gate_error));
+    (void)sm.apply(gate(k_redis_typed_values_level), ++index);
+    (void)sm.apply(gate(k_redis_scripts_level), ++index);
+    BOOST_CHECK(run("return redis.pcall('ZADD', KEYS[1], 1, 'm')") == refusal);
+    BOOST_CHECK(run("return redis.pcall('GEOADD', KEYS[1], 1, 1, 'm')") == refusal);
+    BOOST_CHECK(run("return redis.pcall('XADD', KEYS[1], '1-1', 'f', 'v')") == refusal);
+    BOOST_CHECK(run("return redis.call('EXISTS', KEYS[1])") == redis_reply::integer(0));
+    (void)sm.apply(gate(k_redis_zset_level), ++index);
+    BOOST_CHECK(run("return redis.pcall('ZADD', KEYS[1], 1, 'm')") == redis_reply::integer(1));
+    BOOST_CHECK(run("return redis.pcall('XLEN', 'k')") == refusal);
+}
+
 BOOST_AUTO_TEST_CASE(redis_call_runs_the_appliers, *boost::unit_test::timeout(30)) {
     mem m;
     BOOST_CHECK(m.run("return redis.call('SET', KEYS[1], ARGV[1])", {"k"}, {"v"}) ==

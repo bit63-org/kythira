@@ -368,6 +368,12 @@ public:
         _mine.insert_or_assign(key, nullptr);
         return true;
     }
+    /// The store's format level, where it has one.
+    [[nodiscard]] auto format_level() const noexcept -> std::uint16_t
+    requires requires(const Store& s) { s.format_level(); }
+    {
+        return _store.format_level();
+    }
 
     /// Each key the script changed (null: deleted), in key order.
     [[nodiscard]] auto writes() const -> const std::map<std::string, entry_handle>& {
@@ -697,6 +703,9 @@ private:
                 return redis_reply::error(std::string(k_redis_script_not_allowed));
             default:
                 break;
+        }
+        if (auto r = below_level(info)) {
+            return std::move(*r);
         }
         // Streams reach scripts with task 39b; until then a stream command
         // is refused rather than falling through to the generic readers.
@@ -1245,6 +1254,25 @@ private:
             return flat(read(id, a[1], args));
         }
         return redis_reply::error(std::string(k_redis_script_not_allowed));
+    }
+
+    /// The format refusal for a command whose values this group's level
+    /// cannot hold yet: a sorted set or geo command below level 8, a
+    /// stream command below 9. A script record only needs level 5, so
+    /// without this a script could write a value an older replica of the
+    /// same group cannot apply or snapshot. Every replica of a group
+    /// shares its level, so they all refuse alike.
+    auto below_level(const redis_command_info& info) -> std::optional<redis_reply> {
+        if constexpr (requires { _store.format_level(); }) {
+            const auto needs = info.group == "stream" ? k_redis_stream_level
+                               : info.group == "sortedset" || info.group == "geo"
+                                   ? k_redis_zset_level
+                                   : std::uint16_t{0};
+            if (needs != 0 && _store.format_level() < needs) {
+                return redis_reply::error(std::string(k_redis_format_gate_error));
+            }
+        }
+        return std::nullopt;
     }
 
     /// Geo (task 38): `GEOADD` as the `ZADD` it stands for, and `GEOPOS`

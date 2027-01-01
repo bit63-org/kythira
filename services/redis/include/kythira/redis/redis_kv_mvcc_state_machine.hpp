@@ -923,6 +923,11 @@ private:
             _sm.put_version(key, _ts, std::move(entry));
         }
         auto erase(const key_type& key) -> bool { return _sm.delete_at(key, _ts); }
+        /// The group's format level, so a script refuses a command whose
+        /// values need a higher one.
+        [[nodiscard]] auto format_level() const noexcept -> std::uint16_t {
+            return _sm.format_level();
+        }
     };
 
     auto apply_exec(const redis_kv_exec_command& c, std::uint64_t ts) -> std::vector<std::byte> {
