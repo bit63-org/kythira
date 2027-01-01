@@ -894,6 +894,36 @@ ACL file), `WAITAOF` with no replicas (D18 counts Raft followers), and
 `COMMAND GETKEYSANDFLAGS`'s per-key flags, which follow the command's
 read or write access rather than Redis's key specifications.
 
+As built (task 46): tracking registers before it reads rather than
+subscribing to notifications. Before a tracking connection's read-only
+command (a transaction's at `EXEC`, a script's declared keys) runs, its
+gateway registers each key it has not registered yet with the key's
+group leader (`KYTHIRA.DATA TRACK <lease> <gateway> <keys>`, answered
+per key with the group and the leader's term); a write the read did not
+see is then one the leader will report. The leader keeps a soft,
+unreplicated table of `gateway -> group -> (term, keys)` and `BCAST`
+prefixes with a 10-second lease, and after each commit (writes, the
+expiry and field sweeps, evictions, range deletes as a flush) sends
+`KYTHIRA.CLIENTS INVALIDATE KEYS|FLUSH` to each gateway that registered
+a written key, in one batch per gateway per round, or calls its own
+gateway directly. A registration lasts until its lease rather than until
+the first invalidation, so a key read again needs no new call. The
+gateway keeps Redis's table of which connections hold which keys and
+forgets a key once it sent the invalidation, as Redis does, so a
+connection hears of a key once per read. Every second it renews with
+each leader, naming each group's term; a leader that no longer leads the
+group under that term, or does not answer, makes the gateway invalidate
+every key it tracked on the group (D17), and so does a new leader in its
+routes, checked ten times a second. This sends the group's keys rather
+than a `null` flush, which would also drop keys of other groups. `BCAST`
+prefixes go to every node the gateway knows, since any of them may lead
+a group with a key under one. A key whose registration failed, or that
+was invalidated or flushed while the read ran (the read may have seen
+either value), is invalidated right after the reply. The cost of the
+design is a synchronous call to the leader on a connection's first read
+of a key on another node, against the stale entries a subscription
+could not rule out.
+
 ### Component 22: Redis 8 types
 
 Each type is a command family registered in the command registry with its

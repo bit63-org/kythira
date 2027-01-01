@@ -580,7 +580,7 @@ is extended as the rest land.
     `REPLICAOF`/`SYNC`/`PSYNC` stay unknown until the migration spec
   - _Requirements: 45.1, 45.2, 45.4-45.8, 47.2, 47.3_
 
-- [ ] 46. Client-side caching
+- [x] 46. Client-side caching
   - `CLIENT TRACKING` (default, `BCAST`, `OPTIN`, `OPTOUT`, `NOLOOP`,
     `REDIRECT`), RESP3 pushes and the RESP2 channel, flush on leader change
     (D17)

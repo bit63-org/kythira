@@ -989,8 +989,10 @@ auto redis_front_end<Host, Logger, Metrics>::submit(
             }
             // A write committed here, so this node led the group: wake the
             // front ends watching its keys (task 24).
-            if (_watched_keys.load(std::memory_order_relaxed) != 0 && !data().remote_for(key)) {
-                note_written(keys != nullptr ? *keys : std::vector<std::string>{key});
+            if ((_watched_keys.load(std::memory_order_relaxed) != 0 ||
+                 _track_registrations.load(std::memory_order_relaxed) != 0) &&
+                !data().remote_for(key)) {
+                note_written(keys != nullptr ? *keys : std::vector<std::string>{key}, s._client_id);
             }
             return true;
         } catch (const key_locked_exception<std::string>& e) {
@@ -2462,7 +2464,8 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
         out << "connected_clients:" << _stats._connections_current.load() << "\r\n"
             << "maxclients:" << _live._max_clients.load() << "\r\n"
             << "rejected_connections:" << _stats._connections_rejected.load() << "\r\n"
-            << "blocked_clients:" << _stats._blocked_clients.load() << "\r\n";
+            << "blocked_clients:" << _stats._blocked_clients.load() << "\r\n"
+            << "tracking_clients:" << _stats._tracking_clients.load() << "\r\n";
     }
     if (wanted("memory", true)) {
         section("Memory");
@@ -2509,6 +2512,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
             << "keyspace_misses:" << _stats._misses.load() << "\r\n"
             << "evicted_keys:" << _stats._evictions.load() << "\r\n"
             << "expired_keys:" << _stats._expirations.load() << "\r\n"
+            << "tracking_total_keys:" << _stats._tracking_keys.load() << "\r\n"
+            << "tracking_total_items:" << _stats._tracking_items.load() << "\r\n"
+            << "tracking_total_prefixes:" << _stats._tracking_prefixes.load() << "\r\n"
             << "kythira_writes:" << _stats._writes.load() << "\r\n"
             << "kythira_deletes:" << _stats._deletes.load() << "\r\n"
             << "kythira_value_conflicts:" << _stats._value_conflicts.load() << "\r\n"
@@ -4781,6 +4787,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_data(session& s, const resp_
     if (sub == "WATCH" || sub == "WOKEN") {
         return handle_block_data(s, cmd);
     }
+    if (sub == "TRACK" || sub == "TRACKRENEW" || sub == "TRACKPREFIX") {
+        return handle_track_data(s, cmd);
+    }
     // A node without `data` answers for no group: one that left the data
     // layer (task 19) has an empty host, and its empty route table would
     // replace a caller's good routes. The caller asks another data node.
@@ -5651,6 +5660,13 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
                     for (const auto& e : sweep._entries) {
                         forget_lru(group, e._key);
                     }
+                    if (_track_registrations.load(std::memory_order_relaxed) != 0) {
+                        std::vector<std::string> keys;
+                        for (const auto& e : sweep._entries) {
+                            keys.push_back(e._key);
+                        }
+                        note_tracked(&keys, 0);
+                    }
                     if (_notify_flags.load(std::memory_order_relaxed) != 0) {
                         std::vector<std::string> keys;
                         for (const auto& e : sweep._entries) {
@@ -5781,7 +5797,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
         try {
             auto count = victims.size();
             const bool notify = _notify_flags.load(std::memory_order_relaxed) != 0;
-            auto named = notify ? victims : std::vector<std::string>{};
+            const bool tracked = _track_registrations.load(std::memory_order_relaxed) != 0;
+            auto named = notify || tracked ? victims : std::vector<std::string>{};
             auto f = data().propose_to(
                 group, desc->epoch(),
                 encode_redis_kv_command(redis_kv_evict_command{std::move(victims)}),
@@ -5790,6 +5807,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
                 (void)std::move(f).get();
                 if (notify) {
                     notify_gone(group, named, redis_notify::evicted, "evicted");
+                }
+                if (tracked) {
+                    note_tracked(&named, 0);
                 }
                 _stats._evictions += count;
                 emit("redis.evictions", "evict", static_cast<std::int64_t>(count));
@@ -10419,6 +10439,11 @@ auto redis_front_end<Host, Logger, Metrics>::range_delete_page(session& s, const
         if (!submit(s, at, record, error, forward_to, &result)) {
             return via_peer();
         }
+        if (_track_registrations.load(std::memory_order_relaxed) != 0 && !data().remote_for(at)) {
+            // A range delete names no keys: every tracking gateway flushes,
+            // as Redis's FLUSHALL tells every tracking client (task 46).
+            note_tracked(nullptr, 0);
+        }
         if (result.size() == 1 &&
             result[0] == static_cast<std::byte>(redis_v3_apply_status::refused_before_gate)) {
             error = s._writer.error(std::string(k_redis_format_gate_error));
@@ -11778,8 +11803,11 @@ auto redis_front_end<Host, Logger, Metrics>::handle_block_data(session& s, const
 }
 
 template<typename Host, typename Logger, typename Metrics>
-auto redis_front_end<Host, Logger, Metrics>::note_written(const std::vector<std::string>& keys)
-    -> void {
+auto redis_front_end<Host, Logger, Metrics>::note_written(const std::vector<std::string>& keys,
+                                                          std::uint64_t origin) -> void {
+    if (_track_registrations.load(std::memory_order_relaxed) != 0) {
+        note_tracked(&keys, origin);
+    }
     if (_watched_keys.load(std::memory_order_relaxed) == 0) {
         return;
     }
@@ -11798,7 +11826,8 @@ auto redis_front_end<Host, Logger, Metrics>::note_written(const std::vector<std:
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::note_written_entry(const std::vector<std::byte>& entry)
     -> void {
-    if (_watched_keys.load(std::memory_order_relaxed) == 0) {
+    if (_watched_keys.load(std::memory_order_relaxed) == 0 &&
+        _track_registrations.load(std::memory_order_relaxed) == 0) {
         return;
     }
     if (is_redis_fenced_record(entry)) {
@@ -11826,6 +11855,248 @@ auto redis_front_end<Host, Logger, Metrics>::note_written_entry(const std::vecto
         return;  // not an entry naming keys
     }
     note_written(keys);
+}
+
+// ---- client-side caching, a leader's half (task 46) ----------------------------
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::track_register(const std::string& endpoint,
+                                                            std::span<const std::string> keys,
+                                                            std::chrono::milliseconds lease)
+    -> std::vector<std::optional<std::pair<group_id_type, std::uint64_t>>> {
+    std::vector<std::optional<std::pair<group_id_type, std::uint64_t>>> out;
+    out.reserve(keys.size());
+    const auto until = redis_tracking::clock::now() + lease;
+    for (const auto& key : keys) {
+        redis_data_status status{};
+        std::optional<node_id_type> hint;
+        auto* node = data().local().replica_for(key, status, hint);
+        const auto group = data().local().group_of(key);
+        if (node == nullptr || !node->is_leader() || !group) {
+            out.emplace_back();
+            continue;
+        }
+        const auto term = static_cast<std::uint64_t>(node->get_current_term());
+        {
+            std::lock_guard lock(_track_mu);
+            _track_leader.track(endpoint, *group, term, std::span<const std::string>(&key, 1),
+                                until);
+            _track_registrations = _track_leader.size();
+        }
+        out.emplace_back(std::pair{*group, term});
+    }
+    return out;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::track_renew(
+    const std::string& endpoint, const std::vector<std::pair<group_id_type, std::uint64_t>>& groups,
+    std::chrono::milliseconds lease) -> std::vector<group_id_type> {
+    const auto now = redis_tracking::clock::now();
+    std::vector<group_id_type> lost;
+    std::lock_guard lock(_track_mu);
+    const bool live = _track_leader.renew(endpoint, now + lease, now);
+    for (const auto& [group, term] : groups) {
+        auto* node = data().local_replica(group);
+        const auto held = live ? _track_leader.term_of(endpoint, group, now) : std::nullopt;
+        if (node == nullptr || !node->is_leader() ||
+            static_cast<std::uint64_t>(node->get_current_term()) != term || held != term) {
+            lost.push_back(group);
+        }
+    }
+    _track_registrations = _track_leader.size();
+    return lost;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::track_prefixes(const std::string& endpoint,
+                                                            std::set<std::string> prefixes,
+                                                            std::chrono::milliseconds lease)
+    -> void {
+    std::lock_guard lock(_track_mu);
+    _track_leader.track_prefixes(endpoint, std::move(prefixes),
+                                 redis_tracking::clock::now() + lease);
+    _track_registrations = _track_leader.size();
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_track_data(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto sub = resp_to_upper(cmd._argv[1]);
+    if (cmd._argv.size() < 4) {
+        return s._writer.error("ERR wrong number of arguments for 'kythira.data track'");
+    }
+    std::uint64_t lease_ms = 0;
+    const auto& l = cmd._argv[2];
+    if (std::from_chars(l.data(), l.data() + l.size(), lease_ms).ec != std::errc{} ||
+        lease_ms == 0 || lease_ms > 3600000) {
+        return s._writer.error("ERR malformed lease for 'kythira.data track'");
+    }
+    const std::chrono::milliseconds lease{lease_ms};
+    const auto& endpoint = cmd._argv[3];
+    start_tracking_sender();
+    const std::span<const std::string> rest(cmd._argv.begin() + 4, cmd._argv.end());
+    if (sub == "TRACKPREFIX") {
+        track_prefixes(endpoint, std::set<std::string>(rest.begin(), rest.end()), lease);
+        return s._writer.simple_string("OK");
+    }
+    if (sub == "TRACKRENEW") {
+        if (rest.size() % 2 != 0) {
+            return s._writer.error("ERR wrong number of arguments for 'kythira.data trackrenew'");
+        }
+        std::vector<std::pair<group_id_type, std::uint64_t>> groups;
+        for (std::size_t i = 0; i < rest.size(); i += 2) {
+            std::uint64_t g = 0;
+            std::uint64_t t = 0;
+            if (std::from_chars(rest[i].data(), rest[i].data() + rest[i].size(), g).ec !=
+                    std::errc{} ||
+                std::from_chars(rest[i + 1].data(), rest[i + 1].data() + rest[i + 1].size(), t)
+                        .ec != std::errc{}) {
+                return s._writer.error("ERR malformed group for 'kythira.data trackrenew'");
+            }
+            groups.emplace_back(static_cast<group_id_type>(g), t);
+        }
+        std::vector<std::string> out;
+        for (const auto& g : track_renew(endpoint, groups, lease)) {
+            out.push_back(s._writer.integer(static_cast<std::int64_t>(g)));
+        }
+        return s._writer.array(out);
+    }
+    // TRACK: per key, [group, term], or a null where this node does not lead.
+    std::vector<std::string> out;
+    for (const auto& r : track_register(endpoint, rest, lease)) {
+        out.push_back(r ? s._writer.array({s._writer.integer(static_cast<std::int64_t>(r->first)),
+                                           s._writer.integer(static_cast<std::int64_t>(r->second))})
+                        : s._writer.null_array());
+    }
+    return s._writer.array(out);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::note_tracked(const std::vector<std::string>* keys,
+                                                          std::uint64_t origin) -> void {
+    const auto now = redis_tracking::clock::now();
+    std::vector<track_message> out;
+    if (keys == nullptr) {
+        std::lock_guard lock(_track_mu);
+        for (auto& e : _track_leader.endpoints(now)) {
+            out.push_back(track_message{std::move(e), true, {}, origin});
+        }
+        _track_registrations = _track_leader.size();
+    } else {
+        std::map<std::optional<group_id_type>, std::vector<std::string>> by_group;
+        for (const auto& k : *keys) {
+            by_group[data().group_of(k)].push_back(k);
+        }
+        std::map<std::string, std::vector<std::string>> merged;
+        {
+            std::lock_guard lock(_track_mu);
+            for (const auto& [group, ks] : by_group) {
+                for (auto& [endpoint, hit] : _track_leader.modified(group, ks, now)) {
+                    auto& m = merged[endpoint];
+                    m.insert(m.end(), hit.begin(), hit.end());
+                }
+            }
+            _track_registrations = _track_leader.size();
+        }
+        for (auto& [endpoint, ks] : merged) {
+            out.push_back(track_message{endpoint, false, std::move(ks), origin});
+        }
+    }
+    if (out.empty()) {
+        return;
+    }
+    const auto self = block_endpoint();
+    std::vector<track_message> remote;
+    for (auto& m : out) {
+        if (self && m._endpoint == *self && _track_local) {
+            _track_local(m._flush ? nullptr : &m._keys, m._origin);
+        } else {
+            m._origin = 0;  // a connection id means nothing on another node
+            remote.push_back(std::move(m));
+        }
+    }
+    if (remote.empty()) {
+        return;
+    }
+    {
+        std::lock_guard lock(_track_mu);
+        for (auto& m : remote) {
+            _track_outbox.push_back(std::move(m));
+        }
+        // A gateway that stopped reading loses its oldest invalidations, and
+        // flushes on its next renewal when the leader answers without it.
+        while (_track_outbox.size() > 100000) {
+            _track_outbox.pop_front();
+        }
+    }
+    _track_cv.notify_all();
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::start_tracking_sender() -> void {
+    std::lock_guard lock(_track_mu);
+    if (_track_thread.joinable() || _track_stop) {
+        return;
+    }
+    _track_thread = std::thread([this] { tracking_sender(); });
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::tracking_sender() -> void {
+    std::unique_lock lock(_track_mu);
+    while (!_track_stop) {
+        _track_cv.wait(lock, [this] { return _track_stop || !_track_outbox.empty(); });
+        if (_track_stop) {
+            break;
+        }
+        // One message per gateway per round: its keys, or a flush.
+        std::map<std::string, track_message> batch;
+        while (!_track_outbox.empty()) {
+            auto m = std::move(_track_outbox.front());
+            _track_outbox.pop_front();
+            auto& b = batch[m._endpoint];
+            b._endpoint = m._endpoint;
+            b._flush = b._flush || m._flush;
+            b._keys.insert(b._keys.end(), m._keys.begin(), m._keys.end());
+        }
+        lock.unlock();
+        for (auto& [endpoint, m] : batch) {
+            std::vector<std::string> argv{"KYTHIRA.CLIENTS", "INVALIDATE"};
+            if (m._flush) {
+                argv.emplace_back("FLUSH");
+            } else {
+                argv.emplace_back("KEYS");
+                std::sort(m._keys.begin(), m._keys.end());
+                m._keys.erase(std::unique(m._keys.begin(), m._keys.end()), m._keys.end());
+                argv.insert(argv.end(), m._keys.begin(), m._keys.end());
+            }
+            if (!can_call_peers()) {
+                continue;
+            }
+            const auto r = exchange(argv, endpoint, std::chrono::milliseconds{1000});
+            if (r._kind == exchange_result::kind::answered) {
+                ++_stats._tracking_invalidations_sent;
+            }
+        }
+        lock.lock();
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::stop_tracking_sender() -> void {
+    {
+        std::lock_guard lock(_track_mu);
+        _track_stop = true;
+    }
+    _track_cv.notify_all();
+    if (_track_thread.joinable()) {
+        _track_thread.join();
+    }
+    std::lock_guard lock(_track_mu);
+    _track_outbox.clear();
+    _track_leader.clear();
+    _track_registrations = 0;
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -14468,6 +14739,10 @@ auto redis_front_end<Host, Logger, Metrics>::sweep_expired_fields(const group_id
             if (reply._kind == redis_reply_kind::integer && reply._integer > 0) {
                 _stats._expirations += static_cast<std::uint64_t>(reply._integer);
                 emit("redis.expirations", "field_sweep", reply._integer);
+                if (_track_registrations.load(std::memory_order_relaxed) != 0) {
+                    const std::vector<std::string> changed{key};
+                    note_tracked(&changed, 0);
+                }
                 events.push_back({redis_notify::hash, "hexpired", key});
                 emptied.push_back(key);
             }

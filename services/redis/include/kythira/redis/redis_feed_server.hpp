@@ -75,6 +75,9 @@ struct redis_session_link {
     /// Bytes queued and not yet written to the socket.
     std::function<std::size_t()> _queued;
     std::function<void()> _close;
+    /// The connection's RESP version (`HELLO`), for writers on other
+    /// threads: client-side caching's redirect target (task 46).
+    std::atomic<int> _protocol{2};
 };
 
 /// `PSYNC <replid> <offset>` or `SYNC` (replid `?`, offset -1).

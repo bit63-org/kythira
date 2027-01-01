@@ -28,6 +28,7 @@
 #include <kythira/redis/redis_client_pause.hpp>
 #include <kythira/redis/redis_notify.hpp>
 #include <kythira/redis/redis_pubsub.hpp>
+#include <kythira/redis/redis_tracking.hpp>
 #include <kythira/redis/redis_admin_answer.hpp>
 #include <kythira/redis/redis_auth_limiter.hpp>
 #include <kythira/redis/redis_call_wire.hpp>
@@ -679,6 +680,15 @@ struct redis_gateway_stats {
     std::atomic<std::uint64_t> _pubsub_revoked{0};
     /// Keyspace notification events published (task 30).
     std::atomic<std::uint64_t> _notify_events{0};
+    /// Client-side caching (task 46): this gateway's tracking connections,
+    /// its tracked keys and (key, connection) pairs, its BCAST prefixes,
+    /// invalidation messages a leader here sent, and pushes delivered.
+    std::atomic<std::uint64_t> _tracking_clients{0};
+    std::atomic<std::uint64_t> _tracking_keys{0};
+    std::atomic<std::uint64_t> _tracking_items{0};
+    std::atomic<std::uint64_t> _tracking_prefixes{0};
+    std::atomic<std::uint64_t> _tracking_invalidations_sent{0};
+    std::atomic<std::uint64_t> _tracking_invalidations_pushed{0};
 };
 
 /// What a disk-backed node adds to the gateway
@@ -732,6 +742,25 @@ struct txn_typed_read {
 };
 
 }  // namespace redis_gateway_detail
+
+/// A connection's client-side caching state (task 46): shared with its
+/// gateway's table so an invalidation reaches the connection from any
+/// thread. `_mu` guards `_mode`.
+struct redis_tracking_client {
+    std::uint64_t _id = 0;
+    std::shared_ptr<redis_session_link> _link;
+    std::shared_ptr<redis_pubsub::subscriber> _subscriber;
+    mutable std::mutex _mu;
+    redis_tracking::mode _mode;
+    /// While a command runs on the connection its own invalidations wait
+    /// here and follow the reply, as Redis's pending keys do.
+    bool _busy = false;
+    std::string _pending;
+    [[nodiscard]] auto mode() const -> redis_tracking::mode {
+        std::lock_guard lock(_mu);
+        return _mode;
+    }
+};
 
 /// The front-end layer (.kiro/specs/redis-general-data-types/ design
 /// Component 9): authorization, planning (one group, a fan-out, or a
@@ -1004,6 +1033,8 @@ protected:
         std::uint16_t _repl_listening_port = 0;
         bool _repl_capa_eof = false;
         std::shared_ptr<redis_feed_replica> _feed_replica;
+        /// `CLIENT TRACKING` (task 46): set by the first `TRACKING on`.
+        std::shared_ptr<redis_tracking_client> _tracking;
     };
 
     /// A parked client (task 24). The gateway sets `_resume` before it
@@ -1953,14 +1984,41 @@ protected:
     /// `KYTHIRA.DATA WOKEN <key>...` (a front end).
     auto handle_block_data(session& s, const resp_command& cmd) -> std::string;
     /// A local proposal touching `keys` committed: wake the front ends that
-    /// watch any of them. Cheap when nothing is watched.
-    auto note_written(const std::vector<std::string>& keys) -> void;
+    /// watch any of them, and tell the gateways tracking them (task 46;
+    /// `origin` is the writing connection's id when it is this node's).
+    /// Cheap when nothing is watched or tracked.
+    auto note_written(const std::vector<std::string>& keys, std::uint64_t origin = 0) -> void;
     /// As `note_written`, for an encoded entry.
     auto note_written_entry(const std::vector<std::byte>& entry) -> void;
     /// Where leaders reach this front end with `WOKEN`.
     auto block_endpoint() -> std::optional<std::string>;
     auto start_blocking() -> void;
     auto stop_blocking() -> void;
+
+    // ---- client-side caching, a leader's half (task 46) -------------------
+    /// `KYTHIRA.DATA TRACK <lease-ms> <endpoint> <key>...` (register keys
+    /// this node leads), `TRACKRENEW <lease-ms> <endpoint> <group> <term>...`
+    /// (the groups no longer led under that term) and `TRACKPREFIX
+    /// <lease-ms> <endpoint> <prefix>...` (a gateway's BCAST prefixes).
+    auto handle_track_data(session& s, const resp_command& cmd) -> std::string;
+    /// Registers `keys` for `endpoint` with this node as their leader: per
+    /// key, the group and term, or nothing where this node does not lead.
+    auto track_register(const std::string& endpoint, std::span<const std::string> keys,
+                        std::chrono::milliseconds lease)
+        -> std::vector<std::optional<std::pair<group_id_type, std::uint64_t>>>;
+    /// Of `groups` (with the terms `endpoint` registered them under), the
+    /// ones this node no longer leads under that term, or holds nothing of.
+    auto track_renew(const std::string& endpoint,
+                     const std::vector<std::pair<group_id_type, std::uint64_t>>& groups,
+                     std::chrono::milliseconds lease) -> std::vector<group_id_type>;
+    auto track_prefixes(const std::string& endpoint, std::set<std::string> prefixes,
+                        std::chrono::milliseconds lease) -> void;
+    /// Tells the gateways tracking any of `keys` (or, `keys` null, every
+    /// gateway tracking anything: a flush).
+    auto note_tracked(const std::vector<std::string>* keys, std::uint64_t origin) -> void;
+    auto start_tracking_sender() -> void;
+    auto tracking_sender() -> void;
+    auto stop_tracking_sender() -> void;
 
     // ---- pub/sub (redis-general-data-types task 29) -----------------------
 
@@ -2423,6 +2481,23 @@ protected:
     redis_blocking::watch_table _watches;
     std::atomic<std::size_t> _watched_keys{0};
     std::deque<std::pair<std::string, std::vector<std::string>>> _wakes_to_send;
+    /// Client-side caching (task 46): this node's table as a leader, the
+    /// invalidations still to send, and the thread that sends them. An
+    /// invalidation for this node's own gateway goes to `_track_local`.
+    struct track_message {
+        std::string _endpoint;
+        bool _flush = false;
+        std::vector<std::string> _keys;
+        std::uint64_t _origin = 0;
+    };
+    std::mutex _track_mu;
+    std::condition_variable _track_cv;
+    redis_tracking::leader_table<group_id_type> _track_leader;
+    std::atomic<std::size_t> _track_registrations{0};
+    std::deque<track_message> _track_outbox;
+    std::thread _track_thread;
+    bool _track_stop = false;
+    std::function<void(const std::vector<std::string>*, std::uint64_t)> _track_local;
     /// Set by a gateway without a front end (task 24b): runs one command at
     /// the connection's front end, so tries go there and nothing is watched.
     std::function<std::string(session&, const std::vector<std::string>&)> _block_call;
@@ -2582,6 +2657,37 @@ private:
         -> void;
     auto monitor_deliver(const std::string& line, session* own) -> void;
     auto monitor_loop() -> void;
+
+    // ---- client-side caching, a gateway's half (task 46) ------------------
+    /// `CLIENT TRACKING`, `CACHING`, `GETREDIR` and `TRACKINGINFO`, as
+    /// Redis 7.4 parses and answers them.
+    auto handle_tracking(session& s, const resp_command& cmd) -> std::string;
+    /// Before a tracking connection's command: the keys its read will
+    /// hold, each registered with its leader first; `failed` gets the ones
+    /// no leader took, which the connection is told to drop at once.
+    auto tracking_before(session& s, std::string_view upper, const resp_command& cmd,
+                         std::vector<std::string>& failed, std::uint64_t& started)
+        -> std::vector<std::string>;
+    /// After it: remembers them; true when `failed` must be sent at once.
+    auto tracking_after(session& s, const std::vector<std::string>& keys,
+                        std::vector<std::string>& failed, std::uint64_t started) -> bool;
+    /// Registers `keys` with their leaders; returns the ones not taken.
+    auto tracking_register(const std::vector<std::string>& keys) -> std::vector<std::string>;
+    /// Registers the union of the BCAST prefixes with every node.
+    auto tracking_register_prefixes() -> void;
+    /// A leader's invalidation (`keys` null: a flush) for this gateway's
+    /// connections; `origin` the writing connection, for NOLOOP.
+    auto tracking_deliver(const std::vector<std::string>* keys, std::uint64_t origin) -> void;
+    /// One connection's invalidation, through its redirect where it has one.
+    auto tracking_send(redis_tracking_client& c, const std::vector<std::string>* keys) -> void;
+    /// Drops `s`'s tracking (TRACKING off, RESET, a closed connection).
+    auto tracking_forget(session& s) -> void;
+    /// Renews registrations, checks leaders, and flushes lost groups.
+    auto tracking_loop() -> void;
+    auto start_tracking() -> void;
+    /// Connection `id`'s output and pub/sub handle; nulls when it is gone.
+    auto tracking_target(std::uint64_t id) -> std::pair<std::shared_ptr<redis_session_link>,
+                                                        std::shared_ptr<redis_pubsub::subscriber>>;
     /// `CLUSTER`, `READONLY`, `READWRITE` and `ASKING` (task 32), answered
     /// by the gateway the client reached, which names itself.
     auto handle_cluster(session& s, std::string_view upper, const resp_command& cmd) -> std::string;
@@ -2725,6 +2831,32 @@ private:
     std::uint64_t _monitor_rounds = 0;
     /// MONITORs waiting for their first collection round.
     std::size_t _monitor_joining = 0;
+
+    /// Client-side caching (task 46): which connections hold which keys,
+    /// the registrations behind them, every tracking connection by id, the
+    /// BCAST connections' prefixes, and the thread that renews.
+    struct tracking_group {
+        node_id_type _leader{};
+        std::uint64_t _term = 0;
+        /// A key of the group, to find its leader in the routes.
+        std::string _key;
+    };
+    std::mutex _tracking_mu;
+    std::condition_variable _tracking_cv;
+    redis_tracking::gateway_table<group_id_type, node_id_type> _tracking_table;
+    std::map<group_id_type, tracking_group> _tracking_groups;
+    std::map<std::uint64_t, std::weak_ptr<redis_tracking_client>> _trackers;
+    std::map<std::uint64_t, std::set<std::string>> _tracking_bcast;
+    std::set<std::string> _tracking_prefixes_sent;
+    /// Invalidations counted, so a read that overlapped one drops its keys:
+    /// the reads in flight (by the count they started at), and the keys
+    /// invalidated while any was.
+    std::uint64_t _tracking_seq = 0;
+    std::uint64_t _tracking_flush_seq = 0;
+    std::multiset<std::uint64_t> _tracking_inflight;
+    std::map<std::string, std::uint64_t> _tracking_recent;
+    std::thread _tracking_thread;
+    bool _tracking_stopping = false;
 
     redis_auth_limiter _auth_limiter;
 };

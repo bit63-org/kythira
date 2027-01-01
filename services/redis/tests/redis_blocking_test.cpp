@@ -84,7 +84,7 @@ constexpr node_id_t k_nodes = 3;
 auto acl_text() -> std::string {
     return "user ops " + kythira::redis_acl::hash_secret("ops-secret", k_kdf_iters) + " admin *\n" +
            "user farm " + kythira::redis_acl::hash_secret("farm-secret", k_kdf_iters) +
-           " read_write *\n" + "user kythira-internal " +
+           " read_write * allchannels\n" + "user kythira-internal " +
            kythira::redis_acl::hash_secret("internal-secret", k_kdf_iters) + " read_write *\n";
 }
 
@@ -169,7 +169,7 @@ auto arr(std::initializer_list<std::string> elems) -> std::string {
 /// Watch leases are short, so renewals run during a test.
 class cluster {
 public:
-    explicit cluster(std::chrono::milliseconds lease = 1500ms) {
+    explicit cluster(std::chrono::milliseconds lease = 1500ms, bool pubsub = false) {
         _acl.reload(acl_text());
         for (node_id_t id = 1; id <= k_nodes; ++id) {
             _hosts.push_back(std::make_unique<host_type>(make_config(id)));
@@ -191,6 +191,7 @@ public:
             cfg._blocking = true;
             cfg._immutable_values = false;
             cfg._block_watch_lease = lease;
+            cfg._pubsub = pubsub;
             _gateways.push_back(std::make_unique<gateway_type>(
                 *_hosts[id - 1], _acl, _logger, _metrics, cfg,
                 [this](const node_id_t& to) -> std::optional<std::string> {
@@ -852,6 +853,8 @@ BOOST_AUTO_TEST_CASE(client_list_kill_and_unblock_span_the_gateways,
     BOOST_TEST(q->call({"CLIENT", "INFO", "x"}) ==
                "-ERR wrong number of arguments for 'client|info' command\r\n");
     BOOST_TEST(q->call({"CLIENT", "GETREDIR"}) == ":-1\r\n");
+    BOOST_TEST(q->call({"CLIENT", "GETREDIR", "x"}) ==
+               "-ERR wrong number of arguments for 'client|getredir' command\r\n");
     BOOST_TEST(q->call({"CLIENT", "NOPE"}) ==
                "-ERR unknown subcommand 'NOPE'. Try CLIENT HELP.\r\n");
 }
@@ -940,6 +943,128 @@ BOOST_AUTO_TEST_CASE(monitor_streams_every_gateways_commands, *boost::unit_test:
     BOOST_TEST(mon->call({"RESET"}) == "+RESET\r\n");
     BOOST_TEST(mon->call({"AUTH", "ops", "ops-secret"}) == "+OK\r\n");
     BOOST_TEST(mon->call({"GET", "mk"}).starts_with("$"));
+}
+
+// Client-side caching (task 46, Requirement 45.3): a tracking connection
+// hears of writes to the keys it read from any gateway, as Redis 7.4
+// tells it (RESP3 pushes, a RESP2 redirect's pub/sub message, BCAST
+// prefixes, OPTIN, NOLOOP), and of every key of a group whose leader
+// changed (D17).
+BOOST_AUTO_TEST_CASE(client_tracking_hears_of_writes_on_every_gateway,
+                     *boost::unit_test::timeout(180)) {
+    cluster c(1500ms, true);
+    c.ready();
+    const auto leader = c.leader_of(1);  // keys before "m"
+    const node_id_t away = leader == 1 ? 2 : 1;
+    const node_id_t third = 6 - leader - away;
+    const auto push = [](std::initializer_list<std::string> keys) {
+        std::string out = ">2\r\n$10\r\ninvalidate\r\n*" + std::to_string(keys.size()) + "\r\n";
+        for (const auto& k : keys) {
+            out += bulk(k);
+        }
+        return out;
+    };
+    auto writer = c.client(third);
+
+    // RESP3 on a gateway that does not lead the key's group.
+    auto t = c.client(away);
+    BOOST_REQUIRE(t->call({"HELLO", "3"}).starts_with("%"));
+    BOOST_TEST(t->call({"CLIENT", "TRACKING", "on"}) == "+OK\r\n");
+    BOOST_TEST(t->call({"CLIENT", "GETREDIR"}) == ":0\r\n");
+    BOOST_TEST(t->call({"CLIENT", "TRACKINGINFO"}) ==
+               "%3\r\n$5\r\nflags\r\n~1\r\n$2\r\non\r\n$8\r\nredirect\r\n:0\r\n$8\r\nprefixes\r\n"
+               "*0\r\n");
+    BOOST_TEST(writer->call({"SET", "apple", "1"}) == "+OK\r\n");
+    BOOST_TEST(t->call({"GET", "apple"}) == bulk("1"));
+    BOOST_TEST(t->call({"CLIENT", "INFO"}).find(" flags=t ") != std::string::npos);
+    BOOST_TEST(writer->call({"SET", "apple", "2"}) == "+OK\r\n");
+    BOOST_TEST(t->read() == push({"apple"}));
+    // Forgotten once told: the next write says nothing until a new read.
+    BOOST_TEST(writer->call({"SET", "apple", "3"}) == "+OK\r\n");
+    std::this_thread::sleep_for(300ms);
+    BOOST_TEST(t->call({"PING"}) == "+PONG\r\n");
+    BOOST_TEST(t->call({"GET", "apple"}) == bulk("3"));
+    BOOST_TEST(t->call({"GET", "banana"}) == "_\r\n");
+    BOOST_TEST(writer->call({"SET", "banana", "b"}) == "+OK\r\n");
+    BOOST_TEST(t->read() == push({"banana"}));
+    BOOST_TEST(writer->call({"DEL", "apple"}) == ":1\r\n");
+    BOOST_TEST(t->read() == push({"apple"}));
+    // A key of the other group, which the connection writes itself: it
+    // hears of its own write without NOLOOP, as in Redis.
+    BOOST_TEST(t->call({"GET", "zebra"}) == "_\r\n");
+    BOOST_TEST(t->call({"SET", "zebra", "z"}) == "+OK\r\n");
+    BOOST_TEST(t->read() == push({"zebra"}));
+    auto ops = c.client(away, "ops");
+    BOOST_TEST(ops->call({"INFO", "clients"}).find("tracking_clients:1\r\n") != std::string::npos);
+
+    // OPTIN: only reads after CACHING yes are remembered; NOLOOP: a
+    // connection writing on the key's leader hears nothing of its own.
+    auto in = c.client(leader);
+    BOOST_REQUIRE(in->call({"HELLO", "3"}).starts_with("%"));
+    BOOST_TEST(in->call({"CLIENT", "TRACKING", "on", "optin", "noloop"}) == "+OK\r\n");
+    BOOST_TEST(in->call({"GET", "cherry"}) == "_\r\n");
+    BOOST_TEST(in->call({"CLIENT", "CACHING", "yes"}) == "+OK\r\n");
+    BOOST_TEST(in->call({"GET", "date"}) == "_\r\n");
+    BOOST_TEST(in->call({"SET", "date", "own"}) == "+OK\r\n");
+    BOOST_TEST(writer->call({"SET", "cherry", "1"}) == "+OK\r\n");
+    BOOST_TEST(writer->call({"SET", "date", "1"}) == "+OK\r\n");
+    std::this_thread::sleep_for(300ms);
+    BOOST_TEST(in->call({"PING"}) == "+PONG\r\n");  // nothing was pushed
+    BOOST_TEST(in->call({"CLIENT", "CACHING", "yes"}) == "+OK\r\n");
+    BOOST_TEST(in->call({"GET", "date"}) == bulk("1"));
+    BOOST_TEST(writer->call({"SET", "date", "2"}) == "+OK\r\n");
+    BOOST_TEST(in->read() == push({"date"}));
+
+    // RESP2 with REDIRECT to a connection subscribed to the channel.
+    auto sub = c.client(away);
+    BOOST_TEST(sub->call({"CLIENT", "ID"}).starts_with(":"));
+    const auto sid = sub->call({"CLIENT", "ID"}).substr(1);
+    BOOST_TEST(sub->call({"SUBSCRIBE", "__redis__:invalidate"}).starts_with("*3"));
+    auto r2 = c.client(away);
+    BOOST_TEST(r2->call({"CLIENT", "TRACKING", "on", "REDIRECT", sid.substr(0, sid.size() - 2)}) ==
+               "+OK\r\n");
+    BOOST_TEST(r2->call({"CLIENT", "TRACKING", "on", "REDIRECT", "12345678"}) ==
+               "-ERR The client ID you want redirect to does not exist\r\n");
+    BOOST_TEST(r2->call({"GET", "fig"}) == "$-1\r\n");
+    BOOST_TEST(writer->call({"SET", "fig", "1"}) == "+OK\r\n");
+    BOOST_TEST(sub->read() ==
+               "*3\r\n$7\r\nmessage\r\n$20\r\n__redis__:invalidate\r\n*1\r\n" + bulk("fig"));
+
+    // BCAST: every write under a prefix, read or not, from any gateway.
+    auto bc = c.client(away);
+    BOOST_REQUIRE(bc->call({"HELLO", "3"}).starts_with("%"));
+    BOOST_TEST(bc->call({"CLIENT", "TRACKING", "on", "bcast", "prefix", "user:"}) == "+OK\r\n");
+    BOOST_TEST(bc->call({"CLIENT", "INFO"}).find(" flags=tB ") != std::string::npos);
+    std::this_thread::sleep_for(300ms);  // the prefix reaches every node
+    BOOST_TEST(writer->call({"SET", "user:1", "x"}) == "+OK\r\n");
+    BOOST_TEST(writer->call({"SET", "other", "x"}) == "+OK\r\n");
+    BOOST_TEST(writer->call({"SET", "user:zz", "x"}) == "+OK\r\n");
+    // One message per prefix per round: both keys in one, or one each.
+    std::string heard;
+    while (heard.find("user:zz") == std::string::npos) {
+        heard += bc->read();
+    }
+    BOOST_TEST(
+        (heard == push({"user:1"}) + push({"user:zz"}) || heard == push({"user:1", "user:zz"})),
+        heard);
+
+    // A new leader for the group: every key read on it is invalidated,
+    // since the old leader's registrations went with it.
+    BOOST_TEST(t->call({"GET", "apple"}) == "_\r\n");
+    BOOST_TEST(t->call({"GET", "banana"}) == bulk("b"));
+    c.isolate(leader);
+    std::string seen;
+    while (seen.find(bulk("apple")) == std::string::npos ||
+           seen.find(bulk("banana")) == std::string::npos) {
+        seen += t->read();
+    }
+    BOOST_TEST(seen.find(bulk("apple")) != std::string::npos, seen);
+    BOOST_TEST(seen.find(bulk("banana")) != std::string::npos, seen);
+
+    // OFF forgets everything; RESET too.
+    BOOST_TEST(t->call({"CLIENT", "TRACKING", "off"}) == "+OK\r\n");
+    BOOST_TEST(t->call({"CLIENT", "GETREDIR"}) == ":-1\r\n");
+    BOOST_TEST(bc->call({"RESET"}) == "+RESET\r\n");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

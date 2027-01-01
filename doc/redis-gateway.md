@@ -2376,8 +2376,8 @@ watch the gateway, without a client walking the keyspace.
   and `NO-TOUCH` are kept and shown in the flags (no connection is
   evicted here; `NO-TOUCH` leaves the LRU alone with the memory
   policies). `CLIENT PAUSE` is cluster-wide (*Copying keys in from a
-  server*). `GETREDIR`, `TRACKINGINFO` and `CACHING` describe a connection
-  that is not tracking; `CLIENT TRACKING` comes with client-side caching.
+  server*). `TRACKING`, `CACHING`, `GETREDIR` and `TRACKINGINFO` are
+  client-side caching's (*Client-side caching*).
 - `SHUTDOWN [NOSAVE|SAVE] [NOW] [FORCE]` (admin) stops the node that
   received it as its stop signal does: it drains its connections, then
   stops, and the connection closes without a reply, as Redis's does.
@@ -2873,6 +2873,42 @@ and counters `kythira_pubsub_published`, `kythira_pubsub_forwarded` and
 `kythira_pubsub_received`, `kythira_pubsub_dropped`,
 `kythira_pubsub_slow_disconnects`, `kythira_pubsub_revoked` and
 `kythira_notify_events` (keyspace events this node raised).
+
+### Client-side caching
+
+`CLIENT TRACKING on|off` with `REDIRECT`, `BCAST`, `PREFIX`, `OPTIN`,
+`OPTOUT` and `NOLOOP`, `CLIENT CACHING`, `GETREDIR` and `TRACKINGINFO`
+answer as Redis 7.4 does, errors included. A RESP3 connection gets
+`invalidate` pushes, one key each, after its reply when its own command
+caused them; a RESP2 connection redirects to a connection in pub/sub
+mode, which gets them as `__redis__:invalidate` messages (and gets
+nothing without a redirect, as in Redis). A flush (`FLUSHALL`,
+`FLUSHDB`) sends a `null` invalidation to every tracking connection.
+`CLIENT LIST` shows the `t`, `R` and `B` flags, and `INFO` counts
+`tracking_clients`, `tracking_total_keys`, `tracking_total_items` and
+`tracking_total_prefixes`.
+
+- **Writes on any gateway are heard.** The first read of a key by a
+  tracking connection registers the key with its group's leader before
+  the read runs, a call to another node when the leader is elsewhere;
+  the leader tells the gateway of every later write to it. Expired keys
+  are heard of when the leader's sweep deletes them.
+- **A leader change invalidates.** A gateway renews its registrations
+  every second; when a group's leader changes, or stops answering, every
+  key the gateway's connections read on that group is invalidated, so no
+  entry goes stale unannounced (D17). Clients see more invalidations than
+  Redis would send around a failover.
+- **Extra invalidations, never missing ones.** A read that overlaps a
+  write of the same key is followed by an invalidation, since the read
+  may have seen either value, and so is a read whose key could not be
+  registered.
+- **`NOLOOP`** skips a connection's own writes when its gateway's node
+  leads the key's group; a write forwarded to a leader on another node is
+  heard of by the connection that made it.
+- **`REDIRECT`** names a connection on the same gateway; another
+  gateway's client id is refused as not existing.
+- **Gateways without a front end** (the gateway role alone) refuse
+  `CLIENT TRACKING`: they see no writes to report.
 
 ## Layers
 

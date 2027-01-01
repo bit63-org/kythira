@@ -65,6 +65,9 @@ struct record {
     bool _multi = false;
     bool _blocked = false;
     bool _tracking = false;
+    /// `CLIENT TRACKING ... REDIRECT` whose target went away.
+    bool _broken_redirect = false;
+    bool _bcast = false;
     bool _readonly = false;
     bool _no_evict = false;
     bool _no_touch = false;
@@ -109,6 +112,12 @@ struct record {
     }
     if (r._tracking) {
         out += 't';
+    }
+    if (r._broken_redirect) {
+        out += 'R';
+    }
+    if (r._bcast) {
+        out += 'B';
     }
     if (r._readonly) {
         out += 'r';
