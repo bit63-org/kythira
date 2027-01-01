@@ -251,14 +251,18 @@ enum class redis_command_id : std::uint16_t {
     bitcount = 282,
     bitpos = 283,
     bitop = 284,
+    bitfield = 285,
+    bitfield_ro = 286,
 };
 
-inline constexpr std::array<redis_command_info, 228> k_redis_commands{{
+inline constexpr std::array<redis_command_info, 230> k_redis_commands{{
     {"ACL", 142, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "server", "6.0.0", 31, ""},
     {"APPEND", 41, 3, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::string | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "2.0.0", 3, ""},
     {"ASKING", 146, 1, redis_command_flag::fast, redis_acl_category::fast | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "cluster", "3.0.0", 32, ""},
     {"AUTH", 11, -2, redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale | redis_command_flag::fast | redis_command_flag::no_auth | redis_command_flag::allow_busy, redis_acl_category::fast | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "connection", "1.0.0", 0, ""},
     {"BITCOUNT", 282, -2, redis_command_flag::readonly, redis_acl_category::read | redis_acl_category::bitmap | redis_acl_category::slow, 1, 1, 1, redis_command_path::read, redis_command_status::shipped, "bitmap", "2.6.0", 41, ""},
+    {"BITFIELD", 285, -2, redis_command_flag::write | redis_command_flag::denyoom, redis_acl_category::write | redis_acl_category::bitmap | redis_acl_category::slow, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "bitmap", "3.2.0", 41, ""},
+    {"BITFIELD_RO", 286, -2, redis_command_flag::readonly | redis_command_flag::fast, redis_acl_category::read | redis_acl_category::bitmap | redis_acl_category::fast, 1, 1, 1, redis_command_path::read, redis_command_status::shipped, "bitmap", "6.0.0", 41, ""},
     {"BITOP", 284, -4, redis_command_flag::write | redis_command_flag::denyoom, redis_acl_category::write | redis_acl_category::bitmap | redis_acl_category::slow, 2, -1, 1, redis_command_path::multi_key, redis_command_status::shipped, "bitmap", "2.6.0", 41, ""},
     {"BITPOS", 283, -3, redis_command_flag::readonly, redis_acl_category::read | redis_acl_category::bitmap | redis_acl_category::slow, 1, 1, 1, redis_command_path::read, redis_command_status::shipped, "bitmap", "2.8.7", 41, ""},
     {"BLMOVE", 122, 6, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::blocking, redis_acl_category::write | redis_acl_category::list | redis_acl_category::slow | redis_acl_category::blocking, 1, 2, 1, redis_command_path::multi_key, redis_command_status::shipped, "list", "6.2.0", 24, ""},

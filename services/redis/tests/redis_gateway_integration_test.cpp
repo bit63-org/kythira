@@ -3334,6 +3334,27 @@ BOOST_AUTO_TEST_CASE(bit_commands, *boost::unit_test::timeout(180)) {
                       "-ERR wrong number of arguments for 'bitop' command\r\n");
     BOOST_CHECK_EQUAL(call({"COMMAND", "GETKEYS", "BITOP", "OR", "sccache/x", "a/o"}),
                       "*2\r\n$9\r\nsccache/x\r\n$3\r\na/o\r\n");
+
+    // BITFIELD and BITFIELD_RO, overflow rules included.
+    BOOST_CHECK_EQUAL(
+        call({"BITFIELD", "sccache/f", "SET", "u8",     "0",   "200", "INCRBY", "u8",       "0",
+              "100",      "OVERFLOW",  "SAT", "INCRBY", "u8",  "0",   "100",    "OVERFLOW", "FAIL",
+              "INCRBY",   "i8",        "#1",  "200",    "GET", "u16", "0"}),
+        "*5\r\n:0\r\n:44\r\n:144\r\n$-1\r\n:36864\r\n");
+    BOOST_CHECK_EQUAL(call({"BITFIELD_RO", "sccache/f", "GET", "u8", "0", "GET", "i4", "#3"}),
+                      "*2\r\n:144\r\n:0\r\n");
+    BOOST_CHECK_EQUAL(call({"BITFIELD_RO", "sccache/f", "SET", "u8", "0", "1"}),
+                      "-ERR BITFIELD_RO only supports the GET subcommand\r\n");
+    BOOST_CHECK_EQUAL(call({"BITFIELD", "sccache/f", "GET", "u64", "0"}),
+                      "-ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is "
+                      "not supported but i64 is.\r\n");
+    BOOST_CHECK_EQUAL(call({"BITFIELD", "sccache/none", "GET", "u8", "0"}), "*1\r\n:0\r\n");
+    BOOST_CHECK_EQUAL(call({"EXISTS", "sccache/none"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"BITFIELD", "sccache/set", "GET", "u8", "0"}), wrongtype);
+    BOOST_CHECK(call({"HELLO", "3"}).starts_with("%"));
+    BOOST_CHECK_EQUAL(
+        call({"BITFIELD", "sccache/f", "OVERFLOW", "FAIL", "INCRBY", "u8", "0", "200"}),
+        "*1\r\n_\r\n");
 }
 
 // Task 39: streams from a follower, with Redis 7.4's bytes. IDs given as

@@ -7,7 +7,8 @@
 Writes services/redis/tests/golden/redis/bitmap_vectors.txt, which
 redis_bitmap_unit_test replays through Kythira's bit commands
 (.kiro/specs/redis-general-data-types/ task 41): a seeded stream of SET,
-HSET, DEL, GET, SETBIT, GETBIT, BITCOUNT, BITPOS and BITOP calls over a few
+HSET, DEL, GET, SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP, BITFIELD and
+BITFIELD_RO calls over a few
 keys and a hash, each with the server's RESP2 reply.
 
 Usage:
@@ -106,6 +107,50 @@ def offset(r):
     return str(r.choice([r.randint(0, 64), r.randint(0, 700)])).encode()
 
 
+def bitfield_type(r):
+    if r.random() < 0.05:
+        return r.choice([b"u64", b"I8", b"x8", b"i0", b"i65", b"i", b"u08", b""])
+    return r.choice([b"i", b"u"]) + str(r.choice([1, 2, 3, 5, 7, 8, 13, 16, 31, 32, 63, 64])
+                                          ).encode() if r.random() < 0.9 else b"u8"
+
+
+def bitfield_offset(r):
+    pick = r.random()
+    if pick < 0.04:
+        return r.choice([b"-1", b"x", b"#-1", b"#", b"4294967296", b"#4294967296"])
+    if pick < 0.3:
+        return b"#" + str(r.randint(0, 12)).encode()
+    return str(r.randint(0, 200)).encode()
+
+
+def bitfield_value(r):
+    pick = r.random()
+    if pick < 0.03:
+        return r.choice([b"x", b"1.5", b""])
+    if pick < 0.25:
+        return r.choice([b"9223372036854775807", b"-9223372036854775808", b"255", b"256",
+                         b"-129", b"128", b"127", b"-128", b"65535", b"4294967295"])
+    return str(r.randint(-300, 300)).encode()
+
+
+def bitfield_ops(r, reads=False):
+    out = []
+    for _ in range(r.choice([0, 1, 1, 2, 2, 3, 4])):
+        pick = r.random()
+        if pick < 0.1:
+            out += [r.choice([b"OVERFLOW", b"overflow"]),
+                    r.choice([b"WRAP", b"SAT", b"FAIL", b"sat", b"fail", b"wrap", b"NONE"])]
+            continue
+        if reads and pick < 0.85 or pick < 0.4:
+            out += [r.choice([b"GET", b"get"]), bitfield_type(r), bitfield_offset(r)]
+        else:
+            out += [r.choice([b"SET", b"INCRBY", b"incrby", b"set"]), bitfield_type(r),
+                    bitfield_offset(r), bitfield_value(r)]
+        if r.random() < 0.03:
+            out.append(r.choice([b"GET", b"BOGUS", b"SET"]))
+    return out
+
+
 def command(r):
     key = r.choice(KEYS + [HASH_KEY, "z"]).encode()
     pick = r.random()
@@ -120,7 +165,7 @@ def command(r):
         return [b"SETBIT", key, offset(r), bit]
     if pick < 0.42:
         return [b"GETBIT", key, offset(r)]
-    if pick < 0.62:
+    if pick < 0.58:
         n = r.choice([0, 2, 2, 3, 3, 1, 4])
         args = [b"BITCOUNT", key]
         if n >= 1:
@@ -132,7 +177,7 @@ def command(r):
         if n >= 4:
             args.append(b"BIT")
         return args
-    if pick < 0.84:
+    if pick < 0.78:
         bit = r.choice([b"0", b"1", b"0", b"1", b"2", b"x"])
         n = r.choice([0, 1, 2, 3, 3, 4])
         args = [b"BITPOS", key, bit]
@@ -145,6 +190,10 @@ def command(r):
         if n >= 4:
             args.append(b"BIT")
         return args
+    if pick < 0.90:
+        return [b"BITFIELD", key] + bitfield_ops(r)
+    if pick < 0.94:
+        return [b"BITFIELD_RO", key] + bitfield_ops(r, reads=True)
     op = r.choice([b"AND", b"OR", b"XOR", b"NOT", b"and", b"Or", b"xor", b"not", b"NAND"])
     n = 1 if op.upper() == b"NOT" and r.random() < 0.8 else r.randint(1, 4)
     dst = r.choice(KEYS + [HASH_KEY, "d"]).encode()
@@ -158,7 +207,7 @@ def main():
     p.add_argument("port", type=int)
     p.add_argument("out")
     p.add_argument("--seed", type=int, default=41)
-    p.add_argument("--count", type=int, default=4000)
+    p.add_argument("--count", type=int, default=6000)
     a = p.parse_args()
     r = random.Random(a.seed)
     c = Conn(a.host, a.port)

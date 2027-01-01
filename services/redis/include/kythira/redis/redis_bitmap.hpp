@@ -16,6 +16,12 @@
 /// |------------|-------------------------------|-------------------------|
 /// | `SETBIT`   | key offset bit                | the bit's old value     |
 /// | `BITOP`    | dst AND\|OR\|XOR\|NOT src...  | the result's byte count |
+/// | `BITFIELD` | key op...                     | one answer per op       |
+///
+/// A `BITFIELD` op in the record is `GET type offset`, `SET type offset
+/// value`, `INCRBY type offset increment` or `OVERFLOW WRAP|SAT|FAIL`,
+/// the words in capitals and every offset absolute (the `#` form already
+/// multiplied out), so `apply()` reads the record with the same parser.
 ///
 /// The front end checks the arguments (`write_args`, in Redis's order and
 /// wording, from `bitops.c` of Redis 7.4) and writes them in that normal
@@ -26,7 +32,8 @@
 /// no limit because neither write grows a value past the larger of that
 /// offset and its sources.
 ///
-/// The reads (`GETBIT`, `BITCOUNT`, `BITPOS`) are `evaluate_bit_read` on
+/// The reads (`GETBIT`, `BITCOUNT`, `BITPOS`, `BITFIELD_RO`) are
+/// `evaluate_redis_bit_read` on
 /// the value's bytes, which redis_string_read.hpp calls, so they work
 /// wherever a string read does: on a data node, in `MULTI` and in scripts.
 /// Each checks its arguments before it looks at the key, as Redis does, so
@@ -44,12 +51,15 @@
 
 #include <algorithm>
 #include <bit>
+#include <iterator>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -64,12 +74,13 @@ inline constexpr std::string_view k_bitop_not =
     "ERR BITOP NOT must be called with a single source key.";
 
 [[nodiscard]] constexpr auto is_bit_write(redis_command_id id) noexcept -> bool {
-    return id == redis_command_id::setbit || id == redis_command_id::bitop;
+    return id == redis_command_id::setbit || id == redis_command_id::bitop ||
+           id == redis_command_id::bitfield;
 }
 
 [[nodiscard]] constexpr auto is_bit_read(redis_command_id id) noexcept -> bool {
     return id == redis_command_id::getbit || id == redis_command_id::bitcount ||
-           id == redis_command_id::bitpos;
+           id == redis_command_id::bitpos || id == redis_command_id::bitfield_ro;
 }
 
 /// ASCII case-insensitive equality with an upper-case `word`.
@@ -99,6 +110,313 @@ inline constexpr std::string_view k_bitop_not =
         }
     }
     return std::nullopt;
+}
+
+inline constexpr std::string_view k_bitfield_type =
+    "ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but "
+    "i64 is.";
+inline constexpr std::string_view k_bitfield_overflow = "ERR Invalid OVERFLOW type specified";
+inline constexpr std::string_view k_bitfield_ro =
+    "ERR BITFIELD_RO only supports the GET subcommand";
+
+/// One `BITFIELD` operation, as bitfieldGeneric parses it.
+struct bitfield_op {
+    enum class code : std::uint8_t {
+        get,
+        set,
+        incrby
+    };
+    enum class overflow : std::uint8_t {
+        wrap,
+        sat,
+        fail
+    };
+    code _code = code::get;
+    overflow _overflow = overflow::wrap;
+    bool _signed = false;
+    unsigned _bits = 0;
+    std::uint64_t _offset = 0;
+    std::int64_t _value = 0;
+};
+
+/// `BITFIELD`'s operations after the key, in Redis's order and wording:
+/// each op's name, then its type, offset (`#n` is n times the type's
+/// width) and value. `limit_bytes` bounds the offsets as parse_offset
+/// does.
+[[nodiscard]] inline auto parse_bitfield(std::span<const std::string> args,
+                                         std::uint64_t limit_bytes)
+    -> std::variant<redis_reply, std::vector<bitfield_op>> {
+    const auto error = [](std::string_view text) { return redis_reply::error(std::string(text)); };
+    std::vector<bitfield_op> ops;
+    auto overflow = bitfield_op::overflow::wrap;
+    for (std::size_t j = 0; j < args.size(); ++j) {
+        const auto left = args.size() - j - 1;
+        const auto& name = args[j];
+        bitfield_op op;
+        if (is_word(name, "GET") && left >= 2) {
+            op._code = bitfield_op::code::get;
+        } else if (is_word(name, "SET") && left >= 3) {
+            op._code = bitfield_op::code::set;
+        } else if (is_word(name, "INCRBY") && left >= 3) {
+            op._code = bitfield_op::code::incrby;
+        } else if (is_word(name, "OVERFLOW") && left >= 1) {
+            const auto& how = args[++j];
+            if (is_word(how, "WRAP")) {
+                overflow = bitfield_op::overflow::wrap;
+            } else if (is_word(how, "SAT")) {
+                overflow = bitfield_op::overflow::sat;
+            } else if (is_word(how, "FAIL")) {
+                overflow = bitfield_op::overflow::fail;
+            } else {
+                return error(k_bitfield_overflow);
+            }
+            continue;
+        } else {
+            return error(redis_string_detail::k_syntax);
+        }
+        // The type: `i` or `u` (lower case only, as Redis checks), then a
+        // width; u64 cannot be answered in a RESP integer.
+        const auto& type = args[j + 1];
+        if (type.empty() || (type[0] != 'i' && type[0] != 'u')) {
+            return error(k_bitfield_type);
+        }
+        op._signed = type[0] == 'i';
+        const auto width = redis_string_detail::parse_int64(std::string_view(type).substr(1));
+        if (!width || *width < 1 || *width > (op._signed ? 64 : 63)) {
+            return error(k_bitfield_type);
+        }
+        op._bits = static_cast<unsigned>(*width);
+        std::string_view where = args[j + 2];
+        const bool scaled = !where.empty() && where[0] == '#';
+        const auto n = redis_string_detail::parse_int64(scaled ? where.substr(1) : where);
+        if (!n) {
+            return error(k_bad_offset);
+        }
+        // Redis multiplies in a long long; a wrap past its range makes a
+        // negative or huge offset, refused below like any other.
+        const auto offset =
+            scaled ? static_cast<std::int64_t>(static_cast<std::uint64_t>(*n) * op._bits) : *n;
+        if (offset < 0 || (static_cast<std::uint64_t>(offset) >> 3U) >= limit_bytes) {
+            return error(k_bad_offset);
+        }
+        op._offset = static_cast<std::uint64_t>(offset);
+        if (op._code != bitfield_op::code::get) {
+            const auto v = redis_string_detail::parse_int64(args[j + 3]);
+            if (!v) {
+                return error(redis_string_detail::k_not_integer);
+            }
+            op._value = *v;
+        }
+        op._overflow = overflow;
+        ops.push_back(op);
+        j += op._code == bitfield_op::code::get ? 2 : 3;
+    }
+    return ops;
+}
+
+/// The normal form of parsed ops (see the file comment).
+[[nodiscard]] inline auto bitfield_words(const std::vector<bitfield_op>& ops)
+    -> std::vector<std::string> {
+    std::vector<std::string> out;
+    auto overflow = bitfield_op::overflow::wrap;
+    for (const auto& op : ops) {
+        if (op._overflow != overflow) {
+            overflow = op._overflow;
+            out.emplace_back("OVERFLOW");
+            out.emplace_back(overflow == bitfield_op::overflow::wrap  ? "WRAP"
+                             : overflow == bitfield_op::overflow::sat ? "SAT"
+                                                                      : "FAIL");
+        }
+        out.emplace_back(op._code == bitfield_op::code::get   ? "GET"
+                         : op._code == bitfield_op::code::set ? "SET"
+                                                              : "INCRBY");
+        out.push_back((op._signed ? "i" : "u") + std::to_string(op._bits));
+        out.push_back(std::to_string(op._offset));
+        if (op._code != bitfield_op::code::get) {
+            out.push_back(std::to_string(op._value));
+        }
+    }
+    return out;
+}
+
+/// Bits `offset` .. `offset + bits - 1` of `p` (`n` bytes, zero beyond),
+/// the first the most significant.
+[[nodiscard]] inline auto get_bits(const unsigned char* p, std::size_t n, std::uint64_t offset,
+                                   unsigned bits) noexcept -> std::uint64_t {
+    std::uint64_t v = 0;
+    for (unsigned j = 0; j < bits; ++j, ++offset) {
+        const auto byte = offset >> 3U;
+        const auto bit = byte < n ? (p[byte] >> (7U - (offset & 7U))) & 1U : 0U;
+        v = (v << 1U) | bit;
+    }
+    return v;
+}
+
+inline void set_bits(unsigned char* p, std::uint64_t offset, unsigned bits,
+                     std::uint64_t value) noexcept {
+    for (unsigned j = 0; j < bits; ++j, ++offset) {
+        const auto bit = static_cast<unsigned>((value >> (bits - 1 - j)) & 1U);
+        const auto shift = 7U - static_cast<unsigned>(offset & 7U);
+        auto& byte = p[offset >> 3U];
+        byte = static_cast<unsigned char>((byte & ~(1U << shift)) | (bit << shift));
+    }
+}
+
+/// Redis's checkUnsignedBitfieldOverflow: 0 when `value + incr` fits in
+/// `bits`, else 1 (over) or -1 (under) with `limit` the value to store
+/// when wrapping or saturating.
+[[nodiscard]] inline auto unsigned_overflow(std::uint64_t value, std::int64_t incr, unsigned bits,
+                                            bitfield_op::overflow how,
+                                            std::uint64_t& limit) noexcept -> int {
+    const std::uint64_t max = (std::uint64_t{1} << bits) - 1;
+    const auto maxincr = static_cast<std::int64_t>(max - value);
+    const auto minincr = static_cast<std::int64_t>(std::uint64_t{0} - value);
+    const auto wrap = [&] { limit = (value + static_cast<std::uint64_t>(incr)) & max; };
+    if (value > max || (incr > 0 && incr > maxincr)) {
+        if (how == bitfield_op::overflow::wrap) {
+            wrap();
+        } else if (how == bitfield_op::overflow::sat) {
+            limit = max;
+        }
+        return 1;
+    }
+    if (incr < 0 && incr < minincr) {
+        if (how == bitfield_op::overflow::wrap) {
+            wrap();
+        } else if (how == bitfield_op::overflow::sat) {
+            limit = 0;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+/// Redis's checkSignedBitfieldOverflow, with its wrapping arithmetic done
+/// unsigned.
+[[nodiscard]] inline auto signed_overflow(std::int64_t value, std::int64_t incr, unsigned bits,
+                                          bitfield_op::overflow how, std::int64_t& limit) noexcept
+    -> int {
+    const std::int64_t max =
+        bits == 64 ? std::numeric_limits<std::int64_t>::max() : (std::int64_t{1} << (bits - 1)) - 1;
+    const std::int64_t min = -max - 1;
+    const auto maxincr = static_cast<std::int64_t>(static_cast<std::uint64_t>(max) -
+                                                   static_cast<std::uint64_t>(value));
+    const auto minincr = static_cast<std::int64_t>(static_cast<std::uint64_t>(min) -
+                                                   static_cast<std::uint64_t>(value));
+    const auto wrap = [&] {
+        auto c = static_cast<std::uint64_t>(value) + static_cast<std::uint64_t>(incr);
+        if (bits < 64) {
+            const std::uint64_t mask = ~std::uint64_t{0} << bits;
+            const std::uint64_t msb = std::uint64_t{1} << (bits - 1);
+            c = (c & msb) != 0 ? c | mask : c & ~mask;
+        }
+        limit = static_cast<std::int64_t>(c);
+    };
+    if (value > max || (bits != 64 && incr > maxincr) ||
+        (value >= 0 && incr > 0 && incr > maxincr)) {
+        if (how == bitfield_op::overflow::wrap) {
+            wrap();
+        } else if (how == bitfield_op::overflow::sat) {
+            limit = max;
+        }
+        return 1;
+    }
+    if (value < min || (bits != 64 && incr < minincr) ||
+        (value < 0 && incr < 0 && incr < minincr)) {
+        if (how == bitfield_op::overflow::wrap) {
+            wrap();
+        } else if (how == bitfield_op::overflow::sat) {
+            limit = min;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+/// Runs `ops` in order on `value` (the string's bytes, already grown to
+/// the farthest bit a write reaches; `nullptr`: no key, reads only).
+/// Returns the reply and whether any write changed a bit.
+[[nodiscard]] inline auto run_bitfield(std::vector<std::byte>* value,
+                                       std::optional<std::string_view> read_only,
+                                       const std::vector<bitfield_op>& ops)
+    -> std::pair<redis_reply, bool> {
+    std::vector<redis_reply> out;
+    out.reserve(ops.size());
+    bool changed = false;
+    const auto* rp = value != nullptr ? reinterpret_cast<const unsigned char*>(value->data())
+                     : read_only      ? reinterpret_cast<const unsigned char*>(read_only->data())
+                                      : nullptr;
+    const std::size_t n = value != nullptr ? value->size() : read_only ? read_only->size() : 0;
+    for (const auto& op : ops) {
+        const auto raw = get_bits(rp, n, op._offset, op._bits);
+        const auto as_signed = [&](std::uint64_t u) {
+            if (op._bits < 64 && (u & (std::uint64_t{1} << (op._bits - 1))) != 0) {
+                u |= ~std::uint64_t{0} << op._bits;
+            }
+            return static_cast<std::int64_t>(u);
+        };
+        if (op._code == bitfield_op::code::get || value == nullptr) {
+            out.push_back(
+                redis_reply::integer(op._signed ? as_signed(raw) : static_cast<std::int64_t>(raw)));
+            continue;
+        }
+        std::uint64_t store = 0;
+        std::int64_t answer = 0;
+        int overflow = 0;
+        if (op._signed) {
+            const auto old = as_signed(raw);
+            std::int64_t next = 0;
+            std::int64_t wrapped = 0;
+            if (op._code == bitfield_op::code::incrby) {
+                overflow = signed_overflow(old, op._value, op._bits, op._overflow, wrapped);
+                next = overflow != 0
+                           ? wrapped
+                           : static_cast<std::int64_t>(static_cast<std::uint64_t>(old) +
+                                                       static_cast<std::uint64_t>(op._value));
+                answer = next;
+            } else {
+                next = op._value;
+                overflow = signed_overflow(next, 0, op._bits, op._overflow, wrapped);
+                if (overflow != 0) {
+                    next = wrapped;
+                }
+                answer = old;
+            }
+            changed = changed || ((overflow == 0 || op._overflow != bitfield_op::overflow::fail) &&
+                                  next != old);
+            store = static_cast<std::uint64_t>(next);
+        } else {
+            std::uint64_t next = 0;
+            std::uint64_t wrapped = 0;
+            if (op._code == bitfield_op::code::incrby) {
+                next = raw + static_cast<std::uint64_t>(op._value);
+                overflow = unsigned_overflow(raw, op._value, op._bits, op._overflow, wrapped);
+                if (overflow != 0) {
+                    next = wrapped;
+                }
+                answer = static_cast<std::int64_t>(next);
+            } else {
+                next = static_cast<std::uint64_t>(op._value);
+                overflow = unsigned_overflow(next, 0, op._bits, op._overflow, wrapped);
+                if (overflow != 0) {
+                    next = wrapped;
+                }
+                answer = static_cast<std::int64_t>(raw);
+            }
+            changed = changed || ((overflow == 0 || op._overflow != bitfield_op::overflow::fail) &&
+                                  next != raw);
+            store = next;
+        }
+        // FAIL: an overflow writes nothing and answers nil.
+        if (overflow != 0 && op._overflow == bitfield_op::overflow::fail) {
+            out.push_back(redis_reply::null());
+            continue;
+        }
+        out.push_back(redis_reply::integer(answer));
+        set_bits(reinterpret_cast<unsigned char*>(value->data()), op._offset, op._bits, store);
+        rp = reinterpret_cast<const unsigned char*>(value->data());
+    }
+    return {redis_reply::array(std::move(out)), changed};
 }
 
 /// A write's record arguments from its command line `argv` (the name
@@ -139,6 +457,20 @@ inline constexpr std::string_view k_bitop_not =
             }
             std::vector<std::string> out{argv[2], std::string(*op)};
             out.insert(out.end(), argv.begin() + 3, argv.end());
+            return out;
+        }
+        case redis_command_id::bitfield: {
+            if (argv.size() < 2) {
+                return error(redis_string_detail::k_syntax);
+            }
+            auto parsed = parse_bitfield(argv.subspan(2), limit);
+            if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+                return std::move(*refusal);
+            }
+            std::vector<std::string> out{argv[1]};
+            auto words = bitfield_words(std::get<std::vector<bitfield_op>>(parsed));
+            out.insert(out.end(), std::make_move_iterator(words.begin()),
+                       std::make_move_iterator(words.end()));
             return out;
         }
         default:
@@ -412,6 +744,23 @@ struct bit_range {
     return redis_reply::integer((c >> (7U - (*offset & 7U))) & 1U);
 }
 
+/// `BITFIELD_RO`'s ops, then their answers on `bytes`. A write op is
+/// refused once every op has parsed, as Redis checks.
+[[nodiscard]] inline auto bitfield_ro(std::optional<std::string_view> bytes,
+                                      std::span<const std::string> args) -> redis_reply {
+    auto parsed = parse_bitfield(args, k_redis_max_string_bytes);
+    if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+        return std::move(*refusal);
+    }
+    const auto& ops = std::get<std::vector<bitfield_op>>(parsed);
+    for (const auto& op : ops) {
+        if (op._code != bitfield_op::code::get) {
+            return redis_reply::error(std::string(k_bitfield_ro));
+        }
+    }
+    return run_bitfield(nullptr, bytes, ops).first;
+}
+
 }  // namespace redis_bitmap_detail
 
 /// The bit read `id` of a string value's `bytes` (`nullopt`: no such key),
@@ -427,6 +776,8 @@ struct bit_range {
             return redis_bitmap_detail::bitcount(bytes, args);
         case redis_command_id::bitpos:
             return redis_bitmap_detail::bitpos(bytes, args);
+        case redis_command_id::bitfield_ro:
+            return redis_bitmap_detail::bitfield_ro(bytes, args);
         default:
             return std::nullopt;
     }
@@ -484,6 +835,52 @@ auto apply_redis_bitmap_exec(Store& store, const redis_kv_exec_command& c, std::
             (std::to_integer<unsigned>(next[byte]) & ~(1U << shift)) | (on << shift));
         store.put(a[0], std::move(next), e ? e->_expire_at_ms : 0);
         return redis_reply::integer(old);
+    }
+
+    if (id == redis_command_id::bitfield) {
+        if (a.empty()) {
+            return syntax();
+        }
+        auto parsed =
+            redis_bitmap_detail::parse_bitfield(std::span(a).subspan(1), k_redis_max_string_bytes);
+        if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+            return std::move(*refusal);
+        }
+        const auto& ops = std::get<std::vector<redis_bitmap_detail::bitfield_op>>(parsed);
+        const auto e = live(a[0]);
+        // Only GETs: a read, which leaves an absent key absent.
+        std::optional<std::uint64_t> last_bit;
+        for (const auto& op : ops) {
+            if (op._code != redis_bitmap_detail::bitfield_op::code::get) {
+                last_bit = std::max(last_bit.value_or(0), op._offset + op._bits - 1);
+            }
+        }
+        if (e && redis_entry_type(*e) != redis_value_type::string) {
+            return redis_reply::error(std::string(k_redis_wrongtype));
+        }
+        if (!last_bit) {
+            std::optional<std::string_view> bytes;
+            if (e) {
+                bytes = std::string_view(reinterpret_cast<const char*>(e->_value.data()),
+                                         e->_value.size());
+            }
+            return redis_bitmap_detail::run_bitfield(nullptr, bytes, ops).first;
+        }
+        std::vector<std::byte> next = e ? e->_value : std::vector<std::byte>{};
+        const auto need = static_cast<std::size_t>(*last_bit >> 3U) + 1;
+        const bool grows = !e || next.size() < need;
+        if (next.size() < need) {
+            next.resize(need, std::byte{0});
+        }
+        auto [reply, changed] = redis_bitmap_detail::run_bitfield(&next, std::nullopt, ops);
+        if (!grows && !changed) {
+            return std::move(reply);
+        }
+        if (e && !may_mutate_key(c, 0)) {
+            return redis_reply::error(std::string(k_conflict));
+        }
+        store.put(a[0], std::move(next), e ? e->_expire_at_ms : 0);
+        return std::move(reply);
     }
 
     // BITOP dst OP src...

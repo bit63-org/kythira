@@ -5,7 +5,8 @@
 /// @brief The bit commands on strings (.kiro/specs/redis-general-data-types/
 ///        task 41, Requirement 41.1): golden/redis/bitmap_vectors.txt
 ///        (Redis 7.4's own answers to a seeded stream of SETBIT, GETBIT,
-///        BITCOUNT, BITPOS and BITOP calls, with SET, HSET, DEL and GET
+///        BITCOUNT, BITPOS, BITOP, BITFIELD and BITFIELD_RO calls, with
+///        SET, HSET, DEL and GET
 ///        around them) replayed the way a front end runs them, then the
 ///        immutable-value rule, deadlines and the level-11 gate.
 
@@ -151,7 +152,7 @@ BOOST_AUTO_TEST_CASE(answers_match_redis_7_4) {
         }
     }
     BOOST_CHECK_EQUAL(mismatches, 0U);
-    BOOST_CHECK_GT(cases, 4000U);
+    BOOST_CHECK_GT(cases, 6000U);
 }
 
 BOOST_FIXTURE_TEST_CASE(setbit_keeps_the_deadline_and_bitop_clears_it, fixture) {
@@ -195,6 +196,27 @@ BOOST_FIXTURE_TEST_CASE(the_immutable_rule, fixture) {
     BOOST_CHECK(exec(redis_command_id::bitop, {"n", "AND", "none"}, rule, {std::byte{1}}) ==
                 redis_reply::integer(0));
     BOOST_CHECK(sm.lookup("n") == nullptr);
+    // BITFIELD: reads and unchanged writes pass; a change or growth is
+    // refused whole.
+    BOOST_CHECK(run({"SET", "b", "A"}) == redis_reply::simple("OK"));
+    const auto bitfield = [&](std::vector<std::string> argv) {
+        auto built = redis_bitmap_detail::write_args(redis_command_id::bitfield, argv, k_max_value);
+        return exec(redis_command_id::bitfield,
+                    std::get<std::vector<std::string>>(std::move(built)), rule);
+    };
+    const auto ints = [](std::vector<std::int64_t> v) {
+        std::vector<redis_reply> out;
+        for (const auto x : v) {
+            out.push_back(redis_reply::integer(x));
+        }
+        return redis_reply::array(std::move(out));
+    };
+    BOOST_CHECK(bitfield({"BITFIELD", "b", "GET", "u8", "0", "SET", "u8", "0", "65"}) ==
+                ints({65, 65}));
+    BOOST_CHECK(bitfield({"BITFIELD", "b", "INCRBY", "u8", "0", "1"}) == conflict);
+    BOOST_CHECK(bitfield({"BITFIELD", "b", "SET", "u1", "8", "0"}) == conflict);
+    BOOST_CHECK(bitfield({"BITFIELD", "new", "SET", "u8", "0", "1"}) == ints({0}));
+    BOOST_CHECK(sm.evaluate_read(redis_command_id::get, "b", {}, 1000) == redis_reply::bulk("A"));
 }
 
 BOOST_AUTO_TEST_CASE(the_front_end_value_limit_bounds_offsets) {

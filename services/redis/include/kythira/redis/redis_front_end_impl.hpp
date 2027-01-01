@@ -8274,7 +8274,15 @@ auto redis_front_end<Host, Logger, Metrics>::handle_bitmap(session& s,
         if (auto refused = format_refusal(s, key, k_redis_bits_level)) {
             return *refused;
         }
-        return propose_exec(s, cmd, key, id, std::move(args), true);
+        auto reply = propose_exec(s, cmd, key, id, std::move(args), true);
+        // A BITFIELD FAIL overflow's nil, relayed from another node in
+        // RESP2, in the client's protocol.
+        if (id == redis_command_id::bitfield && version >= 3 && reply.starts_with('*')) {
+            if (auto tree = parse_resp2_reply(reply)) {
+                return render_redis_reply(*tree, version);
+            }
+        }
+        return reply;
     }
 
     // A read: its arguments checked before the key is looked up.

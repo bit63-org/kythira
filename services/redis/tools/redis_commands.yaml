@@ -2590,4 +2590,26 @@ commands:
     path: M
     status: shipped
     task: 41
+  - name: BITFIELD
+    id: 285
+    group: bitmap
+    since: 3.2.0
+    arity: -2
+    flags: [write, denyoom]
+    acl: [write, bitmap, slow]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 41
+  - name: BITFIELD_RO
+    id: 286
+    group: bitmap
+    since: 6.0.0
+    arity: -2
+    flags: [readonly, fast]
+    acl: [read, bitmap, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 41
 retired: []

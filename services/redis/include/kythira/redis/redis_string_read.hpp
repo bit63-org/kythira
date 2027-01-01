@@ -144,6 +144,7 @@ auto evaluate_redis_string_read(const Entry* entry, redis_command_id id,
         case redis_command_id::getbit:
         case redis_command_id::bitcount:
         case redis_command_id::bitpos:
+        case redis_command_id::bitfield_ro:
             return evaluate_redis_bit_read(
                 present ? std::optional<std::string_view>(bytes()) : std::nullopt, id, args);
         default:

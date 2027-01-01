@@ -803,6 +803,8 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"BITCOUNT", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
         {"BITPOS", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
         {"BITOP", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
+        {"BITFIELD", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
+        {"BITFIELD_RO", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
     };
     return table;
 }

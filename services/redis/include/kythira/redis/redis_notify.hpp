@@ -319,6 +319,32 @@ namespace detail {
                 add(string, "setbit", key);
             }
             break;
+        case c::bitfield: {
+            // `key op...` in the normal form; one answer per GET, SET or
+            // INCRBY. A write answered (not nil: no FAIL overflow) raises
+            // `setbit`, as Redis does when it changed the string; one that
+            // wrote the value already there raises it too.
+            if (reply._kind != redis_reply_kind::array) {
+                break;
+            }
+            std::size_t n = 0;
+            for (std::size_t i = 1; i < args.size(); ++i) {
+                const auto& w = args[i];
+                if (w == "OVERFLOW") {
+                    ++i;
+                    continue;
+                }
+                const bool write = w == "SET" || w == "INCRBY";
+                if (write && n < reply._elements.size() &&
+                    reply._elements[n]._kind == redis_reply_kind::integer) {
+                    add(string, "setbit", key);
+                    break;
+                }
+                ++n;
+                i += write ? 3 : 2;
+            }
+            break;
+        }
         case c::bitop:
             // `dst OP src...`: an empty result deletes the destination.
             if (reply._kind == redis_reply_kind::integer) {

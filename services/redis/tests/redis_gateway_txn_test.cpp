@@ -1471,5 +1471,20 @@ BOOST_AUTO_TEST_CASE(sorted_sets_in_multi_across_groups_and_in_scripts,
         BOOST_CHECK(
             r.call({"EVAL", "return redis.call('BITOP', 'OR', KEYS[1], 'a/other')", "1", "a/f9"})
                 .find("non local key") != std::string::npos);
+        BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+        BOOST_CHECK_EQUAL(
+            r.call({"BITFIELD", "a/bf", "INCRBY", "i5", "100", "1", "GET", "u4", "0"}),
+            "+QUEUED\r\n");
+        BOOST_CHECK_EQUAL(r.call({"BITFIELD_RO", "a/bf", "GET", "i5", "100"}), "+QUEUED\r\n");
+        BOOST_CHECK_EQUAL(r.call({"EXEC"}), "*2\r\n*2\r\n:1\r\n:0\r\n*1\r\n:1\r\n");
+        BOOST_CHECK_EQUAL(
+            r.call({"EVAL",
+                    "return redis.call('BITFIELD', KEYS[1], 'SET', 'i8', 0, -1, 'GET', 'u8', 0)",
+                    "1", "a/bf2"}),
+            "*2\r\n:0\r\n:255\r\n");
+        BOOST_CHECK_EQUAL(
+            r.call({"EVAL", "return redis.call('BITFIELD_RO', KEYS[1], 'GET', 'i4', 4)", "1",
+                    "a/bf2"}),
+            "*1\r\n:-1\r\n");
     }
 }

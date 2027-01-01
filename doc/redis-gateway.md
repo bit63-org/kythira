@@ -892,7 +892,7 @@ destination first), which cluster clients ask before
 | sorted set | ‡ `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE` `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREVRANGE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` `ZRANGESTORE` `ZMPOP` `ZSCAN` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZINTERCARD` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
 | geo | ‡ `GEOADD` `GEODIST` `GEOHASH` `GEOPOS` `GEOSEARCH` `GEOSEARCHSTORE` `GEORADIUS` `GEORADIUSBYMEMBER` `GEORADIUS_RO` `GEORADIUSBYMEMBER_RO` |
 | stream | ‡ `XADD` `XRANGE` `XREVRANGE` `XLEN` `XDEL` `XTRIM` `XSETID` `XREAD` `XINFO` (at format level 9), and the consumer groups' `XGROUP` `XREADGROUP` `XACK` `XPENDING` `XCLAIM` `XAUTOCLAIM` (at 10) |
-| bitmap | ‡ `SETBIT` `GETBIT` `BITCOUNT` `BITPOS` `BITOP` (at format level 11) |
+| bitmap | ‡ `SETBIT` `GETBIT` `BITCOUNT` `BITPOS` `BITOP` `BITFIELD` `BITFIELD_RO` (at format level 11) |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `DBSIZE` `INFO`, and † `FLUSHDB` `FLUSHALL` `MEMORY USAGE` `SLOWLOG` |
@@ -1460,13 +1460,14 @@ and a replica below 10 never sees a group.
 
 A bitmap is a string value, bit 0 the most significant bit of the first
 byte, as in Redis. `SETBIT`, `GETBIT`, `BITCOUNT` (with `BYTE` or `BIT`
-ranges), `BITPOS` and `BITOP` (`AND`, `OR`, `XOR`, `NOT`, the operations
-Redis 7.4 has) behave as in Redis 7.4, with the same errors in the same
+ranges), `BITPOS`, `BITOP` (`AND`, `OR`, `XOR`, `NOT`, the operations
+Redis 7.4 has), `BITFIELD` (every type, `#` offsets, `OVERFLOW WRAP`,
+`SAT` and `FAIL`) and `BITFIELD_RO` behave as in Redis 7.4, with the same errors in the same
 order: a command's arguments are checked before the key's type, so a bad
 offset on a hash answers the offset's error, not `WRONGTYPE`. They need
 format level 11 (`KYTHIRA.FORMAT UPGRADE 11`); below it they answer the
 format refusal, reads included. `services/redis/tests/golden/redis/
-bitmap_vectors.txt` holds Redis 7.4.12's answers to 4,000 seeded calls,
+bitmap_vectors.txt` holds Redis 7.4.12's answers to 6,000 seeded calls,
 which the unit tests replay (`services/redis/tools/
 generate_bitmap_vectors.py` records them again).
 
@@ -1481,10 +1482,14 @@ generate_bitmap_vectors.py` records them again).
 - Outside the user's mutable prefixes a bit write may create a key or
   leave it as it is, but not change it (*Mutability and categories*).
 - The commands queue inside `MULTI` and run in scripts.
+- `BITFIELD` goes through the log even when it only reads, since it is a
+  write command; `BITFIELD_RO` is the read.
 - `SETBIT` raises its `setbit` notification when it flips the bit. Redis
   also raises it when the bit keeps its value but the string was created
   or grew; Kythira does not, because the reply (the old bit) cannot tell
-  that case from no change.
+  that case from no change. `BITFIELD` raises `setbit` when a `SET` or
+  `INCRBY` was applied, including one that wrote the value already
+  there, where Redis raises none.
 
 ## Serialization and key migration
 

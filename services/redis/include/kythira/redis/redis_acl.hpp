@@ -384,7 +384,7 @@ enum class acl_decision : std::uint8_t {
         upper_name == "BRPOPLPUSH" || upper_name == "BLMPOP" || upper_name == "MIGRATE" ||
         upper_name == "ZINCRBY" || upper_name == "ZPOPMIN" || upper_name == "ZPOPMAX" ||
         upper_name == "ZMPOP" || upper_name == "BZPOPMIN" || upper_name == "BZPOPMAX" ||
-        upper_name == "BZMPOP" || upper_name == "SETBIT") {
+        upper_name == "BZMPOP" || upper_name == "SETBIT" || upper_name == "BITFIELD") {
         return read | write;
     }
     // XGROUP is a container with no flags of its own; every subcommand
