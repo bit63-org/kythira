@@ -168,8 +168,9 @@ auto server_files() -> std::vector<fs::path> {
 }  // namespace
 
 // At the build's newest level every key Kythira can hold arrives; one level
-// below sorted sets (or streams), each sorted set (or stream) is refused as
-// `unsupported` and the keys beside it in its batch still arrive.
+// below sorted sets (or streams, or hash field deadlines), each sorted set
+// (or stream, or hash with field deadlines) is refused as `unsupported` and
+// the keys beside it in its batch still arrive.
 BOOST_AUTO_TEST_CASE(every_reference_file_imports_what_kythira_holds) {
     const auto files = server_files();
     BOOST_REQUIRE(files.size() >= 9U);
@@ -180,11 +181,15 @@ BOOST_AUTO_TEST_CASE(every_reference_file_imports_what_kythira_holds) {
     if (k_redis_format_level >= k_redis_stream_level) {
         levels.push_back(k_redis_stream_level - 1);
     }
+    if (k_redis_format_level >= k_redis_hash_ttl_level) {
+        levels.push_back(k_redis_hash_ttl_level - 1);
+    }
     for (const auto level : levels) {
         for (const auto& rdb : files) {
             BOOST_TEST_CONTEXT(rdb.filename().string() << " at level " << level) {
                 const bool zsets = level >= k_redis_zset_level;
                 const bool streams = level >= k_redis_stream_level;
+                const bool field_ttls = level >= k_redis_hash_ttl_level;
                 sm_sink sink(level);
                 const auto r = import_file(rdb, sink);
                 BOOST_TEST(r._error.empty(), r._error);
@@ -206,7 +211,7 @@ BOOST_AUTO_TEST_CASE(every_reference_file_imports_what_kythira_holds) {
                         }
                         if (k.db != 0) {
                             BOOST_TEST(refused[name] == "database");
-                        } else if (!want || want->has_field_expiry() ||
+                        } else if (!want || (want->has_field_expiry() && !field_ttls) ||
                                    (want->_kind == rdb_value_kind::zset && !zsets) ||
                                    (want->_kind == rdb_value_kind::stream && !streams)) {
                             BOOST_TEST(refused[name] == "unsupported");

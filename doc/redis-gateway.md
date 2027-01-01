@@ -1142,8 +1142,15 @@ own answers, which the unit test replays). The writes need format level
   `hexpired` (class `h`), and `del` when its last field went, as in
   Redis. `KYTHIRA.HEXPIRED` is a log record only: a client sending it
   gets `unknown command`, and `COMMAND` does not list it.
-- An RDB import (`KYTHIRA.MIGRATE`) still refuses a hash with field
-  expirations.
+- An RDB import (`KYTHIRA.MIGRATE`, `KYTHIRA.RDB IMPORT`) carries each
+  field's deadline. A field already past it is dropped, and a hash left
+  with no field counts as expired, as Redis does on load. Below format
+  level 13 such a hash is refused as `unsupported` and the keys beside
+  it in its batch still arrive. `KYTHIRA.RDB EXPORT` writes the
+  deadlines at `VERSION 12` and `80`, and leaves such a hash out, named,
+  at 10 and 11. A copy to a Redis target that writes type by type sends
+  them as `HPEXPIREAT`, so a target older than 7.4 refuses the key
+  rather than keeping its fields forever.
 
 A hash is stored in chunks of at most 128 fields. A write copies the one
 chunk it changes and shares the rest, so a write to a large hash costs a

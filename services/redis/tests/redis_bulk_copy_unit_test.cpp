@@ -402,6 +402,14 @@ BOOST_AUTO_TEST_CASE(type_by_type_writes) {
     BOOST_TEST((redis_copy_fallback_writes(
                     "k", rdb_value::make_hash({{"f", "1", 0}, {"g", "2", 0}, {"h", "3", 0}}), 2) ==
                 cmds{{"HSET", "k", "f", "1", "g", "2"}, {"HSET", "k", "h", "3"}}));
+    // Field deadlines follow, one HPEXPIREAT per deadline.
+    BOOST_TEST((redis_copy_fallback_writes(
+                    "k",
+                    rdb_value::make_hash(
+                        {{"f", "1", 7000}, {"g", "2", 0}, {"h", "3", 5000}, {"i", "4", 7000}}),
+                    8) == cmds{{"HSET", "k", "f", "1", "g", "2", "h", "3", "i", "4"},
+                               {"HPEXPIREAT", "k", "5000", "FIELDS", "1", "h"},
+                               {"HPEXPIREAT", "k", "7000", "FIELDS", "2", "f", "i"}}));
     // A stream: each entry with its ID, then XSETID for the metadata; an
     // empty one is made by an XADD that keeps nothing.
     rdb_stream st;

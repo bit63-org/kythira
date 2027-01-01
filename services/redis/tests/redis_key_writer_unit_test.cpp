@@ -21,6 +21,7 @@
 
 #include <kythira/redis/redis_key_writer.hpp>
 #include <kythira/redis/redis_kv_state_machine.hpp>
+#include <kythira/redis/redis_load_exec.hpp>
 #include <kythira/redis/redis_migration_job.hpp>
 
 #include <cstdint>
@@ -197,7 +198,12 @@ struct map_sink {
             keys.push_back(i._key);
         }
         batches.emplace_back(mode, keys);
-        return f.load(mode, items, now)._elements;
+        // As the gateway's migration sink: what the group's level cannot
+        // hold is answered here and the rest is written.
+        return redis_load_write_at_level(f.sm.format_level(), items,
+                                         [&](const std::vector<redis_load_item>& batch) {
+                                             return f.load(mode, batch, now)._elements;
+                                         });
     }
 };
 
@@ -301,6 +307,29 @@ BOOST_AUTO_TEST_CASE(writer_refuses_what_the_target_cannot_hold_and_goes_on) {
     BOOST_TEST(w.counts()._refused_by_reason.at("unrouted") == 1U);
     BOOST_TEST(w.counts()._written == 1U);
     BOOST_TEST((sink.f.get("fine") == redis_reply::bulk("v")));
+}
+
+BOOST_AUTO_TEST_CASE(writer_carries_hash_field_deadlines_at_their_level) {
+    map_sink sink;
+    (void)sink.f.sm.apply(
+        encode_redis_kv_command(redis_kv_format_gate_command{"", k_redis_hash_ttl_level}),
+        ++sink.f.index);
+    redis_key_writer w(sink, {});
+    // A field already past its deadline is dropped; a hash left with none
+    // counts as expired.
+    w.add(0, "ttl", rdb_value::make_hash({{"f", "v", 5000}, {"old", "x", 500}, {"p", "w", 0}}), 0,
+          1000, 0, 1);
+    w.add(0, "gone", rdb_value::make_hash({{"f", "v", 900}}), 0, 1000, 1, 2);
+    w.finish();
+    BOOST_TEST(w.counts()._written == 1U);
+    BOOST_TEST(w.counts()._expired == 1U);
+    BOOST_TEST(w.counts()._refused == 0U);
+    BOOST_TEST((sink.f.sm.evaluate_read(redis_command_id::hlen, "ttl", {}, 1000) ==
+                redis_reply::integer(2)));
+    BOOST_TEST((sink.f.sm.evaluate_read(redis_command_id::hpexpiretime, "ttl",
+                                        std::vector<std::string>{"FIELDS", "2", "f", "p"}, 1000) ==
+                redis_reply::array({redis_reply::integer(5000), redis_reply::integer(-1)})));
+    BOOST_TEST((sink.f.get("gone") == redis_reply::null()));
 }
 
 BOOST_AUTO_TEST_CASE(writer_refuses_keys_the_operator_may_not_write_and_rejected_keys) {

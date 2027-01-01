@@ -575,8 +575,10 @@ struct redis_redirect {
 }
 
 /// The writes that build `value` under `name` type by type, at most `chunk`
-/// elements a command (hash field expiries are not carried: `HPEXPIREAT`
-/// is Redis 7.4 and later). A stream is one `XADD` per entry with its own
+/// elements a command. A hash's field deadlines follow its fields as
+/// `HPEXPIREAT`, one per deadline (Redis 7.4 and later: an older target
+/// answers an error and the key is refused, never copied without them).
+/// A stream is one `XADD` per entry with its own
 /// ID, then `XSETID` for its last ID, entries-added and largest deleted
 /// ID (Redis 7.0 and later); an empty one starts as an `XADD MAXLEN 0`,
 /// which makes the key and keeps no entry.
@@ -597,6 +599,24 @@ struct redis_redirect {
                     c.push_back(value._fields[j]._value);
                 }
                 out.push_back(std::move(c));
+            }
+            if (value.has_field_expiry()) {
+                std::map<std::int64_t, std::vector<std::string>> by_deadline;
+                for (const auto& f : value._fields) {
+                    if (f._expire_ms != 0) {
+                        by_deadline[f._expire_ms].push_back(f._field);
+                    }
+                }
+                for (const auto& [at, fields] : by_deadline) {
+                    for (std::size_t i = 0; i < fields.size(); i += chunk) {
+                        const auto end = std::min(fields.size(), i + chunk);
+                        std::vector<std::string> c{"HPEXPIREAT", name, std::to_string(at), "FIELDS",
+                                                   std::to_string(end - i)};
+                        c.insert(c.end(), fields.begin() + static_cast<std::ptrdiff_t>(i),
+                                 fields.begin() + static_cast<std::ptrdiff_t>(end));
+                        out.push_back(std::move(c));
+                    }
+                }
             }
             break;
         case rdb_value_kind::set:

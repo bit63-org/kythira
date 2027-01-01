@@ -4140,6 +4140,7 @@ BOOST_AUTO_TEST_CASE(rdb_import_jobs, *boost::unit_test::timeout(240)) {
     std::ifstream keys(std::string(KYTHIRA_REDIS_RDB_GOLDEN_DIR) + "/redis-8.4.keys");
     std::string line;
     int checked = 0;
+    int fields_with_deadlines = 0;
     while (std::getline(keys, line)) {
         std::istringstream f(line);
         std::string db;
@@ -4166,9 +4167,10 @@ BOOST_AUTO_TEST_CASE(rdb_import_jobs, *boost::unit_test::timeout(240)) {
             }
             continue;
         }
-        if (db != "0" || want.has_field_expiry()) {
+        if (db != "0") {
             continue;
         }
+        fields_with_deadlines += want.has_field_expiry() ? 1 : 0;
         BOOST_TEST_CONTEXT(key) {
             const auto dump = bulk_body(r.call({"DUMP", key}));
             const auto got = kythira::rdb_dump_unwrap(dump);
@@ -4190,6 +4192,8 @@ BOOST_AUTO_TEST_CASE(rdb_import_jobs, *boost::unit_test::timeout(240)) {
         }
     }
     BOOST_CHECK_GT(checked, 15);
+    // Hashes with field deadlines arrive with them (task 42).
+    BOOST_CHECK_GE(fields_with_deadlines, 3);
 
     // ON-CONFLICT fail stops at the first key already there; skip counts
     // them; without WAIT the answer is the job id and STATUS follows it.
@@ -4404,7 +4408,13 @@ BOOST_AUTO_TEST_CASE(rdb_export_round_trip, *boost::unit_test::timeout(240)) {
             BOOST_REQUIRE_MESSAGE(status_field(done, "state")->_text == "done",
                                   status_field(done, "error")->_text);
             const auto written = status_count(done, "keys-written");
-            BOOST_CHECK_EQUAL(written, status_count(imported, "keys-written") + 1);
+            // RDB 10 and 11 cannot hold field deadlines (Redis 7.4 added
+            // them in RDB 12), so the three hx: hashes are left out and
+            // named; 12 and Valkey's 80 carry them.
+            const bool old_rdb = std::string(version) == "10" || std::string(version) == "11";
+            BOOST_CHECK_EQUAL(status_count(done, "keys-refused"), old_rdb ? 3 : 0);
+            BOOST_CHECK_EQUAL(written, status_count(imported, "keys-written") + 1 -
+                                           status_count(done, "keys-refused"));
             BOOST_CHECK_EQUAL(status_count(done, "groups"), 2);
             // Nothing but the file is left behind.
             BOOST_CHECK_EQUAL(
@@ -4430,8 +4440,10 @@ BOOST_AUTO_TEST_CASE(rdb_export_round_trip, *boost::unit_test::timeout(240)) {
                 }
                 ++keys;
                 BOOST_TEST_CONTEXT(k->_key) {
-                    const auto mine = kythira::rdb_dump_value(
-                        kythira::rdb_decode_value(reader.format(), k->_type, k->_payload));
+                    const auto value =
+                        kythira::rdb_decode_value(reader.format(), k->_type, k->_payload);
+                    const auto mine =
+                        kythira::rdb_dump_value(value, kythira::rdb_dump_format_for(value));
                     const auto theirs = bulk_body(r.call({"DUMP", k->_key}));
                     // Same value: DUMP writes RDB 11, so compare decoded.
                     const auto a = kythira::rdb_dump_unwrap(mine);
@@ -4457,8 +4469,9 @@ BOOST_AUTO_TEST_CASE(rdb_export_round_trip, *boost::unit_test::timeout(240)) {
         }
     }
 
-    // The export imports back: skip finds every key already there.
-    auto again = status({"KYTHIRA.RDB", "IMPORT", "out/v11.rdb", "ON-CONFLICT", "skip", "WAIT"});
+    // The export imports back: skip finds every key already there (RDB 12
+    // holds every key, field deadlines too).
+    auto again = status({"KYTHIRA.RDB", "IMPORT", "out/v12.rdb", "ON-CONFLICT", "skip", "WAIT"});
     BOOST_CHECK_EQUAL(status_field(again, "state")->_text, "done");
     BOOST_CHECK_EQUAL(status_count(again, "keys-skipped-existing"),
                       status_count(imported, "keys-written") + 1);

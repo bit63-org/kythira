@@ -227,12 +227,6 @@ public:
             settle_if_idle();
             return;
         }
-        if (value.has_field_expiry()) {
-            refuse(db, key, redis_refusal::unsupported,
-                   "Kythira does not hold hash field expirations yet");
-            after_refusal();
-            return;
-        }
         redis_load_item item;
         item._key = std::move(key);
         item._expire_at_ms = expire_at_ms;
@@ -256,17 +250,35 @@ public:
                 }
                 item._elements = std::move(value._elements);
                 break;
-            case rdb_value_kind::hash:
+            case rdb_value_kind::hash: {
+                // Field deadlines (task 42) travel as `hashttl` triples:
+                // field, value, deadline (0: none). A field already past
+                // its deadline is dropped, as Redis drops it on load.
+                const bool ttl = value.has_field_expiry();
                 std::ranges::sort(value._fields, {}, &rdb_hash_field::_field);
-                item._type = "hash";
-                count = value._fields.size();
-                item._elements.reserve(2 * count);
+                item._type = ttl ? "hashttl" : "hash";
+                item._elements.reserve((ttl ? 3 : 2) * value._fields.size());
                 for (auto& f : value._fields) {
+                    if (f._expire_ms < 0 ||
+                        (f._expire_ms != 0 && static_cast<std::uint64_t>(f._expire_ms) <= now_ms)) {
+                        continue;
+                    }
+                    ++count;
                     bytes += f._field.size() + f._value.size() + k_redis_element_overhead;
                     item._elements.push_back(std::move(f._field));
                     item._elements.push_back(std::move(f._value));
+                    if (ttl) {
+                        item._elements.push_back(std::to_string(f._expire_ms));
+                    }
+                }
+                if (count == 0) {
+                    // Every field had passed: the key is gone, as in Redis.
+                    ++_counts._expired;
+                    settle_if_idle();
+                    return;
                 }
                 break;
+            }
             case rdb_value_kind::zset: {
                 std::ranges::sort(
                     value._scored, [](const rdb_zset_member& a, const rdb_zset_member& b) {
@@ -296,7 +308,9 @@ public:
             after_refusal();
             return;
         }
-        ++_counts._by_db_type[std::to_string(*target_db) + ":" + item._type];
+        // A hash with field deadlines counts as a hash.
+        ++_counts._by_db_type[std::to_string(*target_db) + ":" +
+                              (item._type == "hashttl" ? std::string("hash") : item._type)];
         if (_opt._dry_run) {
             ++_counts._written;
             _counts._bytes += bytes;
@@ -487,6 +501,7 @@ private:
                     refuse(db, item._key, redis_refusal::exists, r._text);
                 }
             } else if (r._text == k_redis_load_zset_level_error ||
+                       r._text == k_redis_load_hash_ttl_level_error ||
                        r._text == k_redis_load_stream_level_error ||
                        r._text == k_redis_load_stream_group_level_error) {
                 refuse(db, item._key, redis_refusal::unsupported, r._text);

@@ -7,5 +7,5 @@
   (`KYTHIRA.FORMAT UPGRADE 13`). `DUMP` of such a hash answers RDB 12
   and `RESTORE` takes Redis 7.4's; MULTI and scripts run the commands
   too. The group leader reclaims expired fields in the background and
-  raises `hexpired`. RDB imports of field deadlines and Redis 8's
+  raises `hexpired`, and RDB imports carry field deadlines. Redis 8's
   `HGETDEL`, `HGETEX` and `HSETEX` follow.
