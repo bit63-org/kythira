@@ -325,7 +325,12 @@ gets `KYTHIRA_NODE_ID` from the provider and the
 `KYTHIRA_REDIS_CAPACITY_JOIN_ENV` entries (`KEY=VALUE;...`): its roles, the
 voters, the peer list and secrets. A node without `data` may be missing from
 `KYTHIRA_PEERS`, since the voters never dial it, so one fixed join
-environment fits every member the loop adds.
+environment fits every member the loop adds. The provider's node ids are numbers
+whatever `KYTHIRA_NODE_ID_KIND` the binary was built with: a new container is
+`kythira-<cluster>-<n>`, labelled `kythira.cluster=<cluster>` and
+`kythira.node_id=<n>`, with `KYTHIRA_NODE_ID=<n>`. Give a member you start
+yourself the same name, labels and id, or the loop cannot match its reports
+to a container.
 
 `KYTHIRA_REDIS_CAPACITY_DRY_RUN` is on by default. In a dry run the loop
 decides and logs, but calls no provider; turn it off once the decisions

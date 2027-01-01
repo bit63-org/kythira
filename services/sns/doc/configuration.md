@@ -235,7 +235,12 @@ machine gets `KYTHIRA_NODE_ID` from the manager and everything else from
 `KYTHIRA_SNS_CAPACITY_JOIN_ENV` (at least `KYTHIRA_SNS_ROLES=delivery`,
 `SNS_DATA_ENDPOINTS`, `SNS_FORWARD_SECRET` and the delivery credentials'
 files). The ledger is in memory: a new leader reconciles from the
-containers the manager labelled.
+containers the manager labelled. The provider's node ids are numbers
+whatever `KYTHIRA_NODE_ID_KIND` the binary was built with: a new container is
+`kythira-<cluster>-<n>`, labelled `kythira.cluster=<cluster>` and
+`kythira.node_id=<n>`, with `KYTHIRA_NODE_ID=<n>`. Give a delivery node you start
+yourself the same name, labels and id, or the loop cannot match its reports
+to a container.
 
 | Variable | Default | Notes |
 |---|---|---|
