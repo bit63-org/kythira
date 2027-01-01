@@ -642,6 +642,23 @@ public:
             5s));
         return std::move(**answer);
     }
+    // A fault now, as a schedule entry would inject it (node 0 aims at
+    // the leader, data_follower at the other data member, last_hit at the
+    // node the last fault hit), and steps until `done` holds.
+    auto act(Fault f) -> void { inject(f); }
+    [[nodiscard]] auto step_until(const std::function<bool()>& done,
+                                  std::chrono::milliseconds limit = 10s) -> bool {
+        return krg::wait_until(
+            [&] {
+                step();
+                return done();
+            },
+            limit);
+    }
+    [[nodiscard]] auto group_of(std::uint64_t id) -> kh::StripeGroup* { return group(id); }
+    [[nodiscard]] auto last_fault_node() const -> std::uint64_t {
+        return _out.fault_nodes.empty() ? 0 : _out.fault_nodes.back();
+    }
     // The source's blocks [lba, lba + blocks) of the volume.
     [[nodiscard]] static auto source_blocks(std::uint64_t lba, std::uint32_t blocks) -> Bytes {
         Bytes out(std::size_t{blocks} * bs);

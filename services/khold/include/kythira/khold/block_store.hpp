@@ -1299,6 +1299,16 @@ public:
                    snapshot_format::chunk_count(capacity_blocks(), _hydration_header.chunk_shift) ||
                snapshot_format::bit(_hydration_bits, c);
     }
+    // The hydration bitmap, a bit per column chunk set once it holds its
+    // source content (empty while not hydrating): what a group snapshot
+    // carries to a replica that joins mid-copy.
+    [[nodiscard]] auto hydration_bitmap() const noexcept -> std::span<const std::uint8_t> {
+        return _hydration ? std::span<const std::uint8_t>{_hydration_bits}
+                          : std::span<const std::uint8_t>{};
+    }
+    [[nodiscard]] auto hydration_chunk_shift() const noexcept -> std::uint8_t {
+        return _hydration_header.chunk_shift;
+    }
     // group_status: chunks still to fetch, and progress over the chunks
     // the source holds (whole chunks, so a short last chunk counts whole).
     [[nodiscard]] auto unhydrated_chunks() const noexcept -> std::uint64_t { return _unhydrated; }

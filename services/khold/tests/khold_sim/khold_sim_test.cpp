@@ -728,6 +728,54 @@ BOOST_AUTO_TEST_CASE(restore_under_another_key, *boost::unit_test::timeout(60)) 
     BOOST_CHECK_EQUAL(w.hydration_fetches(), 0U);
 }
 
+BOOST_AUTO_TEST_CASE(restore_follower_back_after_hydration_keeps_zeros,
+                     *boost::unit_test::timeout(120)) {
+    // A data follower away while the group hydrates a chunk, and the guest
+    // zeroes part of it, comes back through a snapshot (the log past it is
+    // compacted) and is elected. It must know the chunk is hydrated: were
+    // it to fetch it from the source again, the hydrate it proposed would
+    // refill the zeroed blocks with the source's content on every replica.
+    auto p = quiet(first_named_seed + 60);
+    p.sourced = true;
+    p.source_holes = {};
+    p.source_delay = 150ms;  // the walker's first fetch lands after the stop
+    p.snapshot_threshold = 40;
+    World w{p};
+    w.start();
+    BOOST_REQUIRE(w.step_until([&] { return w.cluster().leader() != nullptr; }));
+    w.act({.kind = K::stop, .node = data_follower});
+    const auto away = w.last_fault_node();
+    BOOST_REQUIRE(away != 0);
+    // Chunk 1 comes in while it is away, then the guest zeroes 4 blocks.
+    BOOST_REQUIRE(w.serve(proto::HoldV2Opcode::read, 16, 16).status == S::ok);
+    BOOST_REQUIRE(w.serve(proto::HoldV2Opcode::write_zeroes, 16, 4).status == S::ok);
+    for (std::uint64_t i = 0; i < 8; ++i) {  // past the compaction threshold
+        BOOST_REQUIRE(
+            w.serve(proto::HoldV2Opcode::write, 40, 1, 0, World::source_blocks(40, 1)).status ==
+            S::ok);
+    }
+    auto* l = w.cluster().leader();
+    BOOST_REQUIRE(l != nullptr);
+    const auto stays = l->get_node_id();
+    const auto through = w.group_of(stays)->apply_mark();
+    w.act({.kind = K::start, .node = away});
+    // Caught up (through what the leader had applied) and rebuilt.
+    BOOST_REQUIRE(w.step_until([&] {
+        auto* g = w.group_of(away);
+        return g != nullptr && g->rebuilding_blocks() == 0 && g->apply_mark() >= through;
+    }));
+    BOOST_CHECK(w.snapshot_index(away) > krg::seed_index);
+    BOOST_CHECK(w.group_of(away)->hydrated(1));
+    // The other data member stops: the one that was away leads now.
+    w.act({.kind = K::stop, .node = stays});
+    const auto r = w.serve(proto::HoldV2Opcode::read, 16, 16);
+    BOOST_REQUIRE(r.status == S::ok);
+    BOOST_CHECK(std::ranges::all_of(std::span{r.data}.first(4 * bs),
+                                    [](std::byte b) { return b == std::byte{0}; }));
+    BOOST_CHECK(
+        std::ranges::equal(std::span{r.data}.subspan(4 * bs), World::source_blocks(20, 12)));
+}
+
 BOOST_AUTO_TEST_CASE(random_seeds, *boost::unit_test::timeout(3600)) {
     const auto first = env_number("KYTHIRA_KHOLD_SIM_FIRST_SEED").value_or(1);
     const auto count = env_number("KYTHIRA_KHOLD_SIM_SEEDS").value_or(default_seeds);
