@@ -136,6 +136,16 @@ auto attach(cluster& c, ids& id, std::uint64_t nic, std::uint64_t instance, std:
     return {a._attachment._attachment_id, r};
 }
 
+auto sg_rule(std::uint64_t id, std::int32_t port) -> ec2::security_group_rule {
+    ec2::security_group_rule r;
+    r._id = id;
+    r._protocol = ec2::k_protocol_tcp;
+    r._from = port;
+    r._to = port;
+    r._description = "https";
+    return r;
+}
+
 auto route(std::uint64_t table, std::uint32_t prefix, std::uint8_t length, std::uint64_t nic)
     -> ec2::put_route_command {
     ec2::put_route_command r;
@@ -198,6 +208,19 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_through_the_codec) {
                                   {{"k", std::string("v")}, {"j", std::nullopt}},
                                   true},
         ec2::map_applied_command{1, 15, 3},
+        ec2::create_security_group_command{k_account, 20, 1, "web", "d", 21, {{"k", "v"}}},
+        ec2::delete_security_group_command{k_account, 20},
+        ec2::authorize_rules_command{k_account, 20, {sg_rule(22, 443)}, {}},
+        ec2::revoke_rules_command{
+            k_account, 20, ec2::rule_direction::egress, {sg_rule(0, 80)}, {22}},
+        ec2::modify_rules_command{k_account, 20, {sg_rule(22, 8443)}},
+        ec2::rule_descriptions_command{
+            k_account, 20, ec2::rule_direction::ingress, {sg_rule(22, 1)}},
+        ec2::set_interface_groups_command{k_account,
+                                          12,
+                                          std::vector<std::uint64_t>{20},
+                                          ec2::connection_tracking{60, 60, 30},
+                                          {10, 3}},
     };
     BOOST_REQUIRE(all.size() == std::variant_size_v<ec2::network_command>);
     for (const auto& c : all) {

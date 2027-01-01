@@ -19,6 +19,11 @@
 /// attachment (which `MapUpdate` carries), and the address allocators: one
 /// bitmap per subnet IPv4 prefix (8 KiB for a /16) with the five reserved
 /// addresses set from the start, and a growing counter per IPv6 /64.
+/// Each VPC's security groups sit here too (task 17b,
+/// `ec2_security_groups.hpp`): its `default` group, made in the commit that
+/// makes the VPC, every other group with its rules, and each interface's
+/// groups and tracking settings, under one policy version per VPC, so a
+/// rule change and the mapping change it may need commit together.
 /// Groups are keyed `n/<vni>`, so one group may hold many VPCs; nothing
 /// here relates two VPCs.
 ///
@@ -55,7 +60,11 @@
 /// 200 subnets, 200 tables, 1,000 interface routes per table and 4,096
 /// routes across the tables (local routes included), 4,096 interfaces and
 /// 8,192 addresses of each family per VPC. They are checked before the
-/// commit, so the encoder never fails after one.
+/// commit, so the encoder never fails after one. The same holds for every
+/// server's `SecurityPolicy` frame (Requirement 20.10: 1,024 groups, 4,096
+/// rules, 4,096 members, 16,384 memberships, 1,024 tracking entries) and
+/// for an interface's groups (1,000 rules a direction), checked on every
+/// command that changes rules, memberships or attachments.
 ///
 /// ### Error codes
 ///
@@ -65,9 +74,12 @@
 /// responses confirm or correct them.
 
 #include <kythira/ec2/ec2_codec.hpp>
+#include <kythira/ec2/ec2_security_groups.hpp>
 #include <kythira/ec2/ec2_tags.hpp>
 
 #include <raft/aws_ec2_protocol.hpp>
+
+#include <arpa/inet.h>
 
 #include <algorithm>
 #include <array>
@@ -359,6 +371,14 @@ struct interface_record {
     std::vector<ipv6_address> _ipv6{};
     std::optional<interface_attachment> _attachment{};
     tag_map _tags{};
+    /// Its security groups, ascending (task 17b). An interface made before
+    /// groups existed has none and is not enforced.
+    std::vector<std::uint64_t> _groups{};
+    /// Its `ConnectionTrackingSpecification`; nullopt is EC2's defaults.
+    std::optional<connection_tracking> _tracking{};
+    /// Whether its `MapUpdate` entry carries the security-groups flag: every
+    /// interface the API makes (Requirement 20.7).
+    bool _enforced = false;
     friend auto operator==(const interface_record&, const interface_record&) -> bool = default;
 };
 
@@ -391,6 +411,14 @@ struct vpc_record {
     std::set<std::uint64_t> _holders{};
     /// Derived: the MACs the VPC's interfaces hold.
     std::set<std::uint64_t> _macs{};
+    /// The version of everything its `SecurityPolicy` frames carry (groups,
+    /// rules, memberships, tracking), bumped with any change to them
+    /// (Requirement 20.8). 0 for a VPC made before security groups.
+    std::uint64_t _policy_version = 0;
+    /// Its `default` group (0 for a VPC made before security groups).
+    std::uint64_t _default_group_id = 0;
+    /// Derived: its groups.
+    std::set<std::uint64_t> _groups{};
     friend auto operator==(const vpc_record&, const vpc_record&) -> bool = default;
 };
 
@@ -409,6 +437,12 @@ struct create_vpc_command {
     tag_map _tags{};
     /// The VNI's incarnation from the catalog (ec2-controller-scale task 6).
     std::uint32_t _incarnation = 1;
+    /// The VPC's `default` security group and its rules' IDs: inbound from
+    /// itself, outbound to 0.0.0.0/0, and outbound to ::/0 with an IPv6
+    /// block (Requirement 20.2). 0: no default group (a command from before
+    /// security groups).
+    std::uint64_t _default_group_id = 0;
+    std::vector<std::uint64_t> _default_rule_ids{};
 };
 struct delete_vpc_command {
     std::string _account{};
@@ -521,6 +555,13 @@ struct create_interface_command {
     /// on creation.
     bool _ipv6_subnet_default = true;
     tag_map _tags{};
+    /// Task 17b: its groups (none: the VPC's default group), its tracking
+    /// settings, and the account's quotas. A command from before security
+    /// groups decodes with `_enforced` false and joins no group.
+    std::vector<std::uint64_t> _groups{};
+    std::optional<connection_tracking> _tracking{};
+    bool _enforced = true;
+    security_group_limits _limits{};
 };
 struct delete_interface_command {
     std::string _account{};
@@ -554,17 +595,74 @@ struct map_applied_command {
     std::uint64_t _server_id = 0;
     std::uint64_t _version = 0;
 };
+/// CreateSecurityGroup: the group and the ID of its allow-all egress rule.
+struct create_security_group_command {
+    std::string _account{};
+    std::uint64_t _group_id = 0;
+    std::uint64_t _vpc_id = 0;
+    std::string _name{};
+    std::string _description{};
+    std::uint64_t _egress_rule_id = 0;
+    tag_map _tags{};
+};
+struct delete_security_group_command {
+    std::string _account{};
+    std::uint64_t _group_id = 0;
+};
+/// AuthorizeSecurityGroupIngress / Egress: rules, normalised, each with
+/// its new ID and direction; all or none are added.
+struct authorize_rules_command {
+    std::string _account{};
+    std::uint64_t _group_id = 0;
+    std::vector<security_group_rule> _rules{};
+    security_group_limits _limits{};
+};
+/// RevokeSecurityGroupIngress / Egress: rules named by content (`_rules`,
+/// IDs ignored) or by ID (`_rule_ids`), all in `_direction`; all or none
+/// are removed.
+struct revoke_rules_command {
+    std::string _account{};
+    std::uint64_t _group_id = 0;
+    rule_direction _direction = rule_direction::ingress;
+    std::vector<security_group_rule> _rules{};
+    std::vector<std::uint64_t> _rule_ids{};
+};
+/// ModifySecurityGroupRules: each rule's new content under its ID (its
+/// direction is kept).
+struct modify_rules_command {
+    std::string _account{};
+    std::uint64_t _group_id = 0;
+    std::vector<security_group_rule> _rules{};
+};
+/// UpdateSecurityGroupRuleDescriptionsIngress / Egress: each rule named by
+/// ID (non-zero `_id`) or by content, with its new description.
+struct rule_descriptions_command {
+    std::string _account{};
+    std::uint64_t _group_id = 0;
+    rule_direction _direction = rule_direction::ingress;
+    std::vector<security_group_rule> _rules{};
+};
+/// ModifyNetworkInterfaceAttribute's `Groups` and
+/// `ConnectionTrackingSpecification`.
+struct set_interface_groups_command {
+    std::string _account{};
+    std::uint64_t _interface_id = 0;
+    std::optional<std::vector<std::uint64_t>> _groups{};
+    std::optional<connection_tracking> _tracking{};
+    security_group_limits _limits{};
+};
 
-using network_command =
-    std::variant<create_vpc_command, delete_vpc_command, associate_vpc_cidr_command,
-                 disassociate_vpc_cidr_command, create_subnet_command, delete_subnet_command,
-                 modify_subnet_command, associate_subnet_cidr_command,
-                 disassociate_subnet_cidr_command, create_route_table_command,
-                 delete_route_table_command, associate_route_table_command,
-                 disassociate_route_table_command, replace_route_table_association_command,
-                 put_route_command, delete_route_command, create_interface_command,
-                 delete_interface_command, attach_interface_command, detach_interface_command,
-                 modify_interface_command, tag_resource_command, map_applied_command>;
+using network_command = std::variant<
+    create_vpc_command, delete_vpc_command, associate_vpc_cidr_command,
+    disassociate_vpc_cidr_command, create_subnet_command, delete_subnet_command,
+    modify_subnet_command, associate_subnet_cidr_command, disassociate_subnet_cidr_command,
+    create_route_table_command, delete_route_table_command, associate_route_table_command,
+    disassociate_route_table_command, replace_route_table_association_command, put_route_command,
+    delete_route_command, create_interface_command, delete_interface_command,
+    attach_interface_command, detach_interface_command, modify_interface_command,
+    tag_resource_command, map_applied_command, create_security_group_command,
+    delete_security_group_command, authorize_rules_command, revoke_rules_command,
+    modify_rules_command, rule_descriptions_command, set_interface_groups_command>;
 
 /// What a command did. An empty `_code` is success.
 struct network_result {
@@ -588,6 +686,8 @@ struct network_result {
     /// incarnation.
     std::uint64_t _mac = 0;
     std::uint32_t _incarnation = 0;
+    /// The VPC's security policy version after the command (task 17b).
+    std::uint64_t _policy_version = 0;
     friend auto operator==(const network_result&, const network_result&) -> bool = default;
 
     [[nodiscard]] auto ok() const -> bool { return _code.empty(); }
@@ -704,6 +804,9 @@ inline constexpr std::uint8_t k_network_command_version = 1;
                 // Last, so a command committed before the incarnation
                 // existed still decodes (as incarnation 1).
                 w.u32(v._incarnation);
+                // Then the default group (task 17b), absent before it.
+                w.u64(v._default_group_id);
+                security_codec::put_ids(w, v._default_rule_ids);
             } else if constexpr (std::is_same_v<T, delete_vpc_command>) {
                 w.str(v._account).u64(v._vpc_id);
             } else if constexpr (std::is_same_v<T, associate_vpc_cidr_command>) {
@@ -756,6 +859,11 @@ inline constexpr std::uint8_t k_network_command_version = 1;
                 put_list(w, v._ipv6, [&w](const ipv6_address& a) { put(w, a); });
                 w.u32(v._ipv6_count).boolean(v._ipv6_subnet_default);
                 put(w, v._tags);
+                // Task 17b's fields last, absent before it.
+                security_codec::put_ids(w, v._groups);
+                security_codec::put(w, v._tracking);
+                w.boolean(v._enforced);
+                security_codec::put(w, v._limits);
             } else if constexpr (std::is_same_v<T, delete_interface_command>) {
                 w.str(v._account).u64(v._interface_id);
             } else if constexpr (std::is_same_v<T, attach_interface_command>) {
@@ -783,6 +891,33 @@ inline constexpr std::uint8_t k_network_command_version = 1;
                 });
             } else if constexpr (std::is_same_v<T, map_applied_command>) {
                 w.u64(v._vpc_id).u64(v._server_id).u64(v._version);
+            } else if constexpr (std::is_same_v<T, create_security_group_command>) {
+                w.str(v._account).u64(v._group_id).u64(v._vpc_id).str(v._name);
+                w.str(v._description).u64(v._egress_rule_id);
+                put(w, v._tags);
+            } else if constexpr (std::is_same_v<T, delete_security_group_command>) {
+                w.str(v._account).u64(v._group_id);
+            } else if constexpr (std::is_same_v<T, authorize_rules_command>) {
+                w.str(v._account).u64(v._group_id);
+                security_codec::put(w, v._rules);
+                security_codec::put(w, v._limits);
+            } else if constexpr (std::is_same_v<T, revoke_rules_command>) {
+                w.str(v._account).u64(v._group_id).u8(static_cast<std::uint8_t>(v._direction));
+                security_codec::put(w, v._rules);
+                security_codec::put_ids(w, v._rule_ids);
+            } else if constexpr (std::is_same_v<T, modify_rules_command>) {
+                w.str(v._account).u64(v._group_id);
+                security_codec::put(w, v._rules);
+            } else if constexpr (std::is_same_v<T, rule_descriptions_command>) {
+                w.str(v._account).u64(v._group_id).u8(static_cast<std::uint8_t>(v._direction));
+                security_codec::put(w, v._rules);
+            } else if constexpr (std::is_same_v<T, set_interface_groups_command>) {
+                w.str(v._account).u64(v._interface_id).boolean(v._groups.has_value());
+                if (v._groups) {
+                    security_codec::put_ids(w, *v._groups);
+                }
+                security_codec::put(w, v._tracking);
+                security_codec::put(w, v._limits);
             }
         },
         c);
@@ -811,6 +946,10 @@ inline constexpr std::uint8_t k_network_command_version = 1;
             c._default = r.boolean();
             c._tags = get_tags(r);
             c._incarnation = r.remaining() > 0 ? r.u32() : 1;
+            if (r.remaining() > 0) {
+                c._default_group_id = r.u64();
+                c._default_rule_ids = security_codec::get_ids(r);
+            }
             out = std::move(c);
             break;
         }
@@ -961,6 +1100,14 @@ inline constexpr std::uint8_t k_network_command_version = 1;
             c._ipv6_count = r.u32();
             c._ipv6_subnet_default = r.boolean();
             c._tags = get_tags(r);
+            if (r.remaining() > 0) {
+                c._groups = security_codec::get_ids(r);
+                c._tracking = security_codec::get_tracking(r);
+                c._enforced = r.boolean();
+                c._limits = security_codec::get_limits(r);
+            } else {
+                c._enforced = false;
+            }
             out = std::move(c);
             break;
         }
@@ -1023,6 +1170,73 @@ inline constexpr std::uint8_t k_network_command_version = 1;
             out = c;
             break;
         }
+        case 23: {
+            create_security_group_command c;
+            c._account = r.str();
+            c._group_id = r.u64();
+            c._vpc_id = r.u64();
+            c._name = r.str();
+            c._description = r.str();
+            c._egress_rule_id = r.u64();
+            c._tags = get_tags(r);
+            out = std::move(c);
+            break;
+        }
+        case 24: {
+            delete_security_group_command c;
+            c._account = r.str();
+            c._group_id = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 25: {
+            authorize_rules_command c;
+            c._account = r.str();
+            c._group_id = r.u64();
+            c._rules = security_codec::get_rules(r);
+            c._limits = security_codec::get_limits(r);
+            out = std::move(c);
+            break;
+        }
+        case 26: {
+            revoke_rules_command c;
+            c._account = r.str();
+            c._group_id = r.u64();
+            c._direction = r.enumeration<rule_direction>(k_max_rule_direction);
+            c._rules = security_codec::get_rules(r);
+            c._rule_ids = security_codec::get_ids(r);
+            out = std::move(c);
+            break;
+        }
+        case 27: {
+            modify_rules_command c;
+            c._account = r.str();
+            c._group_id = r.u64();
+            c._rules = security_codec::get_rules(r);
+            out = std::move(c);
+            break;
+        }
+        case 28: {
+            rule_descriptions_command c;
+            c._account = r.str();
+            c._group_id = r.u64();
+            c._direction = r.enumeration<rule_direction>(k_max_rule_direction);
+            c._rules = security_codec::get_rules(r);
+            out = std::move(c);
+            break;
+        }
+        case 29: {
+            set_interface_groups_command c;
+            c._account = r.str();
+            c._interface_id = r.u64();
+            if (r.boolean()) {
+                c._groups = security_codec::get_ids(r);
+            }
+            c._tracking = security_codec::get_tracking(r);
+            c._limits = security_codec::get_limits(r);
+            out = std::move(c);
+            break;
+        }
         default:
             throw ec2_codec_error("ec2 codec: unknown network command");
     }
@@ -1039,7 +1253,7 @@ inline constexpr std::uint8_t k_network_command_version = 1;
     put_list(w, res._servers, [&w](std::uint64_t s) { w.u64(s); });
     put_list(w, res._ipv4, [&w](std::uint32_t a) { w.u32(a); });
     put_list(w, res._ipv6, [&w](const ipv6_address& a) { put(w, a); });
-    w.u64(res._interface_id).u64(res._mac).u32(res._incarnation);
+    w.u64(res._interface_id).u64(res._mac).u32(res._incarnation).u64(res._policy_version);
     return w.take();
 }
 
@@ -1061,6 +1275,7 @@ inline constexpr std::uint8_t k_network_command_version = 1;
     out._interface_id = r.u64();
     out._mac = r.u64();
     out._incarnation = r.u32();
+    out._policy_version = r.u64();
     r.expect_end("network result");
     return out;
 }
@@ -1116,6 +1331,44 @@ public:
     }
     [[nodiscard]] auto find_interface(std::uint64_t id) const -> const interface_record* {
         return find(_interfaces, id);
+    }
+    [[nodiscard]] auto security_groups() const
+        -> const std::map<std::uint64_t, security_group_record>& {
+        return _groups;
+    }
+    [[nodiscard]] auto find_group(std::uint64_t id) const -> const security_group_record* {
+        return find(_groups, id);
+    }
+    /// The VPC's group called `name`, if any.
+    [[nodiscard]] auto group_named(const vpc_record& v, std::string_view name) const
+        -> const security_group_record* {
+        for (const auto id : v._groups) {
+            const auto& g = _groups.at(id);
+            if (g._name == name) {
+                return &g;
+            }
+        }
+        return nullptr;
+    }
+
+    /// Why one server's `SecurityPolicy` frame for the VPC would break
+    /// antikythera's bounds, or why an interface's groups hold too many
+    /// rules (Requirements 20.4 and 20.10); nullopt when every frame fits.
+    /// `extra` counts as attached to `server` (placement's question).
+    [[nodiscard]] auto policy_refusal(const vpc_record& v,
+                                      std::optional<std::pair<std::uint64_t, std::uint64_t>> extra =
+                                          std::nullopt) const -> std::optional<aws_ec2::error>;
+
+    /// Whether attaching `interface_id` to `server_id` keeps that server's
+    /// frame for its VPC within bounds: placement treats a server it would
+    /// not as without capacity (Requirement 20.10).
+    [[nodiscard]] auto policy_fits(std::uint64_t interface_id, std::uint64_t server_id) const
+        -> bool {
+        const auto* i = find_interface(interface_id);
+        if (i == nullptr) {
+            return false;
+        }
+        return !policy_refusal(_vpcs.at(i->_vpc_id), std::pair{interface_id, server_id});
     }
 
     /// The table a subnet's traffic follows: its association's, or the main one.
@@ -1175,14 +1428,17 @@ public:
 
 private:
     /// Version 2 added each VPC's incarnation and MAC counter and free list
-    /// (ec2-controller-scale task 6).
-    static constexpr std::uint8_t k_snapshot_version = 2;
+    /// (ec2-controller-scale task 6); version 3 security groups, each VPC's
+    /// policy version and default group, and each interface's groups,
+    /// tracking and enforcement (task 17b).
+    static constexpr std::uint8_t k_snapshot_version = 3;
 
     std::map<std::uint64_t, vpc_record> _vpcs{};
     std::map<std::uint64_t, subnet_record> _subnets{};
     std::map<std::uint64_t, route_table_record> _tables{};
     std::map<std::uint64_t, route_table_association> _associations{};
     std::map<std::uint64_t, interface_record> _interfaces{};
+    std::map<std::uint64_t, security_group_record> _groups{};
     std::uint64_t _last_applied = 0;
 
     template<class M>
@@ -1219,6 +1475,86 @@ private:
     }
     auto interface_of(std::uint64_t id, std::string_view account) -> interface_record* {
         return owned(find(_interfaces, id), account);
+    }
+    auto group_of(std::uint64_t id, std::string_view account) -> security_group_record* {
+        return owned(find(_groups, id), account);
+    }
+    static auto group_not_found(std::uint64_t id) -> network_result {
+        return fail("InvalidGroup.NotFound",
+                    "The security group '" + id_text("sg-", id) + "' does not exist");
+    }
+    /// A rule's peer as EC2's messages show it.
+    static auto peer_text(const security_group_rule& r) -> std::string {
+        if (r._family == k_peer_group) {
+            return id_text("sg-", r._peer_group);
+        }
+        std::array<char, INET6_ADDRSTRLEN> buf{};
+        if (inet_ntop(r._family == 4 ? AF_INET : AF_INET6, r._prefix.data(), buf.data(),
+                      buf.size()) == nullptr) {
+            return {};
+        }
+        return std::string(buf.data()) + "/" + std::to_string(r._length);
+    }
+    /// Checks a rule's peer group: of this account and VPC (Requirement
+    /// 20.3; another VPC's is UnsupportedOperation, another account's reads
+    /// as not found).
+    [[nodiscard]] auto check_peer(const security_group_record& g,
+                                  const security_group_rule& r) const
+        -> std::optional<network_result> {
+        if (r._family != k_peer_group || r._peer_group == g._id) {
+            return std::nullopt;
+        }
+        const auto* p = find(_groups, r._peer_group);
+        if (p == nullptr || p->_account != g._account) {
+            return group_not_found(r._peer_group);
+        }
+        if (p->_vpc_id != g._vpc_id) {
+            return fail(aws_ec2::codes::unsupported_operation,
+                        "A rule may only name a security group of the same VPC.");
+        }
+        return std::nullopt;
+    }
+    static auto rule_limit() -> network_result {
+        return fail("RulesPerSecurityGroupLimitExceeded",
+                    "The maximum number of rules per security group has been reached.");
+    }
+    /// Sets an interface's groups (validated, ascending).
+    auto check_interface_groups(const interface_record& i, std::vector<std::uint64_t>& groups,
+                                const security_group_limits& limits) const
+        -> std::optional<network_result> {
+        std::ranges::sort(groups);
+        const auto [first, last] = std::ranges::unique(groups);
+        groups.erase(first, last);
+        if (groups.empty()) {
+            return fail(aws_ec2::codes::invalid_parameter_value,
+                        "A network interface needs at least one security group.");
+        }
+        if (groups.size() > std::min(limits._groups_per_interface, k_max_groups_per_interface)) {
+            return fail("SecurityGroupsPerInterfaceLimitExceeded",
+                        "The maximum number of security groups per interface has been reached.");
+        }
+        for (const auto id : groups) {
+            const auto* g = find(_groups, id);
+            if (g == nullptr || g->_account != i._account) {
+                return group_not_found(id);
+            }
+            if (g->_vpc_id != i._vpc_id) {
+                return fail(aws_ec2::codes::invalid_parameter_value,
+                            "The security group '" + id_text("sg-", id) +
+                                "' and the network interface belong to different VPCs.");
+            }
+        }
+        return std::nullopt;
+    }
+    /// Keeps a change to the VPC's security state only when every frame
+    /// still fits, putting `saved` back otherwise.
+    auto keep_group_if_fits(vpc_record& v, security_group_record& g, security_group_record saved)
+        -> std::optional<network_result> {
+        if (auto e = policy_refusal(v)) {
+            g = std::move(saved);
+            return fail(*e);
+        }
+        return std::nullopt;
     }
 
     static auto vpc_not_found(std::uint64_t id) -> network_result {
@@ -1261,8 +1597,15 @@ private:
         r._config_version = v._config_version;
         r._map_version = v._map_version;
         r._incarnation = v._incarnation;
+        r._policy_version = v._policy_version;
         r._servers = members(v);
         return r;
+    }
+
+    /// A change to what the VPC's `SecurityPolicy` frames carry.
+    auto policy_changed(vpc_record& v) -> network_result {
+        ++v._policy_version;
+        return unchanged(v);
     }
 
     auto map_changed(vpc_record& v, std::optional<std::uint64_t> also = std::nullopt)
@@ -1274,6 +1617,7 @@ private:
         r._config_version = v._config_version;
         r._map_version = v._map_version;
         r._incarnation = v._incarnation;
+        r._policy_version = v._policy_version;
         r._servers = members(v);
         if (also && !std::ranges::binary_search(r._servers, *also)) {
             r._servers.insert(std::ranges::upper_bound(r._servers, *also), *also);
@@ -1290,6 +1634,7 @@ private:
         r._config_version = v._config_version;
         r._map_version = v._map_version;
         r._incarnation = v._incarnation;
+        r._policy_version = v._policy_version;
         r._servers = members(v);
         return r;
     }
@@ -1421,6 +1766,13 @@ private:
     auto apply_one(const modify_interface_command& c) -> network_result;
     auto apply_one(const tag_resource_command& c) -> network_result;
     auto apply_one(const map_applied_command& c) -> network_result;
+    auto apply_one(const create_security_group_command& c) -> network_result;
+    auto apply_one(const delete_security_group_command& c) -> network_result;
+    auto apply_one(const authorize_rules_command& c) -> network_result;
+    auto apply_one(const revoke_rules_command& c) -> network_result;
+    auto apply_one(const modify_rules_command& c) -> network_result;
+    auto apply_one(const rule_descriptions_command& c) -> network_result;
+    auto apply_one(const set_interface_groups_command& c) -> network_result;
 
     auto check_vpc_block(const vpc_record* v, const ipv4_cidr& c) const
         -> std::optional<aws_ec2::error>;
@@ -1494,6 +1846,13 @@ inline auto network_state_machine::apply_one(const create_vpc_command& c) -> net
                                                          c._ipv6->_prefix, k_vpc_ipv6_length}))) {
         return fail(aws_ec2::codes::invalid_parameter_value, "The IPv6 block is not a /56.");
     }
+    if (c._default_group_id != 0 &&
+        (_groups.contains(c._default_group_id) ||
+         c._default_rule_ids.size() != (c._ipv6 ? 3U : 2U) ||
+         std::ranges::count(c._default_rule_ids, std::uint64_t{0}) != 0)) {
+        return fail(aws_ec2::codes::invalid_parameter_value,
+                    "The default security group's identifiers are missing or in use.");
+    }
     vpc_record v;
     v._id = c._vpc_id;
     v._account = c._account;
@@ -1518,6 +1877,39 @@ inline auto network_state_machine::apply_one(const create_vpc_command& c) -> net
         insert_route(t, std::move(r));
     }
     _tables.emplace(t._id, std::move(t));
+    if (c._default_group_id != 0) {
+        // The default group (Requirement 20.2): everything in from its own
+        // members, everything out.
+        security_group_record g;
+        g._id = c._default_group_id;
+        g._vpc_id = v._id;
+        g._account = c._account;
+        g._name = "default";
+        g._description = "default VPC security group";
+        g._default = true;
+        security_group_rule in;
+        in._id = c._default_rule_ids.at(0);
+        in._direction = rule_direction::ingress;
+        in._all_protocols = true;
+        in._family = k_peer_group;
+        in._peer_group = g._id;
+        g.insert(in);
+        security_group_rule out4;
+        out4._id = c._default_rule_ids.at(1);
+        out4._direction = rule_direction::egress;
+        out4._all_protocols = true;
+        g.insert(out4);
+        if (c._ipv6) {
+            auto out6 = out4;
+            out6._id = c._default_rule_ids.at(2);
+            out6._family = 6;
+            g.insert(out6);
+        }
+        v._default_group_id = g._id;
+        v._groups.insert(g._id);
+        _groups.emplace(g._id, std::move(g));
+    }
+    v._policy_version = 1;
     auto& stored = _vpcs.emplace(v._id, std::move(v)).first->second;
     return config_changed(stored);
 }
@@ -1527,7 +1919,10 @@ inline auto network_state_machine::apply_one(const delete_vpc_command& c) -> net
     if (v == nullptr) {
         return vpc_not_found(c._vpc_id);
     }
-    if (!v->_subnets.empty() || !v->_interfaces.empty() || v->_tables.size() > 1) {
+    // Its default group goes with it (Requirement 20.5); any other group
+    // is a dependency, as on EC2.
+    if (!v->_subnets.empty() || !v->_interfaces.empty() || v->_tables.size() > 1 ||
+        v->_groups.size() > (v->_default_group_id != 0 ? 1U : 0U)) {
         return fail("DependencyViolation", "The vpc '" + id_text("vpc-", v->_id) +
                                                "' has dependencies and cannot be deleted.");
     }
@@ -1540,6 +1935,8 @@ inline auto network_state_machine::apply_one(const delete_vpc_command& c) -> net
     // Every server that ever applied one of its maps may still hold the
     // VNI: the catalog's quarantine waits for each to report it gone.
     r._servers.assign(v->_holders.begin(), v->_holders.end());
+    r._policy_version = v->_policy_version;
+    _groups.erase(v->_default_group_id);
     _tables.erase(v->_main_table_id);
     _vpcs.erase(c._vpc_id);
     return r;
@@ -2123,11 +2520,36 @@ inline auto network_state_machine::apply_one(const create_interface_command& c) 
         return fail(aws_ec2::codes::invalid_parameter_value,
                     "The MAC address is reserved for the host's card mailbox.");
     }
+    // Its groups: the asked-for ones, or the VPC's default (Requirement 20.2).
+    std::vector<std::uint64_t> groups = c._groups;
+    if (c._enforced) {
+        if (groups.empty() && v._default_group_id != 0) {
+            groups.push_back(v._default_group_id);
+        }
+        if (!groups.empty()) {
+            interface_record probe;
+            probe._account = c._account;
+            probe._vpc_id = v._id;
+            if (auto e = check_interface_groups(probe, groups, c._limits)) {
+                return *e;
+            }
+        }
+        if (c._tracking) {
+            if (auto e = check_tracking(*c._tracking)) {
+                return fail(*e);
+            }
+        }
+    }
     const auto mac = c._mac != 0 ? std::optional{c._mac} : take_mac(v);
     if (!mac) {
         return fail("NetworkInterfaceLimitExceeded", "The VPC has no free MAC addresses.");
     }
     interface_record i;
+    if (c._enforced) {
+        i._groups = std::move(groups);
+        i._tracking = c._tracking;
+        i._enforced = true;
+    }
     i._id = c._interface_id;
     i._vpc_id = v._id;
     i._subnet_id = s->_id;
@@ -2154,6 +2576,12 @@ inline auto network_state_machine::apply_one(const create_interface_command& c) 
         }
         s->_used6.insert(s->_next6);
         i._ipv6.push_back(network_detail::with_low64(s->_ipv6->_prefix, s->_next6++));
+    }
+    // Its memberships are part of the policy, though no frame lists it
+    // until it is attached.
+    const bool joined = !i._groups.empty();
+    if (joined) {
+        ++v._policy_version;
     }
     network_result r = unchanged(v);
     r._ipv4 = i._ipv4;
@@ -2187,6 +2615,9 @@ inline auto network_state_machine::apply_one(const delete_interface_command& c) 
     v._macs.erase(i->_mac);
     if (vpc_mac_low(i->_mac) != 0) {
         v._free_macs.push_back(i->_mac);
+    }
+    if (!i->_groups.empty()) {
+        ++v._policy_version;
     }
     v._interfaces.erase(c._interface_id);
     _interfaces.erase(c._interface_id);
@@ -2222,6 +2653,14 @@ inline auto network_state_machine::apply_one(const attach_interface_command& c) 
         }
     }
     i->_attachment = a;
+    // The server's frame now lists it: refused if that breaks its bounds.
+    if (auto e = policy_refusal(v)) {
+        i->_attachment.reset();
+        return fail(*e);
+    }
+    if (!i->_groups.empty()) {
+        ++v._policy_version;
+    }
     return map_changed(v);
 }
 
@@ -2234,6 +2673,9 @@ inline auto network_state_machine::apply_one(const detach_interface_command& c) 
         const auto server = i._attachment->_server_id;
         i._attachment.reset();
         auto& v = _vpcs.at(i._vpc_id);
+        if (!i._groups.empty()) {
+            ++v._policy_version;
+        }
         auto r = map_changed(v, server);
         if (!std::ranges::binary_search(members(v), server)) {
             v._applied.erase(server);
@@ -2306,6 +2748,11 @@ inline auto network_state_machine::apply_one(const tag_resource_command& c) -> n
             tags = &r->_tags;
             v = &_vpcs.at(r->_vpc_id);
         }
+    } else if (const auto gid = parse("sg-")) {
+        if (auto* r = group_of(*gid, c._account)) {
+            tags = &r->_tags;
+            v = &_vpcs.at(r->_vpc_id);
+        }
     }
     if (tags == nullptr) {
         return fail("InvalidID", "The ID '" + c._resource + "' is not valid");
@@ -2329,6 +2776,343 @@ inline auto network_state_machine::apply_one(const map_applied_command& c) -> ne
     auto& applied = v->_applied[c._server_id];
     applied = std::max(applied, std::min(c._version, v->_map_version));
     return unchanged(*v);
+}
+
+// ---- apply: security groups -----------------------------------------------------
+
+inline auto network_state_machine::policy_refusal(
+    const vpc_record& v, std::optional<std::pair<std::uint64_t, std::uint64_t>> extra) const
+    -> std::optional<aws_ec2::error> {
+    using network_detail::err;
+    // Per server: its enforced interfaces' groups, their rules, and its
+    // tracking entries. VPC-wide: every attached member and membership,
+    // since every server's frame lists all of them.
+    struct server_load {
+        std::set<std::uint64_t> groups{};
+        std::size_t tracking = 0;
+    };
+    std::map<std::uint64_t, server_load> servers;
+    std::size_t members = 0;
+    std::size_t memberships = 0;
+    for (const auto id : v._interfaces) {
+        const auto& i = _interfaces.at(id);
+        std::optional<std::uint64_t> server;
+        if (i._attachment) {
+            server = i._attachment->_server_id;
+        } else if (extra && extra->first == id) {
+            server = extra->second;
+        }
+        // Rules per direction across the interface's groups, attached or
+        // not (Requirement 20.4).
+        std::size_t in = 0;
+        std::size_t out = 0;
+        for (const auto g : i._groups) {
+            const auto& rec = _groups.at(g);
+            in += rec.count(rule_direction::ingress);
+            out += rec.count(rule_direction::egress);
+        }
+        if (in > k_max_interface_rules || out > k_max_interface_rules) {
+            return err("RulesPerSecurityGroupLimitExceeded",
+                       "The security groups of network interface '" + id_text("eni-", id) +
+                           "' would hold more than 1000 rules in one direction.");
+        }
+        if (!server || !i._enforced) {
+            continue;
+        }
+        auto& load = servers[*server];
+        ++load.tracking;
+        load.groups.insert(i._groups.begin(), i._groups.end());
+        if (!i._groups.empty()) {
+            ++members;
+            memberships += i._groups.size();
+        }
+    }
+    if (members > k_max_policy_members || memberships > k_max_policy_memberships) {
+        return err("SecurityGroupLimitExceeded",
+                   "The VPC's security group memberships would exceed what a server can hold.");
+    }
+    for (const auto& [server, load] : servers) {
+        if (load.groups.size() > k_max_policy_groups) {
+            return err("SecurityGroupLimitExceeded",
+                       "A server would host interfaces of more than 1024 security groups of "
+                       "the VPC.");
+        }
+        if (load.tracking > k_max_policy_tracking) {
+            return err("NetworkInterfaceLimitExceeded",
+                       "A server would host more than 1024 network interfaces of the VPC.");
+        }
+        std::size_t rules = 0;
+        for (const auto g : load.groups) {
+            rules += _groups.at(g)._rules.size();
+        }
+        if (rules > k_max_policy_rules) {
+            return err("RulesPerSecurityGroupLimitExceeded",
+                       "A server would need more than 4096 security group rules of the VPC.");
+        }
+    }
+    return std::nullopt;
+}
+
+inline auto network_state_machine::apply_one(const create_security_group_command& c)
+    -> network_result {
+    if (const auto* g = find(_groups, c._group_id)) {
+        return unchanged(_vpcs.at(g->_vpc_id), true);
+    }
+    auto* v = vpc_of(c._vpc_id, c._account);
+    if (v == nullptr) {
+        return vpc_not_found(c._vpc_id);
+    }
+    if (c._group_id == 0 || c._egress_rule_id == 0) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The group is missing an ID.");
+    }
+    if (c._name.empty() || c._name.size() > k_max_group_name || c._description.empty() ||
+        c._description.size() > k_max_group_description) {
+        return fail(aws_ec2::codes::invalid_parameter_value,
+                    "A group name and description are each 1 to 255 characters.");
+    }
+    // Checked here too, so no path makes one (the service refuses first).
+    if (c._name.starts_with("sg-")) {
+        return fail(aws_ec2::codes::invalid_parameter_value,
+                    "Group names may not be in the format sg-*");
+    }
+    if (group_named(*v, c._name) != nullptr) {
+        return fail("InvalidGroup.Duplicate", "The security group '" + c._name +
+                                                  "' already exists for VPC '" +
+                                                  id_text("vpc-", v->_id) + "'");
+    }
+    security_group_record g;
+    g._id = c._group_id;
+    g._vpc_id = v->_id;
+    g._account = c._account;
+    g._name = c._name;
+    g._description = c._description;
+    g._tags = c._tags;
+    security_group_rule out;
+    out._id = c._egress_rule_id;
+    out._direction = rule_direction::egress;
+    out._all_protocols = true;
+    g.insert(out);
+    v->_groups.insert(g._id);
+    _groups.emplace(g._id, std::move(g));
+    return policy_changed(*v);
+}
+
+inline auto network_state_machine::apply_one(const delete_security_group_command& c)
+    -> network_result {
+    auto* g = group_of(c._group_id, c._account);
+    if (g == nullptr) {
+        return group_not_found(c._group_id);
+    }
+    auto& v = _vpcs.at(g->_vpc_id);
+    if (g->_default) {
+        return fail("CannotDelete", "the specified group: \"" + id_text("sg-", g->_id) +
+                                        "\" name: \"default\" cannot be deleted by a user");
+    }
+    const auto dependent = [&] {
+        return fail("DependencyViolation",
+                    "resource " + id_text("sg-", g->_id) + " has a dependent object");
+    };
+    for (const auto id : v._interfaces) {
+        if (std::ranges::binary_search(_interfaces.at(id)._groups, g->_id)) {
+            return dependent();
+        }
+    }
+    for (const auto other : v._groups) {
+        if (other == g->_id) {
+            continue;
+        }
+        for (const auto& r : _groups.at(other)._rules) {
+            if (r._family == k_peer_group && r._peer_group == g->_id) {
+                return dependent();
+            }
+        }
+    }
+    v._groups.erase(g->_id);
+    _groups.erase(c._group_id);
+    return policy_changed(v);
+}
+
+inline auto network_state_machine::apply_one(const authorize_rules_command& c) -> network_result {
+    auto* g = group_of(c._group_id, c._account);
+    if (g == nullptr) {
+        return group_not_found(c._group_id);
+    }
+    auto& v = _vpcs.at(g->_vpc_id);
+    if (c._rules.empty()) {
+        return fail("MissingParameter", "The request must contain the parameter ipPermissions");
+    }
+    // A retried proposal: every rule ID already there.
+    if (std::ranges::all_of(c._rules,
+                            [&](const auto& r) { return g->find_rule(r._id) != nullptr; })) {
+        return unchanged(v, true);
+    }
+    auto saved = *g;
+    for (const auto& r : c._rules) {
+        if (r._id == 0 || g->find_rule(r._id) != nullptr) {
+            *g = saved;
+            return fail(aws_ec2::codes::invalid_parameter_value, "A rule ID is missing or in use.");
+        }
+        if (auto e = check_peer(*g, r)) {
+            *g = saved;
+            return *e;
+        }
+        if (g->find_same(r) != nullptr) {
+            *g = saved;
+            return fail("InvalidPermission.Duplicate",
+                        "the specified rule \"" + rule_text(r, peer_text(r)) + "\" already exists");
+        }
+        g->insert(r);
+        if (g->count(r._direction) > c._limits._rules_per_group) {
+            *g = saved;
+            return rule_limit();
+        }
+    }
+    if (auto e = keep_group_if_fits(v, *g, std::move(saved))) {
+        return *e;
+    }
+    return policy_changed(v);
+}
+
+inline auto network_state_machine::apply_one(const revoke_rules_command& c) -> network_result {
+    auto* g = group_of(c._group_id, c._account);
+    if (g == nullptr) {
+        return group_not_found(c._group_id);
+    }
+    auto& v = _vpcs.at(g->_vpc_id);
+    if (c._rules.empty() && c._rule_ids.empty()) {
+        return fail("MissingParameter", "The request must contain the parameter ipPermissions");
+    }
+    std::set<std::uint64_t> gone;
+    for (const auto& want : c._rules) {
+        auto probe = want;
+        probe._direction = c._direction;
+        const auto* r = g->find_same(probe);
+        if (r == nullptr) {
+            return fail("InvalidPermission.NotFound",
+                        "The specified rule does not exist in this security group.");
+        }
+        gone.insert(r->_id);
+    }
+    for (const auto id : c._rule_ids) {
+        const auto* r = g->find_rule(id);
+        if (r == nullptr || r->_direction != c._direction) {
+            return fail("InvalidSecurityGroupRuleId.NotFound",
+                        "The security group rule ID '" + id_text("sgr-", id) + "' does not exist");
+        }
+        gone.insert(id);
+    }
+    std::erase_if(g->_rules, [&](const auto& r) { return gone.contains(r._id); });
+    return policy_changed(v);
+}
+
+inline auto network_state_machine::apply_one(const modify_rules_command& c) -> network_result {
+    auto* g = group_of(c._group_id, c._account);
+    if (g == nullptr) {
+        return group_not_found(c._group_id);
+    }
+    auto& v = _vpcs.at(g->_vpc_id);
+    auto saved = *g;
+    for (const auto& want : c._rules) {
+        const auto* old = g->find_rule(want._id);
+        if (old == nullptr) {
+            *g = saved;
+            return fail(
+                "InvalidSecurityGroupRuleId.NotFound",
+                "The security group rule ID '" + id_text("sgr-", want._id) + "' does not exist");
+        }
+        auto r = want;
+        r._direction = old->_direction;
+        if (auto e = check_peer(*g, r)) {
+            *g = saved;
+            return *e;
+        }
+        std::erase_if(g->_rules, [&](const auto& x) { return x._id == r._id; });
+        if (g->find_same(r) != nullptr) {
+            *g = saved;
+            return fail("InvalidPermission.Duplicate",
+                        "the specified rule \"" + rule_text(r, peer_text(r)) + "\" already exists");
+        }
+        g->insert(std::move(r));
+    }
+    if (auto e = keep_group_if_fits(v, *g, std::move(saved))) {
+        return *e;
+    }
+    return policy_changed(v);
+}
+
+inline auto network_state_machine::apply_one(const rule_descriptions_command& c) -> network_result {
+    auto* g = group_of(c._group_id, c._account);
+    if (g == nullptr) {
+        return group_not_found(c._group_id);
+    }
+    auto& v = _vpcs.at(g->_vpc_id);
+    auto saved = *g;
+    for (const auto& want : c._rules) {
+        security_group_rule* r = nullptr;
+        if (want._id != 0) {
+            const auto it = std::ranges::find(g->_rules, want._id, &security_group_rule::_id);
+            if (it == g->_rules.end() || it->_direction != c._direction) {
+                *g = saved;
+                return fail("InvalidSecurityGroupRuleId.NotFound", "The security group rule ID '" +
+                                                                       id_text("sgr-", want._id) +
+                                                                       "' does not exist");
+            }
+            r = &*it;
+        } else {
+            auto probe = want;
+            probe._direction = c._direction;
+            const auto it =
+                std::ranges::find_if(g->_rules, [&](const auto& x) { return same_rule(x, probe); });
+            if (it == g->_rules.end()) {
+                *g = saved;
+                return fail("InvalidPermission.NotFound",
+                            "The specified rule does not exist in this security group.");
+            }
+            r = &*it;
+        }
+        r->_description = want._description;
+    }
+    // Descriptions are not in the frame: no new policy version.
+    return unchanged(v);
+}
+
+inline auto network_state_machine::apply_one(const set_interface_groups_command& c)
+    -> network_result {
+    auto* i = interface_of(c._interface_id, c._account);
+    if (i == nullptr) {
+        return interface_not_found(c._interface_id);
+    }
+    auto& v = _vpcs.at(i->_vpc_id);
+    if (!i->_enforced) {
+        return fail(aws_ec2::codes::unsupported_operation,
+                    "The network interface was made before security groups and has none.");
+    }
+    if (!c._groups && !c._tracking) {
+        return unchanged(v);
+    }
+    const auto saved = *i;
+    if (c._groups) {
+        auto groups = *c._groups;
+        if (auto e = check_interface_groups(*i, groups, c._limits)) {
+            return *e;
+        }
+        i->_groups = std::move(groups);
+    }
+    if (c._tracking) {
+        if (auto e = check_tracking(*c._tracking)) {
+            *i = saved;
+            return fail(*e);
+        }
+        i->_tracking = c._tracking;
+    }
+    if (auto e = policy_refusal(v)) {
+        *i = saved;
+        return fail(*e);
+    }
+    if (*i == saved) {
+        return unchanged(v);
+    }
+    return policy_changed(v);
 }
 
 // ---- snapshots ----------------------------------------------------------------------------
@@ -2361,6 +3145,7 @@ inline auto network_state_machine::get_state() const -> std::vector<std::byte> {
         for (const auto h : v._holders) {
             w.u64(h);
         }
+        w.u64(v._policy_version).u64(v._default_group_id);
     }
     w.u32(static_cast<std::uint32_t>(_subnets.size()));
     for (const auto& [_, s] : _subnets) {
@@ -2403,6 +3188,16 @@ inline auto network_state_machine::get_state() const -> std::vector<std::byte> {
             put(w, *i._attachment);
         }
         put(w, i._tags);
+        security_codec::put_ids(w, i._groups);
+        security_codec::put(w, i._tracking);
+        w.boolean(i._enforced);
+    }
+    w.u32(static_cast<std::uint32_t>(_groups.size()));
+    for (const auto& [_, g] : _groups) {
+        w.u64(g._id).u64(g._vpc_id).str(g._account).str(g._name).str(g._description);
+        w.boolean(g._default);
+        security_codec::put(w, g._rules);
+        put(w, g._tags);
     }
     return w.take();
 }
@@ -2451,6 +3246,10 @@ inline auto network_state_machine::restore_from_snapshot(const std::vector<std::
             for (auto m = r.count(8); m > 0; --m) {
                 v._holders.insert(r.u64());
             }
+        }
+        if (version >= 3) {
+            v._policy_version = r.u64();
+            v._default_group_id = r.u64();
         }
         vpcs.emplace(v._id, std::move(v));
     }
@@ -2520,9 +3319,43 @@ inline auto network_state_machine::restore_from_snapshot(const std::vector<std::
             i._attachment = get_attachment(r);
         }
         i._tags = get_tags(r);
+        if (version >= 3) {
+            i._groups = security_codec::get_ids(r);
+            i._tracking = security_codec::get_tracking(r);
+            i._enforced = r.boolean();
+        }
         interfaces.emplace(i._id, std::move(i));
     }
+    std::map<std::uint64_t, security_group_record> groups;
+    if (version >= 3) {
+        for (auto n = r.count(32); n > 0; --n) {
+            security_group_record g;
+            g._id = r.u64();
+            g._vpc_id = r.u64();
+            g._account = r.str();
+            g._name = r.str();
+            g._description = r.str();
+            g._default = r.boolean();
+            g._rules = security_codec::get_rules(r);
+            g._tags = get_tags(r);
+            groups.emplace(g._id, std::move(g));
+        }
+    }
     r.expect_end("network snapshot");
+    for (const auto& [id, g] : groups) {
+        const auto v = vpcs.find(g._vpc_id);
+        if (v == vpcs.end()) {
+            throw ec2_codec_error("ec2 codec: a network snapshot record names no VPC");
+        }
+        v->second._groups.insert(id);
+    }
+    for (const auto& [_, i] : interfaces) {
+        for (const auto g : i._groups) {
+            if (!groups.contains(g)) {
+                throw ec2_codec_error("ec2 codec: a network snapshot interface names no group");
+            }
+        }
+    }
     // The per-VPC sets are derived, so a snapshot cannot disagree with itself.
     for (const auto& [id, s] : subnets) {
         const auto v = vpcs.find(s._vpc_id);
@@ -2551,6 +3384,7 @@ inline auto network_state_machine::restore_from_snapshot(const std::vector<std::
     _tables = std::move(tables);
     _associations = std::move(associations);
     _interfaces = std::move(interfaces);
+    _groups = std::move(groups);
     _last_applied = index;
 }
 

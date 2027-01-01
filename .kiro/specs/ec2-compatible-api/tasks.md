@@ -716,6 +716,29 @@ is one PR unless noted.
     group's rules, and a group deletion refused while referenced
   - This is antikythera vpc-security-groups task 12
   - _Requirements: 6.1, 14.1, 20.1-20.11_
+  - Part done (January 1, 2027): the group and rule model in the network
+    group (`ec2_security_groups.hpp`, `ec2_network_group.hpp`): each
+    VPC's `default` group made in the VPC's own commit (in from its
+    members, out to 0.0.0.0/0 and ::/0 with an IPv6 block), refused
+    deletion (`CannotDelete`) and removed with the VPC; new groups with
+    their allow-all egress rule, names unique per VPC and never `sg-*`;
+    authorize, revoke (by content or `sgr-` ID), modify and description
+    commands, all or nothing, with EC2's normal form (so `6` and `tcp`
+    are one rule and a repeat is `InvalidPermission.Duplicate`), peers
+    that are CIDRs or groups of the same VPC (another VPC's is
+    `UnsupportedOperation`); interfaces joining the default group when
+    made without groups, set through a new command with their tracking
+    settings, and marked enforced; deletion refused while a group has a
+    member or another group's rule names it; per-account quotas carried
+    in the commands; one policy version per VPC, bumped with every change
+    the frames carry (attach and detach included, descriptions not); and
+    every server's frame bounds and the 1,000 rules a direction across an
+    interface's groups checked before the commit, with `policy_fits` for
+    placement. The catalog gains the `sg-`, `sgr-`, `igw-`, `eigw-`,
+    `eipalloc-`, `eipassoc-` and `nat-` kinds (snapshot version 5). Still
+    open: the operations themselves, `SecurityPolicy` frames and the
+    enforcement bit in `MapUpdate`, the per-account group count, the
+    conntrack allowance per instance type, and metering.
 
 - [ ] 18. Client suites in CI
   - CLI, boto3, the Java, Go and JavaScript SDKs, Terraform's AWS
