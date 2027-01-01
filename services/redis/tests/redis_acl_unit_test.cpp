@@ -392,6 +392,14 @@ BOOST_AUTO_TEST_CASE(read_and_write_scopes, *boost::unit_test::timeout(30)) {
     BOOST_CHECK(redis_acl::authorize(u, "PFMERGE", {"own:a", "inbox:b"}) == acl_decision::deny_key);
     BOOST_CHECK(redis_acl::authorize(u, "SETBIT", {"inbox:a"}) == acl_decision::deny_key);
     BOOST_CHECK(redis_acl::authorize(u, "SETBIT", {"own:a"}) == acl_decision::allow);
+    // PFMERGE naming only its destination checks no key: Redis's second
+    // key spec is then an empty range, which fails its key extraction
+    // (Redis 7.2-8 and Valkey 8 allow it, found by the access-string
+    // probes).
+    BOOST_CHECK(redis_acl::authorize(u, "PFMERGE", {"other:a"}) == acl_decision::allow);
+    // XINFO's subcommands read (key spec `RO ACCESS`).
+    BOOST_CHECK(redis_acl::authorize(u, "XINFO|CONSUMERS", {"inbox:a"}) == acl_decision::deny_key);
+    BOOST_CHECK(redis_acl::authorize(u, "XINFO|STREAM", {"shared:a"}) == acl_decision::allow);
 
     const auto all = only_user("read_only allkeys");
     BOOST_CHECK(redis_acl::authorize(all, "GET", {"anything"}) == acl_decision::allow);

@@ -405,6 +405,11 @@ enum class acl_decision : std::uint8_t {
     if (upper_name == "XGROUP") {
         return write;
     }
+    // XINFO is a container too; each subcommand's key spec is `RO ACCESS`,
+    // so it needs read access (found by the access-string probes).
+    if (upper_name == "XINFO") {
+        return read;
+    }
     const auto* info = find_redis_command(upper_name);
     if (info == nullptr) {
         return none;
@@ -871,6 +876,12 @@ public:
         -> acl_decision {
         if (!command_allowed(id, command)) {
             return acl_decision::deny_command;
+        }
+        // Redis quirk: PFMERGE with only its destination leaves its second
+        // key spec an empty range, which fails Redis's key extraction, so
+        // its ACL checks no key at all. Redis 7.2-8 and Valkey agree.
+        if (command == "PFMERGE" && keys.size() == 1) {
+            return acl_decision::allow;
         }
         for (std::size_t i = 0; i < keys.size(); ++i) {
             if (!key_permits(id, keys[i],
