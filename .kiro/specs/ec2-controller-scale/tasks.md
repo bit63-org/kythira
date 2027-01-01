@@ -15,7 +15,7 @@ edge groups; 15 closes.
 
 ## Tasks
 
-- [ ] 1. Scale harness: multi-process `ec2_sim_fleet` (25,000 helms per
+- [x] 1. Scale harness: multi-process `ec2_sim_fleet` (25,000 helms per
   process, model network role), YAML scenarios, JSON results, a CI scale
   job comparing with a stored baseline; first baseline recorded on the
   current design (per-server frames). _Requirements: 11.1-11.3_
@@ -23,7 +23,7 @@ edge groups; 15 closes.
   `baseline.json`, `results-baseline.md`), `tools/scale_compare.py`; the
   CI row is the `ec2_scale_baseline` test.
 
-- [ ] 2. VPC streams in the network group: `vpc_stream` state, record
+- [x] 2. VPC streams in the network group: `vpc_stream` state, record
   generation from committed changes, cutting with window, size and
   barrier, single signature per delta, snapshot building, per-VPC
   frames/stream mode; property tests for order across leader changes.

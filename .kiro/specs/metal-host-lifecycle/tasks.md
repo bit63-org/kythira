@@ -277,7 +277,7 @@ is one PR unless noted.
       an iPXE patch serving it from a directory
   - _Requirements: 3.1-3.4, 4.2_
 
-- [ ] 7. Kythira host image
+- [x] 7. Kythira host image
   - Signed read-only UKI on the hull build pipeline that runs one node
     binary (khold or S3 storage) with data on local drives; init
     measures the provisioning file before reading it
