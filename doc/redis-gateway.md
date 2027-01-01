@@ -271,7 +271,7 @@ user <name> <secret-record|nopass|disabled> <role> [rule or scope ...] [cert=<su
   winning as in Redis: `+@<category>` / `-@<category>` (`@string`, `@hash`,
   `@set`, `@list`, `@keyspace`, `@read`, `@write`, `@admin`,
   `@dangerous`, `@connection`, `@transaction`, `@fast`, `@slow`, ...;
-  categories with no command in this build yet, like `@sortedset`, are
+  categories with no command in this build yet, like `@stream`, are
   accepted and match nothing), `+<command>` / `-<command>`, and
   `allcommands` / `nocommands`. A rule never reaches a command the build
   does not ship; one naming a command Redis 7.2 or Valkey 8 knows that this
@@ -887,7 +887,7 @@ line (from the key positions, or `numkeys` for the scripts, functions,
 | hash | † `HSET` `HSETNX` `HMSET` `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN` |
 | set | † `SADD` `SREM` `SISMEMBER` `SMISMEMBER` `SMEMBERS` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERCARD` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SSCAN` |
 | list | † `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LRANGE` `LSET` `LINSERT` `LREM` `LTRIM` `LPOS` `LMOVE` `RPOPLPUSH` `LMPOP` |
-| sorted set | ‡ `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE` `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREVRANGE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` |
+| sorted set | ‡ `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE` `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREVRANGE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` `ZRANGESTORE` `ZMPOP` `ZSCAN` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZINTERCARD` |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `DBSIZE` `INFO`, and † `FLUSHDB` `FLUSHALL` `MEMORY USAGE` `SLOWLOG` |
@@ -1198,8 +1198,10 @@ Differences from Redis:
 `ZREVRANK` (with `WITHSCORE`), `ZRANGE` (with `BYSCORE`, `BYLEX`, `REV`,
 `LIMIT` and `WITHSCORES`), the legacy `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`,
 `ZRANGEBYLEX`, `ZREVRANGEBYLEX` and `ZREVRANGE`, `ZREMRANGEBYRANK`,
-`ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, `ZPOPMIN`, `ZPOPMAX` and
-`ZRANDMEMBER` behave as in Redis 7.4, with the same type errors, argument
+`ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, `ZPOPMIN`, `ZPOPMAX`,
+`ZRANDMEMBER`, `ZRANGESTORE`, `ZMPOP`, `ZSCAN`, `ZUNION`, `ZINTER`,
+`ZDIFF`, their `STORE` forms (with `WEIGHTS` and `AGGREGATE`) and
+`ZINTERCARD` behave as in Redis 7.4, with the same type errors, argument
 errors in the same order, limits, deadlines and immutable-value rule as
 the other collections. They need format level 8 (`KYTHIRA.FORMAT UPGRADE
 8`), and a build without Lua does not have them.
@@ -1240,9 +1242,28 @@ the other collections. They need format level 8 (`KYTHIRA.FORMAT UPGRADE
   still carries one is refused where it applies, so no group below the
   level ever stores one. A `DRYRUN` import does not know the level and
   counts those keys as written.
-- Inside `MULTI` they answer `-ERR ... is not supported inside MULTI on
-  this gateway` for now, and scripts cannot call them yet; both come with
-  the multi-key sorted-set commands.
+- `ZUNION`, `ZINTER`, `ZDIFF` and `ZINTERCARD` read each key where it
+  lives and combine on the node that received the command, so their keys
+  may be in any groups. A plain set takes part with every member scored
+  1. As in Redis, a union or intersection takes its inputs smallest first,
+  which fixes the order scores are added in (and so the floating-point
+  sum); infinity times a weight of 0 counts 0, and opposite infinities
+  sum to 0.
+- The `STORE` forms, `ZRANGESTORE` and `ZMPOP` are one log entry when
+  every key they name is in one group, and a multi-Raft transaction when
+  they span groups; a build without transactions answers `-CROSSSLOT` for
+  those. A store replaces the destination whatever it held, drops its
+  deadline, and deletes it when the result is empty.
+- `ZSCAN` returns a listpack-sized set whole with cursor 0, as Redis
+  does; a larger one is walked in score order, the cursor holding the
+  last element returned, so a member is never returned twice within one
+  walk (Redis walks its hash table instead, so the pages differ). Scores
+  come back as text in both protocols, as from Redis.
+- All of them queue inside `MULTI` and run in scripts, where replies take
+  Redis's RESP2 shapes (flat member, score lists; `ZMPOP` nested).
+  `ZRANDMEMBER` is refused in a script, as `SRANDMEMBER` is, because
+  every replica must reach the same result, and `ZSCAN` is refused there
+  like `SSCAN`.
 - A `ZADD` that only changes scores, without `CH`, raises no `zadd`
   keyspace notification. Redis raises one; the event is decided where the
   entry is proposed, from the reply.
