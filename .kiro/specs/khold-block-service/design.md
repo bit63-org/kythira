@@ -414,9 +414,28 @@ host's signed configuration, with the node's drives by VFIO and its own
 storage VF, and `ak-khold` talking to helm over vsock
 (metal-host-lifecycle Requirement 17, antikythera hull-host-agent
 Requirement 11). On a `linux` host it runs on the Kythira host image.
-Whatever the placement, the node reports its metal `host_id`, and
+Whatever the placement, the node is known by its metal `host_id`, and
 placement spreads by host, rack, spine and power domain from metal's
-records. A host carries at most one khold node, so a khold node and an
+records.
+
+*Where the host comes from (decided 2027-01-01, open to change).* The
+host is the one whose helm carries the node's reports: a khold node's
+reports reach the controller only through the helm of the host it runs
+on (on a storage board or in a service VM, through `ak-khold`), and helm
+already reports that host's identity and socket split (`identity`,
+`service_vm_state`). Whoever registers the node with the controller
+fills `StorageServer::host_id` (and, from metal's records, rack, spine
+and power domain) from that helm's host record, so no report format
+changes. The option not taken: new `host_id`, socket split and IOMMU
+fields in antikythera's `Capacity` report, filled by `ak-khold` (a
+format change older helms refuse, a port `REF` bump, and a second copy
+of what helm already says). The host must never change or go blank
+because helm restarted or its standby took over: metal's host record is
+keyed by the machine, not the helm guest, and a registration that names
+no host, rack, spine or power domain keeps the known ones, in the
+inventory and in the committed records (`Inventory::set_server`,
+`HostedController::add_server`). A different non-zero host is a move
+and is taken. A host carries at most one khold node, so a khold node and an
 S3 blob store in service VMs on one host count as one failure in
 both services' placement. Expected cost of the VM placement: a few
 percent of IOPS and some interrupt latency from VFIO, kTLS NIC offload

@@ -624,8 +624,9 @@ Requirement 17, Clark 2026-12-08).
    starts on an antikythera storage host (`ak-khold` in the VM, helm's
    sideband over vsock).
 2. Requirement 5.3's "different servers" SHALL mean different physical
-   hosts: a node SHALL report the metal `host_id` of the machine it runs
-   on, and the controller SHALL take its rack, spine and power domain
+   hosts: a node SHALL be known by the metal `host_id` of the machine it
+   runs on (taken from the helm that carries its reports; design
+   "Placements"), and the controller SHALL take its rack, spine and power domain
    from metal's host and rack records, never from the VM.
 3. A host SHALL run at most one khold node, whatever its placement.
 4. A khold service VM SHALL own its data drives whole by VFIO and SHALL
@@ -644,5 +645,5 @@ Requirement 17, Clark 2026-12-08).
    against bare metal at 25 GbE (Requirement 20.6) once hardware allows.
 9. A khold service VM's host SHALL run no EC2 tenants unless the operator
    opted it into mixing with a socket split (metal-host-lifecycle
-   Requirement 17.8, 17.11); the controller SHALL record which, and the
-   node SHALL report its socket and IOMMU mode in its capacity report.
+   Requirement 17.8, 17.11); the controller SHALL record which, taking
+   the socket split and IOMMU mode from what the host's helm reports.

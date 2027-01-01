@@ -207,7 +207,28 @@ public:
 
     // Adds or refreshes a server. Refused, changing nothing, when another
     // server already runs on the same metal host (Requirement 22.3).
+    //
+    // A refresh that names no host (0), rack, spine or power domain keeps
+    // the ones the server already has: the host comes from the helm that
+    // carries the node's reports (design "Placements"), and a helm that
+    // restarts, or whose standby takes over, can register the node again
+    // before it has the host's metal record back. Blanking the host then
+    // would have let a second node onto it and let placement put two
+    // members of a group there. A different non-zero host is a move
+    // (bare metal <-> service VM after evacuation) and is taken.
     auto set_server(StorageServer server) -> std::expected<void, InventoryError> {
+        if (const auto it = _servers.find(server.server_id); it != _servers.end()) {
+            const auto& known = it->second;
+            const auto keep = [](auto& now, const auto& before) {
+                if (now == 0) {
+                    now = before;
+                }
+            };
+            keep(server.host_id, known.host_id);
+            keep(server.rack, known.rack);
+            keep(server.spine, known.spine);
+            keep(server.power, known.power);
+        }
         if (const auto other = on_host(server.host_id); other && *other != server.server_id) {
             return std::unexpected(InventoryError::host_taken);
         }

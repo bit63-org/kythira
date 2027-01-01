@@ -259,6 +259,18 @@ BOOST_AUTO_TEST_CASE(one_node_per_host_and_spines_spread, *boost::unit_test::tim
     BOOST_CHECK(inv.set_server(vm));
     BOOST_CHECK(inv.server(2)->sharing == kc::HostSharing::mixed);
 
+    // A helm that restarts or fails over to its standby may register its
+    // node again before it has the host's record back: a blank host or
+    // spine keeps the known one, so the host is never freed for a second
+    // node and placement keeps its members apart.
+    BOOST_CHECK(
+        inv.set_server(on(server(2, twenty_five_gbe), 0, 0, kc::NodePlacement::service_vm)));
+    BOOST_CHECK_EQUAL(inv.server(2)->host_id, 102U);
+    BOOST_CHECK_EQUAL(inv.server(2)->spine, 1U);
+    BOOST_CHECK_EQUAL(*inv.on_host(102), 2U);
+    BOOST_CHECK(
+        !inv.set_server(on(server(9, twenty_five_gbe), 102, 1, kc::NodePlacement::linux_host)));
+
     // Three hosts on spine 1 and one, the highest id, on spine 2: by load
     // and id alone every group would stay on spine 1; the spine rule puts
     // a member of each group on spine 2.

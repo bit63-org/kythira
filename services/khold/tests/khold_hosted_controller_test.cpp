@@ -19,6 +19,7 @@
 #include <raft/block_volume_backend.hpp>
 #include <raft/committed_records.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -336,6 +337,24 @@ BOOST_AUTO_TEST_CASE(the_records_round_trip, *boost::unit_test::timeout(30)) {
     BOOST_REQUIRE(!r.has_value());
     BOOST_TEST((r.error().inventory == kc::InventoryError::host_taken));
     BOOST_TEST(g.batches == before);
+
+    // A helm that restarted, or whose standby took over, registers its node
+    // again before it has the host's metal record: the host stays, in the
+    // inventory and in what is committed, so the next controller leader
+    // still keeps a second node off the host.
+    auto blank = server(2);
+    const auto host = blank.host_id;
+    blank.host_id = 0;
+    BOOST_REQUIRE(l.host.add_server(blank, l.now).has_value());
+    BOOST_TEST(l.host.inventory()->server(2)->host_id == host);
+    const auto kept = kc::hosted_state_of(g.view._records);
+    BOOST_REQUIRE(kept.has_value());
+    BOOST_TEST(std::ranges::any_of(kept->servers, [&](const kc::StorageServer& s) {
+        return s.server_id == 2 && s.host_id == host;
+    }));
+    Leader next{g};
+    BOOST_REQUIRE(next.host.take_leadership(next.now));
+    BOOST_TEST(next.host.inventory()->server(2)->host_id == host);
 
     // Unknown prefixes and mismatched keys are corruption.
     auto bad = g.view._records;
