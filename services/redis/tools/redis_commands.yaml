@@ -2535,4 +2535,59 @@ commands:
     status: shipped
     task: 40
     tips: [nondeterministic_output]
+  - name: SETBIT
+    id: 280
+    group: bitmap
+    since: 2.2.0
+    arity: 4
+    flags: [write, denyoom]
+    acl: [write, bitmap, slow]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 41
+  - name: GETBIT
+    id: 281
+    group: bitmap
+    since: 2.2.0
+    arity: 3
+    flags: [readonly, fast]
+    acl: [read, bitmap, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 41
+  - name: BITCOUNT
+    id: 282
+    group: bitmap
+    since: 2.6.0
+    arity: -2
+    flags: [readonly]
+    acl: [read, bitmap, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 41
+  - name: BITPOS
+    id: 283
+    group: bitmap
+    since: 2.8.7
+    arity: -3
+    flags: [readonly]
+    acl: [read, bitmap, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 41
+  - name: BITOP
+    id: 284
+    group: bitmap
+    since: 2.6.0
+    arity: -4
+    flags: [write, denyoom]
+    acl: [write, bitmap, slow]
+    keys: [2, -1, 1]
+    path: M
+    status: shipped
+    task: 41
 retired: []

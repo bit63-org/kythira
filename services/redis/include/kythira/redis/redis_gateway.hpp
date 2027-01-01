@@ -1278,6 +1278,11 @@ protected:
     /// of what the search found (deviation D12).
     auto handle_geo(session& s, const redis_command_info& info, const resp_command& cmd)
         -> std::string;
+    /// The bit commands on strings (task 41, Requirement 41.1): `SETBIT`
+    /// and `BITOP` proposed in redis_bitmap.hpp's normal form, the reads
+    /// answered where the key lives.
+    auto handle_bitmap(session& s, const redis_command_info& info, const resp_command& cmd)
+        -> std::string;
     /// The sorted-set commands naming several keys: `ZUNION`, `ZINTER`,
     /// `ZDIFF` and `ZINTERCARD` read each key where it lives and combine
     /// here; their `STORE` forms, `ZRANGESTORE` and `ZMPOP` are `exec`

@@ -63,6 +63,8 @@ inline constexpr std::uint32_t pubsub = 1U << 14U;
 inline constexpr std::uint32_t sortedset = 1U << 15U;
 inline constexpr std::uint32_t geo = 1U << 16U;
 inline constexpr std::uint32_t stream = 1U << 17U;
+inline constexpr std::uint32_t bitmap = 1U << 18U;
+inline constexpr std::uint32_t hyperloglog = 1U << 19U;
 }  // namespace redis_acl_category
 
 /// How a command reaches data (the design's command tables).

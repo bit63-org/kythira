@@ -1444,4 +1444,32 @@ BOOST_AUTO_TEST_CASE(sorted_sets_in_multi_across_groups_and_in_scripts,
                     "1", "z/q"}),
             "$-1\r\n");
     }
+    // Bit commands (task 41) in MULTI against the transaction's view, a
+    // BITOP whose sources sit on both groups, and in scripts, with Redis
+    // 7.4.12's replies.
+    if constexpr (kythira::k_redis_format_level >= kythira::k_redis_bits_level) {
+        BOOST_CHECK_EQUAL(r.call({"SET", "z/o", "abc"}), "+OK\r\n");
+        BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+        for (const std::vector<std::string>& queued :
+             {std::vector<std::string>{"SETBIT", "a/m", "3", "1"},
+              {"GETBIT", "a/m", "3"},
+              {"BITCOUNT", "a/m"},
+              {"BITOP", "XOR", "a/x", "a/m", "z/o"},
+              {"BITPOS", "a/x", "0"}}) {
+            BOOST_CHECK_EQUAL(r.call(queued), "+QUEUED\r\n");
+        }
+        BOOST_CHECK_EQUAL(r.call({"EXEC"}), "*5\r\n:0\r\n:1\r\n:1\r\n:3\r\n:0\r\n");
+        BOOST_CHECK_EQUAL(r.call({"GET", "a/x"}), "$3\r\nqbc\r\n");
+        BOOST_CHECK_EQUAL(r.call({"EVAL",
+                                  "redis.call('SETBIT', KEYS[1], 9, 1) "
+                                  "return redis.call('BITPOS', KEYS[1], 1)",
+                                  "1", "a/e9"}),
+                          ":9\r\n");
+        BOOST_CHECK_EQUAL(r.call({"EVAL", "return redis.call('BITOP', 'OR', KEYS[1], KEYS[2])", "2",
+                                  "a/f9", "a/e9"}),
+                          ":2\r\n");
+        BOOST_CHECK(
+            r.call({"EVAL", "return redis.call('BITOP', 'OR', KEYS[1], 'a/other')", "1", "a/f9"})
+                .find("non local key") != std::string::npos);
+    }
 }

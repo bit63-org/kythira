@@ -93,24 +93,33 @@ inline constexpr std::uint16_t k_redis_stream_level = 9;
 /// away from one; like level 9 it adds no record format.
 inline constexpr std::uint16_t k_redis_stream_group_level = 10;
 
+/// The level the bit commands need (task 41): the `exec` records of
+/// `SETBIT`, `BITOP`, `BITFIELD`, `PFADD` and `PFMERGE`. Their values stay
+/// `string` values in Redis's own byte formats (design Component 17), so
+/// the level changes no value encoding; it keeps records a level 10
+/// replica cannot apply away from one. Like level 8 it adds no record
+/// format.
+inline constexpr std::uint16_t k_redis_bits_level = 11;
+
 /// The newest Redis format level this binary reads and writes. Level 4
 /// (redis-general-data-types task 23) adds the catalog group; it changes no
 /// data group's records. Level 5 (task 26) adds the `script` record, so a
 /// build without Lua stops at 4: `KYTHIRA.FORMAT UPGRADE 5` then waits for
 /// it, and a script record reaching it halts the group as too new. Level 6
 /// adds the stream fence, level 7 the shared-chunk snapshot, level 8
-/// sorted sets, level 9 streams and level 10 their consumer groups. Levels
+/// sorted sets, level 9 streams, level 10 their consumer groups and level
+/// 11 the bit commands. Levels
 /// are one line, so a build without Lua stops at 4 for them too: its
 /// inbound replication goes unfenced, its snapshots write every version
 /// whole, and it has no sorted sets or streams.
 inline constexpr std::uint16_t k_redis_format_level =
-    k_redis_has_scripting ? k_redis_stream_group_level : 4;
+    k_redis_has_scripting ? k_redis_bits_level : 4;
 
 /// The newest version byte of a data group's log record this build decodes.
 /// A record's version byte is the level it needs. Levels 4 (the catalog
-/// group), 7 (shared-chunk snapshots), 8 (sorted sets), 9 (streams) and
-/// 10 (consumer groups) added no data record format, so no record carries
-/// version byte 4 or 7 to 10.
+/// group), 7 (shared-chunk snapshots), 8 (sorted sets), 9 (streams), 10
+/// (consumer groups) and 11 (bit commands) added no data record format, so
+/// no record carries version byte 4 or 7 to 11.
 inline constexpr std::uint16_t k_redis_newest_record_version =
     k_redis_has_scripting ? k_redis_fence_level : 3;
 
@@ -212,6 +221,13 @@ inline auto require_redis_record_level(std::span<const std::byte> record) -> voi
 [[nodiscard]] constexpr auto redis_command_needs_stream_group_level(std::uint16_t id) noexcept
     -> bool {
     return id >= 269 && id <= 279;
+}
+
+/// Whether `id` is an `exec` record of the bit commands, so needs
+/// `k_redis_bits_level` (registry ids 280-299, the bitmap and
+/// hyperloglog groups of redis_commands.yaml).
+[[nodiscard]] constexpr auto redis_command_needs_bits_level(std::uint16_t id) noexcept -> bool {
+    return id >= 280 && id <= 299;
 }
 
 /// Whether an `exec` record installs a whole value of `type` (`zset` needs
@@ -347,6 +363,11 @@ auto apply_redis_v3_common(SM& sm, const redis_kv_v3_command& record)
         exec != nullptr && sm.format_level() < k_redis_stream_group_level &&
         (redis_command_needs_stream_group_level(exec->_command_id) ||
          redis_exec_installs_stream_groups(exec->_command_id, exec->_args))) {
+        return redis_v3_apply_status::refused_before_gate;
+    }
+    if (const auto* exec = std::get_if<redis_kv_exec_command>(&record);
+        exec != nullptr && sm.format_level() < k_redis_bits_level &&
+        redis_command_needs_bits_level(exec->_command_id)) {
         return redis_v3_apply_status::refused_before_gate;
     }
     return std::nullopt;

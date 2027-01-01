@@ -309,6 +309,23 @@ namespace detail {
         case c::setrange:
             add(string, "setrange", key);
             break;
+        case c::setbit:
+            // `key offset bit`, answered with the old bit (task 41). Redis
+            // also raises `setbit` when the bit kept its value but the
+            // string was made or grew; the reply cannot tell that apart
+            // from no change, so only a flipped bit raises it here.
+            if (args.size() >= 3 && reply._kind == redis_reply_kind::integer &&
+                std::to_string(reply._integer) != args[2]) {
+                add(string, "setbit", key);
+            }
+            break;
+        case c::bitop:
+            // `dst OP src...`: an empty result deletes the destination.
+            if (reply._kind == redis_reply_kind::integer) {
+                add(reply._integer == 0 ? generic : string, reply._integer == 0 ? "del" : "set",
+                    key);
+            }
+            break;
         case c::getdel:
             if (!detail::is_nil(reply)) {
                 add(generic, "del", key);

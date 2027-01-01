@@ -3279,6 +3279,63 @@ BOOST_AUTO_TEST_CASE(geo_commands, *boost::unit_test::timeout(180)) {
                       "37.50266842333162032\r\n");
 }
 
+// Task 41: the bit commands from a follower, with Redis 7.4.12's bytes.
+// This cluster has no transactions, so a BITOP across both groups answers
+// CROSSSLOT (redis_gateway_txn_test runs one as a transaction).
+BOOST_AUTO_TEST_CASE(bit_commands, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_bits_level) {
+        return;
+    }
+    auto c = typed_cluster();
+    raise_both_groups(*c);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+    const std::string wrongtype =
+        "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    BOOST_CHECK_EQUAL(call({"SETBIT", "sccache/b", "7", "1"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"SETBIT", "sccache/b", "7", "1"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"SETBIT", "sccache/b", "100", "1"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"GETBIT", "sccache/b", "100"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"GETBIT", "sccache/b", "1000"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"STRLEN", "sccache/b"}), ":13\r\n");
+    BOOST_CHECK_EQUAL(call({"BITCOUNT", "sccache/b"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(call({"BITCOUNT", "sccache/b", "0", "0"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"BITCOUNT", "sccache/b", "5", "100", "BIT"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(call({"BITPOS", "sccache/b", "1"}), ":7\r\n");
+    BOOST_CHECK_EQUAL(call({"BITPOS", "sccache/b", "0", "1"}), ":8\r\n");
+    BOOST_CHECK_EQUAL(call({"BITPOS", "sccache/b", "1", "8", "-1", "BIT"}), ":100\r\n");
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/o", "abc"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"BITOP", "XOR", "sccache/x", "sccache/b", "sccache/o"}), ":13\r\n");
+    BOOST_CHECK_EQUAL(call({"GET", "sccache/x"}),
+                      std::string("$13\r\n`bc") + std::string(9, '\0') + "\x08\r\n");
+    BOOST_CHECK_EQUAL(call({"BITOP", "not", "sccache/n", "sccache/b"}), ":13\r\n");
+    BOOST_CHECK_EQUAL(call({"STRLEN", "sccache/n"}), ":13\r\n");
+    BOOST_CHECK(call({"BITOP", "OR", "sccache/n", "a/o"}).starts_with("-CROSSSLOT"));
+    BOOST_CHECK_EQUAL(call({"BITOP", "AND", "sccache/x", "sccache/nothing"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"EXISTS", "sccache/x"}), ":0\r\n");
+
+    // Arguments are checked before the key's type, in Redis's order.
+    BOOST_CHECK_EQUAL(call({"SETBIT", "sccache/b", "-1", "1"}),
+                      "-ERR bit offset is not an integer or out of range\r\n");
+    BOOST_CHECK_EQUAL(call({"SETBIT", "sccache/b", "1", "2"}),
+                      "-ERR bit is not an integer or out of range\r\n");
+    BOOST_CHECK_EQUAL(call({"BITOP", "NOT", "sccache/x", "sccache/a", "sccache/b"}),
+                      "-ERR BITOP NOT must be called with a single source key.\r\n");
+    BOOST_CHECK_EQUAL(call({"BITOP", "NAND", "sccache/x", "sccache/a"}), "-ERR syntax error\r\n");
+    BOOST_CHECK_EQUAL(call({"SADD", "sccache/set", "v"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"GETBIT", "sccache/set", "0"}), wrongtype);
+    BOOST_CHECK_EQUAL(call({"GETBIT", "sccache/set", "x"}),
+                      "-ERR bit offset is not an integer or out of range\r\n");
+    BOOST_CHECK_EQUAL(call({"BITOP", "OR", "sccache/x", "sccache/set"}), wrongtype);
+    BOOST_CHECK_EQUAL(call({"BITCOUNT", "sccache/b", "1"}), "-ERR syntax error\r\n");
+    BOOST_CHECK_EQUAL(call({"BITOP", "OR", "sccache/x"}),
+                      "-ERR wrong number of arguments for 'bitop' command\r\n");
+    BOOST_CHECK_EQUAL(call({"COMMAND", "GETKEYS", "BITOP", "OR", "sccache/x", "a/o"}),
+                      "*2\r\n$9\r\nsccache/x\r\n$3\r\na/o\r\n");
+}
+
 // Task 39: streams from a follower, with Redis 7.4's bytes. IDs given as
 // `*` come from the command time (the record's `t`), so every replica
 // assigns the same one; a trimmed-to-empty stream stays a key, as in

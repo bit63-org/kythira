@@ -183,6 +183,20 @@ BOOST_AUTO_TEST_CASE(typed_commands_need_their_level_inside_a_script,
     (void)sm.apply(gate(k_redis_stream_level), ++index);
     BOOST_CHECK(run("return redis.pcall('XADD', 'x', '1-1', 'f', 'v')").is_error());
     BOOST_CHECK(run("return redis.pcall('XLEN', KEYS[1])")._text.starts_with("WRONGTYPE"));
+    // The bit commands (task 41) at 11, reads and writes alike.
+    if constexpr (k_redis_format_level >= k_redis_bits_level) {
+        const auto run_b = [&](std::string body) {
+            return decode_redis_reply(
+                sm.apply(encode_redis_kv_command(script(std::move(body), {"b"})), ++index));
+        };
+        BOOST_CHECK(run_b("return redis.pcall('SETBIT', KEYS[1], 1, 1)") == refusal);
+        BOOST_CHECK(run_b("return redis.pcall('GETBIT', KEYS[1], 1)") == refusal);
+        (void)sm.apply(gate(k_redis_bits_level), ++index);
+        BOOST_CHECK(run_b("return redis.pcall('SETBIT', KEYS[1], 1, 1)") ==
+                    redis_reply::integer(0));
+        BOOST_CHECK(run_b("return redis.pcall('BITCOUNT', KEYS[1])") == redis_reply::integer(1));
+        BOOST_CHECK(run("return redis.pcall('GETBIT', KEYS[1], 0)")._text.starts_with("WRONGTYPE"));
+    }
 }
 
 BOOST_AUTO_TEST_CASE(redis_call_runs_the_appliers, *boost::unit_test::timeout(30)) {

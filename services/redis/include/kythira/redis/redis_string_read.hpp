@@ -28,6 +28,7 @@
 /// | `TYPE`       |                         | `string` or `none`           |
 /// | `OBJECT`     | (`ENCODING`)            | `int`, `embstr`, `raw`, nil  |
 
+#include <kythira/redis/redis_bitmap.hpp>
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_string_exec.hpp>
@@ -140,6 +141,11 @@ auto evaluate_redis_string_read(const Entry* entry, redis_command_id id,
             return redis_reply::bulk(std::string(bytes().substr(
                 static_cast<std::size_t>(start), static_cast<std::size_t>(end - start + 1))));
         }
+        case redis_command_id::getbit:
+        case redis_command_id::bitcount:
+        case redis_command_id::bitpos:
+            return evaluate_redis_bit_read(
+                present ? std::optional<std::string_view>(bytes()) : std::nullopt, id, args);
         default:
             return std::nullopt;
     }

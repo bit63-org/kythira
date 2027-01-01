@@ -892,14 +892,15 @@ destination first), which cluster clients ask before
 | sorted set | ‡ `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE` `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREVRANGE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` `ZRANGESTORE` `ZMPOP` `ZSCAN` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZINTERCARD` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
 | geo | ‡ `GEOADD` `GEODIST` `GEOHASH` `GEOPOS` `GEOSEARCH` `GEOSEARCHSTORE` `GEORADIUS` `GEORADIUSBYMEMBER` `GEORADIUS_RO` `GEORADIUSBYMEMBER_RO` |
 | stream | ‡ `XADD` `XRANGE` `XREVRANGE` `XLEN` `XDEL` `XTRIM` `XSETID` `XREAD` `XINFO` (at format level 9), and the consumer groups' `XGROUP` `XREADGROUP` `XACK` `XPENDING` `XCLAIM` `XAUTOCLAIM` (at 10) |
+| bitmap | ‡ `SETBIT` `GETBIT` `BITCOUNT` `BITPOS` `BITOP` (at format level 11) |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `DBSIZE` `INFO`, and † `FLUSHDB` `FLUSHALL` `MEMORY USAGE` `SLOWLOG` |
 | Kythira | `KYTHIRA.FORMAT` (*Format level and the rolling upgrade*), `KYTHIRA.ADVISE`, `KYTHIRA.ISOLATION` and `KYTHIRA.TXN` (*Transactions*), and † `KYTHIRA.USAGE` `KYTHIRA.DELPREFIX` (*Admin tools and introspection*) |
 
 ‡ marks a phase 3 command, served once the cluster has passed format
-level 8 (streams: 9, their consumer groups: 10, *Format level and the
-rolling upgrade*); below it the command answers the format refusal. The
+level 8 (streams: 9, their consumer groups: 10, the bit commands: 11,
+*Format level and the rolling upgrade*); below it the command answers the format refusal. The
 rest of Redis is later phase 3 tasks; until they ship they answer `unknown command`, exactly as
 a command Redis does not know.
 
@@ -1454,6 +1455,36 @@ and a replica below 10 never sees a group.
   there is something to deliver: an empty `XREADGROUP` still writes the
   consumer's seen time, and that write would wake every other waiter on
   the key in turn. So a consumer's seen time is when it started waiting.
+
+## Bitmaps
+
+A bitmap is a string value, bit 0 the most significant bit of the first
+byte, as in Redis. `SETBIT`, `GETBIT`, `BITCOUNT` (with `BYTE` or `BIT`
+ranges), `BITPOS` and `BITOP` (`AND`, `OR`, `XOR`, `NOT`, the operations
+Redis 7.4 has) behave as in Redis 7.4, with the same errors in the same
+order: a command's arguments are checked before the key's type, so a bad
+offset on a hash answers the offset's error, not `WRONGTYPE`. They need
+format level 11 (`KYTHIRA.FORMAT UPGRADE 11`); below it they answer the
+format refusal, reads included. `services/redis/tests/golden/redis/
+bitmap_vectors.txt` holds Redis 7.4.12's answers to 4,000 seeded calls,
+which the unit tests replay (`services/redis/tools/
+generate_bitmap_vectors.py` records them again).
+
+- An offset whose byte is at or past the gateway's value limit
+  (`KYTHIRA_REDIS_MAX_VALUE_BYTES`) answers `ERR bit offset is not an
+  integer or out of range`, as Redis answers one past
+  `proto-max-bulk-len`.
+- `BITOP` writes its destination as Redis's `SET` does: any type is
+  replaced and the deadline cleared, and an empty result deletes it. With
+  sources on another group it is a transaction, or `CROSSSLOT` without
+  transactions, like the other stores (*Multi-key commands*).
+- Outside the user's mutable prefixes a bit write may create a key or
+  leave it as it is, but not change it (*Mutability and categories*).
+- The commands queue inside `MULTI` and run in scripts.
+- `SETBIT` raises its `setbit` notification when it flips the bit. Redis
+  also raises it when the bit keeps its value but the string was created
+  or grew; Kythira does not, because the reply (the old bit) cannot tell
+  that case from no change.
 
 ## Serialization and key migration
 
@@ -2863,8 +2894,8 @@ and snapshot format (`0x03` records, the `KRV3` snapshot marker). A binary's
 **format level** is the newest format it reads: level 2 is the earlier
 records, level 3 adds the typed-value records, level 4 the catalog group
 level 5 the `script` record, level 6 the stream fence and level 7 the
-shared-chunk snapshot, level 8 sorted sets, level 9 streams and level 10
-stream consumer groups (a build
+shared-chunk snapshot, level 8 sorted sets, level 9 streams, level 10
+stream consumer groups and level 11 the bit commands (a build
 without Lua stops at 4, and `UPGRADE 5` or higher names it as below the
 level). Each node reports its level
 as `kythira_format_level` in `INFO`, as the module's `format_level` health

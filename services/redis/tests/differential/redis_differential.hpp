@@ -796,6 +796,13 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"BZPOPMIN", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZPOPMAX", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZMPOP", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
+        // Phase 3 task 41: the bit commands get shapes with the rest of the
+        // task (41d); until then the bitmap unit test checks them.
+        {"SETBIT", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
+        {"GETBIT", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
+        {"BITCOUNT", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
+        {"BITPOS", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
+        {"BITOP", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
     };
     return table;
 }

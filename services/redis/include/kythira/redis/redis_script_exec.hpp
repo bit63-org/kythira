@@ -40,6 +40,7 @@
 /// result without a shared random source. Blocking commands behave as their
 /// non-blocking forms, as in Redis.
 
+#include <kythira/redis/redis_bitmap.hpp>
 #include <kythira/redis/redis_blocking.hpp>
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_exec_appliers.hpp>
@@ -721,6 +722,9 @@ private:
         if (auto r = geo(info, a)) {
             return std::move(*r);
         }
+        if (auto r = bits(info, a)) {
+            return std::move(*r);
+        }
         if (auto r = string_write(id, name, a)) {
             return std::move(*r);
         }
@@ -1261,7 +1265,8 @@ private:
 
     /// The format refusal for a command whose values this group's level
     /// cannot hold yet: a sorted set or geo command below level 8, a
-    /// stream command below 9, a consumer-group command below 10. A
+    /// stream command below 9, a consumer-group command below 10, a bit
+    /// command below 11. A
     /// script record only needs level 5, so
     /// without this a script could write a value an older replica of the
     /// same group cannot apply or snapshot. Every replica of a group
@@ -1269,7 +1274,8 @@ private:
     auto below_level(const redis_command_info& info) -> std::optional<redis_reply> {
         if constexpr (requires { _store.format_level(); }) {
             const auto needs =
-                redis_command_needs_stream_group_level(info.id)    ? k_redis_stream_group_level
+                redis_command_needs_bits_level(info.id)            ? k_redis_bits_level
+                : redis_command_needs_stream_group_level(info.id)  ? k_redis_stream_group_level
                 : info.group == "stream"                           ? k_redis_stream_level
                 : info.group == "sortedset" || info.group == "geo" ? k_redis_zset_level
                                                                    : std::uint16_t{0};
@@ -1478,6 +1484,21 @@ private:
         }
         return id == redis_command_id::geopos ? redis_geo::geopos_reply(z, a.subspan(2))
                                               : redis_geo::geohash_reply(z, a.subspan(2));
+    }
+
+    /// The bit writes (task 41) as the front end's normal form; the reads
+    /// go through key_read like a string read.
+    auto bits(const redis_command_info& info, std::span<const std::string> a)
+        -> std::optional<redis_reply> {
+        const auto id = static_cast<redis_command_id>(info.id);
+        if (!redis_bitmap_detail::is_bit_write(id)) {
+            return std::nullopt;
+        }
+        auto built = redis_bitmap_detail::write_args(id, a, _env._max_value_bytes);
+        if (auto* refusal = std::get_if<redis_reply>(&built)) {
+            return std::move(*refusal);
+        }
+        return exec(id, std::get<std::vector<std::string>>(std::move(built)));
     }
 
     auto collection_write(redis_command_id id, std::span<const std::string> a)

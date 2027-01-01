@@ -92,6 +92,11 @@ if(TARGET kythira_redis_lua)
     kythira_redis_test(redis_stream_exec_unit_test redis_stream_exec_unit_test.cpp)
     # Task 40: stream consumer groups, at format level 10.
     kythira_redis_test(redis_stream_group_exec_unit_test redis_stream_group_exec_unit_test.cpp)
+    # Task 41: the bit commands, at format level 11, against Redis 7.4's
+    # answers (tools/generate_bitmap_vectors.py).
+    kythira_redis_test(redis_bitmap_unit_test redis_bitmap_unit_test.cpp)
+    target_compile_definitions(redis_bitmap_unit_test PRIVATE
+        KYTHIRA_REDIS_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden/redis")
 endif()
 # Task 11: typed values in transactions (view, commit records, KYTHIRA.INSTALL).
 kythira_redis_test(redis_txn_view_unit_test redis_txn_view_unit_test.cpp)

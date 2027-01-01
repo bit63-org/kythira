@@ -159,6 +159,13 @@ auto evaluate_redis_read(const Entry* entry, redis_command_id id, std::span<cons
             }
         }
     }
+    // A bit read checks its arguments before the key's type (task 41).
+    if (redis_bitmap_detail::is_bit_read(id)) {
+        if (auto r = evaluate_redis_bit_read(std::nullopt, id, args); r && r->is_error()) {
+            return r;
+        }
+        return wrongtype();
+    }
     // A string read (GET, STRLEN, GETRANGE, ...) or another type's read on
     // this key; an id no family reads stays unanswered.
     if (collection_of(id) || evaluate_redis_string_read<Entry>(nullptr, id, args, now_ms)) {

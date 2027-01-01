@@ -11,6 +11,7 @@
 #include <raft/group_storage.hpp>
 #include <kythira/redis/redis_dump_restore.hpp>
 #include <kythira/redis/redis_gateway.hpp>
+#include <kythira/redis/redis_bitmap.hpp>
 #include <kythira/redis/redis_geo.hpp>
 #include <kythira/redis/redis_cluster.hpp>
 #include <kythira/redis/redis_keyspace_move.hpp>
@@ -1708,6 +1709,15 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
             return *arity(std::numeric_limits<std::size_t>::max(), 0);
         }
         return handle_geo(s, *info, cmd);
+    }
+    if (const auto* info = find_redis_command(upper);
+        info != nullptr && info->group == "bitmap" &&
+        info->status == redis_command_status::shipped) {
+        const auto argc = static_cast<std::ptrdiff_t>(cmd._argv.size());
+        if ((info->arity > 0 && argc != info->arity) || (info->arity < 0 && argc < -info->arity)) {
+            return *arity(std::numeric_limits<std::size_t>::max(), 0);
+        }
+        return handle_bitmap(s, *info, cmd);
     }
     if (const auto* info = find_redis_command(upper);
         info != nullptr &&
@@ -3911,7 +3921,7 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
         info != nullptr &&
         (info->group == "string" || info->group == "generic" || info->group == "hash" ||
          info->group == "set" || info->group == "list" || info->group == "sortedset" ||
-         info->group == "geo" || info->group == "stream");
+         info->group == "geo" || info->group == "stream" || info->group == "bitmap");
     // A script runs against the transaction's view at EXEC (task 26).
     const bool script = info != nullptr && _config._scripting && k_redis_has_scripting &&
                         !k_string_only_store &&
@@ -8233,6 +8243,79 @@ auto redis_front_end<Host, Logger, Metrics>::handle_xread(session& s, const resp
     client->_request = std::move(r);
     s._block = std::move(client);
     return {};
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_bitmap(session& s,
+                                                           const redis_command_info& info,
+                                                           const resp_command& cmd) -> std::string {
+    using namespace redis_bitmap_detail;
+    const auto id = static_cast<redis_command_id>(info.id);
+    const auto& a = cmd._argv;
+    const auto version = s._writer.version();
+    const std::string upper(info.name);
+    if (is_bit_write(id)) {
+        // The keys as Redis's key specs name them: SETBIT's one, BITOP's
+        // destination then its sources. ACL first, then the arguments.
+        std::vector<std::string_view> keys;
+        for (std::size_t i = id == redis_command_id::bitop ? 2 : 1;
+             i < a.size() && (id == redis_command_id::bitop || keys.empty()); ++i) {
+            keys.emplace_back(a[i]);
+        }
+        if (auto e = authorize(s, upper, keys)) {
+            return *e;
+        }
+        auto built = write_args(id, a, _config._max_value_bytes);
+        if (auto* refusal = std::get_if<redis_reply>(&built)) {
+            return render_redis_reply(*refusal, version);
+        }
+        auto args = std::get<std::vector<std::string>>(std::move(built));
+        const std::string key(keys.front());
+        if (auto refused = format_refusal(s, key, k_redis_bits_level)) {
+            return *refused;
+        }
+        return propose_exec(s, cmd, key, id, std::move(args), true);
+    }
+
+    // A read: its arguments checked before the key is looked up.
+    const auto& key = a[1];
+    if (auto e = authorize(s, upper, {key})) {
+        return *e;
+    }
+    std::vector<std::string> args(a.begin() + 2, a.end());
+    if (auto checked = evaluate_redis_bit_read(std::nullopt, id, args);
+        checked && checked->is_error()) {
+        return render_redis_reply(*checked, version);
+    }
+    if (auto refused = format_refusal(s, key, k_redis_bits_level)) {
+        return *refused;
+    }
+    auto r = read_local(s, key);
+    if (!r._error.empty()) {
+        if (r._forward_to) {
+            if (auto reply = forward(s, cmd, *r._forward_to)) {
+                return *reply;
+            }
+        }
+        return r._error;
+    }
+    if (auto typed = redis_collection_read(r._entry.get(), id, args, now_ms())) {
+        return render_redis_reply(*typed, version);
+    }
+    std::optional<redis_gateway_value_bytes> bytes;
+    if (r._entry && !is_expired(*r._entry)) {
+        bytes = value_access::read(r._context, *r._entry);
+    }
+    std::optional<std::string_view> view;
+    if (bytes) {
+        const auto v = bytes->view();
+        view = std::string_view(reinterpret_cast<const char*>(v.data()), v.size());
+    }
+    auto reply = evaluate_redis_bit_read(view, id, args);
+    if (!reply) {
+        return s._writer.error("ERR unknown command id " + std::to_string(info.id));
+    }
+    return render_redis_reply(*reply, version);
 }
 
 template<typename Host, typename Logger, typename Metrics>
