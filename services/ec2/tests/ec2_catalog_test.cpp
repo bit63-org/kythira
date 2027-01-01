@@ -91,6 +91,32 @@ BOOST_AUTO_TEST_CASE(prefixes_are_ec2s) {
     BOOST_TEST(ec2::id_prefix(ec2::id_kind::route_table_association) == "rtbassoc-");
     BOOST_TEST(ec2::id_prefix(ec2::id_kind::subnet_cidr_association) == "subnet-cidr-assoc-");
     BOOST_TEST(ec2::id_prefix(ec2::id_kind::network_interface_attachment) == "eni-attach-");
+    BOOST_TEST(ec2::id_prefix(ec2::id_kind::security_group) == "sg-");
+    BOOST_TEST(ec2::id_prefix(ec2::id_kind::security_group_rule) == "sgr-");
+    BOOST_TEST(ec2::id_prefix(ec2::id_kind::internet_gateway) == "igw-");
+    BOOST_TEST(ec2::id_prefix(ec2::id_kind::egress_only_internet_gateway) == "eigw-");
+    BOOST_TEST(ec2::id_prefix(ec2::id_kind::address_allocation) == "eipalloc-");
+    BOOST_TEST(ec2::id_prefix(ec2::id_kind::address_association) == "eipassoc-");
+    BOOST_TEST(ec2::id_prefix(ec2::id_kind::nat_gateway) == "nat-");
+}
+
+// A version 4 snapshot (before the security group and gateway kinds)
+// restores with its twelve counters and the new ones at their start.
+BOOST_AUTO_TEST_CASE(version_4_snapshot_restores) {
+    cluster c;
+    (void)c.run(ec2::allocate_ids_command{ec2::id_kind::network_interface_attachment, 41});
+    (void)c.run(ec2::allocate_ids_command{ec2::id_kind::vpc, 6});
+    auto v4 = c.leader.get_state();
+    // Version 5 writes 19 counters after the version byte; version 4 had 12.
+    v4.at(0) = std::byte{4};
+    v4.erase(v4.begin() + 1 + (12 * 8), v4.begin() + 1 + (19 * 8));
+    ec2::catalog_state_machine sm;
+    sm.restore_from_snapshot(v4, 3);
+    BOOST_TEST(sm.next_id(ec2::id_kind::network_interface_attachment) == 42U);
+    BOOST_TEST(sm.next_id(ec2::id_kind::vpc) == 7U);
+    BOOST_TEST(sm.next_id(ec2::id_kind::security_group) == 1U);
+    BOOST_TEST(sm.next_id(ec2::id_kind::nat_gateway) == 1U);
+    BOOST_TEST(sm.get_state() == c.leader.get_state());
 }
 
 // An account's default VPC is set only from the value the caller saw, so

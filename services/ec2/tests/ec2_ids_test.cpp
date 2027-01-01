@@ -38,6 +38,13 @@ constexpr std::array all_kinds{
     ec2::id_kind::vpc_cidr_association,
     ec2::id_kind::subnet_cidr_association,
     ec2::id_kind::network_interface_attachment,
+    ec2::id_kind::security_group,
+    ec2::id_kind::security_group_rule,
+    ec2::id_kind::internet_gateway,
+    ec2::id_kind::egress_only_internet_gateway,
+    ec2::id_kind::address_allocation,
+    ec2::id_kind::address_association,
+    ec2::id_kind::nat_gateway,
 };
 static_assert(all_kinds.size() == ec2::k_id_kinds);
 

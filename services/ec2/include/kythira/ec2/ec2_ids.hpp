@@ -60,10 +60,22 @@ namespace kythira::ec2 {
             return "InvalidRouteTableID.Malformed";
         case id_kind::network_interface:
             return "InvalidNetworkInterfaceID.Malformed";
+        case id_kind::security_group:
+            return "InvalidGroupId.Malformed";
+        case id_kind::security_group_rule:
+            return "InvalidSecurityGroupRuleId.Malformed";
+        case id_kind::internet_gateway:
+            return "InvalidInternetGatewayId.Malformed";
+        case id_kind::egress_only_internet_gateway:
+            return "InvalidEgressOnlyInternetGatewayId.Malformed";
+        case id_kind::nat_gateway:
+            return "NatGatewayMalformed";
         case id_kind::route_table_association:
         case id_kind::vpc_cidr_association:
         case id_kind::subnet_cidr_association:
         case id_kind::network_interface_attachment:
+        case id_kind::address_allocation:   // EC2 lists no Malformed code for
+        case id_kind::address_association:  // these two
             return {};
     }
     return {};

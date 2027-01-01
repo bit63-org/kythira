@@ -79,9 +79,17 @@ enum class id_kind : std::uint8_t {
     vpc_cidr_association,
     subnet_cidr_association,
     network_interface_attachment,
+    // Version 5 of the snapshot (tasks 17a and 17b).
+    security_group,
+    security_group_rule,
+    internet_gateway,
+    egress_only_internet_gateway,
+    address_allocation,
+    address_association,
+    nat_gateway,
 };
 
-inline constexpr std::size_t k_id_kinds = 12;
+inline constexpr std::size_t k_id_kinds = 19;
 
 /// The EC2 prefix of each kind, with its hyphen (Requirement 4.1).
 [[nodiscard]] constexpr auto id_prefix(id_kind k) -> std::string_view {
@@ -98,6 +106,13 @@ inline constexpr std::size_t k_id_kinds = 12;
         "vpc-cidr-assoc-",
         "subnet-cidr-assoc-",
         "eni-attach-",
+        "sg-",
+        "sgr-",
+        "igw-",
+        "eigw-",
+        "eipalloc-",
+        "eipassoc-",
+        "nat-",
     };
     return prefixes.at(static_cast<std::size_t>(k));
 }
@@ -480,11 +495,12 @@ public:
         if (version < 1 || version > k_snapshot_version) {
             throw ec2_codec_error("ec2 codec: unknown catalog snapshot version");
         }
-        // Version 1 predates the attachment kind (the last one): its
-        // counter starts at 1, as it would have.
+        // Version 1 predates the attachment kind, versions 2-4 the security
+        // group and gateway kinds: their counters start at 1, as they
+        // would have.
         std::array<std::uint64_t, k_id_kinds> next{};
         next.fill(1);
-        const auto kinds = version == 1 ? k_id_kinds_v1 : k_id_kinds;
+        const auto kinds = version == 1 ? k_id_kinds_v1 : version <= 4 ? k_id_kinds_v4 : k_id_kinds;
         for (std::size_t i = 0; i < kinds; ++i) {
             next.at(i) = r.u64();
         }
@@ -591,9 +607,11 @@ private:
     using token_key = std::tuple<std::string, std::string, std::string>;
     /// Version 2 added `network_interface_attachment` and the default VPCs
     /// (task 10); version 4 the VNI free list and quarantines
-    /// (ec2-controller-scale task 6).
-    static constexpr std::uint8_t k_snapshot_version = 4;
+    /// (ec2-controller-scale task 6); version 5 the security group and
+    /// gateway kinds (tasks 17a and 17b).
+    static constexpr std::uint8_t k_snapshot_version = 5;
     static constexpr std::size_t k_id_kinds_v1 = 11;
+    static constexpr std::size_t k_id_kinds_v4 = 12;
 
     catalog_config _config;
     std::array<std::uint64_t, k_id_kinds> _next_id = [] {
