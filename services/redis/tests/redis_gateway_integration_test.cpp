@@ -3492,6 +3492,72 @@ BOOST_AUTO_TEST_CASE(sort_commands, *boost::unit_test::timeout(180)) {
     BOOST_CHECK_EQUAL(call({"SORT"}), "-ERR wrong number of arguments for 'sort' command\r\n");
 }
 
+// Task 42: hash field expiry from a follower, on both groups. Relative
+// deadlines count from the record's command time, so every replica holds
+// the same one; a deadline already past deletes the field, and the key
+// with its last one. RESTORE takes Redis 7.4's own DUMP of a hash with a
+// field deadline (OBJECT ENCODING listpackex).
+BOOST_AUTO_TEST_CASE(hash_field_expiry_commands, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_hash_ttl_level) {
+        return;
+    }
+    auto c = typed_cluster();
+    raise_both_groups(*c);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+
+    for (const std::string key : {"sccache/h", "a/h"}) {
+        BOOST_CHECK_EQUAL(call({"HSET", key, "f", "1", "g", "2"}), ":2\r\n");
+        BOOST_CHECK_EQUAL(call({"HEXPIRE", key, "1000", "FIELDS", "2", "f", "zz"}),
+                          "*2\r\n:1\r\n:-2\r\n");
+        BOOST_CHECK_EQUAL(call({"HEXPIRE", key, "500", "GT", "FIELDS", "1", "f"}), "*1\r\n:0\r\n");
+        BOOST_CHECK_EQUAL(call({"HTTL", key, "FIELDS", "2", "f", "g"}), "*2\r\n:1000\r\n:-1\r\n");
+        BOOST_CHECK_EQUAL(call({"OBJECT", "ENCODING", key}), "$10\r\nlistpackex\r\n");
+        BOOST_CHECK_EQUAL(call({"HPEXPIREAT", key, "4000000000000", "FIELDS", "1", "g"}),
+                          "*1\r\n:1\r\n");
+        BOOST_CHECK_EQUAL(call({"HPEXPIRETIME", key, "FIELDS", "1", "g"}),
+                          "*1\r\n:4000000000000\r\n");
+        BOOST_CHECK_EQUAL(call({"HPERSIST", key, "FIELDS", "2", "f", "f"}), "*2\r\n:1\r\n:-1\r\n");
+        // HSET clears a deadline; a past one deletes, then the key goes.
+        BOOST_CHECK_EQUAL(call({"HSET", key, "g", "3"}), ":0\r\n");
+        BOOST_CHECK_EQUAL(call({"HTTL", key, "FIELDS", "1", "g"}), "*1\r\n:-1\r\n");
+        BOOST_CHECK_EQUAL(call({"HPEXPIREAT", key, "1", "FIELDS", "1", "f"}), "*1\r\n:2\r\n");
+        BOOST_CHECK_EQUAL(call({"HGETALL", key}), "*2\r\n$1\r\ng\r\n$1\r\n3\r\n");
+        BOOST_CHECK_EQUAL(call({"HEXPIRE", key, "0", "FIELDS", "1", "g"}), "*1\r\n:2\r\n");
+        BOOST_CHECK_EQUAL(call({"EXISTS", key}), ":0\r\n");
+        BOOST_CHECK_EQUAL(call({"HTTL", key, "FIELDS", "1", "g"}), "*1\r\n:-2\r\n");
+    }
+    // Errors in Redis's order: the key's type, then the arguments.
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/str", "x"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"HEXPIRE", "sccache/str", "x", "FIELDS", "1", "f"}),
+                      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+    BOOST_CHECK_EQUAL(call({"HEXPIRE", "sccache/none", "10", "FIELDS", "2", "f"}),
+                      "-ERR The `numfields` parameter must match the number of arguments\r\n");
+    BOOST_CHECK_EQUAL(call({"HPERSIST", "sccache/none", "FIELD", "1", "f"}),
+                      "-ERR Mandatory argument FIELDS is missing or not at the right position\r\n");
+    BOOST_CHECK_EQUAL(call({"HTTL", "sccache/none", "FIELDS", "0", "f"}),
+                      "-ERR Number of fields must be a positive integer\r\n");
+
+    // Redis 7.4's DUMP of {f: 1, g: 2}, g expiring at 4000000000000.
+    const std::string redis_dump(
+        "\x19\x00\x40\x94\x52\xa3\x03\x00\x00\x1d\x1d\x00\x00\x00\x06\x00\x81\x67\x02\x02\x01\xf4"
+        "\x00\x40\x94\x52\xa3\x03\x00\x00\x09\x81\x66\x02\x01\x01\x00\x01\xff\x0c\x00\x45\xd8\x10"
+        "\x50\xfb\x7d\x48\x56",
+        49);
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/r", "0", redis_dump}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"HPEXPIRETIME", "sccache/r", "FIELDS", "2", "f", "g"}),
+                      "*2\r\n:-1\r\n:4000000000000\r\n");
+    // Kythira's own DUMP comes back the same way.
+    const auto dumped = kythira::parse_resp2_reply(call({"DUMP", "sccache/r"}));
+    BOOST_REQUIRE(dumped && dumped->_kind == kythira::redis_reply_kind::bulk);
+    BOOST_CHECK_EQUAL(call({"RESTORE", "a/r", "0", dumped->_text}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"HPEXPIRETIME", "a/r", "FIELDS", "2", "f", "g"}),
+                      "*2\r\n:-1\r\n:4000000000000\r\n");
+    BOOST_CHECK_EQUAL(call({"HGETALL", "a/r"}),
+                      "*4\r\n$1\r\nf\r\n$1\r\n1\r\n$1\r\ng\r\n$1\r\n2\r\n");
+}
+
 // Task 39: streams from a follower, with Redis 7.4's bytes. IDs given as
 // `*` come from the command time (the record's `t`), so every replica
 // assigns the same one; a trimmed-to-empty stream stays a key, as in

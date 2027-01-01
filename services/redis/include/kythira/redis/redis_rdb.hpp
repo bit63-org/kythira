@@ -279,6 +279,15 @@ struct rdb_encoded_value {
 /// pinned Redis (7.2-8.4) and Valkey (7.2-9.0) version restores.
 inline constexpr rdb_format rdb_dump_default_format{rdb_magic::redis, 11};
 
+/// The format `DUMP` answers for `value`: the default, or RDB 12 (Redis
+/// 7.4) for a hash with field expirations, which no older format holds
+/// (task 42). Valkey 9 holds them too, but under its own types.
+[[nodiscard]] inline auto rdb_dump_format_for(const rdb_value& value) noexcept -> rdb_format {
+    return value._kind == rdb_value_kind::hash && value.has_field_expiry()
+               ? rdb_format{rdb_magic::redis, 12}
+               : rdb_dump_default_format;
+}
+
 // ---------------------------------------------------------------------------
 // Blob codecs: listpack, ziplist, intset, zipmap
 // ---------------------------------------------------------------------------

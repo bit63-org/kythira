@@ -404,7 +404,11 @@ public:
                 e._entry = std::move(after);
             } else if (p._fields && p._before && after->_type == redis_value_type::hash &&
                        p._before->_type == redis_value_type::hash &&
-                       p._before->_expire_at_ms == after->_expire_at_ms && after->_hash) {
+                       p._before->_expire_at_ms == after->_expire_at_ms && after->_hash &&
+                       // A hash with field deadlines goes whole, which
+                       // carries them (task 42); HSET would clear them.
+                       after->_hash->deadlines() == nullptr &&
+                       (p._before->_hash == nullptr || p._before->_hash->deadlines() == nullptr)) {
                 std::vector<std::string> gone;
                 for (const auto& f : *p._fields) {
                     if (after->_hash->find(f) != nullptr) {

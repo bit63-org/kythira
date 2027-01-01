@@ -402,6 +402,15 @@ public:
         const auto tail = suffix.substr(2);
         switch (_h.type) {
             case redis_value_type::hash:
+                // A field's deadline row (task 42) follows every field row.
+                if (suffix.substr(0, 2) == k_list_suffix) {
+                    if (value.size() != 8) {
+                        throw persistent_storage_error(
+                            "persistent_kv_state_machine: malformed hash deadline row");
+                    }
+                    _deadlines.emplace_hint(_deadlines.end(), std::string(tail), get_u64(value, 0));
+                    break;
+                }
                 _pairs.emplace_back(std::string(tail), std::string(value));
                 break;
             case redis_value_type::set:
@@ -437,10 +446,16 @@ public:
         e->_type = _h.type;
         std::size_t n = 0;
         switch (_h.type) {
-            case redis_value_type::hash:
+            case redis_value_type::hash: {
                 n = _pairs.size();
-                e->_hash = std::make_shared<redis_hash>(redis_hash::from_sorted(std::move(_pairs)));
+                auto h = redis_hash::from_sorted(std::move(_pairs), std::move(_deadlines));
+                if (!h) {
+                    throw persistent_storage_error(
+                        "persistent_kv_state_machine: a hash deadline row without its field");
+                }
+                e->_hash = std::make_shared<redis_hash>(std::move(*h));
                 break;
+            }
             case redis_value_type::set:
                 n = _members.size();
                 e->_set = std::make_shared<redis_set>(redis_set::from_sorted(std::move(_members)));
@@ -552,6 +567,7 @@ private:
     redis_stream_groups _stream_groups;
     std::vector<redis_stream_entry> _entries;
     std::vector<std::pair<std::string, std::string>> _pairs;
+    redis_hash::deadline_map _deadlines;
     std::vector<std::string> _members;
     std::vector<redis_zset_entry> _scored;
 };
@@ -1521,6 +1537,29 @@ private:
             [&](std::string_view field) {
                 _batch->erase(column_family::data, prefix + std::string(field));
             });
+        // Field deadlines (task 42): a row per field that has one, after
+        // the field rows, holding the deadline as u64 BE.
+        const auto* was = old != nullptr ? old->deadlines() : nullptr;
+        const auto* now = next.deadlines();
+        if (was == now) {
+            return;
+        }
+        const auto deadline_prefix = rk + std::string(persistent_kv_detail::k_list_suffix);
+        if (was != nullptr) {
+            for (const auto& [field, at] : *was) {
+                if (now == nullptr || !now->contains(field)) {
+                    _batch->erase(column_family::data, deadline_prefix + field);
+                }
+            }
+        }
+        if (now != nullptr) {
+            for (const auto& [field, at] : *now) {
+                if (was == nullptr || !was->contains(field) || was->at(field) != at) {
+                    _batch->put(column_family::data, deadline_prefix + field,
+                                persistent_kv_detail::list_seq(at));
+                }
+            }
+        }
     }
 
     auto write_set(const std::string& rk, const redis_set* old, const redis_set& next) -> void {

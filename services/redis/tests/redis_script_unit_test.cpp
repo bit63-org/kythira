@@ -252,6 +252,32 @@ BOOST_AUTO_TEST_CASE(sort_in_a_script, *boost::unit_test::timeout(30)) {
         redis_reply::error("WRONGTYPE Operation against a key holding the wrong kind of value"));
 }
 
+BOOST_AUTO_TEST_CASE(hash_field_expiry_in_a_script, *boost::unit_test::timeout(30)) {
+    mem m;
+    const auto codes = [](std::vector<std::int64_t> items) {
+        std::vector<redis_reply> out;
+        for (const auto i : items) {
+            out.push_back(redis_reply::integer(i));
+        }
+        return redis_reply::array(std::move(out));
+    };
+    BOOST_CHECK(m.run("redis.call('HSET', KEYS[1], 'f', '1', 'g', '2') "
+                      "return redis.call('HPEXPIREAT', KEYS[1], 4000000000000, 'FIELDS', 2, "
+                      "'f', 'x')",
+                      {"h"}) == codes({1, -2}));
+    BOOST_CHECK(m.run("return redis.call('HPEXPIRETIME', KEYS[1], 'FIELDS', 2, 'f', 'g')", {"h"}) ==
+                codes({4000000000000, -1}));
+    BOOST_CHECK(m.run("return redis.call('HPERSIST', KEYS[1], 'FIELDS', 1, 'f')", {"h"}) ==
+                codes({1}));
+    // A deadline already past deletes the field inside the script too.
+    BOOST_CHECK(m.run("redis.call('HPEXPIREAT', KEYS[1], 1, 'FIELDS', 1, 'g') "
+                      "return redis.call('HLEN', KEYS[1])",
+                      {"h"}) == redis_reply::integer(1));
+    BOOST_CHECK(
+        m.run("return redis.pcall('HEXPIRE', KEYS[1], 10, 'FIELDS', 2, 'f')", {"h"}) ==
+        redis_reply::error("ERR The `numfields` parameter must match the number of arguments"));
+}
+
 BOOST_AUTO_TEST_CASE(redis_call_runs_the_appliers, *boost::unit_test::timeout(30)) {
     mem m;
     BOOST_CHECK(m.run("return redis.call('SET', KEYS[1], ARGV[1])", {"k"}, {"v"}) ==

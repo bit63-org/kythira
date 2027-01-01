@@ -48,6 +48,7 @@
 #include <kythira/redis/redis_value.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -57,6 +58,7 @@
 #include <span>
 #include <string>
 #include <type_traits>
+#include <variant>
 #include <vector>
 
 namespace kythira {
@@ -88,11 +90,103 @@ namespace redis_hash_detail {
         case redis_command_id::hvals:
         case redis_command_id::hgetall:
         case redis_command_id::hrandfield:
+        case redis_command_id::httl:
+        case redis_command_id::hpttl:
+        case redis_command_id::hexpiretime:
+        case redis_command_id::hpexpiretime:
             return true;
         default:
             return false;
     }
 }
+
+/// The field expiry writes (task 42): `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`,
+/// `HPEXPIREAT` and `HPERSIST`.
+[[nodiscard]] inline auto is_hash_field_expiry_write(redis_command_id id) noexcept -> bool {
+    switch (id) {
+        case redis_command_id::hexpire:
+        case redis_command_id::hpexpire:
+        case redis_command_id::hexpireat:
+        case redis_command_id::hpexpireat:
+        case redis_command_id::hpersist:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// The latest field deadline a command may set: Redis's
+/// `HFE_MAX_ABS_TIME_MSEC`, a quarter of its `EB_EXPIRE_TIME_MAX`
+/// (2^48 - 1 ms), which its store keeps for later use.
+inline constexpr std::int64_t k_max_field_deadline = ((std::int64_t{1} << 48) - 1) >> 2;
+
+/// `HEXPIRE`'s codes per field, and `HPERSIST`'s and the TTL reads'.
+inline constexpr std::int64_t k_no_field = -2;
+inline constexpr std::int64_t k_no_ttl = -1;
+
+[[nodiscard]] inline auto equals_ignoring_case(std::string_view a, std::string_view b) -> bool {
+    return std::ranges::equal(a, b, [](char x, char y) {
+        return std::tolower(static_cast<unsigned char>(x)) ==
+               std::tolower(static_cast<unsigned char>(y));
+    });
+}
+
+/// `FIELDS numfields field...` at `a[at]`, as Redis reads it: the fields,
+/// or the error (`count_error` when the count is not a positive integer).
+[[nodiscard]] inline auto fields_at(std::span<const std::string> a, std::size_t at,
+                                    std::string_view count_error)
+    -> std::variant<std::span<const std::string>, redis_reply> {
+    if (at >= a.size() || !equals_ignoring_case(a[at], "FIELDS")) {
+        return redis_reply::error(
+            "ERR Mandatory argument FIELDS is missing or not at the right position");
+    }
+    const auto n = at + 1 < a.size() ? redis_string_detail::parse_int64(a[at + 1]) : std::nullopt;
+    if (!n || *n < 1) {
+        return redis_reply::error("ERR " + std::string(count_error));
+    }
+    if (static_cast<std::uint64_t>(*n) != a.size() - at - 2) {
+        return redis_reply::error(
+            "ERR The `numfields` parameter must match the number of arguments");
+    }
+    return a.subspan(at + 2);
+}
+
+}  // namespace redis_hash_detail
+
+/// The field-expiry reads (task 42) on `h` (null: no key) at `now`:
+/// `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`. `args` follow the key.
+[[nodiscard]] inline auto evaluate_redis_hash_ttl_read(const redis_hash* h, redis_command_id id,
+                                                       std::span<const std::string> args,
+                                                       std::uint64_t now) -> redis_reply {
+    using namespace redis_hash_detail;
+    auto parsed = fields_at(args, 0, "Number of fields must be a positive integer");
+    if (auto* error = std::get_if<redis_reply>(&parsed)) {
+        return std::move(*error);
+    }
+    const auto fields = std::get<std::span<const std::string>>(parsed);
+    const bool seconds = id == redis_command_id::httl || id == redis_command_id::hexpiretime;
+    const bool relative = id == redis_command_id::httl || id == redis_command_id::hpttl;
+    const auto base = relative ? static_cast<std::int64_t>(now) : 0;
+    std::vector<redis_reply> out;
+    out.reserve(fields.size());
+    for (const auto& f : fields) {
+        if (h == nullptr || h->find(f) == nullptr) {
+            out.push_back(redis_reply::integer(k_no_field));
+            continue;
+        }
+        const auto at = static_cast<std::int64_t>(h->deadline(f));
+        if (at == 0) {
+            out.push_back(redis_reply::integer(k_no_ttl));
+        } else if (at <= static_cast<std::int64_t>(now)) {
+            out.push_back(redis_reply::integer(k_no_field));
+        } else {
+            out.push_back(redis_reply::integer(seconds ? (at + 999 - base) / 1000 : at - base));
+        }
+    }
+    return redis_reply::array(std::move(out));
+}
+
+namespace redis_hash_detail {
 
 [[nodiscard]] inline auto limit_error(std::uint64_t limit, std::string_view unit) -> redis_reply {
     return redis_reply::error("ERR collection exceeds the configured maximum of " +
@@ -108,6 +202,142 @@ namespace redis_hash_detail {
 
 }  // namespace redis_hash_detail
 
+namespace redis_hash_detail {
+
+/// `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT` (`a`: key then the
+/// command's own arguments) and `HPERSIST` (key, `FIELDS n field...`) on
+/// `current` (what a reader at `t` sees; `exists` false for no key), as
+/// Redis 7.4's hexpireGenericCommand and hpersistCommand decide them, with
+/// `t` as the command time. `install` writes the next hash (or deletes the
+/// key when it emptied) and answers a refusal.
+template<typename Install>
+auto apply_field_expiry(const redis_hash& current, bool exists, redis_command_id id,
+                        const std::vector<std::string>& a, std::uint64_t t, Install&& install)
+    -> redis_reply {
+    const std::span<const std::string> args(a);
+    const auto now = static_cast<std::int64_t>(t);
+    if (id == redis_command_id::hpersist) {
+        auto parsed = fields_at(args, 1, "Number of fields must be a positive integer");
+        if (auto* error = std::get_if<redis_reply>(&parsed)) {
+            return std::move(*error);
+        }
+        const auto fields = std::get<std::span<const std::string>>(parsed);
+        std::vector<redis_reply> out;
+        redis_hash next = current;
+        bool changed = false;
+        for (const auto& f : fields) {
+            if (!exists || next.find(f) == nullptr) {
+                out.push_back(redis_reply::integer(k_no_field));
+            } else if (next.deadline(f) == 0) {
+                out.push_back(redis_reply::integer(k_no_ttl));
+            } else {
+                next = next.with_deadline(f, 0);
+                changed = true;
+                out.push_back(redis_reply::integer(1));
+            }
+        }
+        if (changed) {
+            if (auto refused = install(std::move(next))) {
+                return *refused;
+            }
+        }
+        return redis_reply::array(std::move(out));
+    }
+
+    // key expire [NX|XX|GT|LT] FIELDS numfields field...
+    const bool seconds = id == redis_command_id::hexpire || id == redis_command_id::hexpireat;
+    const bool relative = id == redis_command_id::hexpire || id == redis_command_id::hpexpire;
+    const std::string name(id == redis_command_id::hexpire     ? "hexpire"
+                           : id == redis_command_id::hpexpire  ? "hpexpire"
+                           : id == redis_command_id::hexpireat ? "hexpireat"
+                                                               : "hpexpireat");
+    const auto time_error = [&] {
+        return redis_reply::error("ERR invalid expire time in '" + name + "' command");
+    };
+    if (args.size() < 2) {
+        return redis_reply::error("ERR syntax error");
+    }
+    auto expire = redis_string_detail::parse_int64(args[1]);
+    if (!expire) {
+        return redis_reply::error(std::string(redis_string_detail::k_not_integer));
+    }
+    if (*expire < 0) {
+        return redis_reply::error("ERR invalid expire time, must be >= 0");
+    }
+    if (seconds) {
+        if (*expire > k_max_field_deadline / 1000) {
+            return time_error();
+        }
+        *expire *= 1000;
+    }
+    const auto base = relative ? now : 0;
+    if (*expire > k_max_field_deadline - base) {
+        return time_error();
+    }
+    const auto at = *expire + base;
+    // The condition, when the third argument names one.
+    char cond = 0;
+    std::size_t fields_from = 2;
+    if (args.size() > 2) {
+        for (const auto* word : {"NX", "XX", "GT", "LT"}) {
+            if (equals_ignoring_case(args[2], word)) {
+                cond = word[0];
+                fields_from = 3;
+            }
+        }
+    }
+    auto parsed = fields_at(args, fields_from, "Parameter `numFields` should be greater than 0");
+    if (auto* error = std::get_if<redis_reply>(&parsed)) {
+        return std::move(*error);
+    }
+    const auto fields = std::get<std::span<const std::string>>(parsed);
+    std::vector<redis_reply> out;
+    out.reserve(fields.size());
+    if (!exists) {
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+            out.push_back(redis_reply::integer(k_no_field));
+        }
+        return redis_reply::array(std::move(out));
+    }
+    redis_hash next = current;
+    bool changed = false;
+    for (const auto& f : fields) {
+        if (next.find(f) == nullptr) {
+            out.push_back(redis_reply::integer(k_no_field));
+            continue;
+        }
+        const auto prev = static_cast<std::int64_t>(next.deadline(f));
+        if (prev == 0) {
+            // A field without a deadline meets LT and NX, not XX or GT.
+            if (cond == 'X' || cond == 'G') {
+                out.push_back(redis_reply::integer(0));
+                continue;
+            }
+        } else if ((cond == 'G' && prev >= at) || (cond == 'L' && prev <= at) || cond == 'N') {
+            out.push_back(redis_reply::integer(0));
+            continue;
+        }
+        changed = true;
+        if (at <= now) {
+            // A time already past deletes the field.
+            bool removed = false;
+            next = next.without(f, removed);
+            out.push_back(redis_reply::integer(2));
+        } else {
+            next = next.with_deadline(f, static_cast<std::uint64_t>(at));
+            out.push_back(redis_reply::integer(1));
+        }
+    }
+    if (changed) {
+        if (auto refused = install(std::move(next))) {
+            return *refused;
+        }
+    }
+    return redis_reply::array(std::move(out));
+}
+
+}  // namespace redis_hash_detail
+
 /// Applies one hash `exec` record at command time `t`. `Store` is the
 /// interface `apply_redis_string_exec` takes plus
 /// `put_entry(key, std::shared_ptr<entry>)`, which installs a whole entry.
@@ -118,7 +348,7 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
     using namespace redis_string_detail;
     using namespace redis_hash_detail;
     const auto id = static_cast<redis_command_id>(c._command_id);
-    if (!is_hash_write(id)) {
+    if (!is_hash_write(id) && !is_hash_field_expiry_write(id)) {
         return std::nullopt;
     }
     const auto& a = c._args;
@@ -135,8 +365,12 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
     if (live && redis_entry_type(*live) != redis_value_type::hash) {
         return redis_reply::error(std::string(k_redis_wrongtype));
     }
-    const redis_hash empty;
-    const redis_hash& current = live ? *live->_hash : empty;
+    // The fields a reader at `t` sees: one past its deadline is gone, and
+    // this write drops it for good. A hash with none left is no key.
+    const redis_hash current = live ? live->_hash->visible_at(t) : redis_hash{};
+    if (live && current.empty()) {
+        live = nullptr;
+    }
     // Installs `next` (or deletes the key when it emptied), keeping the
     // deadline; refuses a change the immutable rule forbids.
     const auto install = [&](redis_hash next) -> std::optional<redis_reply> {
@@ -154,6 +388,11 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
         store.put_entry(key, std::move(e));
         return std::nullopt;
     };
+
+    if (is_hash_field_expiry_write(id)) {
+        return apply_field_expiry(current, live != nullptr, id, a, t,
+                                  [&](redis_hash next) { return install(std::move(next)); });
+    }
 
     if (id == redis_command_id::hdel) {
         if (a.size() < 2) {
@@ -215,7 +454,8 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
             bool changed = false;
             for (std::size_t i = 3; i < a.size(); i += 2) {
                 const auto* old = next.find(a[i]);
-                if (old && *old == a[i + 1]) {
+                // The same value still clears a deadline, as HSET does.
+                if (old && *old == a[i + 1] && next.deadline(a[i]) == 0) {
                     continue;
                 }
                 bool is_new = false;
@@ -262,8 +502,8 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
             const auto* old = current.find(a[3]);
             const bool changed = old == nullptr || *old != text;
             bool is_new = false;
-            return commit(changed ? current.with(a[3], std::move(text), is_new) : current, changed,
-                          redis_reply::integer(result));
+            return commit(changed ? current.with(a[3], std::move(text), is_new, true) : current,
+                          changed, redis_reply::integer(result));
         }
         case redis_command_id::hincrbyfloat: {
             if (a.size() != 5) {
@@ -289,7 +529,7 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
             auto text = format_redis_float128(result);
             const bool changed = old == nullptr || *old != text;
             bool is_new = false;
-            return commit(changed ? current.with(a[3], text, is_new) : current, changed,
+            return commit(changed ? current.with(a[3], text, is_new, true) : current, changed,
                           redis_reply::bulk(text));
         }
         default:
@@ -301,11 +541,24 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
 /// (`hash` null). `args` are the arguments after the key, already checked
 /// for arity and integers by the front end.
 [[nodiscard]] inline auto evaluate_redis_hash_read(const redis_hash* hash, redis_command_id id,
-                                                   std::span<const std::string> args)
+                                                   std::span<const std::string> args,
+                                                   std::uint64_t now = 0)
     -> std::optional<redis_reply> {
+    // A field past its deadline is gone (task 42), as is a hash left with
+    // none.
+    std::optional<redis_hash> visible;
+    if (hash != nullptr && hash->expired_at(now)) {
+        visible = hash->visible_at(now);
+        hash = visible->empty() ? nullptr : &*visible;
+    }
     const redis_hash empty;
     const redis_hash& h = hash != nullptr ? *hash : empty;
     switch (id) {
+        case redis_command_id::httl:
+        case redis_command_id::hpttl:
+        case redis_command_id::hexpiretime:
+        case redis_command_id::hpexpiretime:
+            return evaluate_redis_hash_ttl_read(hash, id, args, now);
         case redis_command_id::hget: {
             if (args.size() != 1) {
                 return redis_reply::error("ERR syntax error");
@@ -427,6 +680,10 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
     h.for_each([&](const std::string& f, const std::string& v) {
         small = small && f.size() <= 64 && v.size() <= 64;
     });
+    // Redis 7.4 keeps a small hash with field deadlines as a listpackex.
+    if (small && h.deadlines() != nullptr) {
+        return "listpackex";
+    }
     return small ? "listpack" : "hashtable";
 }
 

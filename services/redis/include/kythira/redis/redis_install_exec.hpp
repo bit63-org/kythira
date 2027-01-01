@@ -26,9 +26,10 @@
 /// | `KYTHIRA.INSTALL` | key type expire-at-ms element [element ...]       | OK    |
 /// | `RESTORE`         | key flags ttl-ms type element [element ...]       | OK, or `BUSYKEY` |
 ///
-/// `type` is `string`, `hash`, `set`, `list`, `zset` or `stream`; the
-/// elements are the value (a string's bytes; a hash's field and value
-/// pairs, fields in byte order; a set's members in byte order; a list's
+/// `type` is `string`, `hash`, `hashttl`, `set`, `list`, `zset` or
+/// `stream`; the elements are the value (a string's bytes; a hash's field
+/// and value pairs, fields in byte order, or for `hashttl`, a hash with
+/// field deadlines, field, value and deadline triples; a set's members in byte order; a list's
 /// elements in order; a sorted set's member and score pairs in (score,
 /// member) order, each score as `redis_zset_detail::score_arg` writes it;
 /// a stream's metadata and entries as `stream_of` reads them). A deadline
@@ -80,6 +81,18 @@ template<typename Entry>
             out.emplace_back(reinterpret_cast<const char*>(e._value.data()), e._value.size());
             break;
         case redis_value_type::hash:
+            // A hash with field deadlines installs as `hashttl` (task 42,
+            // format level 13): field, value and deadline (0: none).
+            if (e._hash->deadlines() != nullptr) {
+                out[1] = "hashttl";
+                out.reserve(out.size() + 3 * e._hash->size());
+                e._hash->for_each([&](const std::string& f, const std::string& v) {
+                    out.push_back(f);
+                    out.push_back(v);
+                    out.push_back(std::to_string(e._hash->deadline(f)));
+                });
+                break;
+            }
             out.reserve(out.size() + 2 * e._hash->size());
             e._hash->for_each([&](const std::string& f, const std::string& v) {
                 out.push_back(f);
@@ -286,6 +299,34 @@ template<typename Entry, typename It>
         }
         e->_type = redis_value_type::hash;
         e->_hash = std::make_shared<const redis_hash>(redis_hash::from_sorted(std::move(fields)));
+    } else if (type == "hashttl") {
+        if (n % 3 != 0 || n == 0) {
+            return nullptr;
+        }
+        std::vector<redis_hash::entry> fields;
+        redis_hash::deadline_map deadlines;
+        fields.reserve(n / 3);
+        for (auto it = first; it != last; it += 3) {
+            if (!fields.empty() && fields.back().first >= *it) {
+                return nullptr;
+            }
+            const auto& text = *(it + 2);
+            std::uint64_t at = 0;
+            const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), at);
+            if (ec != std::errc{} || ptr != text.data() + text.size()) {
+                return nullptr;
+            }
+            if (at != 0) {
+                deadlines.emplace_hint(deadlines.end(), *it, at);
+            }
+            fields.emplace_back(*it, *(it + 1));
+        }
+        auto h = redis_hash::from_sorted(std::move(fields), std::move(deadlines));
+        if (!h) {
+            return nullptr;
+        }
+        e->_type = redis_value_type::hash;
+        e->_hash = std::make_shared<const redis_hash>(std::move(*h));
     } else if (type == "set") {
         std::vector<std::string> members(first, last);
         for (std::size_t i = 1; i < members.size(); ++i) {

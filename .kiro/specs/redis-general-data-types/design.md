@@ -112,6 +112,7 @@ transaction or `-CROSSSLOT`), **F** a front-end fan-out across groups,
 | D20 | `maxmemory` is a per-group share of a per-node budget; eviction is on the policy tick | eviction must be a leader-proposed entry |
 | D21 | `SAVE`/`BGSAVE`/`BGREWRITEAOF` snapshot and compact Raft groups; no `dump.rdb`/AOF file | durability is the Raft log; RDB is an export format |
 | D23 | vector-set search results match the reference up to ties and HNSW recall | approximate search; graphs are built deterministically but not with Redis's random choices |
+| D24 | a hash field past its deadline is absent for every command at once, `HLEN` included, where Redis 7.4 counts one until its sweep or an access deletes it | a read must not depend on when a replica last swept |
 
 ## Component 1: Command time
 

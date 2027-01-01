@@ -1505,3 +1505,44 @@ BOOST_AUTO_TEST_CASE(sorted_sets_in_multi_across_groups_and_in_scripts,
         BOOST_CHECK_EQUAL(r.call({"EVAL", script, "3", "a/hq", "a/hr", "a/hp"}), ":3\r\n");
     }
 }
+
+// Task 42: hash field deadlines in MULTI, where the commit installs each
+// hash whole (`KYTHIRA.INSTALL` type `hashttl`), across both groups.
+BOOST_AUTO_TEST_CASE(hash_field_expiry_in_multi_across_groups, *boost::unit_test::timeout(180)) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_hash_ttl_level) {
+        return;
+    }
+    redis_gateway_config cfg;
+    cfg._immutable_values = false;
+    cluster c(cfg);
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    resp_client r(c.port(1));
+    BOOST_REQUIRE_EQUAL(r.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(r.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
+    const auto level = std::to_string(kythira::k_redis_format_level);
+    for (const auto& [group, key] : {std::pair<group_id_type, std::string>{1, "a/g"}, {2, "z/g"}}) {
+        resp_client peer(c.port(c.leader_of(group)));
+        BOOST_REQUIRE_EQUAL(peer.call({"AUTH", "kythira-internal", "internal-secret"}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(peer.call({"KYTHIRA.FORMAT", "GATE", level, key}), "+OK\r\n");
+    }
+    BOOST_REQUIRE_EQUAL(r.call({"HSET", "a/h", "f", "1", "g", "2"}), ":2\r\n");
+    BOOST_REQUIRE_EQUAL(r.call({"HSET", "z/h", "f", "1"}), ":1\r\n");
+
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    for (const std::vector<std::string>& queued :
+         {std::vector<std::string>{"HPEXPIREAT", "a/h", "4000000000000", "FIELDS", "1", "f"},
+          {"HPEXPIREAT", "z/h", "4000000000001", "FIELDS", "1", "f"},
+          {"HPEXPIRETIME", "a/h", "FIELDS", "2", "f", "g"},
+          {"HPEXPIREAT", "a/h", "1", "FIELDS", "1", "g"},
+          {"HLEN", "a/h"}}) {
+        BOOST_CHECK_EQUAL(r.call(queued), "+QUEUED\r\n");
+    }
+    BOOST_CHECK_EQUAL(
+        r.call({"EXEC"}),
+        "*5\r\n*1\r\n:1\r\n*1\r\n:1\r\n*2\r\n:4000000000000\r\n:-1\r\n*1\r\n:2\r\n:1\r\n");
+    // The commit installed the deadlines, and the deleted field.
+    BOOST_CHECK_EQUAL(r.call({"HPEXPIRETIME", "a/h", "FIELDS", "2", "f", "g"}),
+                      "*2\r\n:4000000000000\r\n:-2\r\n");
+    BOOST_CHECK_EQUAL(r.call({"HPEXPIRETIME", "z/h", "FIELDS", "1", "f"}),
+                      "*1\r\n:4000000000001\r\n");
+}

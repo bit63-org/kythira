@@ -2689,4 +2689,103 @@ commands:
     path: M
     status: shipped
     task: 42
+  - name: HEXPIRE
+    id: 304
+    group: hash
+    since: 7.4.0
+    arity: -6
+    flags: [write, denyoom, fast]
+    acl: [write, hash, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 42
+  - name: HPEXPIRE
+    id: 305
+    group: hash
+    since: 7.4.0
+    arity: -6
+    flags: [write, denyoom, fast]
+    acl: [write, hash, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 42
+  - name: HEXPIREAT
+    id: 306
+    group: hash
+    since: 7.4.0
+    arity: -6
+    flags: [write, denyoom, fast]
+    acl: [write, hash, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 42
+  - name: HPEXPIREAT
+    id: 307
+    group: hash
+    since: 7.4.0
+    arity: -6
+    flags: [write, denyoom, fast]
+    acl: [write, hash, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 42
+  - name: HTTL
+    id: 308
+    group: hash
+    since: 7.4.0
+    arity: -5
+    flags: [readonly, fast]
+    acl: [read, hash, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 42
+  - name: HPTTL
+    id: 309
+    group: hash
+    since: 7.4.0
+    arity: -5
+    flags: [readonly, fast]
+    acl: [read, hash, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 42
+  - name: HEXPIRETIME
+    id: 310
+    group: hash
+    since: 7.4.0
+    arity: -5
+    flags: [readonly, fast]
+    acl: [read, hash, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 42
+  - name: HPEXPIRETIME
+    id: 311
+    group: hash
+    since: 7.4.0
+    arity: -5
+    flags: [readonly, fast]
+    acl: [read, hash, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 42
+  - name: HPERSIST
+    id: 312
+    group: hash
+    since: 7.4.0
+    arity: -5
+    flags: [write, fast]
+    acl: [write, hash, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 42
 retired: []

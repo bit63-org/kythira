@@ -87,6 +87,8 @@ inline constexpr std::string_view k_redis_load_stream_level_error =
 /// `k_redis_stream_group_level`.
 inline constexpr std::string_view k_redis_load_stream_group_level_error =
     "ERR stream consumer groups need format level 10 (KYTHIRA.FORMAT UPGRADE 10)";
+inline constexpr std::string_view k_redis_load_hash_ttl_level_error =
+    "ERR hash field expirations need format level 13 (KYTHIRA.FORMAT UPGRADE 13)";
 
 /// Sends `items` as one `KYTHIRA.LOAD` batch through `send`, unless the
 /// target group's format `level` is known and too low for some of them:
@@ -111,6 +113,9 @@ auto redis_load_write_at_level(std::optional<std::uint16_t> level,
         }
         if (it._type == "stream" && *level < k_redis_stream_level) {
             return k_redis_load_stream_level_error;
+        }
+        if (it._type == "hashttl" && *level < k_redis_hash_ttl_level) {
+            return k_redis_load_hash_ttl_level_error;
         }
         if (it._type == "stream" && *level < k_redis_stream_group_level &&
             it._elements.size() > 5 && it._elements[5] != "0") {

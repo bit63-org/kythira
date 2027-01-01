@@ -534,8 +534,13 @@ auto describe(const kythira::redis_kv_value_entry& e) -> std::string {
             out.append(reinterpret_cast<const char*>(e._value.data()), e._value.size());
             break;
         case kythira::redis_value_type::hash:
-            e._hash->for_each(
-                [&](const std::string& f, const std::string& v) { out += f + "=" + v + ","; });
+            e._hash->for_each([&](const std::string& f, const std::string& v) {
+                out += f + "=" + v;
+                if (const auto at = e._hash->deadline(f); at != 0) {
+                    out += "@" + std::to_string(at);
+                }
+                out += ",";
+            });
             out += "#" + std::to_string(e._hash->bytes());
             break;
         case kythira::redis_value_type::set:
@@ -996,6 +1001,92 @@ BOOST_AUTO_TEST_CASE(stream_workloads_match_the_in_memory_machine) {
             }
         }
     }
+}
+
+/// A random hash write with field deadlines (task 42).
+auto random_hash_ttl_command(std::mt19937_64& rng, const std::vector<std::string>& keys,
+                             std::uint64_t now) -> std::vector<std::byte> {
+    const auto& key = keys[rng() % keys.size()];
+    auto fields = [&](std::vector<std::string> args) {
+        const auto n = 1 + rng() % 3;
+        args.insert(args.end(), {"FIELDS", std::to_string(n)});
+        for (std::size_t i = 0; i < n; ++i) {
+            args.push_back(std::string(1, static_cast<char>('a' + rng() % 6)));
+        }
+        return args;
+    };
+    switch (rng() % 8) {
+        case 0:
+        case 1:
+            return exec_record(
+                redis_command_id::hset,
+                {key, k_max_bytes, k_max_count, std::string(1, static_cast<char>('a' + rng() % 6)),
+                 std::to_string(rng() % 100)},
+                now);
+        case 2:
+        case 3:
+            // Some deadlines already past, so fields and keys go.
+            return exec_record(redis_command_id::hpexpireat,
+                               fields({key, std::to_string(now - 5 + rng() % 200)}), now);
+        case 4:
+            return exec_record(redis_command_id::hpexpire,
+                               fields({key, std::to_string(rng() % 100), "GT"}), now);
+        case 5:
+            return exec_record(redis_command_id::hpersist, fields({key}), now);
+        case 6:
+            return exec_record(redis_command_id::hincrby,
+                               {key, k_max_bytes, k_max_count,
+                                std::string(1, static_cast<char>('a' + rng() % 6)), "1"},
+                               now);
+        default:
+            return exec_record(redis_command_id::hdel,
+                               {key, std::string(1, static_cast<char>('a' + rng() % 6))}, now);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(hash_field_deadlines_match_the_in_memory_machine) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_hash_ttl_level) {
+        return;
+    }
+    const auto keys = typed_universe();
+    std::size_t deadlines = 0;
+    for (std::uint64_t seed = 1; seed <= 10; ++seed) {
+        std::mt19937_64 rng(seed);
+        memory_kv_engine engine;
+        auto p = std::make_unique<psm>("ns/");
+        p->open(engine, k_everything);
+        oracle o;
+        std::uint64_t index = 0;
+        for (const std::uint16_t level : {std::uint16_t{3}, kythira::k_redis_format_level}) {
+            const auto g =
+                kythira::encode_redis_kv_command(kythira::redis_kv_format_gate_command{"", level});
+            ++index;
+            BOOST_REQUIRE(p->apply(g, index) == o.apply(g, index));
+        }
+        std::uint64_t now = 1000;
+        for (int step = 0; step < 600; ++step) {
+            now += rng() % 5;
+            const auto cmd = random_hash_ttl_command(rng, keys, now);
+            ++index;
+            BOOST_REQUIRE_MESSAGE(p->apply(cmd, index) == o.apply(cmd, index),
+                                  "reply differs at seed " << seed << " step " << step);
+            if (step % 50 == 49) {
+                for (const auto& k : keys) {
+                    const auto e = o.lookup(k);
+                    if (e != nullptr && e->_hash && e->_hash->deadlines() != nullptr) {
+                        ++deadlines;
+                    }
+                }
+                check_same_typed(*p, o, keys, now);
+                // A restart rebuilds every deadline from its rows.
+                p = std::make_unique<psm>("ns/");
+                p->open(engine, k_everything);
+                check_same_typed(*p, o, keys, now);
+            }
+        }
+    }
+    // Hashes did carry deadlines at the checks.
+    BOOST_TEST(deadlines > 50U);
 }
 
 BOOST_AUTO_TEST_CASE(an_xadd_writes_one_entry_row_the_metadata_and_the_header) {

@@ -7148,7 +7148,8 @@ auto redis_front_end<Host, Logger, Metrics>::dump_of(session& s, const std::stri
         bytes.assign(reinterpret_cast<const char*>(view.data()), view.size());
     }
     try {
-        return std::pair{rdb_dump_value(redis_rdb_value_of(*r._entry, bytes)),
+        const auto value = redis_rdb_value_of(*r._entry, bytes);
+        return std::pair{rdb_dump_value(value, rdb_dump_format_for(value)),
                          static_cast<std::uint64_t>(r._entry->_expire_at_ms)};
     } catch (const rdb_error& e) {
         error = s._writer.error(std::string("ERR cannot serialize the value: ") + e.what());
@@ -7585,6 +7586,16 @@ auto redis_front_end<Host, Logger, Metrics>::handle_collection(session& s,
         return propose_exec(s, cmd, key, id, std::move(args), true);
     }
     if (id == redis_command_id::srem) {
+        std::vector<std::string> args(a.begin() + 1, a.end());
+        return propose_exec(s, cmd, key, id, std::move(args), false);
+    }
+    if (redis_hash_detail::is_hash_field_expiry_write(id)) {
+        // The arguments as the client sent them: apply() reads them as
+        // Redis does, with the record's command time as the base of a
+        // relative deadline, so every replica reaches the same one.
+        if (auto refused = format_refusal(s, key, k_redis_hash_ttl_level)) {
+            return *refused;
+        }
         std::vector<std::string> args(a.begin() + 1, a.end());
         return propose_exec(s, cmd, key, id, std::move(args), false);
     }
@@ -8561,7 +8572,11 @@ auto redis_front_end<Host, Logger, Metrics>::handle_sort(session& s, const redis
             if (field != nullptr) {
                 if constexpr (requires { r._entry->_hash; }) {
                     if (redis_entry_type(*r._entry) == redis_value_type::hash) {
-                        if (const auto* v = r._entry->_hash->find(*field)) {
+                        const auto& h = *r._entry->_hash;
+                        const auto* v = h.find(*field);
+                        // A field past its deadline is gone (task 42).
+                        if (v != nullptr &&
+                            (h.deadline(*field) == 0 || h.deadline(*field) > now_ms())) {
                             return *v;
                         }
                     }
@@ -9855,8 +9870,10 @@ auto redis_front_end<Host, Logger, Metrics>::handle_member_scan(session& s, std:
         };
         bool whole = false;
         if (want == redis_value_type::hash) {
-            const auto& h = *r._entry->_hash;
-            whole = *cursor == 0 && redis_hash_encoding(h) == "listpack";
+            // Without the fields past their deadline (task 42).
+            const auto h = r._entry->_hash->visible_at(now_ms());
+            const auto encoding = redis_hash_encoding(h);
+            whole = *cursor == 0 && (encoding == "listpack" || encoding == "listpackex");
             if (whole) {
                 h.for_each([&](const std::string& f, const std::string& v) {
                     if (matches(f)) {

@@ -310,6 +310,10 @@ inline auto read_stream_body(reader& in) -> redis_stream {
     return std::move(*s);
 }
 
+/// The top bit of a hash body's count: each value is followed by its
+/// field's deadline (task 42).
+inline constexpr std::uint32_t k_hash_deadlines_bit = 0x8000'0000U;
+
 /// A collection's body, as snapshots and transactional reads carry it:
 /// `u32 BE n`, then each element as `u32 BE len, bytes` in the collection's
 /// order (a hash's field, then its value; a sorted set's member, then its
@@ -323,11 +327,24 @@ inline auto put_collection_body(std::vector<std::byte>& out, const redis_kv_valu
     };
     switch (e._type) {
         case redis_value_type::hash:
-            put_u32(out, static_cast<std::uint32_t>(e._hash->size()));
-            e._hash->for_each([&](const std::string& f, const std::string& v) {
-                put_text(f);
-                put_text(v);
-            });
+            // A hash with field deadlines (task 42, format level 13) sets
+            // the count's top bit and follows each value with the field's
+            // deadline as `u64 BE` (0 for none); one without keeps the
+            // body it always had.
+            if (e._hash->deadlines() == nullptr) {
+                put_u32(out, static_cast<std::uint32_t>(e._hash->size()));
+                e._hash->for_each([&](const std::string& f, const std::string& v) {
+                    put_text(f);
+                    put_text(v);
+                });
+            } else {
+                put_u32(out, static_cast<std::uint32_t>(e._hash->size()) | k_hash_deadlines_bit);
+                e._hash->for_each([&](const std::string& f, const std::string& v) {
+                    put_text(f);
+                    put_text(v);
+                    put_u64(out, e._hash->deadline(f));
+                });
+            }
             break;
         case redis_value_type::set:
             put_u32(out, static_cast<std::uint32_t>(e._set->size()));
@@ -361,8 +378,11 @@ inline auto put_collection_body(std::vector<std::byte>& out, const redis_kv_valu
 inline auto read_collection_body(reader& in, std::uint8_t tag, redis_kv_value_entry& e) -> void {
     switch (static_cast<redis_value_type>(tag)) {
         case redis_value_type::hash: {
-            const auto n = in.u32();
+            const auto word = in.u32();
+            const bool with_deadlines = (word & k_hash_deadlines_bit) != 0;
+            const auto n = word & ~k_hash_deadlines_bit;
             std::vector<redis_hash::entry> fields;
+            redis_hash::deadline_map deadlines;
             fields.reserve(std::min<std::size_t>(n, in.remaining() / 8));
             for (std::uint32_t j = 0; j < n; ++j) {
                 auto f = in.string(in.u32());
@@ -370,14 +390,22 @@ inline auto read_collection_body(reader& in, std::uint8_t tag, redis_kv_value_en
                 if (!fields.empty() && fields.back().first >= f) {
                     throw redis_kv_codec_error("hash fields out of order in a state blob");
                 }
+                if (with_deadlines) {
+                    if (const auto at = in.u64(); at != 0) {
+                        deadlines.emplace_hint(deadlines.end(), f, at);
+                    }
+                }
                 fields.emplace_back(std::move(f), std::move(v));
             }
             if (fields.empty()) {
                 throw redis_kv_codec_error("an empty hash in a state blob");
             }
+            auto h = redis_hash::from_sorted(std::move(fields), std::move(deadlines));
+            if (!h) {
+                throw redis_kv_codec_error("a malformed hash in a state blob");
+            }
             e._type = redis_value_type::hash;
-            e._hash =
-                std::make_shared<const redis_hash>(redis_hash::from_sorted(std::move(fields)));
+            e._hash = std::make_shared<const redis_hash>(std::move(*h));
             return;
         }
         case redis_value_type::set: {

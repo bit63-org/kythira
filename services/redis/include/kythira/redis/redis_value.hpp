@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -328,9 +329,16 @@ private:
     std::size_t _bytes = 0;
 };
 
-/// A hash: field → value, in byte order of the field.
+/// A hash: field → value, in byte order of the field. A field may carry a
+/// deadline (task 42, Redis 7.4's hash field expiry): ms since the Unix
+/// epoch, kept beside the chunks so a hash without any stays as it was.
+/// A field past its deadline is gone for every reader (`visible_at`);
+/// the leader's sweep removes it for good.
 class redis_hash : public redis_sorted_chunks<std::pair<std::string, std::string>> {
 public:
+    /// Field → deadline, for the fields that have one.
+    using deadline_map = std::map<std::string, std::uint64_t, std::less<>>;
+
     /// The value of `field`, or nullptr.
     [[nodiscard]] auto find(std::string_view field) const -> const std::string* {
         const auto* e = find_entry(field);
@@ -343,9 +351,14 @@ public:
     }
 
     /// This hash with `field` set to `value`; `added` says whether the field
-    /// is new.
-    [[nodiscard]] auto with(std::string field, std::string value, bool& added) const -> redis_hash {
+    /// is new. The field loses any deadline, as `HSET` clears it, unless
+    /// `keep_deadline` (`HINCRBY`, `HINCRBYFLOAT`).
+    [[nodiscard]] auto with(std::string field, std::string value, bool& added,
+                            bool keep_deadline = false) const -> redis_hash {
         redis_hash out = *this;
+        if (!keep_deadline) {
+            out.drop_deadline(field);
+        }
         out.put(entry{std::move(field), std::move(value)}, added);
         return out;
     }
@@ -354,7 +367,81 @@ public:
     [[nodiscard]] auto without(std::string_view field, bool& removed) const -> redis_hash {
         redis_hash out = *this;
         out.remove(field, removed);
+        if (removed) {
+            out.drop_deadline(field);
+        }
         return removed ? out : *this;
+    }
+
+    /// `field`'s deadline, 0 for none.
+    [[nodiscard]] auto deadline(std::string_view field) const -> std::uint64_t {
+        if (!_deadlines) {
+            return 0;
+        }
+        const auto it = _deadlines->find(field);
+        return it == _deadlines->end() ? 0 : it->second;
+    }
+
+    /// The fields with a deadline, or nullptr when none has one.
+    [[nodiscard]] auto deadlines() const noexcept -> const deadline_map* {
+        return _deadlines && !_deadlines->empty() ? _deadlines.get() : nullptr;
+    }
+
+    /// The earliest deadline, 0 for none.
+    [[nodiscard]] auto next_deadline() const noexcept -> std::uint64_t { return _next_deadline; }
+
+    /// This hash with `field`'s deadline set to `at` (0 removes it).
+    /// `field` must be in the hash.
+    [[nodiscard]] auto with_deadline(std::string_view field, std::uint64_t at) const -> redis_hash {
+        redis_hash out = *this;
+        if (at == 0) {
+            out.drop_deadline(field);
+            return out;
+        }
+        auto next = out._deadlines ? std::make_shared<deadline_map>(*out._deadlines)
+                                   : std::make_shared<deadline_map>();
+        (*next)[std::string(field)] = at;
+        out.set_deadlines(std::move(next));
+        return out;
+    }
+
+    /// Whether a field's deadline has passed at `t` (0: never).
+    [[nodiscard]] auto expired_at(std::uint64_t t) const noexcept -> bool {
+        return t != 0 && _next_deadline != 0 && _next_deadline <= t;
+    }
+
+    /// This hash as a reader at `t` sees it: without the fields whose
+    /// deadline has passed. Itself when none has (`t` 0: never).
+    [[nodiscard]] auto visible_at(std::uint64_t t) const -> redis_hash {
+        if (!expired_at(t)) {
+            return *this;
+        }
+        redis_hash out = *this;
+        for (const auto& [field, at] : *_deadlines) {
+            if (at <= t) {
+                bool removed = false;
+                out.remove(field, removed);
+                out.drop_deadline(field);
+            }
+        }
+        return out;
+    }
+
+    /// Builds a hash from entries in strictly increasing field order and
+    /// deadlines for some of those fields (none may be 0 or name a field
+    /// the hash lacks: nullopt).
+    [[nodiscard]] static auto from_sorted(std::vector<entry> entries, deadline_map deadlines)
+        -> std::optional<redis_hash> {
+        auto out = from_sorted(std::move(entries));
+        for (const auto& [field, at] : deadlines) {
+            if (at == 0 || out.find(field) == nullptr) {
+                return std::nullopt;
+            }
+        }
+        if (!deadlines.empty()) {
+            out.set_deadlines(std::make_shared<deadline_map>(std::move(deadlines)));
+        }
+        return out;
     }
 
     /// Builds a hash from entries in strictly increasing field order.
@@ -374,6 +461,33 @@ public:
         }
         return out;
     }
+
+private:
+    auto drop_deadline(std::string_view field) -> void {
+        if (!_deadlines || !_deadlines->contains(field)) {
+            return;
+        }
+        auto next = std::make_shared<deadline_map>(*_deadlines);
+        next->erase(next->find(field));
+        set_deadlines(std::move(next));
+    }
+
+    auto set_deadlines(std::shared_ptr<deadline_map> next) -> void {
+        _next_deadline = 0;
+        for (const auto& [field, at] : *next) {
+            if (_next_deadline == 0 || at < _next_deadline) {
+                _next_deadline = at;
+            }
+        }
+        if (next->empty()) {
+            _deadlines.reset();
+        } else {
+            _deadlines = std::move(next);
+        }
+    }
+
+    std::shared_ptr<const deadline_map> _deadlines;
+    std::uint64_t _next_deadline = 0;
 };
 
 /// A set of members, in byte order (Requirement 9.3).

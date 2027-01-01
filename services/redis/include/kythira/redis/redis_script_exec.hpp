@@ -1283,7 +1283,8 @@ private:
     auto below_level(const redis_command_info& info) -> std::optional<redis_reply> {
         if constexpr (requires { _store.format_level(); }) {
             const auto needs =
-                redis_command_needs_bits_level(info.id)            ? k_redis_bits_level
+                redis_command_needs_hash_ttl_level(info.id)        ? k_redis_hash_ttl_level
+                : redis_command_needs_bits_level(info.id)          ? k_redis_bits_level
                 : redis_command_needs_stream_group_level(info.id)  ? k_redis_stream_group_level
                 : info.group == "stream"                           ? k_redis_stream_level
                 : info.group == "sortedset" || info.group == "geo" ? k_redis_zset_level
@@ -1648,6 +1649,9 @@ private:
                 return exec(id, {key, a[2], a[3]});
             default:
                 break;
+        }
+        if (redis_hash_detail::is_hash_field_expiry_write(id)) {
+            return exec(id, std::vector<std::string>(a.begin() + 1, a.end()));
         }
         if (redis_hash_detail::is_hash_write(id)) {
             std::vector<std::string> args{key};

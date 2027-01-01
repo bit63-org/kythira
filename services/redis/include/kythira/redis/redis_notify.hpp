@@ -25,6 +25,7 @@
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_reply.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -497,6 +498,33 @@ namespace detail {
                 add(hash, "hdel", key);
             }
             break;
+        case c::hexpire:
+        case c::hpexpire:
+        case c::hexpireat:
+        case c::hpexpireat:
+        case c::hpersist: {
+            // Per field: 1 set (or persisted), 2 deleted by a past time
+            // (task 42). Redis names a deletion hdel, else hexpire or
+            // hpersist.
+            if (reply._kind != redis_reply_kind::array) {
+                break;
+            }
+            const auto has = [&](std::int64_t code) {
+                return std::ranges::any_of(reply._elements, [&](const redis_reply& r) {
+                    return r._kind == redis_reply_kind::integer && r._integer == code;
+                });
+            };
+            if (id == c::hpersist) {
+                if (has(1)) {
+                    add(hash, "hpersist", key);
+                }
+            } else if (has(2)) {
+                add(hash, "hdel", key);
+            } else if (has(1)) {
+                add(hash, "hexpire", key);
+            }
+            break;
+        }
 
         // ---- sets (s)
         case c::sadd:
@@ -677,6 +705,19 @@ namespace detail {
         case c::zpopmin:
         case c::zpopmax:
             return reply._kind == redis_reply_kind::array && !reply._elements.empty()
+                       ? std::vector<std::string>{args[0]}
+                       : std::vector<std::string>{};
+        case c::hexpire:
+        case c::hpexpire:
+        case c::hexpireat:
+        case c::hpexpireat:
+            // A field deleted by a past time may have been the last.
+            return reply._kind == redis_reply_kind::array &&
+                           std::ranges::any_of(reply._elements,
+                                               [](const redis_reply& r) {
+                                                   return r._kind == redis_reply_kind::integer &&
+                                                          r._integer == 2;
+                                               })
                        ? std::vector<std::string>{args[0]}
                        : std::vector<std::string>{};
         case c::ltrim:

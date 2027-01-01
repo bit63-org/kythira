@@ -886,7 +886,7 @@ destination first), which cluster clients ask before
 |---|---|
 | string | `GET` `SET` `SETEX` `STRLEN` `GETRANGE` `MGET` `MSET`, and † `APPEND` `DECR` `DECRBY` `GETDEL` `GETEX` `GETSET` `INCR` `INCRBY` `INCRBYFLOAT` `MSETNX` `PSETEX` `SETNX` `SETRANGE`, and the phase 3 `LCS` `SUBSTR` (at any format level: they store nothing new) |
 | generic | `DEL` `EXISTS` `TTL`, and † `COPY` `EXPIRE` `EXPIREAT` `EXPIRETIME` `KEYS` `OBJECT` `PERSIST` `PEXPIRE` `PEXPIREAT` `PEXPIRETIME` `PTTL` `RANDOMKEY` `RENAME` `RENAMENX` `SCAN` `TOUCH` `TYPE` `UNLINK`, and the phase 3 `SORT` `SORT_RO` (`SORT … STORE` at format level 12) |
-| hash | † `HSET` `HSETNX` `HMSET` `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN` |
+| hash | † `HSET` `HSETNX` `HMSET` `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HSCAN`, and the phase 3 `HTTL` `HPTTL` `HEXPIRETIME` `HPEXPIRETIME`, with `HEXPIRE` `HPEXPIRE` `HEXPIREAT` `HPEXPIREAT` `HPERSIST` at format level 13 (*Hash field expiry*) |
 | set | † `SADD` `SREM` `SISMEMBER` `SMISMEMBER` `SMEMBERS` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERCARD` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SSCAN` |
 | list | † `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LRANGE` `LSET` `LINSERT` `LREM` `LTRIM` `LPOS` `LMOVE` `RPOPLPUSH` `LMPOP` |
 | sorted set | ‡ `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE` `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREVRANGE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` `ZRANGESTORE` `ZMPOP` `ZSCAN` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZINTERCARD` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
@@ -943,7 +943,9 @@ for byte.
 | D12 | `GEOSEARCHSTORE` and `GEORADIUS … STORE` store what the node that received the command read, as an explicit list of members, not a result computed where the log entry applies; scripts refuse the geo commands that measure distances; members at exactly the same distance may come in another order after `COUNT` | `libm` trigonometry is not bit-identical across platforms, so it never runs where replicas apply entries |
 | D13 | `XADD … MAXLEN ~` and `MINID ~` remove whole runs of 128 entries (by the order each entry was added), where Redis removes whole radix-tree nodes, whose sizes depend on its `stream-node-max-*` settings and history; `XADD` and `XTRIM` without `~`, and `LIMIT`, behave as in Redis | the runs are a function of the stream's entries, so every replica, and a replica rebuilt from a snapshot, trims the same entries |
 | D14 | `PFCOUNT` never writes its cached cardinality back into the value, so the value's cache bytes (8-15) stay marked stale where Redis's would hold the count; the answer is the same | a read that writes would be a log entry per count, and a replica would have to apply it |
+| D15 | `SORT … BY` and `GET` patterns naming keys on another group need transactions, else answer `-CROSSSLOT` | the pattern's keys are undeclared, so the gateway cannot know their groups before the read |
 | D16 | `OBJECT ENCODING` reports the encoding Redis would choose, not Kythira's layout | tools branch on Redis's names |
+| D24 | a hash field past its deadline is absent for every command at once, `HLEN` included; Redis 7.4 counts such a field in `HLEN` until its sweep or an access deletes it | a read must not depend on when a replica last swept |
 
 A key's commands also refuse a cross-shard pair without transactions with
 `-CROSSSLOT`, as a Redis Cluster does, and `SELECT` takes only database 0.
@@ -1103,6 +1105,39 @@ KYTHIRA_CACHE_PERSISTENCE=memory or engine`, and its formats never change.
   succeeds. ACL key scopes follow Redis's key specs: `HINCRBY` and
   `HINCRBYFLOAT` need read and write, `HLEN`, `HEXISTS` and `HSTRLEN` only
   look at metadata.
+
+### Hash field expiry
+
+`HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT` (with `NX`, `XX`, `GT`
+and `LT`), `HPERSIST`, `HTTL`, `HPTTL`, `HEXPIRETIME` and `HPEXPIRETIME`
+answer as Redis 7.4 does, per field and error for error
+(`services/redis/tests/golden/redis/hash_ttl_vectors.txt` holds Redis's
+own answers, which the unit test replays). The writes need format level
+13 (`KYTHIRA.FORMAT UPGRADE 13`), the reads do not.
+
+- A relative deadline counts from the log entry's command time, so every
+  replica sets the same one. A deadline already past deletes the field
+  (code 2), and the key with its last field; a deadline past Redis's
+  limit (2^46 ms) is refused as Redis refuses it.
+- A field past its deadline is gone for every command at once, `HLEN`
+  and `HGETALL` as much as `HGET`, and a hash whose fields have all
+  passed is gone (D24).
+- `HSET` and `HMSET` clear a field's deadline, `HINCRBY` and
+  `HINCRBYFLOAT` keep it, as in Redis. `OBJECT ENCODING` answers
+  `listpackex` for a small hash with deadlines.
+- `DUMP` of a hash with deadlines answers RDB 12 (Redis 7.4's format,
+  types 24 and 25), the one format that holds them, and `RESTORE` takes
+  Redis 7.4's and Valkey 9's. `KYTHIRA.INSTALL` and `KYTHIRA.LOAD` carry
+  them as type `hashttl` (field, value, deadline triples).
+- Keyspace notifications are Redis's: `hexpire`, `hpersist`, and `hdel`
+  (with `del` when the key empties) for a field a past deadline deleted.
+- A hash with deadlines is written whole in each MVCC version rather
+  than sharing chunks between versions; the engine store keeps each
+  deadline in a row of its own beside the field's.
+- Fields that pass their deadline stay stored until the leader's sweep
+  reclaims them (task 42, in a later change), though no command sees
+  them. An RDB import (`KYTHIRA.MIGRATE`) still refuses a hash with field
+  expirations.
 
 A hash is stored in chunks of at most 128 fields. A write copies the one
 chunk it changes and shares the rest, so a write to a large hash costs a
@@ -2953,7 +2988,8 @@ and snapshot format (`0x03` records, the `KRV3` snapshot marker). A binary's
 records, level 3 adds the typed-value records, level 4 the catalog group
 level 5 the `script` record, level 6 the stream fence and level 7 the
 shared-chunk snapshot, level 8 sorted sets, level 9 streams, level 10
-stream consumer groups and level 11 the bit and HyperLogLog commands (a build
+stream consumer groups, level 11 the bit and HyperLogLog commands, level 12
+the `SORT … STORE` record and level 13 hash field deadlines (a build
 without Lua stops at 4, and `UPGRADE 5` or higher names it as below the
 level). Each node reports its level
 as `kythira_format_level` in `INFO`, as the module's `format_level` health

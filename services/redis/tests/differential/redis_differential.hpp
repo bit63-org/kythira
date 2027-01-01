@@ -821,6 +821,17 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"SUBSTR", "phase 3 task 42; shapes arrive in 42d, checked by the LCS unit test"},
         {"SORT", "phase 3 task 42; shapes arrive in 42d, checked by the SORT unit test"},
         {"SORT_RO", "phase 3 task 42; shapes arrive in 42d, checked by the SORT unit test"},
+        // Hash field expiry is Redis 7.4's: the reference servers (Redis 7.2,
+        // Valkey 8) have none of it.
+        {"HEXPIRE", "Redis 7.4 hash field expiry; checked by the hash TTL unit test"},
+        {"HPEXPIRE", "Redis 7.4 hash field expiry; checked by the hash TTL unit test"},
+        {"HEXPIREAT", "Redis 7.4 hash field expiry; checked by the hash TTL unit test"},
+        {"HPEXPIREAT", "Redis 7.4 hash field expiry; checked by the hash TTL unit test"},
+        {"HTTL", "Redis 7.4 hash field expiry; checked by the hash TTL unit test"},
+        {"HPTTL", "Redis 7.4 hash field expiry; checked by the hash TTL unit test"},
+        {"HEXPIRETIME", "Redis 7.4 hash field expiry; checked by the hash TTL unit test"},
+        {"HPEXPIRETIME", "Redis 7.4 hash field expiry; checked by the hash TTL unit test"},
+        {"HPERSIST", "Redis 7.4 hash field expiry; checked by the hash TTL unit test"},
     };
     return table;
 }

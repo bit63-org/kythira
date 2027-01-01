@@ -425,8 +425,13 @@ auto describe(const sm_type::entry_handle& h) -> std::string {
             out += text(h);
             break;
         case redis_value_type::hash:
-            h->_hash->for_each(
-                [&](const std::string& f, const std::string& v) { out += f + "=" + v + ","; });
+            h->_hash->for_each([&](const std::string& f, const std::string& v) {
+                out += f + "=" + v;
+                if (const auto at = h->_hash->deadline(f); at != 0) {
+                    out += "@" + std::to_string(at);
+                }
+                out += ",";
+            });
             break;
         case redis_value_type::set:
             h->_set->for_each([&](const std::string& m) { out += m + ","; });
@@ -659,6 +664,72 @@ BOOST_AUTO_TEST_CASE(stream_versions_match_the_single_version_store,
             }
         }
     }
+}
+
+// Hash field deadlines (task 42) at every timestamp, through a snapshot: a
+// hash with deadlines is written whole at the shared-chunk level too.
+BOOST_AUTO_TEST_CASE(hash_field_deadlines_match_the_single_version_store,
+                     *boost::unit_test::timeout(60)) {
+    if constexpr (k_redis_format_level < k_redis_hash_ttl_level) {
+        BOOST_TEST_MESSAGE("this build stops below level 13");
+        return;
+    }
+    const auto level_gate =
+        encode_redis_kv_command(redis_kv_format_gate_command{"", k_redis_format_level});
+    std::size_t with_deadlines = 0;
+    for (std::uint64_t seed = 1; seed <= 10; ++seed) {
+        std::mt19937_64 rng(seed);
+        sm_type sm;
+        mem_type mem;
+        (void)sm.apply_at(gate_cmd(), 1, 1);
+        (void)mem.apply(gate_cmd(), 1);
+        (void)sm.apply_at(level_gate, 2, 2);
+        (void)mem.apply(level_gate, 2);
+        std::map<std::uint64_t, std::map<std::string, std::string>> seen;
+        std::uint64_t now = 1000;
+        for (std::uint64_t i = 3; i < 400; ++i) {
+            now += rng() % 4;
+            const std::string k = rng() % 2 == 0 ? "a" : "b";
+            const auto f = std::string(1, static_cast<char>('a' + rng() % 6));
+            std::vector<std::byte> cmd;
+            switch (rng() % 5) {
+                case 0:
+                    cmd =
+                        exec_cmd(redis_command_id::hpexpireat,
+                                 {k, std::to_string(now - 3 + rng() % 100), "FIELDS", "1", f}, now);
+                    break;
+                case 1:
+                    cmd = exec_cmd(redis_command_id::hpersist, {k, "FIELDS", "1", f}, now);
+                    break;
+                case 2:
+                    cmd = exec_cmd(redis_command_id::hdel, {k, f}, now);
+                    break;
+                default:
+                    cmd = exec_cmd(redis_command_id::hset,
+                                   {k, k_max_bytes, k_max_count, f, std::to_string(i)}, now);
+                    break;
+            }
+            const std::uint64_t ts = i * 10;
+            BOOST_REQUIRE_MESSAGE(sm.apply_at(cmd, ts, i) == mem.apply(cmd, i),
+                                  "reply differs at seed " << seed << " step " << i);
+            for (const auto* key : {"a", "b"}) {
+                seen[ts][key] = describe(mem.lookup(key));
+                if (seen[ts][key].find('@', 7) != std::string::npos) {
+                    ++with_deadlines;
+                }
+                BOOST_REQUIRE_EQUAL(describe(sm.lookup(key)), seen[ts][key]);
+            }
+        }
+        sm_type restored;
+        restored.restore_from_snapshot(sm.get_state(), 400);
+        BOOST_REQUIRE(restored.get_state() == sm.get_state());
+        for (const auto& [ts, keys] : seen) {
+            for (const auto& [key, v] : keys) {
+                BOOST_REQUIRE_EQUAL(describe(restored.read_at(key, ts)), v);
+            }
+        }
+    }
+    BOOST_TEST(with_deadlines > 500U);
 }
 
 // One element write makes a version that shares every untouched chunk with

@@ -57,7 +57,7 @@ namespace redis_typed_read_detail {
     -> std::optional<redis_reply> {
     switch (collection_of(id).value_or(redis_value_type::string)) {
         case redis_value_type::hash:
-            return evaluate_redis_hash_read(nullptr, id, args);
+            return evaluate_redis_hash_read(nullptr, id, args, 0);
         case redis_value_type::set:
             return evaluate_redis_set_read(nullptr, id, args);
         case redis_value_type::list:
@@ -79,8 +79,14 @@ template<typename Entry>
 auto evaluate_redis_read(const Entry* entry, redis_command_id id, std::span<const std::string> args,
                          std::uint64_t now_ms) -> std::optional<redis_reply> {
     using namespace redis_typed_read_detail;
-    const bool present =
-        entry != nullptr && (entry->_expire_at_ms == 0 || entry->_expire_at_ms > now_ms);
+    bool present = entry != nullptr && (entry->_expire_at_ms == 0 || entry->_expire_at_ms > now_ms);
+    // A hash whose every field is past its deadline is no key (task 42).
+    if constexpr (requires { entry->_hash; }) {
+        if (present && redis_entry_type(*entry) == redis_value_type::hash && entry->_hash &&
+            entry->_hash->expired_at(now_ms) && entry->_hash->visible_at(now_ms).empty()) {
+            present = false;
+        }
+    }
     const auto type = present ? redis_entry_type(*entry) : redis_value_type::string;
     const auto wrongtype = [] { return redis_reply::error(std::string(k_redis_wrongtype)); };
     if (!present) {
@@ -115,10 +121,10 @@ auto evaluate_redis_read(const Entry* entry, redis_command_id id, std::span<cons
                   }) {
         if (type == redis_value_type::hash) {
             if (id == redis_command_id::object) {
-                return redis_reply::bulk(redis_hash_encoding(*entry->_hash));
+                return redis_reply::bulk(redis_hash_encoding(entry->_hash->visible_at(now_ms)));
             }
             if (collection_of(id) == redis_value_type::hash) {
-                return evaluate_redis_hash_read(entry->_hash.get(), id, args);
+                return evaluate_redis_hash_read(entry->_hash.get(), id, args, now_ms);
             }
         }
         if (type == redis_value_type::set) {

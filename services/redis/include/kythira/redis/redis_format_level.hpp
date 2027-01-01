@@ -109,6 +109,14 @@ inline constexpr std::uint16_t k_redis_bits_level = 11;
 /// nothing and need no level.
 inline constexpr std::uint16_t k_redis_sort_level = 12;
 
+/// The level hash field deadlines need (task 42, Redis 7.4's hash field
+/// expiry): the deadline section of a hash's snapshot body and its engine
+/// rows, the `hashttl` install type, and the records of `HEXPIRE`,
+/// `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT` and `HPERSIST`. A hash without
+/// deadlines keeps the encoding it had, so only a hash that has one is
+/// new to an older replica. The TTL reads need no level.
+inline constexpr std::uint16_t k_redis_hash_ttl_level = 13;
+
 /// The newest Redis format level this binary reads and writes. Level 4
 /// (redis-general-data-types task 23) adds the catalog group; it changes no
 /// data group's records. Level 5 (task 26) adds the `script` record, so a
@@ -116,18 +124,20 @@ inline constexpr std::uint16_t k_redis_sort_level = 12;
 /// it, and a script record reaching it halts the group as too new. Level 6
 /// adds the stream fence, level 7 the shared-chunk snapshot, level 8
 /// sorted sets, level 9 streams, level 10 their consumer groups, level
-/// 11 the bit commands and level 12 `SORT … STORE`. Levels
+/// 11 the bit commands, level 12 `SORT … STORE` and level 13 hash field
+/// deadlines. Levels
 /// are one line, so a build without Lua stops at 4 for them too: its
 /// inbound replication goes unfenced, its snapshots write every version
 /// whole, and it has no sorted sets or streams.
 inline constexpr std::uint16_t k_redis_format_level =
-    k_redis_has_scripting ? k_redis_sort_level : 4;
+    k_redis_has_scripting ? k_redis_hash_ttl_level : 4;
 
 /// The newest version byte of a data group's log record this build decodes.
 /// A record's version byte is the level it needs. Levels 4 (the catalog
 /// group), 7 (shared-chunk snapshots), 8 (sorted sets), 9 (streams), 10
-/// (consumer groups), 11 (bit commands) and 12 (`SORT … STORE`) added no
-/// data record format, so no record carries version byte 4 or 7 to 12.
+/// (consumer groups), 11 (bit commands), 12 (`SORT … STORE`) and 13 (hash
+/// field deadlines) added no data record format, so no record carries
+/// version byte 4 or 7 to 13.
 inline constexpr std::uint16_t k_redis_newest_record_version =
     k_redis_has_scripting ? k_redis_fence_level : 3;
 
@@ -242,6 +252,13 @@ inline auto require_redis_record_level(std::span<const std::byte> record) -> voi
 /// `k_redis_sort_level` (registry id 302).
 [[nodiscard]] constexpr auto redis_command_needs_sort_level(std::uint16_t id) noexcept -> bool {
     return id == 302;
+}
+
+/// Whether `id` writes a hash field's deadline, so needs
+/// `k_redis_hash_ttl_level`: `HEXPIRE` to `HPEXPIREAT` (304-307) and
+/// `HPERSIST` (312).
+[[nodiscard]] constexpr auto redis_command_needs_hash_ttl_level(std::uint16_t id) noexcept -> bool {
+    return (id >= 304 && id <= 307) || id == 312;
 }
 
 /// Whether an `exec` record installs a whole value of `type` (`zset` needs
@@ -387,6 +404,12 @@ auto apply_redis_v3_common(SM& sm, const redis_kv_v3_command& record)
     if (const auto* exec = std::get_if<redis_kv_exec_command>(&record);
         exec != nullptr && sm.format_level() < k_redis_sort_level &&
         redis_command_needs_sort_level(exec->_command_id)) {
+        return redis_v3_apply_status::refused_before_gate;
+    }
+    if (const auto* exec = std::get_if<redis_kv_exec_command>(&record);
+        exec != nullptr && sm.format_level() < k_redis_hash_ttl_level &&
+        (redis_command_needs_hash_ttl_level(exec->_command_id) ||
+         redis_exec_installs_type(exec->_command_id, exec->_args, "hashttl"))) {
         return redis_v3_apply_status::refused_before_gate;
     }
     return std::nullopt;

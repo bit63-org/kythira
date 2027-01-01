@@ -183,8 +183,8 @@ struct redis_stream_install {
 
 /// A decoded value as `KYTHIRA.INSTALL` elements: the type name and the
 /// elements, hash fields and set members in byte order (the order the
-/// install record requires). Hash field expirations are refused: Kythira
-/// holds none until hash field expiry (task 42) ships.
+/// install record requires). A hash with field expirations is a
+/// `hashttl` (task 42).
 struct redis_restore_value {
     std::string _type;
     std::vector<std::string> _elements;
@@ -213,21 +213,27 @@ struct redis_restore_value {
             }
             out._elements = std::move(v._elements);
             return out;
-        case rdb_value_kind::hash:
-            if (v.has_field_expiry()) {
-                return std::string(
-                    "ERR Bad data format: Kythira does not hold hash field expirations yet");
-            }
+        case rdb_value_kind::hash: {
+            // A hash with field expirations installs as `hashttl` (task
+            // 42): field, value and deadline (0: none).
+            const bool ttl = v.has_field_expiry();
             std::ranges::sort(v._fields, {}, &rdb_hash_field::_field);
-            out._type = "hash";
+            out._type = ttl ? "hashttl" : "hash";
             out._count = v._fields.size();
-            out._elements.reserve(2 * v._fields.size());
+            out._elements.reserve((ttl ? 3 : 2) * v._fields.size());
             for (auto& f : v._fields) {
+                if (f._expire_ms < 0) {
+                    return std::string("ERR Bad data format: a negative field expiration");
+                }
                 out._bytes += f._field.size() + f._value.size() + k_redis_element_overhead;
                 out._elements.push_back(std::move(f._field));
                 out._elements.push_back(std::move(f._value));
+                if (ttl) {
+                    out._elements.push_back(std::to_string(f._expire_ms));
+                }
             }
             return out;
+        }
         case rdb_value_kind::zset: {
             std::ranges::sort(v._scored, [](const rdb_zset_member& a, const rdb_zset_member& b) {
                 return redis_zset_less(a._score, a._member, b._score, b._member);
@@ -296,7 +302,7 @@ template<typename Entry>
             if constexpr (requires { e._hash; }) {
                 fields.reserve(e._hash->size());
                 e._hash->for_each([&](const std::string& f, const std::string& v) {
-                    fields.push_back({f, v, 0});
+                    fields.push_back({f, v, static_cast<std::int64_t>(e._hash->deadline(f))});
                 });
             }
             return rdb_value::make_hash(std::move(fields));
