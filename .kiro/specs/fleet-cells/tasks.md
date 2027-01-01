@@ -79,6 +79,17 @@ for live update; 16-17 for lifecycle; 18 closes.
   collectors and regional rollups, series budgets, on-demand full logs;
   **(antikythera)** helm and board pre-aggregation.
   _Requirements: 10.1-10.5_
+  - Built (collectors, Requirement 10.1): stock OpenTelemetry Collector
+    configs, `docker/otel-collector/cell-collector-config.yaml` (full
+    detail to the cell's backend; to the region, per-server identity
+    removed, times aligned to a 30 s grain and equal series summed, plus
+    error logs) and `regional-collector-config.yaml`;
+    `docker/otlp-cell-rollup-compose.yml` with
+    `tests/docker_chaos/otlp_cell_rollup_test.cpp`
+    (`docker-otlp-cell-rollup-tests`).
+  - Left: deploying a collector per cell and pointing fleet services at
+    it (with cells in `ec2_node`), on-demand full logs (Requirement
+    10.5), and the antikythera pre-aggregation (10.3).
 
 - [ ] 13. Release controller: waves with bake times and alarm stops,
   resume and reverse; per-server frame version canaries.

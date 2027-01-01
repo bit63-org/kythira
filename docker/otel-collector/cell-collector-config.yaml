@@ -1,0 +1,126 @@
+# Copyright (c) 2027 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# A cell's OpenTelemetry Collector (.kiro/specs/fleet-cells/ Requirement
+# 10.1, design "Telemetry"): every server and control-plane node of the
+# cell exports OTLP/HTTP (JSON or protobuf) here; the collector keeps full
+# detail in the cell and forwards only per-cell rollups to the region.
+#
+# Environment:
+#   KYTHIRA_CELL_ID             the cell, stamped on everything as kythira.cell
+#   KYTHIRA_REGIONAL_COLLECTOR  the regional collector's OTLP/HTTP base URL
+#   KYTHIRA_CELL_BACKEND        where full detail goes in the cell, an
+#                               OTLP/HTTP base URL (the cell's metrics and
+#                               logs store)
+#   KYTHIRA_COLLECTOR_BATCH_TIMEOUT  how long a batch gathers, 30s by
+#                               default to match the servers' export
+#                               interval (tests shorten it)
+#   KYTHIRA_ROLLUP_INTERVAL     the rollup's time grain, 30s by default:
+#                               every rolled-up data point's times are
+#                               truncated to it so the servers' points meet
+#
+# Pipelines:
+#   metrics/detail  everything, with kythira.cell added, to the cell backend
+#   metrics/rollup  per-server identity removed from the resource, the
+#                   resources of one service compacted into one, and the
+#                   data points of each metric that now have equal
+#                   attributes summed, to the region. The region then holds
+#                   one series per metric, attribute set, service and cell
+#                   however many servers a cell has (so per-server data
+#                   point attributes must not exist; server identity lives
+#                   on the resource); a drill down goes to the cell's
+#                   backend. With no attribute list, the pinned collector's
+#                   aggregate_on_attributes groups by every attribute, which
+#                   tests/docker_chaos/otlp_cell_rollup_test.cpp checks, so
+#                   an image bump that changes it fails there. Sums are
+#                   exact for the delta temporality Kythira's exporter
+#                   uses: two deltas of one server in one batch sum to its
+#                   delta over both intervals. Gauges sum too (free cores,
+#                   free pages: the cell's total).
+#   logs/detail     every log record to the cell backend (which levels a
+#                   server exports is its own setting, Requirement 10.5)
+#   logs/rollup     error and above to the region, each still naming its
+#                   server (an error is only actionable with it)
+#
+# Series budgets are enforced at the exporter (otlp_metrics max_series),
+# not here: a collector that dropped series would hide which role blew its
+# budget.
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  resource/cell:
+    attributes:
+      - key: kythira.cell
+        value: "${env:KYTHIRA_CELL_ID}"
+        action: upsert
+  batch:
+    timeout: ${env:KYTHIRA_COLLECTOR_BATCH_TIMEOUT:-30s}
+    send_batch_size: 8192
+  resource/rollup:
+    attributes:
+      - key: service.instance.id
+        action: delete
+      - key: host.name
+        action: delete
+      - key: host.id
+        action: delete
+      - key: kythira.server
+        action: delete
+  # With no keys, groupbyattrs compacts resources whose attributes are now
+  # equal (one per service in the cell) into one, so the same metric from
+  # every server sits in one metric for the transform below to sum.
+  groupbyattrs/rollup: {}
+  transform/rollup:
+    error_mode: ignore
+    metric_statements:
+      # Data points merge only when their times are equal too, and every
+      # server stamps its own: align them to the rollup interval first.
+      - context: datapoint
+        statements:
+          - set(time, TruncateTime(time, Duration("${env:KYTHIRA_ROLLUP_INTERVAL:-30s}")))
+          - set(start_time, TruncateTime(start_time, Duration("${env:KYTHIRA_ROLLUP_INTERVAL:-30s}")))
+      - context: metric
+        statements:
+          - aggregate_on_attributes("sum") where type == METRIC_DATA_TYPE_SUM
+          - aggregate_on_attributes("sum") where type == METRIC_DATA_TYPE_GAUGE
+          - aggregate_on_attributes("sum") where type == METRIC_DATA_TYPE_HISTOGRAM
+  filter/errors:
+    error_mode: ignore
+    logs:
+      log_record:
+        - severity_number < SEVERITY_NUMBER_ERROR
+
+exporters:
+  otlphttp/cell:
+    endpoint: ${env:KYTHIRA_CELL_BACKEND}
+  otlphttp/region:
+    endpoint: ${env:KYTHIRA_REGIONAL_COLLECTOR}
+
+service:
+  pipelines:
+    metrics/detail:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/cell, batch]
+      exporters: [otlphttp/cell]
+    metrics/rollup:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/cell, batch, resource/rollup, groupbyattrs/rollup,
+                   transform/rollup]
+      exporters: [otlphttp/region]
+    logs/detail:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/cell, batch]
+      exporters: [otlphttp/cell]
+    logs/rollup:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/cell, filter/errors, batch]
+      exporters: [otlphttp/region]

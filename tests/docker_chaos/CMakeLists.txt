@@ -154,6 +154,12 @@ add_docker_chaos_scenario_test(docker_dns_sd_discovery_test
 add_docker_chaos_scenario_test(docker_otlp_collector_test
     "${CMAKE_SOURCE_DIR}/tests/docker_chaos/otlp_collector_test.cpp")
 
+# fleet-cells Requirement 10.1: a cell's collector forwarding per-cell
+# rollups to the regional collector (docker/otlp-cell-rollup-compose.yml).
+# Stock collector images only; the test plays the servers itself.
+add_docker_chaos_scenario_test(docker_otlp_cell_rollup_test
+    "${CMAKE_SOURCE_DIR}/tests/docker_chaos/otlp_cell_rollup_test.cpp")
+
 # ── Mutual-TLS chaos scenario ────────────────────────────────────────────────
 # Real chaos_nodes on the TLS RPC transport, with certificates ca_service
 # issues inside the stack (docker/mtls-chaos-compose.yml), plus impostors at a
@@ -230,6 +236,7 @@ if(_RUNTIME_EXE)
     set(_DNS_SD_DISCOVERY_COMPOSE_FILE   "${CMAKE_SOURCE_DIR}/docker/dns-sd-discovery-compose.yml")
     set(_DNS_SD_DISCOVERY_DOCKERFILE     "${CMAKE_SOURCE_DIR}/docker/dns_sd_discovery_node/Dockerfile")
     set(_OTLP_COLLECTOR_COMPOSE_FILE     "${CMAKE_SOURCE_DIR}/docker/otlp-collector-compose.yml")
+    set(_OTLP_CELL_ROLLUP_COMPOSE_FILE   "${CMAKE_SOURCE_DIR}/docker/otlp-cell-rollup-compose.yml")
     set(_PROMETHEUS_METRICS_COMPOSE_FILE "${CMAKE_SOURCE_DIR}/docker/prometheus-metrics-compose.yml")
     set(_PROMETHEUS_REMOTE_WRITE_COMPOSE_FILE "${CMAKE_SOURCE_DIR}/docker/prometheus-remote-write-compose.yml")
     set(_VICTORIAMETRICS_METRICS_COMPOSE_FILE "${CMAKE_SOURCE_DIR}/docker/victoriametrics-metrics-compose.yml")
@@ -636,6 +643,18 @@ if(_RUNTIME_EXE)
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
 
+    # Collectors only (no chaos_node image): the test POSTs OTLP itself.
+    add_custom_target(docker-otlp-cell-rollup-tests
+        COMMAND ${CMAKE_COMMAND} -E env
+                ${_RT_ENV}
+                KYTHIRA_OTLP_CELL_ROLLUP_COMPOSE_FILE=${_OTLP_CELL_ROLLUP_COMPOSE_FILE}
+                $<TARGET_FILE:docker_otlp_cell_rollup_test>
+                --log_level=message
+        DEPENDS docker_otlp_cell_rollup_test
+        COMMENT "Running the per-cell telemetry rollup scenario test (runtime: ${CONTAINER_RUNTIME})"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    )
+
     # Agent images are pulled directly (no custom Dockerfiles) — these
     # targets only need the existing chaos-node image, same as OTLP above.
     add_custom_target(docker-prometheus-metrics-tests
@@ -725,7 +744,7 @@ if(_RUNTIME_EXE)
         "docker-bind9-image, "
         "docker-dns-discovery-image, docker-dns-discovery-tests, "
         "docker-dns-sd-discovery-image, docker-dns-sd-discovery-tests, "
-        "docker-otlp-collector-tests, "
+        "docker-otlp-collector-tests, docker-otlp-cell-rollup-tests, "
         "docker-mtls-chaos-image, docker-mtls-chaos-tests, "
         "docker-prometheus-metrics-tests, docker-prometheus-remote-write-tests, "
         "docker-victoriametrics-metrics-tests, "
@@ -740,7 +759,7 @@ else()
         docker-bind9-image
         docker-dns-discovery-image docker-dns-discovery-tests
         docker-dns-sd-discovery-image docker-dns-sd-discovery-tests
-        docker-otlp-collector-tests
+        docker-otlp-collector-tests docker-otlp-cell-rollup-tests
         docker-mtls-chaos-image docker-mtls-chaos-tests
         docker-prometheus-metrics-tests docker-prometheus-remote-write-tests
         docker-victoriametrics-metrics-tests
