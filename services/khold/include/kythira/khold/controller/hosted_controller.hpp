@@ -43,6 +43,17 @@
 // manifest_assembled and lineage_swept), and op outcomes and snapshot
 // progress arrive as reports.
 //
+// ### The EC2 module's snapshots (ec2-compatible-api task 12)
+//
+// create_snapshots, delete_snapshot and snapshot_condition answer the
+// backend concept's snapshot calls from the controller's snapshot records,
+// and a spec's source becomes the controller's VolumeSource (a copy is a
+// clone). A copy is only a cut record on its source until the cut is
+// taken; its condition reads creating and hydrating meanwhile. A deleted
+// snapshot reads `deleting` until its lineage's sweep drops the record,
+// after which delete_snapshot answers `unknown_snapshot`, the EC2
+// module's sign that the data is gone.
+//
 // ### No leases (design "Layouts, authority and fencing")
 //
 // khold's stripe groups elect their own leaders, so the controller grants
@@ -244,15 +255,25 @@ public:
         spec.block_size = proto::block_size_4096;
         spec.volume_class = class_of(s);
         spec.multi_attach = s._multi_attach;
+        if (s._source) {
+            spec.source = source_of(*s._source);
+        }
         auto r = run(now_of(), [&](Controller& c) { return c.create_volume(spec, _now); });
         if (!r && r.error().error == Error::duplicate_volume) {
-            // A retry of a create that committed: done if it is the same one.
+            // A retry of a create that committed: done if it is the same
+            // one. A copy is a clone cut on its source until the cut is
+            // taken, and only then a volume.
             const auto* v = find(s._id);
-            return v != nullptr && v->layout.lineage_id == s._lineage
-                       ? kythira::block_volume_refusal::none
-                       : kythira::block_volume_refusal::other;
+            const auto* cut = planned_clone(s._id);
+            const bool same =
+                v != nullptr ? v->layout.lineage_id == s._lineage
+                             : cut != nullptr && cut->lineage_id == s._lineage && s._source &&
+                                   s._source->_kind == kythira::block_volume_source::kind::copy &&
+                                   cut->volume_id == s._source->_id;
+            return same ? kythira::block_volume_refusal::none
+                        : kythira::block_volume_refusal::other;
         }
-        return refusal(r);
+        return source_refusal(r);
     }
 
     auto destroy(std::uint64_t id) -> kythira::block_volume_refusal override {
@@ -314,6 +335,16 @@ public:
         -> std::optional<kythira::block_volume_condition> override {
         const auto* v = find(id);
         if (v == nullptr) {
+            if (const auto* cut = planned_clone(id); cut != nullptr) {
+                // A copy whose cut on its source is not taken yet: it has
+                // no groups, so it is creating and nothing is copied.
+                kythira::block_volume_condition c;
+                c._members = 0;
+                c._capacity_blocks = ebs_blocks(cut->clone->layout.capacity_blocks);
+                c._hydrating = true;
+                c._creating = true;
+                return c;
+            }
             return std::nullopt;
         }
         const auto h = _controller->volume_health(id);
@@ -330,6 +361,146 @@ public:
         c._hydrating = h->sourced && !h->hydrated;
         c._creating = h->creating;
         return c;
+    }
+
+    // A snapshot of each volume at one cut (the controller cuts a set
+    // together). A retry of a set that committed is done if every
+    // snapshot names the same volume.
+    auto create_snapshots(std::span<const kythira::block_snapshot_spec> specs)
+        -> kythira::block_volume_refusal override {
+        std::vector<SnapshotSpec> set;
+        set.reserve(specs.size());
+        for (const auto& s : specs) {
+            set.push_back({.snapshot_id = s._id, .volume_id = s._volume});
+        }
+        auto r = run(now_of(), [&](Controller& c) { return c.create_snapshots(set, _now); });
+        if (!r && r.error().error == Error::duplicate_snapshot) {
+            const bool same = std::ranges::all_of(specs, [&](const auto& s) {
+                const auto* rec = _controller->snapshot(s._id);
+                return rec != nullptr && rec->volume_id == s._volume;
+            });
+            return same ? kythira::block_volume_refusal::none
+                        : kythira::block_volume_refusal::other;
+        }
+        if (!r && r.error().kind == HostedFailureKind::refused && r.error().error) {
+            switch (*r.error().error) {
+                case Error::hydrating:  // restored, and not all of it is there yet
+                case Error::migrating:
+                case Error::pending:
+                case Error::snapshotting:
+                    return kythira::block_volume_refusal::busy;
+                case Error::unknown_volume:
+                    return kythira::block_volume_refusal::unknown;
+                default:
+                    return kythira::block_volume_refusal::other;
+            }
+        }
+        return refusal(r);
+    }
+
+    // A completed or failed snapshot goes with its lineage's next sweep,
+    // and its record with it: `unknown_snapshot` from then on, which is
+    // when the EC2 module forgets its own record. Asked again while the
+    // sweep is pending, it is still being deleted (none).
+    auto delete_snapshot(std::uint64_t id) -> kythira::block_volume_refusal override {
+        auto r = run(now_of(), [&](Controller& c) { return c.delete_snapshot(id, _now); });
+        if (r || r.error().kind != HostedFailureKind::refused || !r.error().error) {
+            return refusal(r);
+        }
+        switch (*r.error().error) {
+            case Error::unknown_snapshot:
+                return kythira::block_volume_refusal::unknown_snapshot;
+            case Error::bad_state:  // deleting already
+                return kythira::block_volume_refusal::none;
+            case Error::snapshotting:  // its cut or upload is under way
+            case Error::hydrating:     // a volume restored from it still reads it
+            case Error::pending:
+                return kythira::block_volume_refusal::snapshot_busy;
+            default:
+                return kythira::block_volume_refusal::other;
+        }
+    }
+
+    [[nodiscard]] auto snapshot_condition(std::uint64_t id) const
+        -> std::optional<kythira::block_snapshot_condition> override {
+        if (!_controller || (id & clone_record_bit) != 0) {
+            return std::nullopt;  // a clone's cut is no snapshot of the API's
+        }
+        const auto* r = _controller->snapshot(id);
+        if (r == nullptr) {
+            return std::nullopt;
+        }
+        using st = kythira::block_snapshot_state;
+        kythira::block_snapshot_condition c;
+        switch (r->state) {
+            case SnapshotState::queued:
+            case SnapshotState::cutting:
+            case SnapshotState::uploading:
+            case SnapshotState::cloning:
+                c._state = st::pending;
+                break;
+            case SnapshotState::failing:
+            case SnapshotState::failed:
+                c._state = st::failed;
+                break;
+            case SnapshotState::completed:
+                c._state = st::completed;
+                break;
+            case SnapshotState::deleting:
+                c._state = st::deleting;
+                break;
+        }
+        c._volume = r->volume_id;
+        c._lineage = r->lineage_id;
+        const auto [stored, pending] = _controller->snapshot_progress(id);
+        c._stored = stored;
+        c._pending = pending;
+        return c;
+    }
+
+    // The controller's source for the API's.
+    [[nodiscard]] static auto source_of(const kythira::block_volume_source& s) -> VolumeSource {
+        using k = kythira::block_volume_source::kind;
+        VolumeSource v;
+        switch (s._kind) {
+            case k::snapshot:
+                v.kind = VolumeSource::Kind::snapshot;
+                v.snapshot_id = s._id;
+                break;
+            case k::image:
+                v.kind = VolumeSource::Kind::image;
+                v.store_id = s._store;
+                v.manifest_name = s._manifest;
+                v.chunk_shift = s._chunk_shift;
+                break;
+            case k::copy:
+                v.kind = VolumeSource::Kind::clone;
+                v.source_volume = s._id;
+                break;
+        }
+        v.fast = s._fast;
+        v.hydrate_mib_per_s = s._hydrate_mib_per_s;
+        return v;
+    }
+
+    // A create's refusal, with what its source adds: a snapshot the
+    // controller does not have, one not completed, a source volume that
+    // is still moving or hydrating.
+    [[nodiscard]] static auto source_refusal(const std::expected<void, HostedFailure>& r)
+        -> kythira::block_volume_refusal {
+        if (!r && r.error().kind == HostedFailureKind::refused && r.error().error) {
+            switch (*r.error().error) {
+                case Error::unknown_snapshot:
+                    return kythira::block_volume_refusal::unknown_snapshot;
+                case Error::bad_state:
+                    return kythira::block_volume_refusal::snapshot_busy;
+                case Error::hydrating:
+                    return kythira::block_volume_refusal::busy;
+                default:
+                    break;
+            }
+        }
+        return refusal(r);
     }
 
     // The class a spec asks for, with its QoS.
@@ -417,6 +588,14 @@ private:
 
     [[nodiscard]] auto find(std::uint64_t id) const -> const VolumeRecord* {
         return _controller ? _controller->volume(id) : nullptr;
+    }
+    // The cut record of a copy that is not a volume yet.
+    [[nodiscard]] auto planned_clone(std::uint64_t id) const -> const SnapshotRecord* {
+        if (!_controller || (id & clone_record_bit) != 0) {
+            return nullptr;
+        }
+        const auto* r = _controller->snapshot(clone_record_id(id));
+        return r != nullptr && r->clone && r->clone->layout.volume_id == id ? r : nullptr;
     }
     // provisioned_class() has no witnesses, general_class() one per group.
     [[nodiscard]] static auto provisioned(const VolumeRecord& v) -> bool {
