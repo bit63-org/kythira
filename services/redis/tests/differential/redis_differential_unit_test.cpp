@@ -114,9 +114,14 @@ BOOST_AUTO_TEST_CASE(seed_one_is_stable) {
     diff::generator_options opt;
     opt.tag = "s1";
     const auto stream = diff::generate(1, opt);
-    BOOST_TEST(diff::k_generator_version == 6);
-    BOOST_TEST(diff::fingerprint(stream) == 0x351c970b55bc21daULL,
+    BOOST_TEST(diff::k_generator_version == 7);
+    BOOST_TEST(diff::fingerprint(stream) == 0x690433f6ca195c8fULL,
                std::hex << diff::fingerprint(stream));
+    // Version 6's stream (the consumer-group shapes' version) is reproduced
+    // too.
+    auto v6opt = opt;
+    v6opt.version = 6;
+    BOOST_TEST(diff::fingerprint(diff::generate(1, v6opt)) == 0x351c970b55bc21daULL);
     // Version 5's stream (the stream shapes' version) is reproduced too.
     auto v5opt = opt;
     v5opt.version = 5;
@@ -141,7 +146,7 @@ BOOST_AUTO_TEST_CASE(keys_stay_in_the_key_space_and_blocks_are_whole) {
     BOOST_TEST(stream.size() >= opt.length);
     const auto all_keys = diff::stream_keys(opt);
     const std::set<std::string> keys(all_keys.begin(), all_keys.end());
-    BOOST_TEST(keys.size() == 64U);
+    BOOST_TEST(keys.size() == 80U);
     std::set<std::string> shapes;
     int depth = 0;
     for (const auto& c : stream) {

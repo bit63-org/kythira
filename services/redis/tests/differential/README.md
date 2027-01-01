@@ -59,7 +59,7 @@ Environment knobs are documented at the top of `redis_differential_test.cpp`
 
 ## Adding a command
 
-Generator version 6 covers every shipped command but those listed, with a
+Generator version 7 covers every shipped command but those listed, with a
 reason, in `excluded_commands()` (identity, whole-server, random, blocking
 and Kythira-only commands); the unit test fails when a shipped command is in
 neither place. When a task ships a command, add its shape to `shapes()` (or
@@ -75,7 +75,8 @@ the stream of its own version. Version 3 added the sorted-set shapes and
 the `<letter>:z:<tag>` keys, version 4 the geo shapes and the
 `<letter>:g:<tag>` keys, version 5 the stream shapes and the
 `<letter>:x:<tag>` keys, version 6 the consumer-group shapes and the
-`<letter>:y:<tag>` keys; version 2's stream is pinned by a second
+`<letter>:y:<tag>` keys, version 7 the bitmap and HyperLogLog shapes and
+the `<letter>:b:<tag>` and `<letter>:p:<tag>` keys; version 2's stream is pinned by a second
 fingerprint in `seed_one_is_stable`. When `recs/` moves to a new version,
 copy the old local recordings to `recs/aws/reference/` first if the AWS
 recordings still use that version, since the replay takes the other
@@ -97,20 +98,27 @@ count Kythira's 128-entry chunks rather than Redis's nodes (D13).
 Consumer groups live on their own `<letter>:y:<tag>` streams (the first
 three letters only, so groups, consumers and pending entries pile up), a
 family no other shape switches to, so `XINFO STREAM FULL`, which prints
-delivery and seen times, never meets a group. Idle tests are 0 or an hour
+delivery and seen times, never meets a group. Bit writes (`SETBIT`,
+`BITFIELD`, `BITOP`'s destination) land on `<letter>:b:<tag>` keys only, so
+the binary values they make are never read back whole; bit reads also meet
+plain strings and hashes. HyperLogLog sketches live on `<letter>:p:<tag>`
+(the first four letters, so merges meet), which no shape reads whole,
+because Redis's `PFCOUNT` writes its cached count into the value and
+Kythira's does not (D14); `PFCOUNT` and `PFMERGE` now and then name a plain
+string or a set, for both `WRONGTYPE` answers. Idle tests are 0 or an hour
 and set idle times 0 or two hours, so every `XCLAIM` and `XAUTOCLAIM`
 decides alike on every server; the `idle` rule lets only the idle and
-inactive times that `XPENDING`'s extended form and `XINFO CONSUMERS`
-print differ. One shape runs a consumer's whole round (join, add, read,
-then look, claim, auto-claim or acknowledge), so there are pending entries
-to claim. `XREADGROUP` never blocks here; `redis_blocking_test` covers it.
-Collection keys are `<letter>:h|s|l|z|g|x:<tag>` (and `y` for groups); one key in twelve comes from
-another family, so `WRONGTYPE` is compared too. Both the container run and
-the replay raise the format gate before streaming: `KYTHIRA.FORMAT UPGRADE`
-to level 10 (consumer groups) in the container run (`KYTHIRA_DIFF_FORMAT_LEVEL`
-lowers it), and in the replay, whose cluster has no catalog group to carry
-an `UPGRADE` past 4, `UPGRADE 3` and then `KYTHIRA.FORMAT GATE 9` on each
-shard's leader.
+inactive times that `XPENDING`'s extended form and `XINFO CONSUMERS` print
+differ. One shape runs a consumer's whole round (join, add, read, then
+look, claim, auto-claim or acknowledge), so there are pending entries to
+claim. `XREADGROUP` never blocks here; `redis_blocking_test` covers it.
+Collection keys are `<letter>:h|s|l|z|g|x:<tag>` (and `y` for groups); one
+key in twelve comes from another family, so `WRONGTYPE` is compared too.
+Both the container run and the replay raise the format gate before
+streaming: `KYTHIRA.FORMAT UPGRADE` to level 11 (bitmaps and HyperLogLog)
+in the container run (`KYTHIRA_DIFF_FORMAT_LEVEL` lowers it), and in the
+replay, whose cluster has no catalog group to carry an `UPGRADE` past 4,
+`UPGRADE 3` and then `KYTHIRA.FORMAT GATE 9` on each shard's leader.
 
 ## AWS recordings and access strings
 

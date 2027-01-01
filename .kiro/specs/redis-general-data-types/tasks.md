@@ -532,11 +532,20 @@ is extended as the rest land.
     and the client suites' group tests (redis-py's 18, go-redis's 13) at
     level 10; the rest skip themselves below Redis 8.2.
 
-- [ ] 41. Bitmaps, bitfields, HyperLogLog
+- [x] 41. Bitmaps, bitfields, HyperLogLog
   - Bit commands on strings; Redis's `HYLL` format byte for byte;
     `PFCOUNT` without write-back (D14); vectors from the reference
     server's test suite
   - _Requirements: 41.1-41.3_
+  - Done (2027-01-01): the bit commands, `BITFIELD`/`BITFIELD_RO` and
+    `PFADD`/`PFCOUNT`/`PFMERGE` at format level 11, in `MULTI` and
+    scripts, with vectors recorded from Redis 7.4 (bit commands 4,200
+    calls, HyperLogLog over 3,000, every reply and every sketch byte
+    equal; Redis 7.4.12 refuses sparse runs past the last register, and
+    so does this port). The differential generator's bit and HyperLogLog
+    shapes (version 7, on their own key families) and the client suites'
+    tests (redis-py's 17, go-redis's 11) at level 11; the rest skip
+    themselves below Redis 8.2.
 
 - [ ] 42. `LCS`, hash field expiry, `SORT`
   - `LCS`, `SUBSTR`; field deadlines and per-field sweep; `SORT`/`SORT_RO`

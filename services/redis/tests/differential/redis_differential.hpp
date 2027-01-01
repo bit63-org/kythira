@@ -339,7 +339,7 @@ inline auto encode_command(std::span<const std::string> argv) -> std::string {
 
 /// Bumped whenever a seed's output changes; recordings carry it, and the
 /// unit test refuses recordings from another version.
-inline constexpr int k_generator_version = 6;
+inline constexpr int k_generator_version = 7;
 
 /// splitmix64: tiny, fast, and specified bit for bit.
 class rng {
@@ -386,8 +386,8 @@ struct generator_options {
     /// The generator version to reproduce: an older one leaves out the
     /// shapes and key families added since, so a recording made with it
     /// (the AWS ones, whose runs cost money) still checks against its
-    /// stream. Version 3 added sorted sets, 4 geo, 5 streams and 6 consumer
-    /// groups.
+    /// stream. Version 3 added sorted sets, 4 geo, 5 streams, 6 consumer
+    /// groups and 7 bitmaps and HyperLogLog.
     int version = k_generator_version;
 };
 
@@ -487,6 +487,26 @@ public:
             return {};
         }
         return {{"XGROUP", "CREATE", key, group, "0", "MKSTREAM"}};
+    }
+    /// A bitmap for the bit commands: `<letter>:b:<tag>`, a family no
+    /// other shape picks, so the binary values bit writes make are never
+    /// read back whole (recordings hold printable replies only).
+    auto bit_key() -> std::string {
+        const auto n = std::max<std::size_t>(1, std::min<std::size_t>(_opt.key_space, 26));
+        return std::string(1, static_cast<char>('a' + _rng.below(n))) + ":b:" + _opt.tag;
+    }
+    /// A HyperLogLog: `<letter>:p:<tag>`, the first four letters only so
+    /// sketches grow and merges meet, in a family no other shape reads
+    /// whole (Redis's PFCOUNT stores its count in the value, Kythira's
+    /// does not, D14).
+    auto hll_key() -> std::string {
+        const auto n = std::max<std::size_t>(1, std::min<std::size_t>(_opt.key_space, 4));
+        return std::string(1, static_cast<char>('a' + _rng.below(n))) + ":p:" + _opt.tag;
+    }
+    /// A HyperLogLog element: a few hundred values, so counts repeat and
+    /// grow.
+    auto hll_element() -> std::string {
+        return _rng.chance(70) ? std::to_string(_rng.below(300)) : value();
     }
     /// A group name (`g0` four times in five, else `g1`), and one of three
     /// consumer names.
@@ -796,18 +816,6 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"BZPOPMIN", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZPOPMAX", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZMPOP", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
-        // Phase 3 task 41: the bit commands get shapes with the rest of the
-        // task (41d); until then the bitmap unit test checks them.
-        {"SETBIT", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
-        {"GETBIT", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
-        {"BITCOUNT", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
-        {"BITPOS", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
-        {"BITOP", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
-        {"BITFIELD", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
-        {"BITFIELD_RO", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
-        {"PFADD", "phase 3 task 41; shapes arrive in 41d, checked by the HyperLogLog unit test"},
-        {"PFCOUNT", "phase 3 task 41; shapes arrive in 41d, checked by the HyperLogLog unit test"},
-        {"PFMERGE", "phase 3 task 41; shapes arrive in 41d, checked by the HyperLogLog unit test"},
     };
     return table;
 }
@@ -2124,6 +2132,158 @@ inline auto shapes() -> const std::vector<shape>& {
              }
          },
          6},
+        // ---- bitmaps and HyperLogLog (task 41), generator version 7, on
+        // the `b` and `p` keys, which no other shape reads whole: bit
+        // writes make binary values, and Redis's PFCOUNT writes its count
+        // into the value where Kythira's does not (D14). Reads also meet
+        // plain strings and collections, for WRONGTYPE.
+        {"bit_write", 8, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             const auto k = b.bit_key();
+             if (r.chance(55)) {
+                 return {{"SETBIT", k, b.small_int(0, 160), r.chance(60) ? "1" : "0"}};
+             }
+             std::vector<std::string> argv{"BITFIELD", k};
+             for (auto n = r.between(1, 3); n > 0; --n) {
+                 if (r.chance(20)) {
+                     static constexpr std::array<std::string_view, 3> modes{"WRAP", "SAT", "FAIL"};
+                     argv.insert(argv.end(), {"OVERFLOW", std::string(modes[r.below(3)])});
+                 }
+                 const auto type = (r.chance(50) ? std::string("i") : std::string("u")) +
+                                   std::to_string(r.chance(50) ? 8 : r.between(1, 16));
+                 const auto offset = r.chance(25) ? "#" + b.small_int(0, 8) : b.small_int(0, 96);
+                 switch (r.below(3)) {
+                     case 0:
+                         argv.insert(argv.end(), {"GET", type, offset});
+                         break;
+                     case 1:
+                         argv.insert(argv.end(), {"SET", type, offset, b.small_int(-300, 300)});
+                         break;
+                     default:
+                         argv.insert(argv.end(), {"INCRBY", type, offset, b.small_int(-200, 200)});
+                         break;
+                 }
+             }
+             return {argv};
+         },
+         7},
+        {"bit_read", 8, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             // A bitmap mostly; else a plain string or a hash, read only.
+             const auto k = r.chance(80) ? b.bit_key() : r.chance(60) ? b.key() : b.typed_key('h');
+             static constexpr std::array<std::string_view, 2> units{"BYTE", "BIT"};
+             switch (r.below(4)) {
+                 case 0:
+                     return {{"GETBIT", k, b.small_int(0, 170)}};
+                 case 1: {
+                     std::vector<std::string> argv{"BITCOUNT", k};
+                     if (r.chance(60)) {
+                         argv.insert(argv.end(), {b.small_int(-25, 25), b.small_int(-25, 25)});
+                         if (r.chance(50)) {
+                             argv.emplace_back(units[r.below(2)]);
+                         }
+                     }
+                     return {argv};
+                 }
+                 case 2: {
+                     std::vector<std::string> argv{"BITPOS", k, r.chance(50) ? "1" : "0"};
+                     if (r.chance(60)) {
+                         argv.push_back(b.small_int(-25, 25));
+                         if (r.chance(60)) {
+                             argv.push_back(b.small_int(-25, 25));
+                             if (r.chance(50)) {
+                                 argv.emplace_back(units[r.below(2)]);
+                             }
+                         }
+                     }
+                     return {argv};
+                 }
+                 default: {
+                     std::vector<std::string> argv{"BITFIELD_RO", k};
+                     for (auto n = r.between(1, 3); n > 0; --n) {
+                         argv.insert(argv.end(),
+                                     {"GET",
+                                      (r.chance(50) ? std::string("i") : std::string("u")) +
+                                          std::to_string(r.between(1, 16)),
+                                      b.small_int(0, 120)});
+                     }
+                     return {argv};
+                 }
+             }
+         },
+         7},
+        {"bit_op", 4, true,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             static constexpr std::array<std::string_view, 4> ops{"AND", "OR", "XOR", "NOT"};
+             const auto op = std::string(ops[r.below(ops.size())]);
+             std::vector<std::string> argv{"BITOP", op, b.bit_key()};
+             for (auto n = op == "NOT" ? 1 : r.between(1, 3); n > 0; --n) {
+                 // Sources: bitmaps, a plain string now and then (printable,
+                 // so any result stays on the `b` keys).
+                 argv.push_back(r.chance(85) ? b.bit_key() : b.key());
+             }
+             return {argv};
+         },
+         7},
+        {"bit_errors", 1, false,
+         [](stream_builder& b) -> cmds {
+             const auto k = b.bit_key();
+             switch (b.random().below(8)) {
+                 case 0:
+                     return {{"SETBIT", k, "-1", "1"}};
+                 case 1:
+                     return {{"SETBIT", k, "1", "2"}};
+                 case 2:
+                     return {{"BITOP", "NOT", k, k, b.bit_key()}};
+                 case 3:
+                     return {{"BITFIELD", k, "GET", "u64", "0"}};
+                 case 4:
+                     return {{"BITFIELD_RO", k, "SET", "u8", "0", "1"}};
+                 case 5:
+                     return {{"BITPOS", k, "2"}};
+                 case 6:
+                     return {{"BITCOUNT", k, "1"}};
+                 default:
+                     return {{"BITOP", "NAND", k, k}};
+             }
+         },
+         7},
+        {"hll_add", 6, false,
+         [](stream_builder& b) -> cmds {
+             std::vector<std::string> argv{"PFADD", b.hll_key()};
+             for (auto n = b.random().between(0, 6); n > 0; --n) {
+                 argv.push_back(b.hll_element());
+             }
+             return {argv};
+         },
+         7},
+        {"hll_count", 5, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             std::vector<std::string> argv{"PFCOUNT"};
+             for (auto n = r.between(1, 3); n > 0; --n) {
+                 // Now and then a plain string or a set, for the two
+                 // WRONGTYPE errors.
+                 argv.push_back(r.chance(92)   ? b.hll_key()
+                                : r.chance(50) ? b.key()
+                                               : b.typed_key('s'));
+             }
+             return {argv};
+         },
+         7},
+        {"hll_merge", 3, true,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             std::vector<std::string> argv{"PFMERGE", b.hll_key()};
+             for (auto n = r.between(0, 3); n > 0; --n) {
+                 argv.push_back(r.chance(92) ? b.hll_key() : b.key());
+             }
+             return {argv};
+         },
+         7},
     };
     return table;
 }
@@ -2168,9 +2328,10 @@ inline auto stream_keys(const generator_options& opt) -> std::vector<std::string
     for (std::size_t i = 0; i < n; ++i) {
         const std::string letter(1, static_cast<char>('a' + i));
         out.push_back(letter + ":" + opt.tag);
-        for (const char* kind : {"h", "s", "l", "z", "g", "x", "y"}) {
+        for (const char* kind : {"h", "s", "l", "z", "g", "x", "y", "b", "p"}) {
             if ((*kind == 'z' && opt.version < 3) || (*kind == 'g' && opt.version < 4) ||
-                (*kind == 'x' && opt.version < 5) || (*kind == 'y' && opt.version < 6)) {
+                (*kind == 'x' && opt.version < 5) || (*kind == 'y' && opt.version < 6) ||
+                ((*kind == 'b' || *kind == 'p') && opt.version < 7)) {
                 continue;
             }
             out.push_back(letter + ":" + kind + ":" + opt.tag);

@@ -328,10 +328,11 @@ BOOST_AUTO_TEST_CASE(differential_against_reference_servers) {
         if (!kythira_services.empty()) {
             // The typed commands need the format gate raised first: typed
             // values (3) and, through the catalog and the levels between,
-            // sorted sets (8), streams (9) and consumer groups (10;
-            // KYTHIRA_DIFF_FORMAT_LEVEL lowers it).
+            // sorted sets (8), streams (9), consumer groups (10) and
+            // bitmaps and HyperLogLog (11; KYTHIRA_DIFF_FORMAT_LEVEL
+            // lowers it).
             auto admin = open_session(s.find(kythira_services[0]), 2);
-            const auto top = std::stoi(env_or("KYTHIRA_DIFF_FORMAT_LEVEL", "10"));
+            const auto top = std::stoi(env_or("KYTHIRA_DIFF_FORMAT_LEVEL", "11"));
             for (int level = 3; level <= top; ++level) {
                 diff::reply up;
                 for (int i = 0; i < 60; ++i) {

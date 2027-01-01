@@ -9,6 +9,24 @@
 # shipped command but left out are listed at the end with the reason.
 
 tests/test_commands.py::TestRedisCommands::test_append
+tests/test_commands.py::TestRedisCommands::test_bitcount
+tests/test_commands.py::TestRedisCommands::test_bitcount_mode
+tests/test_commands.py::TestRedisCommands::test_bitfield_operations
+tests/test_commands.py::TestRedisCommands::test_bitfield_ro
+tests/test_commands.py::TestRedisCommands::test_bitop_andor
+tests/test_commands.py::TestRedisCommands::test_bitop_diff
+tests/test_commands.py::TestRedisCommands::test_bitop_diff1
+tests/test_commands.py::TestRedisCommands::test_bitop_new_operations_return_values
+tests/test_commands.py::TestRedisCommands::test_bitop_new_operations_with_empty_keys
+tests/test_commands.py::TestRedisCommands::test_bitop_not
+tests/test_commands.py::TestRedisCommands::test_bitop_not_empty_string
+tests/test_commands.py::TestRedisCommands::test_bitop_not_in_place
+tests/test_commands.py::TestRedisCommands::test_bitop_one
+tests/test_commands.py::TestRedisCommands::test_bitop_single_string
+tests/test_commands.py::TestRedisCommands::test_bitop_string_operands
+tests/test_commands.py::TestRedisCommands::test_bitpos
+tests/test_commands.py::TestRedisCommands::test_bitpos_mode
+tests/test_commands.py::TestRedisCommands::test_bitpos_wrong_arguments
 tests/test_commands.py::TestRedisCommands::test_bzmpop
 tests/test_commands.py::TestRedisCommands::test_bzpopmax
 tests/test_commands.py::TestRedisCommands::test_bzpopmin
@@ -69,6 +87,7 @@ tests/test_commands.py::TestRedisCommands::test_geosearch_with
 tests/test_commands.py::TestRedisCommands::test_geosearchstore
 tests/test_commands.py::TestRedisCommands::test_geosearchstore_dist
 tests/test_commands.py::TestRedisCommands::test_get_and_set
+tests/test_commands.py::TestRedisCommands::test_get_set_bit
 tests/test_commands.py::TestRedisCommands::test_getdel
 tests/test_commands.py::TestRedisCommands::test_getex_zero_expiry_options_are_mutually_exclusive
 tests/test_commands.py::TestRedisCommands::test_getrange
@@ -131,6 +150,9 @@ tests/test_commands.py::TestRedisCommands::test_pexpire_option_lt
 tests/test_commands.py::TestRedisCommands::test_pexpire_option_nx
 tests/test_commands.py::TestRedisCommands::test_pexpire_option_xx
 tests/test_commands.py::TestRedisCommands::test_pexpiretime
+tests/test_commands.py::TestRedisCommands::test_pfadd
+tests/test_commands.py::TestRedisCommands::test_pfcount
+tests/test_commands.py::TestRedisCommands::test_pfmerge
 tests/test_commands.py::TestRedisCommands::test_ping
 tests/test_commands.py::TestRedisCommands::test_psetex
 tests/test_commands.py::TestRedisCommands::test_psetex_timedelta
@@ -298,6 +320,7 @@ tests/test_pipeline.py::TestPipeline::test_exec_error_in_no_transaction_pipeline
 tests/test_pipeline.py::TestPipeline::test_exec_error_in_pipeline_truncated
 tests/test_pipeline.py::TestPipeline::test_exec_error_in_response
 tests/test_pipeline.py::TestPipeline::test_exec_error_raised
+tests/test_pipeline.py::TestPipeline::test_pipeline_with_bitfield
 tests/test_pipeline.py::TestPipeline::test_unwatch
 tests/test_pipeline.py::TestPipeline::test_watch_failure
 tests/test_pipeline.py::TestPipeline::test_watch_failure_in_empty_transaction
@@ -336,7 +359,6 @@ tests/test_pipeline.py::TestPipeline::test_watch_succeed
 # tests/test_commands.py::TestRedisCommands::test_expireat_option_nx: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
 # tests/test_commands.py::TestRedisCommands::test_expireat_option_xx: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
 # tests/test_commands.py::TestRedisCommands::test_expireat_unixtime: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_get_set_bit: GETBIT/SETBIT are not shipped
 # tests/test_commands.py::TestRedisCommands::test_getex: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
 # tests/test_commands.py::TestRedisCommands::test_memory_malloc_stats: MEMORY STATS and MALLOC-STATS are not offered (MEMORY USAGE is)
 # tests/test_commands.py::TestRedisCommands::test_memory_stats: MEMORY STATS and MALLOC-STATS are not offered (MEMORY USAGE is)
