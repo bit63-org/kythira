@@ -325,6 +325,26 @@ tests/test_pipeline.py::TestPipeline::test_unwatch
 tests/test_pipeline.py::TestPipeline::test_watch_failure
 tests/test_pipeline.py::TestPipeline::test_watch_failure_in_empty_transaction
 tests/test_pipeline.py::TestPipeline::test_watch_succeed
+tests/test_commands.py::TestRedisCommands::test_lcs
+tests/test_commands.py::TestRedisCommands::test_substr
+tests/test_commands.py::TestRedisCommands::test_sort_basic
+tests/test_commands.py::TestRedisCommands::test_sort_limited
+tests/test_commands.py::TestRedisCommands::test_sort_by
+tests/test_commands.py::TestRedisCommands::test_sort_get
+tests/test_commands.py::TestRedisCommands::test_sort_get_multi
+tests/test_commands.py::TestRedisCommands::test_sort_get_groups_two
+tests/test_commands.py::TestRedisCommands::test_sort_groups_string_get
+tests/test_commands.py::TestRedisCommands::test_sort_groups_just_one_get
+tests/test_commands.py::TestRedisCommands::test_sort_groups_no_get
+tests/test_commands.py::TestRedisCommands::test_sort_groups_three_gets
+tests/test_commands.py::TestRedisCommands::test_sort_desc
+tests/test_commands.py::TestRedisCommands::test_sort_alpha
+tests/test_commands.py::TestRedisCommands::test_sort_store
+tests/test_commands.py::TestRedisCommands::test_sort_all_options
+tests/test_commands.py::TestRedisCommands::test_sort_ro
+tests/test_commands.py::TestRedisCommands::test_sort_issue_924
+tests/test_commands.py::TestRedisCommands::test_hgetex_zero_expiry_options_are_mutually_exclusive
+tests/test_commands.py::TestRedisCommands::test_hsetex_zero_expiry_options_are_mutually_exclusive
 
 # Left out:
 # tests/test_commands.py::TestRedisCommands::test_auth: needs CONFIG GET/SET, which Kythira does not offer
@@ -379,3 +399,4 @@ tests/test_pipeline.py::TestPipeline::test_watch_succeed
 # tests/test_commands.py::TestRedisCommands::test_slowlog_get: needs CONFIG GET/SET, which Kythira does not offer
 # tests/test_commands.py::TestRedisCommands::test_slowlog_get_limit: needs CONFIG GET/SET, which Kythira does not offer
 # tests/test_commands.py::TestRedisCommands::test_slowlog_length: needs CONFIG GET/SET, which Kythira does not offer
+# tests/test_hash.py (HEXPIRE to HSETEX): redis-py skips them below Redis 7.3.240, and Kythira announces 7.0.0; with 8.0.0 announced all pass locally but the three that read TIME (test_hgetex_expiration_configs, test_hsetex_expiration_pxat_and_fnx, test_hsetex_expiration_exat_and_fxx)

@@ -547,7 +547,7 @@ is extended as the rest land.
     tests (redis-py's 17, go-redis's 11) at level 11; the rest skip
     themselves below Redis 8.2.
 
-- [ ] 42. `LCS`, hash field expiry, `SORT`
+- [x] 42. `LCS`, hash field expiry, `SORT`
   - `LCS`, `SUBSTR`; field deadlines and per-field sweep; `SORT`/`SORT_RO`
     with the cross-group rule (D15)
   - _Requirements: 42.1, 42.2_

@@ -126,6 +126,32 @@ transformer default transformer hset should support object
 transformer default transformer hset should support Map
 transformer default transformer hset should affect the old way
 transformer default transformer call keyPrefix should be case insensitive for command name
+hexpire should handle non-existing field
+hexpire should handle existing field
+hexpire should return 0 when condition is not met
+hexpire should return 2 when expiring field with 0 seconds
+hexpire should expire multiple fields
+hexpireat should handle non-existing field
+hexpireat should handle existing field
+hexpireat should return 0 when condition is not met
+hexpireat should return 2 when expiring field with 0 unix time
+hexpireat should expire multiple fields
+hexpiretime should handle non-existing field
+hexpiretime should return -1 for field without expiry
+hexpiretime should return expiration unix time for field with expiry
+hexpiretime should return timestamps for multiple fields
+hpersist should handle non-existing field
+hpersist should return -1 for field without expiry
+hpersist should return 1 when removing field expiry
+hpersist should return values for multiple fields
+hpttl should return -2 for non-existing field
+hpttl should return -1 for field without expiry
+hpttl should return ttl in milliseconds for field with expiry
+hpttl should return ttl, -1, and -2 for mixed fields
+httl should return -2 for non-existing field
+httl should return -1 for field without expiry
+httl should return ttl in seconds for field with expiry
+httl should return ttl, -1, and -2 for mixed fields
 
 # Left out:
 # transaction #exec should batch all commands before ready event: queues CONFIG GET in the MULTI; CONFIG is not offered
@@ -144,3 +170,4 @@ transformer default transformer call keyPrefix should be case insensitive for co
 # connection autoResendUnfulfilledCommands should resend previous subscribes before sending unfulfilled commands: needs SUBSCRIBE; pub/sub is not shipped
 # duplicate clone the options: asserts the default port 6379; the run points ioredis's defaults at the cluster instead
 # connection readOnly should send readonly command before other commands: talks to a MockServer on localhost:30001; the run points ioredis's default host at the cluster, so the client never reaches the mock
+# hgetdel, hgetex and hsetex (test/functional/commands, 18 tests): they skip themselves below Redis 8.0, and Kythira announces 7.0.0; with 8.0.0 announced all 18 pass locally

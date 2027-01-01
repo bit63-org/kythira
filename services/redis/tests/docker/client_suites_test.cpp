@@ -246,10 +246,10 @@ void run_clients(const std::string& suites, int format_level) {
 BOOST_AUTO_TEST_CASE(client_library_suites_pass, *boost::unit_test::timeout(3600)) {
     ::unsetenv("KYTHIRA_CLIENTS_CLUSTER_MODE");
     // The libraries' sorted-set tests need level 8, their stream tests
-    // level 9, their consumer-group tests level 10 and their bitmap and
-    // HyperLogLog tests level 11, so the run takes the cluster through
-    // every level on the way.
-    run_clients(g_suites, kythira::k_redis_bits_level);
+    // level 9, their consumer-group tests level 10, their bitmap and
+    // HyperLogLog tests level 11 and SORT ... STORE level 12; hash field
+    // expiry is level 13. The run takes the cluster through every level.
+    run_clients(g_suites, kythira::k_redis_hash_ttl_level);
 }
 
 /// Requirement 36: phase2_check.py's answers against the cluster in

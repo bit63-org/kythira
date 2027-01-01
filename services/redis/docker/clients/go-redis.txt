@@ -267,6 +267,11 @@ Commands streams xinfo should XINFO STREAM
 Commands streams xinfo should XINFO GROUPS
 Commands streams xinfo should return -1 for nil lag in XINFO GROUPS
 Commands streams xinfo should XINFO CONSUMERS
+Commands keys should Sort RO
+Commands keys should Sort
+Commands keys should Sort and Get
+Commands keys should Sort and Store
+Commands lists should LCS
 
 # Left out:
 # Commands keys should Object: OBJECT REFCOUNT is not offered (ENCODING is)
@@ -280,3 +285,4 @@ Commands streams xinfo should XINFO CONSUMERS
 # Commands sorted sets should support COUNT aggregate for ZUnion and ZInter: needs Redis 8.8 (the spec skips itself below it)
 # Commands streams group ... (the other specs): need Redis 8.2 or later (they skip themselves below it)
 # Commands strings should BitOpDiff, BitOpDiff1, BitOpAndOr, BitOpOne: BITOP DIFF, DIFF1, ANDOR and ONE are Redis 8.2 (the specs skip themselves below it)
+# Commands hashes should HExpire ... HPTTL, HGETDEL, HGETEX, HSETEX (17 specs): they skip themselves below Redis 7.4 or 8.0, and run.sh sets REDIS_VERSION=7.0, the version Kythira announces; with REDIS_VERSION=8.0 all 17 pass locally

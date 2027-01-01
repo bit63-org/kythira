@@ -128,7 +128,9 @@ run_ioredis() {
     cd /opt/ioredis || return 1
     files=""
     for f in transaction pipeline watch-exec hgetall scan_stream string_numbers send_command \
-             autopipelining connection duplicate lazy_connect ready_check transformer; do
+             autopipelining connection duplicate lazy_connect ready_check transformer \
+             hexpire commands/hexpireat commands/hexpiretime commands/hpersist \
+             commands/hpttl commands/httl; do
         files="$files test/functional/$f.ts"
     done
     # shellcheck disable=SC2086
