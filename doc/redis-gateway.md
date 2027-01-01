@@ -1445,8 +1445,15 @@ and a replica below 10 never sees a group.
 - The group commands queue inside `MULTI`, where an `XREADGROUP` of
   streams on two groups reads and updates both in one transaction, and
   run in scripts, where `XREADGROUP`'s `BLOCK` never waits, as in Redis.
-- Not yet (task 40b): outside `MULTI` and scripts, `XREADGROUP` with
-  `BLOCK` answers at once instead of waiting.
+- `XREADGROUP` with `BLOCK` waits, as `XREAD` does, at the client's
+  gateway for an entry past the group's last-delivered ID: each new entry
+  serves one waiting consumer, a write to the key that adds no entry
+  serves none, and deleting the key or destroying the group answers
+  `NOGROUP`, as in Redis 7.4. Before a retry the gateway reads the group's
+  last-delivered ID and the stream's last ID, and tries again only when
+  there is something to deliver: an empty `XREADGROUP` still writes the
+  consumer's seen time, and that write would wake every other waiter on
+  the key in turn. So a consumer's seen time is when it started waiting.
 
 ## Serialization and key migration
 
