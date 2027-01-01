@@ -8,8 +8,11 @@
 // bound (five blocks, 200 subnets, 200 tables, 4,096 routes; 4,096
 // attached interfaces) encodes; the config key sorts before the map key;
 // a route to a detached interface stays in the config while the interface
-// leaves the map (so antikythera drops its traffic, `blackhole`); and
-// every state a random command sequence reaches encodes for every member.
+// leaves the map (so antikythera drops its traffic, `blackhole`); each
+// server's `SecurityPolicy` (task 17b) carries exactly the groups with a
+// local member, every member of the VPC and its own tracking, and sorts
+// between the config and the map; and every state a random command
+// sequence reaches encodes for every member.
 
 #define BOOST_TEST_MODULE ec2_network_frames_test
 #include <boost/test/unit_test.hpp>
@@ -17,6 +20,7 @@
 #include <kythira/ec2/ec2_network_frames.hpp>
 
 #include "proto/map_update.hpp"
+#include "proto/security_policy.hpp"
 #include "proto/vpc_config.hpp"
 
 #include <cstdint>
@@ -134,6 +138,26 @@ auto map_of(const net& n, std::uint64_t vpc, std::uint64_t server) -> p::MapUpda
     return *m;
 }
 
+auto policy_of(const net& n, std::uint64_t vpc, std::uint64_t server) -> p::SecurityPolicy {
+    const auto bytes = ec2::encode_security_policy_for(n.sm, n.rec(vpc), server, k_key);
+    BOOST_REQUIRE(bytes.has_value());
+    auto f = p::decode_security_policy(*bytes);
+    BOOST_REQUIRE(f.has_value());
+    return *f;
+}
+
+auto tcp_rule(std::uint64_t id, std::uint16_t port, std::uint32_t prefix, std::uint8_t length)
+    -> ec2::security_group_rule {
+    ec2::security_group_rule r;
+    r._id = id;
+    r._protocol = ec2::k_protocol_tcp;
+    r._from = port;
+    r._to = port;
+    r._prefix = v4route(prefix);
+    r._length = length;
+    return r;
+}
+
 }  // namespace
 
 BOOST_AUTO_TEST_CASE(frames_decode_to_what_the_group_holds) {
@@ -196,8 +220,10 @@ BOOST_AUTO_TEST_CASE(frames_decode_to_what_the_group_holds) {
 BOOST_AUTO_TEST_CASE(the_config_key_sorts_before_the_map_key) {
     for (const std::uint32_t vni : {1U, 4096U, 99999U, 16777215U}) {
         const auto config = ec2::network_frame_key(vni, "config");
+        const auto groups = ec2::network_frame_key(vni, "groups");
         const auto map = ec2::network_frame_key(vni, "map");
-        BOOST_TEST((config < map));
+        BOOST_TEST((config < groups));
+        BOOST_TEST((groups < map));
     }
     BOOST_TEST(ec2::default_domain("us-west-2") == "us-west-2.compute.internal");
 }
@@ -362,6 +388,8 @@ BOOST_AUTO_TEST_CASE(every_reachable_state_encodes) {
                     BOOST_REQUIRE(f.config_version == rec._config_version);
                     const auto m = map_of(n, v._vpc_id, server);
                     BOOST_REQUIRE(m.map_version == rec._map_version);
+                    BOOST_REQUIRE(policy_of(n, v._vpc_id, server).policy_version ==
+                                  rec._policy_version);
                     // Every mapped interface's subnet is in the config.
                     for (const auto& e : m.entries) {
                         BOOST_REQUIRE(std::ranges::any_of(
@@ -371,4 +399,121 @@ BOOST_AUTO_TEST_CASE(every_reachable_state_encodes) {
             }
         }
     }
+}
+
+BOOST_AUTO_TEST_CASE(each_server_gets_the_groups_of_its_interfaces) {
+    net n;
+    auto v = ec2::create_vpc_command{k_account, n.id(), 7000, n.id(), {ip(10, 0, 0, 0), 16}};
+    v._ipv6 = ec2::ipv6_block{n.id(), v6({0xfd, 0x4b, 0x59, 0, 0, 3, 0})};
+    v._main_table_id = n.id();
+    v._main_association_id = n.id();
+    v._default_group_id = n.id();
+    v._default_rule_ids = {n.id(), n.id(), n.id()};
+    n.must(v);
+    const auto subnet = n.subnet(v._vpc_id, {ip(10, 0, 1, 0), 24});
+    const auto group = [&](std::string name) {
+        ec2::create_security_group_command c;
+        c._account = k_account;
+        c._group_id = n.id();
+        c._vpc_id = v._vpc_id;
+        c._name = std::move(name);
+        c._description = "test";
+        c._egress_rule_id = n.id();
+        n.must(c);
+        return c._group_id;
+    };
+    const auto web = group("web");
+    const auto db = group("db");
+    auto icmp = tcp_rule(n.id(), 0, 0, 0);
+    icmp._protocol = ec2::k_protocol_icmp;
+    icmp._from = 8;
+    icmp._to = -1;
+    auto from_web = tcp_rule(n.id(), 5432, 0, 0);
+    from_web._family = ec2::k_peer_group;
+    from_web._prefix = {};
+    from_web._peer_group = web;
+    n.must(ec2::authorize_rules_command{
+        k_account, web, {tcp_rule(n.id(), 443, ip(10, 1, 0, 0), 16), icmp}, {}});
+    n.must(ec2::authorize_rules_command{k_account, db, {from_web}, {}});
+    // One interface of each group, on servers 1 and 2; a third in the
+    // default group, detached.
+    const auto make = [&](std::vector<std::uint64_t> groups) {
+        ec2::create_interface_command c{
+            k_account, n.id(), subnet, 0x02'4b'59'00'10'00ULL + n.next_id, "", {}, 0};
+        c._groups = std::move(groups);
+        n.must(c);
+        return c._interface_id;
+    };
+    const auto a = make({web});
+    const auto b = make({db});
+    const auto c = make({});
+    auto* rec = n.sm.find_interface(a);
+    BOOST_REQUIRE(rec != nullptr);
+    n.attach(a, 100, 1);
+    n.attach(b, 101, 2);
+    {
+        ec2::set_interface_groups_command t;
+        t._account = k_account;
+        t._interface_id = a;
+        t._tracking = ec2::connection_tracking{600, 120, 45};
+        n.must(t);
+    }
+    const auto one = policy_of(n, v._vpc_id, 1);
+    BOOST_TEST(one.server_id == 1U);
+    BOOST_TEST(one.vni == 7000U);
+    BOOST_TEST(one.policy_version == n.rec(v._vpc_id)._policy_version);
+    BOOST_REQUIRE(one.groups.size() == 1U);
+    BOOST_TEST(one.groups.front().group_id == web);
+    // 443 from 10.1/16 and ICMP echo (any code) in; all protocols out.
+    const auto& in = one.groups.front().inbound;
+    BOOST_REQUIRE(in.size() == 2U);
+    BOOST_TEST(in.at(0).protocol == p::security_protocol_icmp);
+    BOOST_TEST(in.at(0).from == 8U);
+    BOOST_TEST(in.at(0).to == p::security_icmp_any);
+    BOOST_TEST(in.at(1).protocol == p::security_protocol_tcp);
+    BOOST_TEST(in.at(1).from == 443U);
+    BOOST_TEST(in.at(1).length == 16U);
+    BOOST_TEST(std::to_integer<unsigned>(in.at(1).peer.at(1)) == 1U);
+    BOOST_REQUIRE(one.groups.front().outbound.size() == 1U);
+    BOOST_TEST(one.groups.front().outbound.front().all_protocols());
+    // Both attached members, with their groups; only a's tracking.
+    BOOST_REQUIRE(one.members.size() == 2U);
+    BOOST_TEST(one.members.at(0).nic_id == a);
+    BOOST_TEST(one.members.at(1).nic_id == b);
+    BOOST_TEST(one.members.at(1).groups == std::vector<std::uint64_t>{db});
+    BOOST_REQUIRE(one.tracking.size() == 1U);
+    BOOST_TEST(one.tracking.front().nic_id == a);
+    BOOST_TEST(one.tracking.front().tcp_established == 600U);
+    BOOST_TEST(one.tracking.front().udp == 45U);
+    // Server 2 gets db, its peer rule naming web, and the default
+    // tracking.
+    const auto two = policy_of(n, v._vpc_id, 2);
+    BOOST_REQUIRE(two.groups.size() == 1U);
+    BOOST_TEST(two.groups.front().group_id == db);
+    BOOST_REQUIRE(two.groups.front().inbound.size() == 1U);
+    BOOST_TEST(two.groups.front().inbound.front().peer_group() == web);
+    BOOST_TEST(two.groups.front().inbound.front().from == 5432U);
+    BOOST_TEST(two.tracking.front().tcp_established == p::default_tcp_established_timeout);
+    // The map marks both enforced; c joins the default group when
+    // attached, and server 1 then carries that group too.
+    const auto m = map_of(n, v._vpc_id, 1);
+    BOOST_REQUIRE(m.entries.size() == 2U);
+    BOOST_TEST(m.entries.at(0).security_groups_enforced);
+    BOOST_TEST(m.entries.at(1).security_groups_enforced);
+    n.attach(c, 102, 1);
+    const auto after = policy_of(n, v._vpc_id, 1);
+    BOOST_TEST(after.policy_version > one.policy_version);
+    BOOST_REQUIRE(after.groups.size() == 2U);
+    BOOST_TEST(after.groups.at(0).group_id == v._default_group_id);
+    BOOST_TEST(after.groups.at(0).outbound.size() == 2U);  // 0.0.0.0/0 and ::/0
+    BOOST_TEST(after.members.size() == 3U);
+}
+
+BOOST_AUTO_TEST_CASE(a_vpc_from_before_security_groups_has_no_policy) {
+    net n;
+    const auto v = n.vpc({ip(10, 0, 0, 0), 16});
+    auto copy = n.rec(v._vpc_id);
+    copy._policy_version = 0;
+    BOOST_TEST(!ec2::build_security_policy(n.sm, copy, 1, k_key).has_value());
+    BOOST_TEST(!ec2::encode_security_policy_for(n.sm, copy, 1, k_key).has_value());
 }

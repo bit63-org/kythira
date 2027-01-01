@@ -750,9 +750,21 @@ is one PR unless noted.
     `CreateNetworkInterface`, `groupSet` and the `group-id` /
     `group-name` filters on interfaces, and the per-account count of
     2,500 groups a region. Prefix lists, peers in other accounts and rule
-    tags answer `UnsupportedOperation`. Still open: `RunInstances`'
-    groups (task 13), `SecurityPolicy` frames and the enforcement bit in
-    `MapUpdate`, the conntrack allowance per instance type, and metering.
+    tags answer `UnsupportedOperation`.
+  - Part done (January 1, 2027): the frames (`ec2_network_frames.hpp`,
+    `ec2_network_publisher.hpp`): each member server's `SecurityPolicy`
+    at the VPC's policy version, with the groups that have an enforced
+    interface on it (rules inbound then outbound, sorted by their encoded
+    bytes), every attached enforced member of the VPC with its groups, and
+    the server's own tracking settings; the publisher stores it under
+    `n/<vni>/groups`, which the outbox sends after the config and before
+    the map, and `MapUpdate` now sets the enforcement bit on every
+    interface the API made (those from before security groups stay
+    unenforced). Tested against antikythera's `security_policy` codec.
+    Still open: `RunInstances`' groups (task 13), the conntrack allowance
+    per instance type, `security_usage` and its counters (metering), and
+    the policy-before-mapping order across a move, which needs task 13's
+    move workflow.
 
 - [ ] 18. Client suites in CI
   - CLI, boto3, the Java, Go and JavaScript SDKs, Terraform's AWS
