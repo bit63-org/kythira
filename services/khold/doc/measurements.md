@@ -72,6 +72,34 @@ and QD1 random writes from 190 to 483 IOPS. Deep-queue random reads
 nearly doubled. 1 MiB writes did not move: they are bound elsewhere
 (see below).
 
+### Many volumes at once (2027-01-01)
+
+`run.sh bench` now also runs the queue-depth-32 rows on four volumes
+(`KHOLD_BENCH_VOLUMES`), each with its own two groups on the same three
+servers and its own initiator, all four measured at once. The row sums
+IOPS and MiB/s and gives the worst volume's p50 and p99. The co-located
+rows of the same run, one volume, beside them (4-second windows):
+
+| layout | pattern | io KiB | qd | IOPS | MiB/s | p50 us | p99 us |
+|---|---|---|---|---|---|---|---|
+| co-located | randread | 4 | 32 | 4362 | 17.0 | 7306 | 11531 |
+| co-located | randwrite | 4 | 32 | 947 | 3.7 | 31174 | 74624 |
+| co-located | seqread | 1024 | 32 | 364 | 363.8 | 90003 | 154548 |
+| co-located | seqwrite | 1024 | 32 | 39 | 39.2 | 580718 | 1082363 |
+| 4 volumes | randread | 4 | 32 | 6576 | 25.7 | 19526 | 31954 |
+| 4 volumes | randwrite | 4 | 32 | 934 | 3.6 | 136763 | 228076 |
+| 4 volumes | seqread | 1024 | 32 | 316 | 315.5 | 378507 | 582872 |
+| 4 volumes | seqwrite | 1024 | 32 | 36 | 35.8 | 1578288 | 3335439 |
+
+Four volumes share what one gets rather than adding to it: random
+reads gain half again, random writes stay where one volume's are, and
+each volume's latency grows about fourfold. On one four-core host the
+three servers, four initiators and the runtime share the same cores,
+so these rows show that many volumes run side by side correctly and
+fairly, not what separate servers would carry. The co-located 1 MiB
+write row moves between about 40 and 100 MiB/s from run to run on this
+host, so compare rows over several runs, not one.
+
 ## Not done yet in task 24
 
 - Pipelined replication. Kythira Raft keeps one entry-carrying
@@ -93,9 +121,8 @@ nearly doubled. 1 MiB writes did not move: they are bound elsewhere
 
 ## Not measured yet
 
-- Many volumes at once, and khold beside hold on the same hosts: the
-  harness runs one khold volume; hold rows need a hold node in the
-  cluster scenario.
+- khold beside hold on the same hosts: hold rows need a hold node in
+  the cluster scenario.
 - 1 GbE and 25 GbE hardware rows: they need Clark's go per run.
 - The default stripe unit (design open question 1) and whether a
   25 GbE `provisioned` volume needs `G` ≥ 3 are settled from hardware
