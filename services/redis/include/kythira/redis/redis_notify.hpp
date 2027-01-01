@@ -120,15 +120,18 @@ inline constexpr std::string_view k_setting = "notify-keyspace-events";
     return flags;
 }
 
-/// Redis's `keyspaceEventsFlagsToString`: what `CONFIG GET` answers.
+/// Redis's `keyspaceEventsFlagsToString`: what `CONFIG GET` answers. `n`
+/// is printed among the classes, so `A` (which does not include it) hides
+/// it, and it comes before `K` and `E`.
 [[nodiscard]] inline auto format_flags(std::uint32_t flags) -> std::string {
     std::string out;
     if ((flags & k_all) == k_all) {
         out += 'A';
     } else {
         constexpr std::pair<std::uint32_t, char> classes[] = {
-            {generic, 'g'}, {string, '$'},  {list, 'l'},    {set, 's'},    {hash, 'h'},
-            {zset, 'z'},    {expired, 'x'}, {evicted, 'e'}, {stream, 't'}, {module, 'd'}};
+            {generic, 'g'}, {string, '$'}, {list, 'l'},    {set, 's'},
+            {hash, 'h'},    {zset, 'z'},   {expired, 'x'}, {evicted, 'e'},
+            {stream, 't'},  {module, 'd'}, {new_key, 'n'}};
         for (const auto& [bit, letter] : classes) {
             if ((flags & bit) != 0) {
                 out += letter;
@@ -143,9 +146,6 @@ inline constexpr std::string_view k_setting = "notify-keyspace-events";
     }
     if ((flags & key_miss) != 0) {
         out += 'm';
-    }
-    if ((flags & new_key) != 0) {
-        out += 'n';
     }
     return out;
 }

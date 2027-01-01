@@ -40,7 +40,10 @@ BOOST_AUTO_TEST_CASE(flags_parse_and_print_as_redis_does, *boost::unit_test::tim
     BOOST_CHECK(!parse_flags("KEq").has_value());
     BOOST_CHECK_EQUAL(format_flags(*parse_flags("KEA")), "AKE");
     BOOST_CHECK_EQUAL(format_flags(*parse_flags("Elg$")), "g$lE");
-    BOOST_CHECK_EQUAL(format_flags(*parse_flags("nmKx")), "xKmn");
+    // Redis prints `n` among the classes, before K and E (7.4 answers
+    // "xnKm" here), and `A` hides it.
+    BOOST_CHECK_EQUAL(format_flags(*parse_flags("nmKx")), "xnKm");
+    BOOST_CHECK_EQUAL(format_flags(*parse_flags("An")), "A");
     // Every class letter spelled out is A.
     BOOST_CHECK_EQUAL(format_flags(*parse_flags("g$lshzxetdK")), "AK");
     BOOST_CHECK_EQUAL(format_flags(0), "");
