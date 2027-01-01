@@ -91,6 +91,8 @@ inline auto sim_config(kythira::raft_configuration& cfg) -> void {
     cfg._read_lease = true;
     cfg._clock_drift_bound = 25ms;
     cfg._member_deadline = 200ms;
+    // Pipelined replication, as khold_node runs it (task 24).
+    cfg._max_appends_in_flight = 2;
     // A snapshot here is a few hundred bytes of group state (the payloads
     // stay in the store), so a reply lost to a cut must not hold the
     // transfer, and with it every later one to that follower, for the

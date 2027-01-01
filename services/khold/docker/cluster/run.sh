@@ -185,6 +185,12 @@ fi
 # Snapshot mode: the S3 stand-in by name, anonymous (it checks no
 # signature), and snapshot ops in a directory beside each node's layouts.
 snapshot_env=()
+# Passed through for before/after bench rows: KYTHIRA_KHOLD_APPENDS_IN_FLIGHT=1
+# runs the nodes without pipelined replication (task 24).
+tuning_env=()
+if [[ -n "${KYTHIRA_KHOLD_APPENDS_IN_FLIGHT:-}" ]]; then
+    tuning_env=(-e KYTHIRA_KHOLD_APPENDS_IN_FLIGHT="$KYTHIRA_KHOLD_APPENDS_IN_FLIGHT")
+fi
 if [[ "$mode" == snapshot ]]; then
     printf 'endpoint = http://%s-s3:9000\nbucket = snaps\nprefix = khold\n' "$prefix" \
         >"$work/store.conf"
@@ -218,6 +224,7 @@ start_node() {
         -e KYTHIRA_KHOLD_REPORT_DIR="/work/reports/$n" \
         -e KYTHIRA_KHOLD_BIND=0.0.0.0 \
         "${snapshot_env[@]}" \
+        "${tuning_env[@]}" \
         "$image" sh -c "until [ -s /work/pki/node-$n.key ]; do sleep 0.2; done
             trap 'kill -TERM \$pid 2>/dev/null; exit 0' TERM
             while :; do

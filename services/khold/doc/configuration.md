@@ -37,6 +37,7 @@ under `KYTHIRA_NODE_DATA_DIR`.
 | `KYTHIRA_KHOLD_MEMBER_DEADLINE_MS` | how long a leader waits for a data member before recording it lagging | `1000` |
 | `KYTHIRA_KHOLD_RPC_TIMEOUT_MS` | Raft RPC timeout | `500` |
 | `KYTHIRA_KHOLD_CLONE_CUT_TIMEOUT_MS` | how long a clone cut's prepare holds acknowledgements for its commit | `100` |
+| `KYTHIRA_KHOLD_APPENDS_IN_FLIGHT` | AppendEntries batches a group leader keeps in flight to each follower before the first reply (pipelined replication); `1` sends one and waits | `2` |
 | `KYTHIRA_KHOLD_SCRUB` | scrub replicas (`0` turns it off) | `1` |
 
 The layout carries the timings the controller wants (member deadline,

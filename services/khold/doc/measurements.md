@@ -100,24 +100,74 @@ fairly, not what separate servers would carry. The co-located 1 MiB
 write row moves between about 40 and 100 MiB/s from run to run on this
 host, so compare rows over several runs, not one.
 
+### Pipelined replication (2027-01-01, task 24)
+
+The Raft core can keep several AppendEntries batches in flight to a
+follower (`raft_configuration::_max_appends_in_flight`), and khold_node
+sets 2 (`KYTHIRA_KHOLD_APPENDS_IN_FLIGHT`). A batch is only sent behind
+a full one (100 entries or 4 MiB), so small writes still coalesce into
+one batch per round trip. Queue-depth-32 write rows by window, one run
+each, 4-second windows:
+
+| layout | window | pattern | io KiB | qd | IOPS | MiB/s | p50 us | p99 us |
+|---|---|---|---|---|---|---|---|---|
+| co-located | 1 | randwrite | 4 | 32 | 1046 | 4.1 | 22910 | 79337 |
+| co-located | 1 | seqwrite | 1024 | 32 | 61 | 61.0 | 429226 | 760591 |
+| split | 1 | randwrite | 4 | 32 | 815 | 3.2 | 33298 | 87714 |
+| split | 1 | seqwrite | 1024 | 32 | 71 | 70.8 | 364494 | 690346 |
+| co-located | 2 | randwrite | 4 | 32 | 929 | 3.6 | 28319 | 82879 |
+| co-located | 2 | seqwrite | 1024 | 32 | 77 | 76.8 | 360788 | 633550 |
+| split | 2 | randwrite | 4 | 32 | 822 | 3.2 | 31378 | 102737 |
+| split | 2 | seqwrite | 1024 | 32 | 69 | 69.2 | 382949 | 846088 |
+| co-located | 4 | randwrite | 4 | 32 | 1045 | 4.1 | 23848 | 73440 |
+| co-located | 4 | seqwrite | 1024 | 32 | 76 | 75.8 | 308335 | 752550 |
+| split | 4 | randwrite | 4 | 32 | 941 | 3.7 | 26346 | 72518 |
+| split | 4 | seqwrite | 1024 | 32 | 69 | 69.2 | 403137 | 646615 |
+| co-located | 8 | randwrite | 4 | 32 | 1044 | 4.1 | 23308 | 72993 |
+| co-located | 8 | seqwrite | 1024 | 32 | 26 | 25.8 | 324419 | 1838696 |
+| split | 8 | randwrite | 4 | 32 | 944 | 3.7 | 27529 | 76710 |
+| split | 8 | seqwrite | 1024 | 32 | 18 | 18.0 | 353486 | 819223 |
+
+Without the full-batch rule the first version made things worse:
+windows of 4 and 8 sent every few 4 KiB writes as a request of their
+own, each synced apart on the follower; requests queued past khold's
+500 ms RPC timeout, retries reset connections, and split random writes
+fell to 28 IOPS. With the rule, 4 KiB writes are level at every
+window, and a window of 8 still loses on 1 MiB writes, where eight full
+4 MiB batches queue at a follower that applies one at a time. Windows
+of 2 and 4 gain on co-located 1 MiB writes, by about a quarter in this
+run, but that is inside this host's run-to-run spread for that row (40
+to 100 MiB/s); the loopback has almost no round trip to hide. 2 is the
+default because it never lost and keeps the queue at a follower short;
+the 25 GbE rows are where the window is settled.
+
 ## Not done yet in task 24
 
-- Pipelined replication. Kythira Raft keeps one entry-carrying
-  AppendEntries in flight per follower (`_append_in_flight` in
-  `include/raft/raft.hpp`), so deep write queues wait on one round trip
-  per batch; QD32 random writes stay near 830 IOPS. Pipelining is a
-  change to the shared Raft core and is left for its own piece of work.
 - 1 MiB writes run at about 18 MiB/s per stream. A stack sample of the
   nodes during the run shows them mostly idle (waiting on peers), so the
   cost is round trips, not CPU; a per-hop trace is the next step.
+
+Both items below wait for the first 25 GbE hardware rows, which show
+whether either matters (decided 2027-01-01; can be reversed).
+
 - `io_uring` scatter-gather: the block store already writes each part
   with one `pwrite` for the data and one for its entries, so there is
-  nothing to gather on the write path today; `io_uring` matters once
-  many parts are in flight per drive, which needs the pipelining above.
+  nothing to gather on the write path today. It matters once many
+  parts are in flight per drive, which needs the store's apply path to
+  submit writes asynchronously (it applies one part at a time on the
+  node's driving thread), a completion path back into the group, a
+  `preadv`/`pwritev` fallback where io_uring is missing or refused
+  (containers often refuse it), and `liburing` as a QUIET optional
+  dependency (`KYTHIRA_HAS_LIBURING`, `DEPENDENCIES.md`).
 - Kernel TLS: the hold listener and the forward link use Boost.Asio's
   SSL stream, which runs OpenSSL over memory BIOs, so OpenSSL's kTLS
-  (which needs a socket BIO) cannot engage. Using it means a socket-BIO
-  stream for the hold wire.
+  (which needs a socket BIO and `SSL_OP_ENABLE_KTLS`) cannot engage.
+  Using it means a stream for the hold wire that gives OpenSSL the
+  socket itself and waits on readiness through Asio, falling back to
+  user-space TLS when the kernel has no `tls` ULP
+  (`/proc/sys/net/ipv4/tcp_available_ulp`; the cloud build container has none, so
+  only hardware hosts can test it), and NIC offload only where the
+  card supports it.
 
 ## Not measured yet
 

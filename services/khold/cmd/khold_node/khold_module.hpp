@@ -175,6 +175,9 @@ struct khold_options {
     std::chrono::milliseconds member_deadline{std::chrono::milliseconds{1000}};
     std::chrono::milliseconds rpc_timeout{std::chrono::milliseconds{500}};
     std::chrono::milliseconds clone_cut_timeout{std::chrono::milliseconds{100}};
+    // Batches a group leader keeps in flight to each follower (pipelined
+    // replication, raft_configuration::max_appends_in_flight); 1 turns it off.
+    std::size_t appends_in_flight{2};
     bool scrub{true};
     kythira::log_level log_level{kythira::log_level::warning};
 };
@@ -195,6 +198,7 @@ struct khold_options {
            "  KYTHIRA_KHOLD_ELECTION_MIN_MS, _ELECTION_MAX_MS, _HEARTBEAT_MS,\n"
            "  KYTHIRA_KHOLD_MEMBER_DEADLINE_MS, _RPC_TIMEOUT_MS  group Raft timings\n"
            "  KYTHIRA_KHOLD_CLONE_CUT_TIMEOUT_MS  a clone cut's prepare hold      [100]\n"
+           "  KYTHIRA_KHOLD_APPENDS_IN_FLIGHT  batches in flight per follower   [2]\n"
            "  KYTHIRA_KHOLD_SCRUB              scrub replicas (0 to turn off)   [1]\n";
 }
 
@@ -326,6 +330,12 @@ inline auto flag(std::string_view name, std::string_view text) -> bool {
     ms("KYTHIRA_KHOLD_MEMBER_DEADLINE_MS", o.member_deadline);
     ms("KYTHIRA_KHOLD_RPC_TIMEOUT_MS", o.rpc_timeout);
     ms("KYTHIRA_KHOLD_CLONE_CUT_TIMEOUT_MS", o.clone_cut_timeout);
+    if (const auto v = env("KYTHIRA_KHOLD_APPENDS_IN_FLIGHT")) {
+        o.appends_in_flight = detail::number<std::size_t>("KYTHIRA_KHOLD_APPENDS_IN_FLIGHT", *v);
+        if (o.appends_in_flight == 0) {
+            throw std::invalid_argument("KYTHIRA_KHOLD_APPENDS_IN_FLIGHT must be at least 1");
+        }
+    }
     if (o.election_max <= o.election_min) {
         throw std::invalid_argument(
             "KYTHIRA_KHOLD_ELECTION_MAX_MS must exceed KYTHIRA_KHOLD_ELECTION_MIN_MS");
@@ -697,6 +707,9 @@ private:
         cfg.config._read_lease = true;
         cfg.config._commit_rule = kythira::commit_rule::all_in_sync;
         cfg.config._member_deadline = _opt.member_deadline;
+        // Pipelined replication: a deep write queue no longer waits a round
+        // trip per batch (task 24).
+        cfg.config._max_appends_in_flight = _opt.appends_in_flight;
         // A lost InstallSnapshot reply must not stall a rebuild for the 30 s
         // default (task 10c).
         cfg.config._install_snapshot_timeout = std::chrono::milliseconds{5000};
