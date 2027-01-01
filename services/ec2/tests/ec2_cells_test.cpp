@@ -11,6 +11,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/ec2/ec2_cells.hpp>
+#include <kythira/ec2/ec2_node_options.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -341,4 +342,57 @@ BOOST_AUTO_TEST_CASE(an_empty_grant_is_no_grant) {
     BOOST_TEST(!s.take(id_kind::volume).has_value());
     ec2::cell_id_supply none(1, {}, {});
     BOOST_TEST(!none.take(id_kind::volume).has_value());
+}
+
+// ---- ec2_node's options ----------------------------------------------------------
+
+namespace {
+
+auto options(std::map<std::string, std::string> vars)
+    -> std::variant<ec2::ec2_node_options, std::string> {
+    vars.emplace("EC2_STATIC_KEYS_FILE", "unused");
+    vars.emplace("EC2_ALLOW_PLAINTEXT", "on");
+    return ec2::ec2_node_options_from_env(
+        [vars = std::move(vars)](std::string_view name) -> std::optional<std::string> {
+            const auto it = vars.find(std::string(name));
+            return it == vars.end() ? std::nullopt : std::optional<std::string>(it->second);
+        });
+}
+
+auto refusal(std::map<std::string, std::string> vars) -> std::string {
+    const auto r = options(std::move(vars));
+    const auto* why = std::get_if<std::string>(&r);
+    return why == nullptr ? std::string() : *why;
+}
+
+}  // namespace
+
+// Requirement 1.5: no setting is the one-cell layout; EC2_CELL_ID names
+// this node's cell.
+BOOST_AUTO_TEST_CASE(node_options_name_the_cell) {
+    const auto plain = std::get<ec2::ec2_node_options>(options({}));
+    BOOST_TEST(!plain._cell.has_value());
+    BOOST_TEST(plain._roles.combined());
+    BOOST_TEST((plain.placement() == ec2::cell_placement{}));
+
+    const auto seven = std::get<ec2::ec2_node_options>(
+        options({{"EC2_CELL_ID", "7"}, {"KYTHIRA_EC2_ROLES", "cell,regional"}}));
+    BOOST_TEST((seven._cell == std::optional<ec2::cell_id>{7}));
+    BOOST_TEST(seven.placement()._cell == 7U);
+    const auto top = std::get<ec2::ec2_node_options>(options({{"EC2_CELL_ID", "16777215"}}));
+    BOOST_TEST((top._cell == std::optional<ec2::cell_id>{ec2::k_max_cell}));
+}
+
+BOOST_AUTO_TEST_CASE(node_options_refuse_bad_cells_and_split_roles) {
+    for (const auto* bad : {"-1", "16777216", "x", "", "7 "}) {
+        BOOST_TEST(refusal({{"EC2_CELL_ID", bad}}).find("EC2_CELL_ID") != std::string::npos, bad);
+    }
+    BOOST_TEST(refusal({{"KYTHIRA_EC2_ROLES", "bogus"}}).find("KYTHIRA_EC2_ROLES") !=
+               std::string::npos);
+    // Either set alone waits for the cells' internal listener.
+    for (const auto* alone : {"regional", "cell"}) {
+        BOOST_TEST(
+            refusal({{"KYTHIRA_EC2_ROLES", alone}}).find("both role sets") != std::string::npos,
+            alone);
+    }
 }

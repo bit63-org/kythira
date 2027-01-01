@@ -45,6 +45,7 @@ struct groups {
     ec2::local_data_group catalog{ec2::group_kind::catalog};
     ec2::local_signer local;
     ec2::signer* signer = nullptr;
+    std::optional<ec2::cell_id> cell;  ///< EC2_CELL_ID, unset by default
 
     groups() {
         BOOST_REQUIRE(local.add("k1", ec2::test::fixed<32>(ec2::test::rfc_test1_secret)));
@@ -52,10 +53,13 @@ struct groups {
     }
 
     auto admin(const json::object& o) -> std::pair<unsigned, json::object> {
-        const ec2::admin_context ctx{
-            ._servers = &servers, ._catalog = &catalog, ._signer = signer, ._now_ms = [] {
-                return std::int64_t{1000};
-            }};
+        const ec2::admin_context ctx{._servers = &servers,
+                                     ._catalog = &catalog,
+                                     ._signer = signer,
+                                     ._now_ms = [] { return std::int64_t{1000}; },
+                                     ._client = {},
+                                     ._add_storage_server = {},
+                                     ._cell = cell};
         const auto a = ec2::serve_admin(ctx, json::serialize(o));
         BOOST_TEST_INFO(a._body);
         return {a._status, json::parse(a._body).as_object()};
@@ -132,6 +136,23 @@ BOOST_AUTO_TEST_CASE(servers_register_and_describe) {
     BOOST_TEST(g.admin({{"Op", "Reinstate"}, {"Server", s7}}).first == 200U);
     BOOST_TEST(
         (ec2::server_group_reader(g.servers)(s7)->_status == ec2::server_status::registered));
+}
+
+// fleet-cells Requirement 1.5: a cell's node manages only its own cell's
+// servers; without EC2_CELL_ID every server is the node's.
+BOOST_AUTO_TEST_CASE(a_cell_refuses_another_cells_server) {
+    groups g;
+    g.cell = 2;
+    const auto [st, body] = g.admin(register_7());  // Cell 1
+    BOOST_TEST(st == 409U);
+    BOOST_TEST(body.at("Error").as_string() == "WrongCell");
+    BOOST_TEST(!ec2::server_group_reader(g.servers)(s7).has_value());
+    g.cell = 1;
+    BOOST_TEST(g.admin(register_7()).first == 200U);
+    g.cell.reset();
+    auto moved = register_7();
+    moved["Cell"] = 5;
+    BOOST_TEST(g.admin(moved).first == 200U);
 }
 
 BOOST_AUTO_TEST_CASE(bad_admin_calls_are_refused) {

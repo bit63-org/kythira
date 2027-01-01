@@ -28,7 +28,17 @@
 /// | `EC2_MAX_BODY_BYTES` | 1 MiB | the largest request body |
 /// | `EC2_VOLUME_BACKENDS` | `hold` for both classes | `class=backend,...` (ec2_volume_classes.hpp)
 /// |
+/// | `KYTHIRA_EC2_ROLES` | `regional,cell` | the role sets (ec2_cells.hpp); both, for now |
+/// | `EC2_CELL_ID` | unset: every server | this node's cell, 0 to 16777215 |
+///
+/// `KYTHIRA_EC2_ROLES` takes `regional`, `cell` or both, but a node runs
+/// both for now: a regional-only or cell-only node needs the cells'
+/// internal listener for routed calls (fleet-cells task 2), which is not
+/// built, so either alone is refused rather than started half working.
+/// `EC2_CELL_ID` makes RegisterServer refuse servers of other cells
+/// (Requirement 1.5).
 
+#include <kythira/ec2/ec2_cells.hpp>
 #include <kythira/ec2/ec2_region.hpp>
 #include <kythira/ec2/ec2_volume_classes.hpp>
 
@@ -59,6 +69,16 @@ struct ec2_node_options {
     std::uint64_t _max_body_bytes = std::uint64_t{1024} * 1024;
     /// Each volume class's block backend (khold-block-service task 21).
     volume_backend_classes _volume_backends;
+    /// The role sets this node runs (fleet-cells task 2).
+    ec2_roles _roles;
+    /// This node's cell (fleet-cells task 1); unset is the one-cell layout,
+    /// cell 0 managing every server.
+    std::optional<cell_id> _cell;
+
+    /// Where this node sits.
+    [[nodiscard]] auto placement() const -> cell_placement {
+        return {._cell = _cell.value_or(k_default_cell), ._roles = _roles};
+    }
 };
 
 /// Reads one variable; nullopt when unset.
@@ -212,6 +232,28 @@ namespace node_options_detail {
                 *v + "'");
         }
         o._volume_backends = *classes;
+    }
+    if (const auto v = env("KYTHIRA_EC2_ROLES")) {
+        const auto roles = parse_ec2_roles(*v);
+        if (!roles) {
+            return std::string(
+                "KYTHIRA_EC2_ROLES must name regional, cell or both (comma-separated), got '" + *v +
+                "'");
+        }
+        if (!roles->combined()) {
+            return std::string("KYTHIRA_EC2_ROLES=" + *v +
+                               ": a node runs both role sets (regional,cell) until the cells' "
+                               "internal listener exists");
+        }
+        o._roles = *roles;
+    }
+    if (const auto v = env("EC2_CELL_ID")) {
+        const auto n = parse_u64(*v);
+        if (!n || *n > k_max_cell) {
+            return std::string("EC2_CELL_ID must be a cell number from 0 to " +
+                               std::to_string(k_max_cell) + ", got '" + *v + "'");
+        }
+        o._cell = static_cast<cell_id>(*n);
     }
     return o;
 }
