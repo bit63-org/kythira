@@ -2471,10 +2471,12 @@ auto redis_front_end<Host, Logger, Metrics>::handle_command(session& s, const re
             "write",       "readonly",   "denyoom",      "admin",   "noscript",
             "loading",     "stale",      "skip_slowlog", "fast",    "no_auth",
             "movablekeys", "allow_busy", "no_multi",     "blocking"};
-        static constexpr std::array<std::string_view, 15> category_names = {
-            "@keyspace", "@read",      "@write",      "@set",         "@list",
-            "@hash",     "@string",    "@admin",      "@fast",        "@slow",
-            "@blocking", "@dangerous", "@connection", "@transaction", "@pubsub"};
+        // Redis lists a command's categories in its own category order
+        // (the order of ACL CAT), not this registry's bit order.
+        static constexpr std::array<std::string_view, 20> category_names = {
+            "keyspace", "read",   "write",       "set",       "sortedset",  "list",       "hash",
+            "string",   "bitmap", "hyperloglog", "geo",       "stream",     "pubsub",     "admin",
+            "fast",     "slow",   "blocking",    "dangerous", "connection", "transaction"};
         std::vector<std::string> flags;
         for (std::size_t i = 0; i < flag_names.size(); ++i) {
             if ((c.flags & (1U << i)) != 0U) {
@@ -2488,9 +2490,10 @@ auto redis_front_end<Host, Logger, Metrics>::handle_command(session& s, const re
             flags.push_back(w.simple_string("pubsub"));
         }
         std::vector<std::string> categories;
-        for (std::size_t i = 0; i < category_names.size(); ++i) {
-            if ((c.acl_categories & (1U << i)) != 0U) {
-                categories.push_back(w.simple_string(category_names[i]));
+        for (const auto name : category_names) {
+            if (const auto bit = parse_redis_acl_category(name);
+                bit && (c.acl_categories & *bit) != 0U) {
+                categories.push_back(w.simple_string("@" + std::string(name)));
             }
         }
         std::vector<std::string> key_specs;
