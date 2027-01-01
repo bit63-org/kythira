@@ -387,6 +387,13 @@ enum class acl_decision : std::uint8_t {
         upper_name == "BZMPOP") {
         return read | write;
     }
+    // XGROUP is a container with no flags of its own; every subcommand
+    // that names a key inserts, updates or deletes (Redis 7.4's key specs:
+    // CREATE and CREATECONSUMER `RW INSERT`, SETID `RW UPDATE`, DESTROY and
+    // DELCONSUMER `RW DELETE`), so it needs write access.
+    if (upper_name == "XGROUP") {
+        return write;
+    }
     const auto* info = find_redis_command(upper_name);
     if (info == nullptr) {
         return none;

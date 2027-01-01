@@ -369,6 +369,15 @@ BOOST_AUTO_TEST_CASE(read_and_write_scopes, *boost::unit_test::timeout(30)) {
     BOOST_CHECK(redis_acl::authorize(u, "EXISTS", {"other:a"}) == acl_decision::deny_key);
     BOOST_CHECK(redis_acl::authorize(u, "MGET", {"shared:a", "own:b"}) == acl_decision::allow);
     BOOST_CHECK(redis_acl::authorize(u, "MGET", {"shared:a", "inbox:b"}) == acl_decision::deny_key);
+    // XGROUP's keyed subcommands insert, update or delete (Redis 7.4 key
+    // specs `RW INSERT`/`UPDATE`/`DELETE`), so they need a write scope; a
+    // read scope alone is refused, though the container has no flags.
+    for (const char* sub : {"XGROUP|CREATE", "XGROUP|SETID", "XGROUP|DESTROY",
+                            "XGROUP|CREATECONSUMER", "XGROUP|DELCONSUMER"}) {
+        BOOST_CHECK_MESSAGE(redis_acl::authorize(u, sub, {"shared:a"}) == acl_decision::deny_key,
+                            sub);
+        BOOST_CHECK_MESSAGE(redis_acl::authorize(u, sub, {"inbox:a"}) == acl_decision::allow, sub);
+    }
 
     const auto all = only_user("read_only allkeys");
     BOOST_CHECK(redis_acl::authorize(all, "GET", {"anything"}) == acl_decision::allow);
