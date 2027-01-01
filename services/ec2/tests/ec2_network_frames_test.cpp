@@ -517,3 +517,57 @@ BOOST_AUTO_TEST_CASE(a_vpc_from_before_security_groups_has_no_policy) {
     BOOST_TEST(!ec2::build_security_policy(n.sm, copy, 1, k_key).has_value());
     BOOST_TEST(!ec2::encode_security_policy_for(n.sm, copy, 1, k_key).has_value());
 }
+
+BOOST_AUTO_TEST_CASE(gateways_and_their_routes_reach_the_config) {
+    net n;
+    const auto v = n.vpc({ip(10, 0, 0, 0), 16}, v6({0xfd, 0x4b, 0x59, 0, 0, 5, 0}));
+    const auto subnet = n.subnet(v._vpc_id, {ip(10, 0, 1, 0), 24});
+    const auto nic = n.interface(subnet);
+    n.attach(nic, 100, 1);
+    const auto igw = n.id();
+    const auto eigw = n.id();
+    n.must(ec2::attach_internet_gateway_command{k_account, v._vpc_id, igw});
+    n.must(ec2::create_egress_gateway_command{k_account, v._vpc_id, eigw, {}});
+    ec2::put_route_command four;
+    four._account = k_account;
+    four._table_id = v._main_table_id;
+    four._gateway_kind = ec2::route_target::internet_gateway;
+    four._gateway_id = igw;
+    n.must(four);
+    auto six = four;
+    six._family = 6;
+    six._gateway_kind = ec2::route_target::egress_only_internet_gateway;
+    six._gateway_id = eigw;
+    n.must(six);
+    const auto routes_to = [](const p::VpcConfigFrame& f, std::uint64_t target) {
+        for (const auto& t : f.tables) {
+            for (const auto& r : t.routes) {
+                if (r.target_nic == target) {
+                    return r.kind;
+                }
+            }
+        }
+        BOOST_FAIL("no route");
+        return p::RouteKind::local;
+    };
+    const auto f = config_of(n, v._vpc_id, 1);
+    BOOST_REQUIRE(f.gateways.size() == 2U);
+    BOOST_TEST(f.gateways.at(0).gateway_id == igw);
+    BOOST_TEST((f.gateways.at(0).kind == p::GatewayKind::igw));
+    BOOST_TEST((f.gateways.at(1).kind == p::GatewayKind::eigw));
+    BOOST_TEST((routes_to(f, igw) == p::RouteKind::igw));
+    BOOST_TEST((routes_to(f, eigw) == p::RouteKind::eigw));
+    // Gone gateways leave the frame; their routes still drop what they
+    // match, as interface routes to an ID no interface holds.
+    n.must(ec2::detach_internet_gateway_command{k_account, v._vpc_id, igw});
+    n.must(ec2::delete_egress_gateway_command{k_account, eigw});
+    const auto after = config_of(n, v._vpc_id, 1);
+    BOOST_TEST(after.config_version > f.config_version);
+    BOOST_TEST(after.gateways.empty());
+    BOOST_TEST((routes_to(after, igw) == p::RouteKind::nic));
+    BOOST_TEST((routes_to(after, eigw) == p::RouteKind::nic));
+    BOOST_TEST(after.gateway(igw) == nullptr);
+    const auto m = map_of(n, v._vpc_id, 1);
+    BOOST_TEST(std::ranges::none_of(
+        m.entries, [&](const auto& e) { return e.nic_id == igw || e.nic_id == eigw; }));
+}
