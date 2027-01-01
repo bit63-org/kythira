@@ -713,6 +713,9 @@ auto from_env() -> node_options {
     }
     g._slowlog_max_len =
         to_u64("KYTHIRA_REDIS_SLOWLOG_MAX_LEN", get_opt("KYTHIRA_REDIS_SLOWLOG_MAX_LEN", "128"));
+    g._latency_monitor_threshold_ms =
+        to_u64("KYTHIRA_REDIS_LATENCY_MONITOR_THRESHOLD_MS",
+               get_opt("KYTHIRA_REDIS_LATENCY_MONITOR_THRESHOLD_MS", "0"));
     g._allow_flush =
         to_bool("KYTHIRA_REDIS_ALLOW_FLUSH", get_opt("KYTHIRA_REDIS_ALLOW_FLUSH", "false"));
 #if defined(KYTHIRA_REDIS_GATEWAY_NO_DATA_TYPES)

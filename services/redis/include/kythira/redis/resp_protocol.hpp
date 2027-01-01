@@ -387,6 +387,19 @@ public:
         return out;
     }
 
+    /// A verbatim string of format `txt` in RESP3 (`=`), a bulk string in
+    /// RESP2: how Redis answers text meant for people (LOLWUT, LATENCY
+    /// DOCTOR).
+    [[nodiscard]] auto verbatim(std::string_view s) const -> std::string {
+        if (_version < 3) {
+            return bulk(s);
+        }
+        std::string out = "=" + std::to_string(s.size() + 4) + "\r\ntxt:";
+        out += s;
+        out += "\r\n";
+        return out;
+    }
+
     [[nodiscard]] auto bulk(std::span<const std::byte> s) const -> std::string {
         return bulk(std::string_view(reinterpret_cast<const char*>(s.data()), s.size()));
     }

@@ -63,6 +63,8 @@
 #include <kythira/redis/redis_migration_job.hpp>
 #include <kythira/redis/redis_bulk_copy.hpp>
 #include <kythira/redis/redis_psync.hpp>
+#include <kythira/redis/redis_latency.hpp>
+#include <kythira/redis/redis_lolwut.hpp>
 #include <kythira/redis/redis_change_feed.hpp>
 #include <kythira/redis/redis_feed_server.hpp>
 #include <kythira/redis/redis_rdb_export.hpp>
@@ -210,6 +212,10 @@ struct redis_gateway_config {
     /// `_slowlog_max_len` of them.
     std::int64_t _slowlog_slower_than_us = 10000;
     std::size_t _slowlog_max_len = 128;
+    /// `LATENCY` (task 45, Requirement 45.6): commands slower than this
+    /// many milliseconds are latency samples; 0, as Redis's default
+    /// `latency-monitor-threshold`, records none.
+    std::uint64_t _latency_monitor_threshold_ms = 0;
     /// `FLUSHDB` and `FLUSHALL` refuse unless this is on (task 13,
     /// Requirement 8.3): a typed accident on a shared cache is an outage.
     bool _allow_flush = false;
@@ -1222,6 +1228,10 @@ protected:
     auto handle_usage(session& s, const resp_command& cmd) -> std::string;
     auto handle_internal_usage(session& s, const resp_command& cmd) -> std::string;
     auto handle_memory(session& s, const resp_command& cmd) -> std::string;
+    /// `MEMORY STATS|DOCTOR|MALLOC-STATS|PURGE|HELP` (task 45).
+    auto memory_report(session& s, const std::string& sub) -> std::string;
+    /// This node's replicas' keys, keys with a deadline and value bytes.
+    [[nodiscard]] auto local_data_totals() -> std::tuple<std::size_t, std::size_t, std::size_t>;
     auto fetch_usage(session& s, const std::string& from, const std::optional<std::string>& to,
                      std::size_t depth, const std::string& delim, std::string& error)
         -> std::optional<redis_usage_page>;
@@ -1565,6 +1575,14 @@ protected:
                         const std::string& reply, std::chrono::steady_clock::duration elapsed)
         -> void;
     [[nodiscard]] auto commandstats_text() const -> std::string;
+    /// `LATENCY ...` (task 45, redis_latency.hpp).
+    auto handle_latency(session& s, const resp_command& cmd) -> std::string;
+    /// `LOLWUT [VERSION v] [args...]` (task 45, redis_lolwut.hpp).
+    auto handle_lolwut(session& s, const resp_command& cmd) -> std::string;
+    /// `WAITAOF numlocal numreplicas timeout` (task 45, D18).
+    auto handle_waitaof(session& s, const resp_command& cmd) -> std::string;
+    /// `INFO latencystats` lines (task 45).
+    [[nodiscard]] auto latencystats_text() const -> std::string;
     [[nodiscard]] auto errorstats_text() const -> std::string;
     /// `HELLO`'s `mode` and `INFO`'s `redis_mode`: `cluster` only in the
     /// Cluster protocol compatibility mode (redis-general-data-types
@@ -2165,6 +2183,8 @@ protected:
     std::shared_ptr<boost::asio::ssl::context> _forward_ssl_ctx;
     std::atomic<bool> _running{false};
     std::chrono::steady_clock::time_point _started_at{};
+    /// The same moment on the wall clock: `INFO persistence` rdb_last_save_time.
+    std::chrono::system_clock::time_point _started_at_wall{};
 
     /// `INFO commandstats` per registry command, by its place in
     /// `k_redis_commands`: lock-free, since every command passes here.
@@ -2173,8 +2193,14 @@ protected:
         std::atomic<std::uint64_t> _usec{0};
         std::atomic<std::uint64_t> _rejected{0};
         std::atomic<std::uint64_t> _failed{0};
+        /// `LATENCY HISTOGRAM` (task 45).
+        redis_latency::histogram _histogram;
     };
     std::array<command_tally, k_redis_commands.size()> _command_tallies{};
+    /// `LATENCY LATEST|HISTORY|GRAPH|DOCTOR|RESET` (task 45).
+    redis_latency::monitor _latency;
+    /// `MEMORY STATS` peak.allocated: the most it has reported.
+    std::atomic<std::uint64_t> _memory_peak{0};
     /// `INFO errorstats`: replies per error code (the error's first word).
     mutable std::mutex _errorstats_mutex;
     std::map<std::string, std::uint64_t, std::less<>> _errorstats;
@@ -2433,6 +2459,7 @@ private:
     using front_end::_logger;
     using front_end::_running;
     using front_end::_started_at;
+    using front_end::_started_at_wall;
     using front_end::_stats;
     using front_end::_tls_mutex;
     using front_end::audit;

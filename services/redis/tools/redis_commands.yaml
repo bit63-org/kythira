@@ -2839,4 +2839,51 @@ commands:
     path: W
     status: internal
     task: 42
+  # Task 45: the server surface.
+  - name: TIME
+    id: 317
+    group: server
+    since: 2.6.0
+    arity: 1
+    flags: [loading, stale, fast]
+    acl: [fast]
+    keys: [0, 0, 0]
+    path: L
+    tips: [nondeterministic_output]
+    status: shipped
+    task: 45
+  - name: LOLWUT
+    id: 318
+    group: server
+    since: 5.0.0
+    arity: -1
+    flags: [readonly, fast]
+    acl: [read, fast]
+    keys: [0, 0, 0]
+    path: L
+    status: shipped
+    task: 45
+  - name: LATENCY
+    id: 319
+    group: server
+    since: 2.8.13
+    arity: -2
+    flags: []
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: L
+    status: shipped
+    task: 45
+  - name: WAITAOF
+    id: 320
+    group: generic
+    since: 7.2.0
+    arity: 4
+    flags: [blocking]
+    acl: [slow, blocking, connection]
+    keys: [0, 0, 0]
+    path: L
+    tips: [request_policy:all_shards, response_policy:agg_min]
+    status: shipped
+    task: 45
 retired: []

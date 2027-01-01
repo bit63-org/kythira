@@ -188,6 +188,7 @@ The Redis front end:
 | `KYTHIRA_REDIS_RANGE_DELETE_KEYS` | `1000` | Most keys one log entry of `KYTHIRA.DELPREFIX` or a flush deletes (1 to 1000000); a larger range takes several entries |
 | `KYTHIRA_REDIS_SLOWLOG_SLOWER_THAN_US` | `10000` | Commands slower than this many microseconds go to `SLOWLOG`; negative disables it, `0` logs everything |
 | `KYTHIRA_REDIS_SLOWLOG_MAX_LEN` | `128` | Entries `SLOWLOG` keeps; the oldest is dropped past it |
+| `KYTHIRA_REDIS_LATENCY_MONITOR_THRESHOLD_MS` | `0` | Redis's `latency-monitor-threshold`: commands at least this many milliseconds long are `LATENCY` samples (event `command`, or `fast-command` for commands Redis flags fast); `0` records none |
 | `KYTHIRA_REDIS_MAX_SHARD_BYTES` | `1073741824` | Per-shard budget; over it the leader evicts least-recently-used keys (the LRU is the leader's own view and starts over on a leadership change). Under snapshot isolation it counts each key's newest value, not the older versions waiting for garbage collection. A cluster that is a replica (`REPLICAOF`) never evicts, as a Redis replica ignores `maxmemory` by default |
 | `KYTHIRA_REDIS_SWEEP_BATCH` | `1024` | Expired keys removed per sweep command |
 | `KYTHIRA_REDIS_IMMUTABLE_VALUES` | `true` | A `SET` to an existing key with different bytes is refused. sccache keys are content hashes, so a conflicting write is a corrupted client, not an update |
@@ -896,7 +897,7 @@ destination first), which cluster clients ask before
 | hyperloglog | ‡ `PFADD` `PFCOUNT` `PFMERGE` (at format level 11) |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
-| server | `COMMAND` `DBSIZE` `INFO`, and † `FLUSHDB` `FLUSHALL` `MEMORY USAGE` `SLOWLOG` |
+| server | `COMMAND` `DBSIZE` `INFO` `TIME` `LOLWUT` `WAITAOF` `MEMORY` (`USAGE`, `STATS`, `DOCTOR`, `MALLOC-STATS`, `PURGE`), and † `FLUSHDB` `FLUSHALL` `SLOWLOG` `LATENCY` |
 | Kythira | `KYTHIRA.FORMAT` (*Format level and the rolling upgrade*), `KYTHIRA.ADVISE`, `KYTHIRA.ISOLATION` and `KYTHIRA.TXN` (*Transactions*), and † `KYTHIRA.USAGE` `KYTHIRA.DELPREFIX` (*Admin tools and introspection*) |
 
 ‡ marks a phase 3 command, served once the cluster has passed format
@@ -2314,12 +2315,45 @@ watch the gateway, without a client walking the keyspace.
 - `MEMORY USAGE key [SAMPLES n]` replies with the key's bytes plus its
   value's bytes plus 16 (the same per-element overhead collections are
   limited by), or nil for a missing key. `SAMPLES` is accepted and
-  ignored; the count is exact. Other `MEMORY` subcommands are not offered.
+  ignored; the count is exact. `MEMORY STATS` answers Redis 7.4's fields
+  for this node: its groups' keys and value bytes, glibc's allocator
+  numbers (`mallinfo2`) and the resident set, and zero for what has no
+  meaning here (replication backlog, AOF buffer, cluster links).
+  `MEMORY DOCTOR` gives Redis's "empty" verdict under 5 MB of data and
+  its "no issue" one above; `MALLOC-STATS` answers, as Redis on libc
+  malloc does, that the allocator has no statistics; `PURGE` returns freed
+  memory to the system (`malloc_trim`).
+- `TIME` is this node's clock. `LOLWUT` draws Redis 5's and 6's pictures
+  for `VERSION 5` and `VERSION 6` (the same drawing code, ported) and
+  otherwise prints the version line; the version it names is the
+  compatibility level. Scripts refuse `TIME`, as any command whose answer
+  differs between replicas.
+- `WAITAOF numlocal numreplicas timeout` answers at once with `1` and the
+  number of followers any acknowledged write is already on: half the
+  voters of the smallest group, rounded down. Kythira's Raft log is always
+  on and a write is fsynced on a quorum before its reply (D18), so there is
+  nothing to wait for; it never waits for more than that guarantee.
+- `LATENCY LATEST`, `HISTORY`, `GRAPH`, `DOCTOR`, `RESET`, `HISTOGRAM` and
+  `HELP` (admin, as in Redis) report this node's commands at least
+  `KYTHIRA_REDIS_LATENCY_MONITOR_THRESHOLD_MS` long (0, the default, records
+  none), as event `command`, or `fast-command` for commands Redis flags
+  fast. Each event keeps 160 one-second slots, as Redis's do; the graph and
+  the doctor's report are Redis's own. Redis's fork, AOF and eviction
+  events do not exist here. `HISTOGRAM` gives each command's calls by
+  power-of-two microsecond bucket, cumulative, as Redis's does.
 - `DBSIZE` counts every live key across the cluster exactly, by walking
   the shards; it is not an estimate.
-- `INFO [section ...]` offers `server`, `clients`, `memory`, `stats`,
-  `commandstats`, `errorstats`, `cluster` and `keyspace`, plus `default`,
-  `all` and `everything`. `server` carries `arch_bits` and `cluster` carries
+- `INFO [section ...]` offers every section Redis 7.4 has: `server`,
+  `clients`, `memory`, `persistence`, `stats`, `replication`, `cpu`,
+  `modules`, `commandstats`, `errorstats`, `latencystats`, `cluster` and
+  `keyspace`, plus `default`, `all` and `everything`. Each carries every
+  field Redis's does, in Redis's order after Kythira's own: Kythira's value
+  where it has one (process id, port, clock, CPU time, allocator and
+  resident memory, the start time as `rdb_last_save_time`), and Redis's
+  value on an idle server with nothing configured where the field has no
+  meaning here (`aof_enabled:0`, `maxmemory_policy:noeviction`, no
+  background save). `latencystats` gives each command's p50, p99 and p99.9
+  as the bound of the histogram bucket that reaches it. `server` carries `arch_bits` and `cluster` carries
   `cluster_enabled` (1 only in the Cluster compatibility mode), because
   client libraries and their test suites read both without checking.
   `keyspace` shows the cluster-wide `db0:keys=N,expires=M`

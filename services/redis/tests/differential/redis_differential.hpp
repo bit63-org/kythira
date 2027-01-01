@@ -831,6 +831,11 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"HGETDEL", "Redis 8 hash field expiry; checked by the hash TTL unit test"},
         {"HGETEX", "Redis 8 hash field expiry; checked by the hash TTL unit test"},
         {"HSETEX", "Redis 8 hash field expiry; checked by the hash TTL unit test"},
+        // Task 45's server surface: answers about the server itself.
+        {"TIME", "the clock"},
+        {"LOLWUT", "random art; checked against Redis's own code by the server surface unit test"},
+        {"LATENCY", "timing-dependent"},
+        {"WAITAOF", "counts replicas (D18); a reference server has no AOF on"},
     };
     return table;
 }

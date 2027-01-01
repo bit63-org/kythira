@@ -862,6 +862,7 @@ auto redis_gateway<Host, Logger, Metrics>::start() -> void {
                     "commands cross the network unencrypted");
     }
     _started_at = std::chrono::steady_clock::now();
+    _started_at_wall = std::chrono::system_clock::now();
     _io.restart();
     _work.emplace(boost::asio::make_work_guard(_io));
     _workers.emplace(std::max<std::size_t>(1, _config._worker_threads));

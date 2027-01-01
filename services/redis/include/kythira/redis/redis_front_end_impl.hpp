@@ -16,6 +16,7 @@
 #include <kythira/redis/redis_lcs.hpp>
 #include <kythira/redis/redis_sort.hpp>
 #include <kythira/redis/redis_geo.hpp>
+#include <kythira/redis/redis_info_fields.hpp>
 #include <kythira/redis/redis_cluster.hpp>
 #include <kythira/redis/redis_keyspace_move.hpp>
 #include <kythira/redis/redis_keyspace_plan.hpp>
@@ -28,6 +29,12 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <netdb.h>
+#include <sys/resource.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -422,6 +429,52 @@ redis_front_end<Host, Logger, Metrics>::redis_front_end(Host& host, redis_acl& a
     jobs._absent = [this] { return catalog().known_absent(); };
     _migration_jobs = std::make_shared<redis_migration_catalog_store>(std::move(jobs));
 }
+
+namespace redis_gateway_detail {
+/// The allocator's view of this process: bytes handed out and bytes it
+/// holds from the system (glibc's mallinfo2), and the resident set from
+/// /proc/self/statm. Zero where the platform has no such call.
+struct allocator_numbers {
+    std::uint64_t _allocated = 0;
+    std::uint64_t _active = 0;
+    std::uint64_t _resident = 0;
+};
+
+inline auto allocator_now() -> allocator_numbers {
+    allocator_numbers n;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+    const auto mi = ::mallinfo2();
+    n._allocated = mi.uordblks + mi.hblkhd;
+    n._active = mi.arena + mi.hblkhd;
+#endif
+    if (std::ifstream statm("/proc/self/statm"); statm) {
+        std::uint64_t size = 0;
+        std::uint64_t resident = 0;
+        if (statm >> size >> resident) {
+            n._resident = resident * static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
+        }
+    }
+    return n;
+}
+
+/// A map whose keys are already encoded (integers, in LATENCY HISTOGRAM).
+inline auto raw_map(const resp_writer& w,
+                    const std::vector<std::pair<std::string, std::string>>& entries)
+    -> std::string {
+    std::string out = w.version() >= 3 ? "%" + std::to_string(entries.size()) + "\r\n"
+                                       : "*" + std::to_string(entries.size() * 2) + "\r\n";
+    for (const auto& [k, v] : entries) {
+        out += k;
+        out += v;
+    }
+    return out;
+}
+
+/// A ratio as Redis prints it in MEMORY STATS (a RESP double).
+inline auto ratio(std::uint64_t a, std::uint64_t b) -> double {
+    return b == 0 ? 0.0 : static_cast<double>(a) / static_cast<double>(b);
+}
+}  // namespace redis_gateway_detail
 
 namespace redis_gateway_detail {
 
@@ -1586,6 +1639,40 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         }
         return handle_memory(s, cmd);
     }
+    if (upper == "TIME") {
+        if (auto e = arity(1, 1)) {
+            return *e;
+        }
+        if (auto e = authorize(s, upper, {})) {
+            return *e;
+        }
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+        return s._writer.array({s._writer.bulk(std::to_string(us / 1000000)),
+                                s._writer.bulk(std::to_string(us % 1000000))});
+    }
+    if (upper == "LOLWUT") {
+        if (auto e = authorize(s, upper, {})) {
+            return *e;
+        }
+        return handle_lolwut(s, cmd);
+    }
+    if (upper == "LATENCY") {
+        if (auto e = arity(2, std::numeric_limits<std::size_t>::max())) {
+            return *e;
+        }
+        return handle_latency(s, cmd);
+    }
+    if (upper == "WAITAOF") {
+        if (auto e = arity(4, 4)) {
+            return *e;
+        }
+        if (auto e = authorize(s, upper, {})) {
+            return *e;
+        }
+        return handle_waitaof(s, cmd);
+    }
     if (upper == "KYTHIRA.USAGE") {
         if (auto e = arity(1, 8)) {
             return *e;
@@ -2322,6 +2409,29 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
             << "kythira_member_drain:" << layers::to_string(_member_drain.load()) << "\r\n"
             << "kythira_front_end_index:" << _config._front_end_index << "\r\n"
             << "kythira_front_end_calls_served:" << _stats._front_end_calls_served.load() << "\r\n";
+        // Task 45: the rest of Redis's Server fields that have a value
+        // here; fill_info adds the others.
+        if (struct utsname u{}; ::uname(&u) == 0) {
+            out << "os:" << u.sysname << " " << u.release << " " << u.machine << "\r\n";
+        }
+        const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
+        out << "process_id:" << ::getpid() << "\r\n"
+            << "tcp_port:" << _config._listen.substr(_config._listen.rfind(':') + 1) << "\r\n"
+            << "server_time_usec:" << now_us << "\r\n"
+            << "uptime_in_days:" << uptime.count() / 86400 << "\r\n"
+            << "lru_clock:" << ((now_us / 1000000) & ((1U << 24U) - 1U)) << "\r\n";
+#if defined(__VERSION__) && defined(__GNUC__) && !defined(__clang__)
+        out << "gcc_version:" << __GNUC__ << "." << __GNUC_MINOR__ << "." << __GNUC_PATCHLEVEL__
+            << "\r\n";
+#endif
+        std::error_code ec;
+        out << "executable:" << std::filesystem::read_symlink("/proc/self/exe", ec).string()
+            << "\r\n";
+        const auto colon = _config._listen.rfind(':');
+        out << "listener0:name=tcp,bind=" << _config._listen.substr(0, colon)
+            << ",port=" << _config._listen.substr(colon + 1) << "\r\n";
     }
     if (wanted("clients", true)) {
         section("Clients");
@@ -2332,10 +2442,38 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
     }
     if (wanted("memory", true)) {
         section("Memory");
+        const auto alloc = redis_gateway_detail::allocator_now();
+        const auto used = std::max<std::uint64_t>(alloc._allocated, bytes);
+        const auto peak = std::max(used, _memory_peak.load(std::memory_order_relaxed));
+        _memory_peak.store(peak, std::memory_order_relaxed);
+        const auto pages = ::sysconf(_SC_PHYS_PAGES);
+        const auto page = ::sysconf(_SC_PAGESIZE);
+        out << "used_memory:" << used << "\r\n"
+            << "used_memory_rss:" << alloc._resident << "\r\n"
+            << "used_memory_peak:" << peak << "\r\n"
+            << "allocator_allocated:" << alloc._allocated << "\r\n"
+            << "allocator_active:" << alloc._active << "\r\n"
+            << "allocator_resident:" << alloc._resident << "\r\n"
+            << "total_system_memory:"
+            << (pages > 0 && page > 0
+                    ? static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(page)
+                    : 0)
+            << "\r\n";
         out << "used_memory_dataset:" << bytes << "\r\n";
         std::lock_guard lock(_scripts_mu);
         out << "number_of_cached_scripts:" << _scripts.size() << "\r\n"
             << "used_memory_scripts_eval:" << _scripts_bytes << "\r\n";
+    }
+    if (wanted("persistence", true)) {
+        // Durability is the Raft log (D21): no save or rewrite ever runs
+        // in the background, so the fields keep their idle values.
+        section("Persistence");
+        out << "loading:0\r\n"
+            << "rdb_last_save_time:"
+            << std::chrono::duration_cast<std::chrono::seconds>(_started_at_wall.time_since_epoch())
+                   .count()
+            << "\r\n"
+            << "aof_enabled:0\r\n";
     }
     if (wanted("stats", true)) {
         section("Stats");
@@ -2417,6 +2555,26 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
                                       _config._repl_backlog_bytes);
         }
     }
+    if (wanted("cpu", true)) {
+        section("CPU");
+        const auto secs = [](const timeval& t) {
+            std::array<char, 32> b{};
+            std::snprintf(b.data(), b.size(), "%ld.%06ld", static_cast<long>(t.tv_sec),
+                          static_cast<long>(t.tv_usec));
+            return std::string(b.data());
+        };
+        rusage self{};
+        rusage children{};
+        ::getrusage(RUSAGE_SELF, &self);
+        ::getrusage(RUSAGE_CHILDREN, &children);
+        out << "used_cpu_sys:" << secs(self.ru_stime) << "\r\n"
+            << "used_cpu_user:" << secs(self.ru_utime) << "\r\n"
+            << "used_cpu_sys_children:" << secs(children.ru_stime) << "\r\n"
+            << "used_cpu_user_children:" << secs(children.ru_utime) << "\r\n";
+    }
+    if (wanted("modules", true)) {
+        section("Modules");
+    }
     if (wanted("commandstats", false)) {
         section("Commandstats");
         out << commandstats_text();
@@ -2424,6 +2582,10 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
     if (wanted("errorstats", true)) {
         section("Errorstats");
         out << errorstats_text();
+    }
+    if (wanted("latencystats", false)) {
+        section("Latencystats");
+        out << latencystats_text();
     }
     if (wanted("cluster", true)) {
         // Cluster clients read this before CLUSTER SLOTS (task 32).
@@ -2476,7 +2638,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
     if (_cache_hooks._info && by_default) {
         out << "\r\n" << _cache_hooks._info();
     }
-    return s._writer.bulk(out.str());
+    return s._writer.bulk(redis_info_fields::fill_info(out.str()));
 }
 
 /// `COMMAND`, `COMMAND COUNT|LIST|INFO [name...]|DOCS [name...]`, answered
@@ -10553,17 +10715,41 @@ auto redis_front_end<Host, Logger, Metrics>::handle_usage(session& s, const resp
 
 /// `MEMORY USAGE key [SAMPLES n]` (Requirement 8.5): the key's and its
 /// value's bytes plus 16, as collections count each element; nil for a
-/// missing key. Other `MEMORY` subcommands are not offered.
+/// missing key. `STATS`, `DOCTOR`, `MALLOC-STATS`, `PURGE` and `HELP`
+/// (task 45, Requirement 45.6) answer for this node: its groups' data and
+/// its allocator, with Redis's zero values where a field has no meaning
+/// here (no replication backlog, AOF buffer or cluster bus).
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::handle_memory(session& s, const resp_command& cmd)
     -> std::string {
     const auto& a = cmd._argv;
-    if (resp_to_upper(a[1]) != "USAGE" || (a.size() != 3 && a.size() != 5)) {
-        return s._writer.error("ERR unknown subcommand or wrong number of arguments for '" + a[1] +
+    const auto sub = resp_to_upper(a[1]);
+    const auto wrong_arity = [&] {
+        std::string lower = sub;
+        for (auto& c : lower) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return s._writer.error("ERR wrong number of arguments for 'memory|" + lower + "' command");
+    };
+    if (sub == "HELP" || sub == "STATS" || sub == "DOCTOR" || sub == "MALLOC-STATS" ||
+        sub == "PURGE") {
+        if (a.size() != 2) {
+            return wrong_arity();
+        }
+        if (auto e = authorize(s, "MEMORY|" + sub, {})) {
+            return *e;
+        }
+        return memory_report(s, sub);
+    }
+    if (sub != "USAGE") {
+        return s._writer.error("ERR unknown subcommand '" + a[1].substr(0, 128) +
                                "'. Try MEMORY HELP.");
     }
-    if (a.size() == 5 &&
-        (resp_to_upper(a[3]) != "SAMPLES" || !redis_string_detail::parse_int64(a[4]))) {
+    if (a.size() < 3) {
+        return wrong_arity();
+    }
+    if (a.size() == 4 || (a.size() == 5 && (resp_to_upper(a[3]) != "SAMPLES" ||
+                                            !redis_string_detail::parse_int64(a[4])))) {
         return s._writer.error("ERR syntax error");
     }
     const auto& key = a[2];
@@ -10584,6 +10770,350 @@ auto redis_front_end<Host, Logger, Metrics>::handle_memory(session& s, const res
     }
     return s._writer.integer(
         static_cast<std::int64_t>(key.size() + redis_gateway_detail::entry_bytes(*r._entry) + 16));
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::local_data_totals()
+    -> std::tuple<std::size_t, std::size_t, std::size_t> {
+    std::size_t keys = 0;
+    std::size_t expiring = 0;
+    std::size_t bytes = 0;
+    for (const auto& g : data().local_groups()) {
+        if (auto* node = data().local_replica(g)) {
+            auto [k, e, b] = node->with_state_machine([](auto& sm) {
+                return std::tuple{redis_gateway_detail::kv_of(sm).approximate_key_count(),
+                                  redis_gateway_detail::kv_of(sm).expiring_key_count(),
+                                  redis_gateway_detail::kv_of(sm).approximate_size_bytes()};
+            });
+            keys += k;
+            expiring += e;
+            bytes += b;
+        }
+    }
+    return {keys, expiring, bytes};
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::memory_report(session& s, const std::string& sub)
+    -> std::string {
+    const auto& w = s._writer;
+    if (sub == "HELP") {
+        std::vector<std::string> lines;
+        for (const auto* l :
+             {"MEMORY <subcommand> [<arg> [value] [opt] ...]. Subcommands are:", "DOCTOR",
+              "    Return memory problems reports.", "MALLOC-STATS",
+              "    Return internal statistics report from the memory allocator.", "PURGE",
+              "    Attempt to purge dirty pages for reclamation by the allocator.", "STATS",
+              "    Return information about the memory usage of the server.",
+              "USAGE <key> [SAMPLES <count>]",
+              "    Return memory in bytes used by <key> and its value. Nested values are",
+              "    sampled up to <count> times (default: 5, 0 means sample all).", "HELP",
+              "    Print this help."}) {
+            lines.push_back(w.simple_string(l));
+        }
+        return w.array(lines);
+    }
+    if (sub == "PURGE") {
+#if defined(__GLIBC__)
+        ::malloc_trim(0);
+#endif
+        return w.simple_string("OK");
+    }
+    if (sub == "MALLOC-STATS") {
+        // Redis answers this for libc malloc, which Kythira uses.
+        return w.bulk("Stats not supported for the current allocator");
+    }
+    auto [keys, expiring, dataset] = local_data_totals();
+    (void)expiring;
+    if (sub == "DOCTOR") {
+        // Redis's verdicts: an instance under 5 MB gets the "empty" text;
+        // fragmentation and big-client checks have no meaning for a
+        // replicated store whose memory is its groups'.
+        if (dataset < 5U * 1024U * 1024U) {
+            return w.verbatim(
+                "Hi Sam, this instance is empty or is using very little memory, my issues "
+                "detector can't be used in these conditions. Please, leave for your mission on "
+                "Earth and fill it with some data. The new Sam and I will be back to our "
+                "programming as soon as I finished rebooting.");
+        }
+        return w.verbatim(
+            "Hi Sam, I can't find any memory issue in your instance. I can only "
+            "account for what occurs on this base.");
+    }
+    // STATS: the fields Redis 7.4 lists, in its order.
+    const auto alloc = redis_gateway_detail::allocator_now();
+    std::uint64_t scripts = 0;
+    {
+        std::lock_guard lock(_scripts_mu);
+        scripts = _scripts_bytes;
+    }
+    const auto total = std::max<std::uint64_t>(alloc._allocated, dataset);
+    const auto peak = std::max(total, _memory_peak.load(std::memory_order_relaxed));
+    _memory_peak.store(peak, std::memory_order_relaxed);
+    const auto overhead = total > dataset ? total - dataset : 0;
+    const auto dbl = [&](double d) {
+        if (w.version() >= 3) {
+            std::ostringstream o;
+            o.precision(17);
+            o << d;
+            return "," + o.str() + "\r\n";
+        }
+        std::ostringstream o;
+        o.precision(17);
+        o << d;
+        return w.bulk(o.str());
+    };
+    const auto i = [&](std::uint64_t v) { return w.integer(static_cast<std::int64_t>(v)); };
+    std::vector<std::pair<std::string, std::string>> m = {
+        {"peak.allocated", i(peak)},   {"total.allocated", i(total)}, {"startup.allocated", i(0)},
+        {"replication.backlog", i(0)}, {"clients.slaves", i(0)},      {"clients.normal", i(0)},
+        {"cluster.links", i(0)},       {"aof.buffer", i(0)},          {"lua.caches", i(scripts)},
+        {"functions.caches", i(0)},
+    };
+    if (keys > 0) {
+        m.emplace_back("db.0", w.map({{"overhead.hashtable.main", i(0)},
+                                      {"overhead.hashtable.expires", i(0)},
+                                      {"overhead.db.hashtable.lut", i(0)},
+                                      {"overhead.db.hashtable.rehashing", i(0)}}));
+    }
+    const std::vector<std::pair<std::string, std::string>> rest = {
+        {"overhead.total", i(overhead)},
+        {"db.dict.rehashing.count", i(0)},
+        {"keys.count", i(keys)},
+        {"keys.bytes-per-key", i(keys == 0 ? 0 : dataset / keys)},
+        {"dataset.bytes", i(dataset)},
+        {"dataset.percentage", dbl(100.0 * redis_gateway_detail::ratio(dataset, total))},
+        {"peak.percentage", dbl(100.0 * redis_gateway_detail::ratio(total, peak))},
+        {"allocator.allocated", i(alloc._allocated)},
+        {"allocator.active", i(alloc._active)},
+        {"allocator.resident", i(alloc._resident)},
+        {"allocator.muzzy", i(0)},
+        {"allocator-fragmentation.ratio",
+         dbl(redis_gateway_detail::ratio(alloc._active, alloc._allocated))},
+        {"allocator-fragmentation.bytes",
+         i(alloc._active > alloc._allocated ? alloc._active - alloc._allocated : 0)},
+        {"allocator-rss.ratio", dbl(redis_gateway_detail::ratio(alloc._resident, alloc._active))},
+        {"allocator-rss.bytes",
+         i(alloc._resident > alloc._active ? alloc._resident - alloc._active : 0)},
+        {"rss-overhead.ratio", dbl(1.0)},
+        {"rss-overhead.bytes", i(0)},
+        {"fragmentation", dbl(redis_gateway_detail::ratio(alloc._resident, total))},
+        {"fragmentation.bytes", i(alloc._resident > total ? alloc._resident - total : 0)},
+    };
+    m.insert(m.end(), rest.begin(), rest.end());
+    return w.map(m);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_lolwut(session& s, const resp_command& cmd)
+    -> std::string {
+    const std::vector<std::string> args(cmd._argv.begin() + 1, cmd._argv.end());
+    // Redis draws from an unseeded rand(); each call here draws afresh.
+    redis_lolwut::dice d(
+        static_cast<std::uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto r = redis_lolwut::lolwut(args, _config._redis_compat_version, d);
+    if (!r._text) {
+        return s._writer.error(r._error);
+    }
+    return s._writer.verbatim(*r._text);
+}
+
+/// `WAITAOF numlocal numreplicas timeout` (D18): Kythira's log is always
+/// on and a write is fsynced on a quorum of its group before its reply, so
+/// the answer is at once `[1, n]` where n is the followers a quorum holds
+/// in the smallest group this node routes to (half its voters, rounded
+/// down); it does not wait for more than that guarantee.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_waitaof(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto& a = cmd._argv;
+    const auto local = redis_string_detail::parse_int64(a[1]);
+    if (!local) {
+        return s._writer.error("ERR value is not an integer or out of range");
+    }
+    if (*local < 0 || *local > 1) {
+        return s._writer.error("ERR value is out of range, value must between 0 and 1");
+    }
+    const auto replicas = redis_string_detail::parse_int64(a[2]);
+    if (!replicas || *replicas < 0) {
+        return s._writer.error("ERR value is out of range, must be positive");
+    }
+    const auto timeout = redis_string_detail::parse_int64(a[3]);
+    if (!timeout) {
+        return s._writer.error("ERR timeout is not an integer or out of range");
+    }
+    if (*timeout < 0) {
+        return s._writer.error("ERR timeout is negative");
+    }
+    std::optional<std::size_t> fewest;
+    for (const auto& r : data().routes(shard_range<std::string>{})) {
+        if (!r._voters.empty()) {
+            fewest = std::min(fewest.value_or(r._voters.size()), r._voters.size());
+        }
+    }
+    return s._writer.array({s._writer.integer(1),
+                            s._writer.integer(static_cast<std::int64_t>(fewest.value_or(1) / 2))});
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_latency(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto& a = cmd._argv;
+    const auto& w = s._writer;
+    const auto sub = resp_to_upper(a[1]);
+    std::string lower = sub;
+    for (auto& c : lower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    const auto wrong_arity = [&] {
+        return w.error("ERR wrong number of arguments for 'latency|" + lower + "' command");
+    };
+    static const std::map<std::string, std::pair<std::size_t, std::size_t>, std::less<>> k_arity = {
+        {"DOCTOR", {2, 2}},
+        {"GRAPH", {3, 3}},
+        {"HELP", {2, 2}},
+        {"HISTOGRAM", {2, std::numeric_limits<std::size_t>::max()}},
+        {"HISTORY", {3, 3}},
+        {"LATEST", {2, 2}},
+        {"RESET", {2, std::numeric_limits<std::size_t>::max()}}};
+    const auto known = k_arity.find(sub);
+    if (known == k_arity.end()) {
+        return w.error("ERR unknown subcommand '" + a[1].substr(0, 128) + "'. Try LATENCY HELP.");
+    }
+    if (a.size() < known->second.first || a.size() > known->second.second) {
+        return wrong_arity();
+    }
+    if (auto e = authorize(s, "LATENCY|" + sub, {})) {
+        return *e;
+    }
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    if (sub == "HELP") {
+        static constexpr const char* k_histogram_help =
+            "    Return a cumulative distribution of latencies in the format of a histogram for "
+            "the specified command names.";
+        std::vector<std::string> lines;
+        for (const auto* l :
+             {"LATENCY <subcommand> [<arg> [value] [opt] ...]. Subcommands are:", "DOCTOR",
+              "    Return a human readable latency analysis report.", "GRAPH <event>",
+              "    Return an ASCII latency graph for the <event> class.", "HISTORY <event>",
+              "    Return time-latency samples for the <event> class.", "LATEST",
+              "    Return the latest latency samples for all events.", "RESET [<event> ...]",
+              "    Reset latency data of one or more <event> classes.",
+              "    (default: reset all data for all event classes)", "HISTOGRAM [COMMAND ...]",
+              k_histogram_help, "    If no commands are specified then all histograms are replied.",
+              "HELP", "    Print this help."}) {
+            lines.push_back(w.simple_string(l));
+        }
+        return w.array(lines);
+    }
+    if (sub == "RESET") {
+        return w.integer(_latency.reset(std::vector<std::string>(a.begin() + 2, a.end())));
+    }
+    if (sub == "HISTOGRAM") {
+        const auto one = [&](const redis_command_info& c) {
+            const auto [calls, buckets] =
+                _command_tallies[static_cast<std::size_t>(&c - k_redis_commands.data())]
+                    ._histogram.cumulative();
+            std::vector<std::pair<std::string, std::string>> h;
+            for (const auto& [bound, count] : buckets) {
+                h.emplace_back(w.integer(static_cast<std::int64_t>(bound)),
+                               w.integer(static_cast<std::int64_t>(count)));
+            }
+            return std::pair{calls,
+                             w.map({{"calls", w.integer(static_cast<std::int64_t>(calls))},
+                                    {"histogram_usec", redis_gateway_detail::raw_map(w, h)}})};
+        };
+        std::vector<std::pair<std::string, std::string>> out;
+        const auto add = [&](const redis_command_info& c) {
+            auto [calls, body] = one(c);
+            if (calls == 0) {
+                return;
+            }
+            std::string name(c.name);
+            for (auto& ch : name) {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            out.emplace_back(std::move(name), std::move(body));
+        };
+        if (a.size() == 2) {
+            for (const auto& c : k_redis_commands) {
+                if (serves(&c)) {
+                    add(c);
+                }
+            }
+        } else {
+            std::set<const redis_command_info*> seen;
+            for (std::size_t j = 2; j < a.size(); ++j) {
+                const auto* c = find_redis_command(resp_to_upper(a[j]));
+                if (c != nullptr && serves(c) && seen.insert(c).second) {
+                    add(*c);
+                }
+            }
+        }
+        return w.map(out);
+    }
+    const auto events = _latency.snapshot();
+    if (sub == "LATEST") {
+        std::vector<std::string> rows;
+        for (const auto& [event, ts] : events) {
+            const auto& last = ts.latest();
+            rows.push_back(w.array({w.bulk(event), w.integer(last._time), w.integer(last._latency),
+                                    w.integer(ts._max)}));
+        }
+        return w.array(rows);
+    }
+    if (sub == "HISTORY") {
+        std::vector<std::string> rows;
+        if (auto it = events.find(a[2]); it != events.end()) {
+            for (const auto& sample : it->second.in_order()) {
+                rows.push_back(w.array({w.integer(sample._time), w.integer(sample._latency)}));
+            }
+        }
+        return w.array(rows);
+    }
+    if (sub == "GRAPH") {
+        auto it = events.find(a[2]);
+        if (it == events.end()) {
+            return w.error("ERR No samples available for event '" + a[2] + "'");
+        }
+        return w.verbatim(redis_latency::graph(it->first, it->second, now));
+    }
+    // DOCTOR
+    return w.verbatim(redis_latency::doctor(events, _config._latency_monitor_threshold_ms,
+                                            _config._slowlog_slower_than_us,
+                                            _config._slowlog_max_len, now));
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::latencystats_text() const -> std::string {
+    // Redis's latency_percentiles_usec: p50, p99 and p99.9 of each command
+    // with calls, each the bound of the bucket that reaches it.
+    std::ostringstream out;
+    for (std::size_t i = 0; i < k_redis_commands.size(); ++i) {
+        const auto [calls, buckets] = _command_tallies[i]._histogram.cumulative();
+        if (calls == 0) {
+            continue;
+        }
+        const auto at = [&](double p) {
+            const auto want =
+                static_cast<std::uint64_t>(std::ceil(p / 100.0 * static_cast<double>(calls)));
+            for (const auto& [bound, count] : buckets) {
+                if (count >= want) {
+                    return bound;
+                }
+            }
+            return buckets.back().first;
+        };
+        std::string name(k_redis_commands[i].name);
+        for (auto& ch : name) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        out << "latency_percentiles_usec_" << name << ":p50=" << at(50) << ".000,p99=" << at(99)
+            << ".000,p99.9=" << at(99.9) << ".000\r\n";
+    }
+    return out.str();
 }
 
 // ── commandstats, errorstats and the slow log (task 13, Requirement 22) ─────
@@ -10656,6 +11186,7 @@ auto redis_front_end<Host, Logger, Metrics>::record_command(
         } else {
             t._calls.fetch_add(1, std::memory_order_relaxed);
             t._usec.fetch_add(usec, std::memory_order_relaxed);
+            t._histogram.add(usec);
             if (code) {
                 t._failed.fetch_add(1, std::memory_order_relaxed);
             }
@@ -10669,6 +11200,18 @@ auto redis_front_end<Host, Logger, Metrics>::record_command(
         } else if (_errorstats.size() < 128) {
             _errorstats.emplace(*code, 1);
         }
+    }
+    if (const auto limit = _config._latency_monitor_threshold_ms;
+        limit != 0 && usec / 1000 >= limit) {
+        // latencyAddSampleIfNeeded: `fast-command` for commands flagged
+        // fast, `command` for the rest (and for commands not in the
+        // registry, which Redis would not run at all).
+        const bool fast = info != nullptr && (info->flags & redis_command_flag::fast) != 0;
+        _latency.add(fast ? "fast-command" : "command",
+                     std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count(),
+                     static_cast<std::uint32_t>(std::min<std::uint64_t>(usec / 1000, 0xFFFFFFFFU)));
     }
     const auto threshold = _config._slowlog_slower_than_us;
     if (threshold < 0 || usec < static_cast<std::uint64_t>(threshold) || upper == "SLOWLOG" ||

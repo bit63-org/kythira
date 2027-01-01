@@ -6913,10 +6913,9 @@ BOOST_AUTO_TEST_CASE(usage_and_memory_usage, *boost::unit_test::timeout(180)) {
     BOOST_CHECK_EQUAL(ops.call({"MEMORY", "USAGE", "a/x/00"}), ":23\r\n");
     BOOST_CHECK_EQUAL(ops.call({"MEMORY", "USAGE", "a/x/00", "SAMPLES", "5"}), ":23\r\n");
     BOOST_CHECK_EQUAL(ops.call({"MEMORY", "USAGE", "a/none"}), "$-1\r\n");
-    BOOST_CHECK(ops.call({"MEMORY", "DOCTOR"}).starts_with("-ERR unknown subcommand"));
-    BOOST_CHECK_EQUAL(ops.call({"MEMORY", "USAGE", "a/x/00", "SAMPLES"}),
-                      "-ERR unknown subcommand or wrong number of arguments for 'USAGE'. Try "
-                      "MEMORY HELP.\r\n");
+    // Task 45 answers DOCTOR; a SAMPLES with no count is Redis's syntax error.
+    BOOST_CHECK(ops.call({"MEMORY", "DOCTOR"}).find("Hi Sam") != std::string::npos);
+    BOOST_CHECK_EQUAL(ops.call({"MEMORY", "USAGE", "a/x/00", "SAMPLES"}), "-ERR syntax error\r\n");
     BOOST_CHECK_EQUAL(farm.call({"MEMORY", "USAGE", "sccache/00"}), ":27\r\n");
     BOOST_CHECK(farm.call({"MEMORY", "USAGE", "a/x/00"}).starts_with("-NOPERM"));
 }
@@ -6993,6 +6992,119 @@ BOOST_AUTO_TEST_CASE(info_sections_and_slowlog, *boost::unit_test::timeout(180))
     BOOST_CHECK(farm.call({"SLOWLOG", "LEN"}).starts_with("-NOPERM"));
     BOOST_CHECK_EQUAL(ops.call({"SLOWLOG", "RESET"}), "+OK\r\n");
     BOOST_CHECK_EQUAL(ops.call({"SLOWLOG", "LEN"}), ":0\r\n");
+}
+
+// Task 45 (Requirement 45.6): TIME, LOLWUT, LATENCY, WAITAOF, MEMORY's
+// other subcommands and INFO's full sections.
+BOOST_AUTO_TEST_CASE(server_surface_commands, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level) {
+        return;
+    }
+    redis_gateway_config cfg;
+    cfg._latency_monitor_threshold_ms = 1;
+    auto c = typed_cluster(cfg);
+    resp_client ops(c->port(2));
+    BOOST_REQUIRE_EQUAL(ops.auth("ops", "ops-secret"), "+OK\r\n");
+    resp_client farm(c->port(2));
+    BOOST_REQUIRE_EQUAL(farm.auth("farm", "farm-secret"), "+OK\r\n");
+
+    // TIME: seconds and microseconds, as bulk strings.
+    const auto time = ops.call({"TIME"});
+    BOOST_REQUIRE(time.starts_with("*2\r\n$10\r\n"));
+    const auto secs = std::stoll(time.substr(9, 10));
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    BOOST_CHECK_LE(std::llabs(secs - now), 5);
+    BOOST_CHECK(ops.call({"TIME", "x"}).starts_with("-ERR wrong number of arguments"));
+
+    // LOLWUT: the version line, or a picture for versions 5 and 6.
+    BOOST_CHECK_EQUAL(ops.call({"LOLWUT"}), bulk("Redis ver. 7.0.0\n"));
+    BOOST_CHECK(ops.call({"LOLWUT", "VERSION", "5", "20"}).find("Georg Nees - schotter") !=
+                std::string::npos);
+    BOOST_CHECK_EQUAL(ops.call({"LOLWUT", "VERSION", "x"}),
+                      "-ERR value is not an integer or out of range\r\n");
+    BOOST_CHECK_EQUAL(farm.call({"LOLWUT"}), bulk("Redis ver. 7.0.0\n"));
+
+    // WAITAOF: a write is on a quorum before its reply (D18).
+    BOOST_CHECK_EQUAL(ops.call({"WAITAOF", "1", "1", "0"}), "*2\r\n:1\r\n:1\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"WAITAOF", "2", "0", "0"}),
+                      "-ERR value is out of range, value must between 0 and 1\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"WAITAOF", "0", "-1", "0"}),
+                      "-ERR value is out of range, must be positive\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"WAITAOF", "0", "0", "-1"}), "-ERR timeout is negative\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"WAITAOF", "0", "0", "x"}),
+                      "-ERR timeout is not an integer or out of range\r\n");
+
+    // LATENCY: nothing until a command takes a millisecond or more.
+    BOOST_CHECK_EQUAL(ops.call({"LATENCY", "LATEST"}), "*0\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"LATENCY", "HISTORY", "command"}), "*0\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"LATENCY", "GRAPH", "command"}),
+                      "-ERR No samples available for event 'command'\r\n");
+    std::vector<std::string> push = {"RPUSH", "a/big"};
+    for (int i = 0; i < 20000; ++i) {
+        push.push_back("element-" + std::to_string((i * 7919) % 20000));
+    }
+    BOOST_REQUIRE_EQUAL(ops.call(push), ":20000\r\n");
+    // The push itself may have been a `fast-command` sample.
+    BOOST_REQUIRE(ops.call({"LATENCY", "RESET"}).starts_with(":"));
+    for (int i = 0; i < 20 && ops.call({"LATENCY", "LATEST"}) == "*0\r\n"; ++i) {
+        BOOST_REQUIRE(ops.call({"SORT", "a/big", "ALPHA"}).starts_with("*20000\r\n"));
+    }
+    const auto latest = ops.call({"LATENCY", "LATEST"});
+    BOOST_CHECK(latest.starts_with("*1\r\n*4\r\n$7\r\ncommand\r\n:"));
+    BOOST_CHECK(ops.call({"LATENCY", "HISTORY", "command"}).starts_with("*1\r\n*2\r\n:"));
+    BOOST_CHECK(ops.call({"LATENCY", "GRAPH", "command"}).find("command - high ") !=
+                std::string::npos);
+    BOOST_CHECK(ops.call({"LATENCY", "DOCTOR"}).find("1. command: ") != std::string::npos);
+    const auto histogram = ops.call({"LATENCY", "HISTOGRAM", "rpush", "nosuch", "RPUSH"});
+    BOOST_CHECK(
+        histogram.starts_with("*2\r\n$5\r\nrpush\r\n*4\r\n$5\r\ncalls\r\n:1\r\n"
+                              "$14\r\nhistogram_usec\r\n*2\r\n:"));
+    BOOST_CHECK(ops.call({"LATENCY", "HELP"}).starts_with("*17\r\n+LATENCY <subcommand>"));
+    BOOST_CHECK_EQUAL(ops.call({"LATENCY", "NOPE"}),
+                      "-ERR unknown subcommand 'NOPE'. Try LATENCY HELP.\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"LATENCY", "LATEST", "x"}),
+                      "-ERR wrong number of arguments for 'latency|latest' command\r\n");
+    BOOST_CHECK(farm.call({"LATENCY", "LATEST"}).starts_with("-NOPERM"));
+    BOOST_CHECK_EQUAL(ops.call({"LATENCY", "RESET", "nosuch"}), ":0\r\n");
+    BOOST_CHECK(ops.call({"LATENCY", "RESET"}).starts_with(":"));
+
+    // MEMORY: this node's numbers, Redis's fields.
+    const auto stats = ops.call({"MEMORY", "STATS"});
+    BOOST_CHECK(stats.starts_with("*"));
+    for (const auto* field : {"peak.allocated", "keys.count", "dataset.bytes", "fragmentation"}) {
+        BOOST_CHECK_MESSAGE(stats.find(std::string("\r\n") + field + "\r\n") != std::string::npos,
+                            field);
+    }
+    BOOST_CHECK(ops.call({"MEMORY", "DOCTOR"}).find("Hi Sam") != std::string::npos);
+    BOOST_CHECK_EQUAL(ops.call({"MEMORY", "PURGE"}), "+OK\r\n");
+    BOOST_CHECK(ops.call({"MEMORY", "MALLOC-STATS"}).starts_with("$"));
+    BOOST_CHECK(ops.call({"MEMORY", "HELP"}).starts_with("*14\r\n+MEMORY <subcommand>"));
+    BOOST_CHECK_EQUAL(ops.call({"MEMORY", "STATS", "x"}),
+                      "-ERR wrong number of arguments for 'memory|stats' command\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"MEMORY", "NOPE"}),
+                      "-ERR unknown subcommand 'NOPE'. Try MEMORY HELP.\r\n");
+    BOOST_CHECK_EQUAL(ops.call({"MEMORY", "USAGE", "a/big", "SAMPLES"}), "-ERR syntax error\r\n");
+    BOOST_CHECK(ops.call({"MEMORY", "USAGE", "a/big"}).starts_with(":"));
+
+    // INFO: every Redis section, Kythira's values where it has them.
+    const auto info = ops.call({"INFO"});
+    for (const auto* part : {"# Server\r\n", "# Clients\r\n", "# Memory\r\n", "# Persistence\r\n",
+                             "# Stats\r\n", "# Replication\r\n", "# CPU\r\n", "# Modules\r\n",
+                             "# Errorstats\r\n", "# Cluster\r\n", "# Keyspace\r\n", "\r\nhz:10\r\n",
+                             "\r\nprocess_id:", "\r\nmaxmemory_policy:", "\r\naof_enabled:0\r\n",
+                             "\r\nused_cpu_sys:", "\r\nredis_git_sha1:00000000\r\n"}) {
+        BOOST_CHECK_MESSAGE(info.find(part) != std::string::npos, part);
+    }
+    BOOST_CHECK(info.find("# Latencystats") == std::string::npos);
+    const auto all = ops.call({"INFO", "latencystats"});
+    BOOST_CHECK(all.find("latency_percentiles_usec_rpush:p50=") != std::string::npos);
+
+    // RESP3: the text replies are verbatim strings.
+    BOOST_REQUIRE(ops.call({"HELLO", "3"}).starts_with("%"));
+    BOOST_CHECK_EQUAL(ops.call({"LOLWUT"}), "=21\r\ntxt:Redis ver. 7.0.0\n\r\n");
+    BOOST_CHECK(ops.call({"MEMORY", "STATS"}).starts_with("%"));
 }
 
 // Requirement 5.4: the rule is decided in apply(), so writers racing to

@@ -818,6 +818,20 @@ for a group it sends a flush (`null` invalidation) to every client tracking
 keys of that group. `MONITOR` connections register with every front end,
 which stream redacted command lines.
 
+As built (task 45, first part): `TIME`, `LOLWUT` (Redis 5's and 6's
+pictures, ported by algorithm and checked against fingerprints of Redis's
+own drawing code), `LATENCY` (a per-front-end monitor with Redis's 160
+one-second slots, events `command` and `fast-command`, threshold
+`KYTHIRA_REDIS_LATENCY_MONITOR_THRESHOLD_MS` until the parameter table
+maps `latency-monitor-threshold`), `MEMORY STATS|DOCTOR|MALLOC-STATS|PURGE`
+and every `INFO` section, whose missing fields are filled from a table of
+Redis 7.4's (`redis_info_fields.hpp`). `WAITAOF` answers at once with the
+followers a quorum holds in the smallest group this node routes to, not
+the connection's last write's group (D18's per-group count): a front end
+does not track which group a connection last wrote, and a write is on a
+quorum of every group it touched before its reply, so the smallest
+group's quorum is what any write is guaranteed.
+
 ### Component 22: Redis 8 types
 
 Each type is a command family registered in the command registry with its
