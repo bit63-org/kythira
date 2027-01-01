@@ -220,6 +220,8 @@ public:
         std::vector<std::string> env{
             "KYTHIRA_SERVICES=" + list,
             "KYTHIRA_NODE_ID=" + std::to_string(p.n),
+            // So dump_stuck's gdb may attach under Yama's ptrace_scope=1.
+            "KYTHIRA_NODE_ALLOW_PTRACE=1",
             "KYTHIRA_NODE_DATA_DIR=" + dir.string(),
             "KYTHIRA_NODE_PEERS=" + map("127.0.0.1:", [](const auto& q) { return q.raft; }),
             "KYTHIRA_NODE_RAFT_BIND=127.0.0.1",
@@ -379,7 +381,10 @@ public:
     /// when installed and allowed to attach (Yama's ptrace_scope may refuse
     /// it, since gdb is not the node's ancestor), after each thread's name
     /// and wait channel, which need no permission. CI saw one node ignore
-    /// SIGTERM for 30 s (2026-11-18) and left nothing else to go on.
+    /// SIGTERM for 30 s (2026-11-18) and left nothing else to go on. The
+    /// nodes run with KYTHIRA_NODE_ALLOW_PTRACE=1, so Yama lets gdb attach;
+    /// ci.yml installs gdb on the Build & Test legs. On 2026-12-31 three
+    /// tries in a row hung in IAM's stop with no stacks to show where.
     void dump_stuck(const node_proc& p) const {
         const auto log = slurp(_dir / ("node-" + std::to_string(p.n)) / "node.log");
         std::cerr << "---- kythira_node " << p.n << " (pid " << p.pid << ") log tail ----\n"
