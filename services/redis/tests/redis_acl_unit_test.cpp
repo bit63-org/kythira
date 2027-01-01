@@ -378,6 +378,20 @@ BOOST_AUTO_TEST_CASE(read_and_write_scopes, *boost::unit_test::timeout(30)) {
                             sub);
         BOOST_CHECK_MESSAGE(redis_acl::authorize(u, sub, {"inbox:a"}) == acl_decision::allow, sub);
     }
+    // HyperLogLogs as Redis's ACL sees them (key specs `RW INSERT`, `RW
+    // ACCESS`, and for PFMERGE `RW ACCESS INSERT` then `RO ACCESS`): PFADD
+    // only writes, PFCOUNT only reads, PFMERGE reads and writes its
+    // destination and reads its sources. SETBIT reads and writes.
+    BOOST_CHECK(redis_acl::authorize(u, "PFADD", {"inbox:a"}) == acl_decision::allow);
+    BOOST_CHECK(redis_acl::authorize(u, "PFADD", {"shared:a"}) == acl_decision::deny_key);
+    BOOST_CHECK(redis_acl::authorize(u, "PFCOUNT", {"shared:a", "own:b"}) == acl_decision::allow);
+    BOOST_CHECK(redis_acl::authorize(u, "PFCOUNT", {"inbox:a"}) == acl_decision::deny_key);
+    BOOST_CHECK(redis_acl::authorize(u, "PFMERGE", {"own:a", "shared:b"}) == acl_decision::allow);
+    BOOST_CHECK(redis_acl::authorize(u, "PFMERGE", {"inbox:a", "shared:b"}) ==
+                acl_decision::deny_key);
+    BOOST_CHECK(redis_acl::authorize(u, "PFMERGE", {"own:a", "inbox:b"}) == acl_decision::deny_key);
+    BOOST_CHECK(redis_acl::authorize(u, "SETBIT", {"inbox:a"}) == acl_decision::deny_key);
+    BOOST_CHECK(redis_acl::authorize(u, "SETBIT", {"own:a"}) == acl_decision::allow);
 
     const auto all = only_user("read_only allkeys");
     BOOST_CHECK(redis_acl::authorize(all, "GET", {"anything"}) == acl_decision::allow);

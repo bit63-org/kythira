@@ -384,11 +384,19 @@ enum class acl_decision : std::uint8_t {
         upper_name == "BRPOPLPUSH" || upper_name == "BLMPOP" || upper_name == "MIGRATE" ||
         upper_name == "ZINCRBY" || upper_name == "ZPOPMIN" || upper_name == "ZPOPMAX" ||
         upper_name == "ZMPOP" || upper_name == "BZPOPMIN" || upper_name == "BZPOPMAX" ||
-        upper_name == "BZMPOP" || upper_name == "SETBIT" || upper_name == "BITFIELD" ||
-        // PFCOUNT too: Redis's key spec says RW, because Redis writes the
-        // cached count back (this gateway does not, deviation D14).
-        upper_name == "PFADD" || upper_name == "PFCOUNT") {
+        upper_name == "BZMPOP" || upper_name == "SETBIT" || upper_name == "BITFIELD") {
         return read | write;
+    }
+    // PFADD only inserts and PFCOUNT only reads, as far as ACL goes: Redis's
+    // key specs say `RW INSERT` and `RW ACCESS`, and its ACL checks the
+    // ACCESS and INSERT flags, not RW (PFCOUNT's RW is for the cached count
+    // Redis writes back, which this gateway does not, deviation D14). So
+    // PFADD needs a write scope and PFCOUNT a read scope.
+    if (upper_name == "PFADD") {
+        return write;
+    }
+    if (upper_name == "PFCOUNT") {
+        return read;
     }
     // XGROUP is a container with no flags of its own; every subcommand
     // that names a key inserts, updates or deletes (Redis 7.4's key specs:

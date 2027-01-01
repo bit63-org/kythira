@@ -8276,7 +8276,27 @@ auto redis_front_end<Host, Logger, Metrics>::handle_bitmap(session& s,
              i < a.size() && (id == redis_command_id::bitop || keys.empty()); ++i) {
             keys.emplace_back(a[i]);
         }
-        if (auto e = authorize(s, upper, keys)) {
+        // BITFIELD's key flags vary (Redis's bitfieldGetKeys): a call of
+        // only GET and OVERFLOW operations reads, so a read scope is enough.
+        std::optional<unsigned> access;
+        if (id == redis_command_id::bitfield) {
+            bool read_only = true;
+            for (std::size_t i = 2; i < a.size() && read_only; ++i) {
+                const auto op = resp_to_upper(a[i]);
+                const auto left = a.size() - i - 1;
+                if (op == "GET" && left >= 2) {
+                    i += 2;
+                } else if (op == "OVERFLOW" && left >= 1) {
+                    i += 1;
+                } else {
+                    read_only = false;  // SET, INCRBY or a syntax error
+                }
+            }
+            if (read_only) {
+                access = redis_key_access::read;
+            }
+        }
+        if (auto e = authorize(s, upper, keys, access)) {
             return *e;
         }
         auto built = write_args(id, a, _config._max_value_bytes);
