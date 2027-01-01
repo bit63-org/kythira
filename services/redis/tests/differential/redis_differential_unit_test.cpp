@@ -114,9 +114,13 @@ BOOST_AUTO_TEST_CASE(seed_one_is_stable) {
     diff::generator_options opt;
     opt.tag = "s1";
     const auto stream = diff::generate(1, opt);
-    BOOST_TEST(diff::k_generator_version == 5);
-    BOOST_TEST(diff::fingerprint(stream) == 0x4213899c95e85001ULL,
+    BOOST_TEST(diff::k_generator_version == 6);
+    BOOST_TEST(diff::fingerprint(stream) == 0x351c970b55bc21daULL,
                std::hex << diff::fingerprint(stream));
+    // Version 5's stream (the stream shapes' version) is reproduced too.
+    auto v5opt = opt;
+    v5opt.version = 5;
+    BOOST_TEST(diff::fingerprint(diff::generate(1, v5opt)) == 0x4213899c95e85001ULL);
     // Version 4's stream too (the geo shapes' recordings were made with it).
     auto v4opt = opt;
     v4opt.version = 4;
@@ -137,7 +141,7 @@ BOOST_AUTO_TEST_CASE(keys_stay_in_the_key_space_and_blocks_are_whole) {
     BOOST_TEST(stream.size() >= opt.length);
     const auto all_keys = diff::stream_keys(opt);
     const std::set<std::string> keys(all_keys.begin(), all_keys.end());
-    BOOST_TEST(keys.size() == 56U);
+    BOOST_TEST(keys.size() == 64U);
     std::set<std::string> shapes;
     int depth = 0;
     for (const auto& c : stream) {
@@ -151,7 +155,7 @@ BOOST_AUTO_TEST_CASE(keys_stay_in_the_key_space_and_blocks_are_whole) {
         }
         for (std::size_t i = 1; i < c.argv.size(); ++i) {
             const auto& a = c.argv[i];
-            if (a.ends_with(":x") && !a.starts_with("*")) {
+            if (a.ends_with(":x") && !a.starts_with("*") && a != "g0" && a != "c0") {
                 BOOST_TEST(keys.contains(a), a);
             }
         }
@@ -263,6 +267,40 @@ BOOST_AUTO_TEST_CASE(d13_xinfo_radix_counts) {
     BOOST_TEST(diff::classify(c, r3, r3, diff::parse_one(map(1))).rule == "D13");
 }
 
+// Consumer-group idle times count from when each server ran, so only
+// they may differ: an entry's idle in XPENDING's extended form and a
+// consumer's idle and inactive in XINFO CONSUMERS, in RESP2 and RESP3.
+BOOST_AUTO_TEST_CASE(idle_times_of_consumer_groups) {
+    const auto pending = [](int idle, int deliveries) {
+        return "*1\r\n*4\r\n$3\r\n1-1\r\n$2\r\nc0\r\n:" + std::to_string(idle) +
+               "\r\n:" + std::to_string(deliveries) + "\r\n";
+    };
+    const auto xp = cmd({"XPENDING", "k", "g0", "-", "+", "5"});
+    const auto redis = diff::parse_one(pending(12, 1));
+    BOOST_TEST(diff::classify(xp, redis, redis, diff::parse_one(pending(40, 1))).rule == "idle");
+    BOOST_TEST((diff::classify(xp, redis, redis, diff::parse_one(pending(12, 2))).result ==
+                diff::outcome::differs));
+    // The summary form has no times.
+    BOOST_TEST(
+        (diff::classify(cmd({"XPENDING", "k", "g0"}), redis, redis, diff::parse_one(pending(40, 1)))
+             .result == diff::outcome::differs));
+    const auto consumers = [](int pending, int idle, int inactive) {
+        return "*1\r\n*8\r\n$4\r\nname\r\n$2\r\nc0\r\n$7\r\npending\r\n:" +
+               std::to_string(pending) + "\r\n$4\r\nidle\r\n:" + std::to_string(idle) +
+               "\r\n$8\r\ninactive\r\n:" + std::to_string(inactive) + "\r\n";
+    };
+    const auto xc = cmd({"XINFO", "CONSUMERS", "k", "g0"});
+    const auto r2 = diff::parse_one(consumers(1, 5, -1));
+    BOOST_TEST(diff::classify(xc, r2, r2, diff::parse_one(consumers(1, 9, 3))).rule == "idle");
+    BOOST_TEST((diff::classify(xc, r2, r2, diff::parse_one(consumers(2, 5, -1))).result ==
+                diff::outcome::differs));
+    const auto map = [](int idle) {
+        return "*1\r\n%2\r\n+name\r\n$2\r\nc0\r\n+idle\r\n:" + std::to_string(idle) + "\r\n";
+    };
+    const auto r3 = diff::parse_one(map(5));
+    BOOST_TEST(diff::classify(xc, r3, r3, diff::parse_one(map(8))).rule == "idle");
+}
+
 // Every gap names the task that closes it, and the list is explicit here so
 // adding a gap is a visible decision in review, not a silent widening.
 BOOST_AUTO_TEST_CASE(rules_are_named_and_gaps_name_their_task) {
@@ -274,7 +312,7 @@ BOOST_AUTO_TEST_CASE(rules_are_named_and_gaps_name_their_task) {
             BOOST_TEST(r.reference.find("task") != std::string::npos, r.id);
         }
     }
-    const std::set<std::string> expected{"clock", "D1", "D2", "D13"};
+    const std::set<std::string> expected{"clock", "D1", "D2", "D13", "idle"};
     BOOST_TEST((ids == expected));
 }
 

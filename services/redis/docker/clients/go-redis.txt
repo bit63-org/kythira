@@ -243,6 +243,19 @@ Commands streams should XRangeN
 Commands streams should XRevRange
 Commands streams should XRevRangeN
 Commands streams should XRead
+Commands streams group should XReadGroup skip empty
+Commands streams group should XGroupCreateMkStream
+Commands streams group should XPending
+Commands streams group should XGroup Create Delete Consumer
+Commands streams group should XAutoClaim
+Commands streams group should XAutoClaim return deletedIDs
+Commands streams group should XClaim
+Commands streams group should XAck
+Commands streams group should XReadGroup backward compatibility without CLAIM
+Commands streams xinfo should XINFO STREAM
+Commands streams xinfo should XINFO GROUPS
+Commands streams xinfo should return -1 for nil lag in XINFO GROUPS
+Commands streams xinfo should XINFO CONSUMERS
 
 # Left out:
 # Commands keys should Object: OBJECT REFCOUNT is not offered (ENCODING is)
@@ -254,5 +267,4 @@ Commands streams should XRead
 # Tx UNWATCH elision records no UNWATCH server-side after an aborted EXEC (commandstats): needs CONFIG RESETSTAT, which Kythira does not offer
 # Tx should Watch: opens 100 connections at once; Kythira caps concurrent AUTH key derivations (half the worker pool) and answers the rest "too many concurrent authentication attempts"
 # Commands sorted sets should support COUNT aggregate for ZUnion and ZInter: needs Redis 8.8 (the spec skips itself below it)
-# Commands streams group ...: consumer groups, which Kythira does not hold yet (task 40)
-# Commands streams xinfo ...: each creates a consumer group first (task 40)
+# Commands streams group ... (the other specs): need Redis 8.2 or later (they skip themselves below it)

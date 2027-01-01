@@ -199,15 +199,37 @@ tests/test_commands.py::TestRedisCommands::test_ttl_nokey
 tests/test_commands.py::TestRedisCommands::test_type
 tests/test_commands.py::TestRedisCommands::test_unlink
 tests/test_commands.py::TestRedisCommands::test_unlink_with_multiple_keys
+tests/test_commands.py::TestRedisCommands::test_xack
 tests/test_commands.py::TestRedisCommands::test_xadd
 tests/test_commands.py::TestRedisCommands::test_xadd_explicit_ms
 tests/test_commands.py::TestRedisCommands::test_xadd_minlen_and_limit
 tests/test_commands.py::TestRedisCommands::test_xadd_nomkstream
+tests/test_commands.py::TestRedisCommands::test_xautoclaim
+tests/test_commands.py::TestRedisCommands::test_xautoclaim_negative
+tests/test_commands.py::TestRedisCommands::test_xclaim
+tests/test_commands.py::TestRedisCommands::test_xclaim_trimmed
 tests/test_commands.py::TestRedisCommands::test_xdel
+tests/test_commands.py::TestRedisCommands::test_xgroup_create
+tests/test_commands.py::TestRedisCommands::test_xgroup_create_entriesread
+tests/test_commands.py::TestRedisCommands::test_xgroup_create_entriesread_fixed_max_entries_read
+tests/test_commands.py::TestRedisCommands::test_xgroup_create_mkstream
+tests/test_commands.py::TestRedisCommands::test_xgroup_createconsumer
+tests/test_commands.py::TestRedisCommands::test_xgroup_delconsumer
+tests/test_commands.py::TestRedisCommands::test_xgroup_destroy
+tests/test_commands.py::TestRedisCommands::test_xgroup_setid
+tests/test_commands.py::TestRedisCommands::test_xgroup_setid_fixed_max_entries_read
+tests/test_commands.py::TestRedisCommands::test_xinfo_consumers
 tests/test_commands.py::TestRedisCommands::test_xinfo_stream
+tests/test_commands.py::TestRedisCommands::test_xinfo_stream_full
+tests/test_commands.py::TestRedisCommands::test_xinfo_stream_idempotent_fields
 tests/test_commands.py::TestRedisCommands::test_xlen
+tests/test_commands.py::TestRedisCommands::test_xpending
+tests/test_commands.py::TestRedisCommands::test_xpending_range
+tests/test_commands.py::TestRedisCommands::test_xpending_range_idle
+tests/test_commands.py::TestRedisCommands::test_xpending_range_negative
 tests/test_commands.py::TestRedisCommands::test_xrange
 tests/test_commands.py::TestRedisCommands::test_xread
+tests/test_commands.py::TestRedisCommands::test_xreadgroup
 tests/test_commands.py::TestRedisCommands::test_xrevrange
 tests/test_commands.py::TestRedisCommands::test_xtrim
 tests/test_commands.py::TestRedisCommands::test_xtrim_minlen_and_length_args
@@ -335,4 +357,3 @@ tests/test_pipeline.py::TestPipeline::test_watch_succeed
 # tests/test_commands.py::TestRedisCommands::test_slowlog_get: needs CONFIG GET/SET, which Kythira does not offer
 # tests/test_commands.py::TestRedisCommands::test_slowlog_get_limit: needs CONFIG GET/SET, which Kythira does not offer
 # tests/test_commands.py::TestRedisCommands::test_slowlog_length: needs CONFIG GET/SET, which Kythira does not offer
-# tests/test_commands.py::TestRedisCommands::test_xinfo_stream_full: reads consumer groups, which Kythira does not hold yet (task 40)

@@ -245,9 +245,10 @@ void run_clients(const std::string& suites, int format_level) {
 
 BOOST_AUTO_TEST_CASE(client_library_suites_pass, *boost::unit_test::timeout(3600)) {
     ::unsetenv("KYTHIRA_CLIENTS_CLUSTER_MODE");
-    // The libraries' sorted-set tests need level 8 and their stream tests
-    // level 9, so the run takes the cluster through every level on the way.
-    run_clients(g_suites, kythira::k_redis_stream_level);
+    // The libraries' sorted-set tests need level 8, their stream tests
+    // level 9 and their consumer-group tests level 10, so the run takes the
+    // cluster through every level on the way.
+    run_clients(g_suites, kythira::k_redis_stream_group_level);
 }
 
 /// Requirement 36: phase2_check.py's answers against the cluster in

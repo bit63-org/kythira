@@ -339,7 +339,7 @@ inline auto encode_command(std::span<const std::string> argv) -> std::string {
 
 /// Bumped whenever a seed's output changes; recordings carry it, and the
 /// unit test refuses recordings from another version.
-inline constexpr int k_generator_version = 5;
+inline constexpr int k_generator_version = 6;
 
 /// splitmix64: tiny, fast, and specified bit for bit.
 class rng {
@@ -386,12 +386,14 @@ struct generator_options {
     /// The generator version to reproduce: an older one leaves out the
     /// shapes and key families added since, so a recording made with it
     /// (the AWS ones, whose runs cost money) still checks against its
-    /// stream. Version 3 added sorted sets, 4 geo and 5 streams.
+    /// stream. Version 3 added sorted sets, 4 geo, 5 streams and 6 consumer
+    /// groups.
     int version = k_generator_version;
 };
 
 class stream_builder {
 public:
+    using cmds_type = std::vector<std::vector<std::string>>;
     stream_builder(rng& r, const generator_options& o) : _rng(r), _opt(o) {}
 
     auto key() -> std::string {
@@ -446,6 +448,50 @@ public:
         }
         return std::string(1, letter) + ":" + std::string(1, kind) + ":" + _opt.tag;
     }
+    /// A stream for the consumer-group shapes: `<letter>:y:<tag>`, a family
+    /// no other shape picks (typed_key never switches to it), so XINFO
+    /// STREAM FULL, which prints delivery and seen times, never meets a
+    /// group. Three streams at most, so groups, consumers and pending
+    /// entries pile up on each; one time in twelve a string key, for
+    /// WRONGTYPE.
+    auto group_key() -> std::string {
+        const auto n = std::max<std::size_t>(1, std::min<std::size_t>(_opt.key_space, 3));
+        const char letter = static_cast<char>('a' + _rng.below(n));
+        if (_rng.below(12) == 0) {
+            return std::string(1, letter) + ":" + _opt.tag;
+        }
+        return std::string(1, letter) + ":y:" + _opt.tag;
+    }
+    /// An ID a group shape added (remembered as it is generated, so it may
+    /// have been refused), or any ID; claims and acks then mostly name
+    /// entries that exist.
+    auto group_entry_id() -> std::string {
+        if (_group_ids.empty() || _rng.below(4) == 0) {
+            return stream_id();
+        }
+        return _group_ids[_rng.below(_group_ids.size())];
+    }
+    auto remember_group_id(const std::string& id) -> void {
+        if (id.ends_with("-*")) {
+            return;
+        }
+        if (_group_ids.size() == 16) {
+            _group_ids.erase(_group_ids.begin());
+        }
+        _group_ids.push_back(id);
+    }
+    /// `XGROUP CREATE key group 0 MKSTREAM` one time in three, as a
+    /// consumer starting up would (BUSYGROUP when the group is there).
+    auto maybe_create_group(const std::string& key, const std::string& group) -> cmds_type {
+        if (_rng.below(3) != 0) {
+            return {};
+        }
+        return {{"XGROUP", "CREATE", key, group, "0", "MKSTREAM"}};
+    }
+    /// A group name (`g0` four times in five, else `g1`), and one of three
+    /// consumer names.
+    auto group() -> std::string { return _rng.below(5) == 0 ? "g1" : "g0"; }
+    auto consumer() -> std::string { return "c" + std::to_string(_rng.below(3)); }
     /// Distinct keys of one family (no family switching), for commands
     /// that combine several collections.
     auto distinct_typed_keys(char kind, std::size_t n) -> std::vector<std::string> {
@@ -617,6 +663,7 @@ private:
     rng& _rng;
     const generator_options& _opt;
     std::uint64_t _stream_ms = 1;
+    std::vector<std::string> _group_ids;
 };
 
 /// One way to generate commands. `emit` returns one or more commands that
@@ -749,15 +796,6 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"BZPOPMIN", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZPOPMAX", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZMPOP", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
-        // Phase 3 task 40: consumer groups, checked against Redis 7.4 by
-        // redis_stream_group_exec_unit_test until the generator has their
-        // shapes (task 40c).
-        {"XGROUP", "phase 3 task 40 consumer groups; generator shapes in task 40c"},
-        {"XREADGROUP", "phase 3 task 40 consumer groups; generator shapes in task 40c"},
-        {"XACK", "phase 3 task 40 consumer groups; generator shapes in task 40c"},
-        {"XPENDING", "phase 3 task 40 consumer groups; generator shapes in task 40c"},
-        {"XCLAIM", "phase 3 task 40 consumer groups; generator shapes in task 40c"},
-        {"XAUTOCLAIM", "phase 3 task 40 consumer groups; generator shapes in task 40c"},
     };
     return table;
 }
@@ -1838,6 +1876,242 @@ inline auto shapes() -> const std::vector<shape>& {
              }
          },
          5},
+        // ---- consumer groups (task 40), generator version 6, on the `y`
+        // keys. Idle tests are 0 (always) or an hour (never, in a run of
+        // minutes) and set idle times are 0 or two hours, so every claim
+        // decides alike on every server; the idle and delivery times the
+        // replies print are covered by the "idle" rule. XREADGROUP never
+        // BLOCKs (redis_blocking_test covers that).
+        {"stream_group_write", 8, false,
+         [](stream_builder& b) -> cmds {
+             auto k = b.group_key();
+             if (b.random().chance(20)) {
+                 std::vector<std::string> argv{"XTRIM", k, "MAXLEN", b.small_int(0, 4)};
+                 return {argv};
+             }
+             if (b.random().chance(20)) {
+                 return {{"XDEL", k, b.group_entry_id()}};
+             }
+             std::vector<std::string> argv{"XADD", k, b.stream_add_id()};
+             b.remember_group_id(argv.back());
+             for (auto& f : b.stream_fields()) {
+                 argv.push_back(std::move(f));
+             }
+             return {argv};
+         },
+         6},
+        {"stream_group_admin", 6, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             auto k = b.group_key();
+             const auto g = b.group();
+             const auto id = [&] {
+                 switch (r.below(4)) {
+                     case 0:
+                         return std::string("$");
+                     case 1:
+                         return std::string("0");
+                     default:
+                         return b.stream_id();
+                 }
+             };
+             switch (r.below(10)) {
+                 case 0:
+                 case 1:
+                 case 2:
+                 case 3:
+                 case 4: {
+                     std::vector<std::string> argv{"XGROUP", "CREATE", k, g, id()};
+                     if (r.chance(60)) {
+                         argv.emplace_back("MKSTREAM");
+                     }
+                     if (r.chance(20)) {
+                         argv.insert(argv.end(), {"ENTRIESREAD", b.small_int(-1, 6)});
+                     }
+                     return {argv};
+                 }
+                 case 5: {
+                     std::vector<std::string> argv{"XGROUP", "SETID", k, g, id()};
+                     if (r.chance(30)) {
+                         argv.insert(argv.end(), {"ENTRIESREAD", b.small_int(-1, 6)});
+                     }
+                     return {argv};
+                 }
+                 case 6:
+                     return {{"XGROUP", "CREATECONSUMER", k, g, b.consumer()}};
+                 case 7:
+                     return {{"XGROUP", "DELCONSUMER", k, g, b.consumer()}};
+                 case 8:
+                     return {{"XGROUP", "DESTROY", k, g}};
+                 default:
+                     return {{"XINFO", "GROUPS", k}};
+             }
+         },
+         6},
+        {"stream_group_read", 14, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             auto k = b.group_key();
+             const auto g = b.group();
+             const auto c = b.consumer();
+             auto out = b.maybe_create_group(k, g);
+             switch (r.below(10)) {
+                 case 0:
+                 case 1:
+                 case 2:
+                 case 3: {
+                     std::vector<std::string> argv{"XREADGROUP", "GROUP", g, c};
+                     if (r.chance(60)) {
+                         argv.insert(argv.end(), {"COUNT", b.small_int(1, 3)});
+                     }
+                     if (r.chance(10)) {
+                         argv.emplace_back("NOACK");
+                     }
+                     const auto from = r.chance(70)   ? std::string(">")
+                                       : r.chance(50) ? std::string("0")
+                                                      : b.stream_id();
+                     argv.insert(argv.end(), {"STREAMS", k, from});
+                     out.push_back(std::move(argv));
+                     break;
+                 }
+                 case 4: {
+                     std::vector<std::string> argv{"XACK", k, g};
+                     for (auto n = r.between(1, 3); n > 0; --n) {
+                         argv.push_back(b.group_entry_id());
+                     }
+                     out.push_back(std::move(argv));
+                     break;
+                 }
+                 case 5:
+                     out.push_back({"XPENDING", k, g});
+                     break;
+                 case 6: {
+                     std::vector<std::string> argv{"XPENDING", k, g};
+                     if (r.chance(30)) {
+                         argv.insert(argv.end(), {"IDLE", r.chance(50) ? "0" : "3600000"});
+                     }
+                     argv.insert(argv.end(),
+                                 {b.stream_bound(true), b.stream_bound(false), b.small_int(0, 5)});
+                     if (r.chance(40)) {
+                         argv.push_back(c);
+                     }
+                     out.push_back(std::move(argv));
+                     break;
+                 }
+                 case 7:
+                     out.push_back({"XINFO", "CONSUMERS", k, g});
+                     break;
+                 default:
+                     out.push_back({"XINFO", "STREAM", k});
+                     break;
+             }
+             return out;
+         },
+         6},
+        {"stream_group_claim", 6, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             auto k = b.group_key();
+             const auto g = b.group();
+             const auto c = b.consumer();
+             auto out = b.maybe_create_group(k, g);
+             const std::string min_idle = r.chance(70) ? "0" : "3600000";
+             if (r.chance(40)) {
+                 std::vector<std::string> argv{"XAUTOCLAIM", k, g, c, min_idle, b.stream_id()};
+                 if (r.chance(50)) {
+                     argv.insert(argv.end(), {"COUNT", b.small_int(1, 4)});
+                 }
+                 if (r.chance(30)) {
+                     argv.emplace_back("JUSTID");
+                 }
+                 out.push_back(std::move(argv));
+                 return out;
+             }
+             std::vector<std::string> argv{"XCLAIM", k, g, c, min_idle};
+             for (auto n = r.between(1, 3); n > 0; --n) {
+                 argv.push_back(b.group_entry_id());
+             }
+             if (r.chance(20)) {
+                 argv.insert(argv.end(), {"IDLE", r.chance(50) ? "0" : "7200000"});
+             } else if (r.chance(10)) {
+                 argv.insert(argv.end(), {"TIME", "1"});
+             }
+             if (r.chance(15)) {
+                 argv.insert(argv.end(), {"RETRYCOUNT", b.small_int(0, 5)});
+             }
+             if (r.chance(15)) {
+                 argv.emplace_back("FORCE");
+             }
+             if (r.chance(30)) {
+                 argv.emplace_back("JUSTID");
+             }
+             if (r.chance(10)) {
+                 argv.insert(argv.end(), {"LASTID", b.stream_id()});
+             }
+             out.push_back(std::move(argv));
+             return out;
+         },
+         6},
+        // A consumer's round: join (BUSYGROUP once joined), add, read new
+        // entries, then settle one: look, hand it to another consumer, take
+        // what is idle, or acknowledge. So pending entries exist to claim.
+        {"stream_group_session", 4, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             auto k = b.group_key();
+             const auto g = b.group();
+             const auto c = b.consumer();
+             const auto id = b.stream_add_id();
+             b.remember_group_id(id);
+             cmds out{{"XGROUP", "CREATE", k, g, "0", "MKSTREAM"},
+                      {"XADD", k, id, "f", b.value()},
+                      {"XREADGROUP", "GROUP", g, c, "COUNT", b.small_int(1, 3), "STREAMS", k, ">"}};
+             const auto other = b.consumer();
+             switch (r.below(4)) {
+                 case 0:
+                     out.push_back({"XPENDING", k, g, "-", "+", "10"});
+                     break;
+                 case 1: {
+                     // The entry just read, when its ID was explicit.
+                     std::vector<std::string> argv{
+                         "XCLAIM", k, g, other, "0", id.ends_with("-*") ? b.group_entry_id() : id};
+                     if (r.chance(40)) {
+                         argv.emplace_back("JUSTID");
+                     }
+                     out.push_back(std::move(argv));
+                     break;
+                 }
+                 case 2:
+                     out.push_back({"XAUTOCLAIM", k, g, other, "0", "0", "COUNT", "3"});
+                     break;
+                 default:
+                     out.push_back({"XACK", k, g, id.ends_with("-*") ? b.group_entry_id() : id});
+                     break;
+             }
+             return out;
+         },
+         6},
+        {"stream_group_errors", 1, false,
+         [](stream_builder& b) -> cmds {
+             auto k = b.group_key();
+             switch (b.random().below(7)) {
+                 case 0:
+                     return {{"XGROUP", "CREATE", k, "g0", "x"}};
+                 case 1:
+                     return {{"XREADGROUP", "GROUP", "g0", "c0", "STREAMS", k}};
+                 case 2:
+                     return {{"XREADGROUP", "GROUP", "g0", "c0", "COUNT", "-1", "STREAMS", k, ">"}};
+                 case 3:
+                     return {{"XPENDING", k, "g0", "-", "+"}};
+                 case 4:
+                     return {{"XCLAIM", k, "g0", "c0", "-1", "1-1"}};
+                 case 5:
+                     return {{"XAUTOCLAIM", k, "g0", "c0", "0", "0", "COUNT", "0"}};
+                 default:
+                     return {{"XGROUP", "NOSUCH", k}};
+             }
+         },
+         6},
     };
     return table;
 }
@@ -1882,9 +2156,9 @@ inline auto stream_keys(const generator_options& opt) -> std::vector<std::string
     for (std::size_t i = 0; i < n; ++i) {
         const std::string letter(1, static_cast<char>('a' + i));
         out.push_back(letter + ":" + opt.tag);
-        for (const char* kind : {"h", "s", "l", "z", "g", "x"}) {
+        for (const char* kind : {"h", "s", "l", "z", "g", "x", "y"}) {
             if ((*kind == 'z' && opt.version < 3) || (*kind == 'g' && opt.version < 4) ||
-                (*kind == 'x' && opt.version < 5)) {
+                (*kind == 'x' && opt.version < 5) || (*kind == 'y' && opt.version < 6)) {
                 continue;
             }
             out.push_back(letter + ":" + kind + ":" + opt.tag);
@@ -2143,6 +2417,46 @@ inline auto rules() -> const std::vector<rule>& {
                  if (key != "radix-tree-keys" && key != "radix-tree-nodes" &&
                      e.items[i + 1] != a.items[i + 1]) {
                      return false;
+                 }
+             }
+             return true;
+         }},
+        {"idle", "harness",
+         "a consumer group's idle and inactive times (XINFO CONSUMERS) and a pending "
+         "entry's idle time (XPENDING's extended form) count from when each server ran "
+         "the stream, so those integers may differ; everything else must match",
+         [](const command& c, const reply& e, const reply& a) {
+             const auto name = detail::upper(c.argv.front());
+             const bool consumers =
+                 name == "XINFO" && c.argv.size() > 1 && detail::upper(c.argv[1]) == "CONSUMERS";
+             const bool pending = name == "XPENDING" && c.argv.size() > 3;
+             if ((!consumers && !pending) || e.kind != a.kind || e.kind != reply_kind::array ||
+                 e.items.size() != a.items.size()) {
+                 return false;
+             }
+             const auto both_times = [](const reply& x, const reply& y) {
+                 return x.kind == reply_kind::integer && y.kind == reply_kind::integer &&
+                        x.integer >= -1 && y.integer >= -1;
+             };
+             for (std::size_t i = 0; i < e.items.size(); ++i) {
+                 const auto& x = e.items[i];
+                 const auto& y = a.items[i];
+                 if (x.kind != y.kind || x.items.size() != y.items.size()) {
+                     return false;
+                 }
+                 for (std::size_t j = 0; j < x.items.size(); ++j) {
+                     if (x.items[j] == y.items[j]) {
+                         continue;
+                     }
+                     // XPENDING: [id, consumer, idle, deliveries]. XINFO
+                     // CONSUMERS: name/pending/idle/inactive pairs, a flat
+                     // array in RESP2 and a map in RESP3.
+                     const bool time = pending ? j == 2
+                                               : j > 0 && (x.items[j - 1].text == "idle" ||
+                                                           x.items[j - 1].text == "inactive");
+                     if (!time || !both_times(x.items[j], y.items[j])) {
+                         return false;
+                     }
                  }
              }
              return true;
