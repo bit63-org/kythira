@@ -1486,5 +1486,22 @@ BOOST_AUTO_TEST_CASE(sorted_sets_in_multi_across_groups_and_in_scripts,
             r.call({"EVAL", "return redis.call('BITFIELD_RO', KEYS[1], 'GET', 'i4', 4)", "1",
                     "a/bf2"}),
             "*1\r\n:-1\r\n");
+        // HyperLogLog (task 41): PFMERGE from both groups in MULTI, PFCOUNT
+        // against the transaction's view, and both in scripts.
+        BOOST_CHECK_EQUAL(r.call({"PFADD", "z/hp", "a", "b"}), ":1\r\n");
+        BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+        for (const std::vector<std::string>& queued :
+             {std::vector<std::string>{"PFADD", "a/hp", "c"},
+              {"PFCOUNT", "a/hp", "z/hp"},
+              {"PFMERGE", "a/hu", "a/hp", "z/hp"},
+              {"PFCOUNT", "a/hu"}}) {
+            BOOST_CHECK_EQUAL(r.call(queued), "+QUEUED\r\n");
+        }
+        BOOST_CHECK_EQUAL(r.call({"EXEC"}), "*4\r\n:1\r\n:3\r\n+OK\r\n:3\r\n");
+        const std::string script =
+            "redis.call('PFADD', KEYS[1], 'x', 'y') "
+            "redis.call('PFMERGE', KEYS[2], KEYS[1], KEYS[3]) "
+            "return redis.call('PFCOUNT', KEYS[2])";
+        BOOST_CHECK_EQUAL(r.call({"EVAL", script, "3", "a/hq", "a/hr", "a/hp"}), ":3\r\n");
     }
 }

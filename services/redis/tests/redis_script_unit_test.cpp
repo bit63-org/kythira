@@ -191,10 +191,14 @@ BOOST_AUTO_TEST_CASE(typed_commands_need_their_level_inside_a_script,
         };
         BOOST_CHECK(run_b("return redis.pcall('SETBIT', KEYS[1], 1, 1)") == refusal);
         BOOST_CHECK(run_b("return redis.pcall('GETBIT', KEYS[1], 1)") == refusal);
+        BOOST_CHECK(run_b("return redis.pcall('PFADD', KEYS[1], 'x')") == refusal);
+        BOOST_CHECK(run_b("return redis.pcall('PFCOUNT', KEYS[1])") == refusal);
         (void)sm.apply(gate(k_redis_bits_level), ++index);
         BOOST_CHECK(run_b("return redis.pcall('SETBIT', KEYS[1], 1, 1)") ==
                     redis_reply::integer(0));
         BOOST_CHECK(run_b("return redis.pcall('BITCOUNT', KEYS[1])") == redis_reply::integer(1));
+        BOOST_CHECK(run_b("return redis.pcall('PFCOUNT', KEYS[1])")
+                        ._text.starts_with("WRONGTYPE Key is not a valid HyperLogLog"));
         BOOST_CHECK(run("return redis.pcall('GETBIT', KEYS[1], 0)")._text.starts_with("WRONGTYPE"));
     }
 }

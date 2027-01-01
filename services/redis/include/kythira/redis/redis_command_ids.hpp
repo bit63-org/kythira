@@ -253,9 +253,12 @@ enum class redis_command_id : std::uint16_t {
     bitop = 284,
     bitfield = 285,
     bitfield_ro = 286,
+    pfadd = 287,
+    pfcount = 288,
+    pfmerge = 289,
 };
 
-inline constexpr std::array<redis_command_info, 230> k_redis_commands{{
+inline constexpr std::array<redis_command_info, 233> k_redis_commands{{
     {"ACL", 142, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "server", "6.0.0", 31, ""},
     {"APPEND", 41, 3, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::string | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "2.0.0", 3, ""},
     {"ASKING", 146, 1, redis_command_flag::fast, redis_acl_category::fast | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "cluster", "3.0.0", 32, ""},
@@ -374,6 +377,9 @@ inline constexpr std::array<redis_command_info, 230> k_redis_commands{{
     {"PEXPIRE", 48, -3, redis_command_flag::write | redis_command_flag::fast, redis_acl_category::keyspace | redis_acl_category::write | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "generic", "2.6.0", 4, ""},
     {"PEXPIREAT", 50, -3, redis_command_flag::write | redis_command_flag::fast, redis_acl_category::keyspace | redis_acl_category::write | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "generic", "2.6.0", 4, ""},
     {"PEXPIRETIME", 54, 2, redis_command_flag::readonly | redis_command_flag::fast, redis_acl_category::keyspace | redis_acl_category::read | redis_acl_category::fast, 1, 1, 1, redis_command_path::read, redis_command_status::shipped, "generic", "7.0.0", 4, ""},
+    {"PFADD", 287, -2, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::hyperloglog | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "hyperloglog", "2.8.9", 41, ""},
+    {"PFCOUNT", 288, -2, redis_command_flag::readonly, redis_acl_category::read | redis_acl_category::hyperloglog | redis_acl_category::slow, 1, -1, 1, redis_command_path::multi_key, redis_command_status::shipped, "hyperloglog", "2.8.9", 41, ""},
+    {"PFMERGE", 289, -2, redis_command_flag::write | redis_command_flag::denyoom, redis_acl_category::write | redis_acl_category::hyperloglog | redis_acl_category::slow, 1, -1, 1, redis_command_path::multi_key, redis_command_status::shipped, "hyperloglog", "2.8.9", 41, ""},
     {"PING", 9, -1, redis_command_flag::fast, redis_acl_category::fast | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "connection", "1.0.0", 0, "request_policy:all_shards response_policy:all_succeeded"},
     {"PSETEX", 37, 4, redis_command_flag::write | redis_command_flag::denyoom, redis_acl_category::write | redis_acl_category::string | redis_acl_category::slow, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "2.6.0", 3, ""},
     {"PSUBSCRIBE", 135, -2, redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::pubsub | redis_acl_category::slow, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "pubsub", "2.0.0", 29, ""},

@@ -805,6 +805,9 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"BITOP", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
         {"BITFIELD", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
         {"BITFIELD_RO", "phase 3 task 41; shapes arrive in 41d, checked by the bitmap unit test"},
+        {"PFADD", "phase 3 task 41; shapes arrive in 41d, checked by the HyperLogLog unit test"},
+        {"PFCOUNT", "phase 3 task 41; shapes arrive in 41d, checked by the HyperLogLog unit test"},
+        {"PFMERGE", "phase 3 task 41; shapes arrive in 41d, checked by the HyperLogLog unit test"},
     };
     return table;
 }

@@ -2612,4 +2612,37 @@ commands:
     path: R
     status: shipped
     task: 41
+  - name: PFADD
+    id: 287
+    group: hyperloglog
+    since: 2.8.9
+    arity: -2
+    flags: [write, denyoom, fast]
+    acl: [write, hyperloglog, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 41
+  - name: PFCOUNT
+    id: 288
+    group: hyperloglog
+    since: 2.8.9
+    arity: -2
+    flags: [readonly]
+    acl: [read, hyperloglog, slow]
+    keys: [1, -1, 1]
+    path: M
+    status: shipped
+    task: 41
+  - name: PFMERGE
+    id: 289
+    group: hyperloglog
+    since: 2.8.9
+    arity: -2
+    flags: [write, denyoom]
+    acl: [write, hyperloglog, slow]
+    keys: [1, -1, 1]
+    path: M
+    status: shipped
+    task: 41
 retired: []

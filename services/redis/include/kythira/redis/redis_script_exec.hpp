@@ -45,6 +45,7 @@
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_exec_appliers.hpp>
 #include <kythira/redis/redis_format_level.hpp>
+#include <kythira/redis/redis_hyperloglog.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_server_identity.hpp>
@@ -723,6 +724,9 @@ private:
             return std::move(*r);
         }
         if (auto r = bits(info, a)) {
+            return std::move(*r);
+        }
+        if (auto r = hll(info, a)) {
             return std::move(*r);
         }
         if (auto r = string_write(id, name, a)) {
@@ -1499,6 +1503,37 @@ private:
             return std::move(*refusal);
         }
         return exec(id, std::get<std::vector<std::string>>(std::move(built)));
+    }
+
+    /// The HyperLogLog commands (task 41): PFADD and PFMERGE as records of
+    /// their arguments, PFCOUNT over the keys' values here.
+    auto hll(const redis_command_info& info, std::span<const std::string> a)
+        -> std::optional<redis_reply> {
+        const auto id = static_cast<redis_command_id>(info.id);
+        if (redis_hll_detail::is_hll_write(id)) {
+            return exec(id, std::vector<std::string>(a.begin() + 1, a.end()));
+        }
+        if (id != redis_command_id::pfcount) {
+            return std::nullopt;
+        }
+        // Copies, reserved so each view stays put.
+        std::vector<std::string> bytes;
+        std::vector<std::optional<redis_pfcount_operand>> operands;
+        bytes.reserve(a.size());
+        for (std::size_t i = 1; i < a.size(); ++i) {
+            auto e = _store.find(a[i]);
+            if (!live(e)) {
+                operands.emplace_back();
+                continue;
+            }
+            if (redis_entry_type(*e) != redis_value_type::string) {
+                operands.emplace_back(redis_pfcount_operand{false, {}});
+                continue;
+            }
+            bytes.push_back(redis_hll_detail::text_of(e->_value));
+            operands.emplace_back(redis_pfcount_operand{true, bytes.back()});
+        }
+        return evaluate_redis_pfcount(operands);
     }
 
     auto collection_write(redis_command_id id, std::span<const std::string> a)

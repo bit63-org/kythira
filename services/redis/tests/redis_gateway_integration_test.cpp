@@ -3357,6 +3357,54 @@ BOOST_AUTO_TEST_CASE(bit_commands, *boost::unit_test::timeout(180)) {
         "*1\r\n_\r\n");
 }
 
+// Task 41: HyperLogLog from a follower, with Redis 7.4's answers. PFCOUNT
+// reads each key where it lives, so it spans groups; PFMERGE writes, so
+// across groups it needs a transaction (CROSSSLOT here).
+BOOST_AUTO_TEST_CASE(hyperloglog_commands, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_bits_level) {
+        return;
+    }
+    auto c = typed_cluster();
+    raise_both_groups(*c);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+    const std::string not_hll = "-WRONGTYPE Key is not a valid HyperLogLog string value.\r\n";
+
+    BOOST_CHECK_EQUAL(call({"PFADD", "sccache/h", "a", "b", "c"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"PFADD", "sccache/h", "a"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"PFADD", "sccache/h"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"PFCOUNT", "sccache/h"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(call({"STRLEN", "sccache/h"}), ":27\r\n");
+    BOOST_CHECK_EQUAL(call({"PFADD", "sccache/g", "c", "d", "e", "f"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"PFCOUNT", "sccache/h", "sccache/g"}), ":6\r\n");
+    BOOST_CHECK_EQUAL(call({"PFMERGE", "sccache/m", "sccache/h", "sccache/g"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"PFCOUNT", "sccache/m"}), ":6\r\n");
+    BOOST_CHECK_EQUAL(call({"STRLEN", "sccache/m"}), ":36\r\n");
+    BOOST_CHECK_EQUAL(call({"PFADD", "sccache/e"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"PFCOUNT", "sccache/e", "sccache/none"}), ":0\r\n");
+    // The other group's key is read from its own node.
+    BOOST_CHECK_EQUAL(call({"PFADD", "a/h", "z"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"PFCOUNT", "sccache/h", "a/h"}), ":4\r\n");
+    BOOST_CHECK(call({"PFMERGE", "sccache/m", "a/h"}).starts_with("-CROSSSLOT"));
+
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/s", "plain"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"PFADD", "sccache/s", "x"}), not_hll);
+    BOOST_CHECK_EQUAL(call({"PFCOUNT", "sccache/h", "sccache/s"}), not_hll);
+    BOOST_CHECK_EQUAL(call({"SADD", "sccache/set", "v"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"PFCOUNT", "sccache/set"}),
+                      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+    BOOST_CHECK_EQUAL(call({"PFMERGE", "sccache/m", "sccache/set"}),
+                      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+    BOOST_CHECK_EQUAL(call({"PFADD"}), "-ERR wrong number of arguments for 'pfadd' command\r\n");
+    // A damaged sketch: no registers, its cache stale.
+    BOOST_CHECK_EQUAL(
+        call({"SET", "sccache/d", std::string("HYLL\x01", 5) + std::string(10, '\0') + "\x80"}),
+        "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"PFCOUNT", "sccache/d"}),
+                      "-INVALIDOBJ Corrupted HLL object detected\r\n");
+}
+
 // Task 39: streams from a follower, with Redis 7.4's bytes. IDs given as
 // `*` come from the command time (the record's `t`), so every replica
 // assigns the same one; a trimmed-to-empty stream stays a key, as in

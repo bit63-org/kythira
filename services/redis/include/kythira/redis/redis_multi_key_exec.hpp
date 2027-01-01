@@ -121,6 +121,12 @@ namespace kythira {
                 }
             }
             break;
+        case redis_command_id::pfmerge:
+            // dst src [src ...] (task 41)
+            for (std::size_t i = 0; i < args.size(); ++i) {
+                out.push_back(i);
+            }
+            break;
         case redis_command_id::zrangestore:
             // dst src max-bytes max-count range...
             for (std::size_t i = 0; i < 2 && i < args.size(); ++i) {

@@ -10,6 +10,7 @@
 /// so a new command family joins both by joining this list.
 
 #include <kythira/redis/redis_bitmap.hpp>
+#include <kythira/redis/redis_hyperloglog.hpp>
 #include <kythira/redis/redis_expiry_exec.hpp>
 #include <kythira/redis/redis_hash_exec.hpp>
 #include <kythira/redis/redis_install_exec.hpp>
@@ -65,6 +66,9 @@ auto apply_redis_exec(Store& store, const redis_kv_exec_command& c, std::uint64_
     }
     if (!reply) {
         reply = apply_redis_bitmap_exec(store, c, t);
+    }
+    if (!reply) {
+        reply = apply_redis_hll_exec(store, c, t);
     }
     if (!reply) {
         reply = apply_redis_install_exec(store, c, t);

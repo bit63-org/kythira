@@ -12,6 +12,7 @@
 #include <kythira/redis/redis_dump_restore.hpp>
 #include <kythira/redis/redis_gateway.hpp>
 #include <kythira/redis/redis_bitmap.hpp>
+#include <kythira/redis/redis_hyperloglog.hpp>
 #include <kythira/redis/redis_geo.hpp>
 #include <kythira/redis/redis_cluster.hpp>
 #include <kythira/redis/redis_keyspace_move.hpp>
@@ -1718,6 +1719,15 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
             return *arity(std::numeric_limits<std::size_t>::max(), 0);
         }
         return handle_bitmap(s, *info, cmd);
+    }
+    if (const auto* info = find_redis_command(upper);
+        info != nullptr && info->group == "hyperloglog" &&
+        info->status == redis_command_status::shipped) {
+        const auto argc = static_cast<std::ptrdiff_t>(cmd._argv.size());
+        if ((info->arity > 0 && argc != info->arity) || (info->arity < 0 && argc < -info->arity)) {
+            return *arity(std::numeric_limits<std::size_t>::max(), 0);
+        }
+        return handle_hll(s, *info, cmd);
     }
     if (const auto* info = find_redis_command(upper);
         info != nullptr &&
@@ -3924,7 +3934,8 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
         info != nullptr &&
         (info->group == "string" || info->group == "generic" || info->group == "hash" ||
          info->group == "set" || info->group == "list" || info->group == "sortedset" ||
-         info->group == "geo" || info->group == "stream" || info->group == "bitmap");
+         info->group == "geo" || info->group == "stream" || info->group == "bitmap" ||
+         info->group == "hyperloglog");
     // A script runs against the transaction's view at EXEC (task 26).
     const bool script = info != nullptr && _config._scripting && k_redis_has_scripting &&
                         !k_string_only_store &&
@@ -8327,6 +8338,86 @@ auto redis_front_end<Host, Logger, Metrics>::handle_bitmap(session& s,
         return s._writer.error("ERR unknown command id " + std::to_string(info.id));
     }
     return render_redis_reply(*reply, version);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_hll(session& s, const redis_command_info& info,
+                                                        const resp_command& cmd) -> std::string {
+    const auto id = static_cast<redis_command_id>(info.id);
+    const auto& a = cmd._argv;
+    const auto version = s._writer.version();
+    const std::string upper(info.name);
+    // PFADD names one key, PFMERGE and PFCOUNT every argument.
+    std::vector<std::string_view> keys;
+    for (std::size_t i = 1; i < a.size() && (id != redis_command_id::pfadd || keys.empty()); ++i) {
+        keys.emplace_back(a[i]);
+    }
+    if (auto e = authorize(s, upper, keys)) {
+        return *e;
+    }
+    for (const auto& k : keys) {
+        if (auto refused = format_refusal(s, std::string(k), k_redis_bits_level)) {
+            return *refused;
+        }
+    }
+    if (redis_hll_detail::is_hll_write(id)) {
+        std::vector<std::string> args(a.begin() + 1, a.end());
+        return propose_exec(s, cmd, a[1], id, std::move(args), true);
+    }
+
+    // PFCOUNT: each key's bytes, read here or from the key's node.
+    if (a.size() == 2) {
+        auto r = read_local(s, a[1]);
+        if (!r._error.empty() && r._forward_to) {
+            if (auto reply = forward(s, cmd, *r._forward_to)) {
+                return *reply;
+            }
+        }
+    }
+    std::vector<std::optional<redis_gateway_value_bytes>> held;
+    std::vector<std::string> fetched;
+    std::vector<std::optional<redis_pfcount_operand>> operands;
+    held.reserve(keys.size());
+    fetched.reserve(keys.size());
+    operands.reserve(keys.size());
+    for (std::size_t i = 1; i < a.size(); ++i) {
+        const auto& key = a[i];
+        auto r = read_local(s, key);
+        if (r._error.empty()) {
+            if (!r._entry || is_expired(*r._entry)) {
+                operands.emplace_back();
+                continue;
+            }
+            if (redis_entry_type(*r._entry) != redis_value_type::string) {
+                operands.emplace_back(redis_pfcount_operand{false, {}});
+                continue;
+            }
+            held.push_back(value_access::read(r._context, *r._entry));
+            const auto v = held.back()->view();
+            operands.emplace_back(redis_pfcount_operand{
+                true, std::string_view(reinterpret_cast<const char*>(v.data()), v.size())});
+            continue;
+        }
+        if (!r._forward_to) {
+            return r._error;
+        }
+        auto reply = forward_argv({"GET", key}, *r._forward_to, "GET");
+        auto tree = reply ? parse_resp2_reply(*reply) : std::nullopt;
+        if (!tree) {
+            return r._error;
+        }
+        if (tree->_kind == redis_reply_kind::null) {
+            operands.emplace_back();
+        } else if (tree->_kind == redis_reply_kind::bulk) {
+            fetched.push_back(std::move(tree->_text));
+            operands.emplace_back(redis_pfcount_operand{true, fetched.back()});
+        } else if (tree->is_error() && tree->_text.starts_with("WRONGTYPE")) {
+            operands.emplace_back(redis_pfcount_operand{false, {}});
+        } else {
+            return *reply;
+        }
+    }
+    return render_redis_reply(evaluate_redis_pfcount(operands), version);
 }
 
 template<typename Host, typename Logger, typename Metrics>

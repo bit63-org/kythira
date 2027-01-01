@@ -893,13 +893,14 @@ destination first), which cluster clients ask before
 | geo | ‡ `GEOADD` `GEODIST` `GEOHASH` `GEOPOS` `GEOSEARCH` `GEOSEARCHSTORE` `GEORADIUS` `GEORADIUSBYMEMBER` `GEORADIUS_RO` `GEORADIUSBYMEMBER_RO` |
 | stream | ‡ `XADD` `XRANGE` `XREVRANGE` `XLEN` `XDEL` `XTRIM` `XSETID` `XREAD` `XINFO` (at format level 9), and the consumer groups' `XGROUP` `XREADGROUP` `XACK` `XPENDING` `XCLAIM` `XAUTOCLAIM` (at 10) |
 | bitmap | ‡ `SETBIT` `GETBIT` `BITCOUNT` `BITPOS` `BITOP` `BITFIELD` `BITFIELD_RO` (at format level 11) |
+| hyperloglog | ‡ `PFADD` `PFCOUNT` `PFMERGE` (at format level 11) |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `DBSIZE` `INFO`, and † `FLUSHDB` `FLUSHALL` `MEMORY USAGE` `SLOWLOG` |
 | Kythira | `KYTHIRA.FORMAT` (*Format level and the rolling upgrade*), `KYTHIRA.ADVISE`, `KYTHIRA.ISOLATION` and `KYTHIRA.TXN` (*Transactions*), and † `KYTHIRA.USAGE` `KYTHIRA.DELPREFIX` (*Admin tools and introspection*) |
 
 ‡ marks a phase 3 command, served once the cluster has passed format
-level 8 (streams: 9, their consumer groups: 10, the bit commands: 11,
+level 8 (streams: 9, their consumer groups: 10, the bit and HyperLogLog commands: 11,
 *Format level and the rolling upgrade*); below it the command answers the format refusal. The
 rest of Redis is later phase 3 tasks; until they ship they answer `unknown command`, exactly as
 a command Redis does not know.
@@ -925,6 +926,7 @@ for byte.
 | D11 | the immutable-value rule refuses a change to an existing key outside the user's `mutable~` prefixes (*Mutability and categories*) | the compile-cache poisoning defence of `.kiro/specs/redis-compatible-kv/` Requirement 11 |
 | D12 | `GEOSEARCHSTORE` and `GEORADIUS … STORE` store what the node that received the command read, as an explicit list of members, not a result computed where the log entry applies; scripts refuse the geo commands that measure distances; members at exactly the same distance may come in another order after `COUNT` | `libm` trigonometry is not bit-identical across platforms, so it never runs where replicas apply entries |
 | D13 | `XADD … MAXLEN ~` and `MINID ~` remove whole runs of 128 entries (by the order each entry was added), where Redis removes whole radix-tree nodes, whose sizes depend on its `stream-node-max-*` settings and history; `XADD` and `XTRIM` without `~`, and `LIMIT`, behave as in Redis | the runs are a function of the stream's entries, so every replica, and a replica rebuilt from a snapshot, trims the same entries |
+| D14 | `PFCOUNT` never writes its cached cardinality back into the value, so the value's cache bytes (8-15) stay marked stale where Redis's would hold the count; the answer is the same | a read that writes would be a log entry per count, and a replica would have to apply it |
 | D16 | `OBJECT ENCODING` reports the encoding Redis would choose, not Kythira's layout | tools branch on Redis's names |
 
 A key's commands also refuse a cross-shard pair without transactions with
@@ -1490,6 +1492,41 @@ generate_bitmap_vectors.py` records them again).
   that case from no change. `BITFIELD` raises `setbit` when a `SET` or
   `INCRBY` was applied, including one that wrote the value already
   there, where Redis raises none.
+
+## HyperLogLog
+
+`PFADD`, `PFCOUNT` and `PFMERGE` keep a HyperLogLog in Redis's own string
+layout, byte for byte: the `HYLL` header with its cached cardinality, the
+sparse and dense encodings of 16384 six-bit registers, Redis's
+MurmurHash64A and its estimator. A sketch therefore moves between Redis
+and Kythira with `DUMP`/`RESTORE`, `GET`/`SET` or an RDB file and counts
+the same on both sides. The commands need format level 11, like the bit
+commands, and behave as in Redis 7.4.12, errors included (`WRONGTYPE Key
+is not a valid HyperLogLog string value.` for another string, `INVALIDOBJ
+Corrupted HLL object detected` for a damaged sketch, with 7.4.12's
+stricter checks of sparse runs). `services/redis/tests/golden/redis/
+hll_vectors.txt` holds that server's answers to 3,000 seeded calls, with
+damaged sketches among them, and the values' bytes, which the unit tests
+replay (`services/redis/tools/generate_hll_vectors.py` records them
+again).
+
+- A sketch turns dense when a register passes 32 or the sparse value
+  would pass 3000 bytes, Redis's default `hll-sparse-max-bytes`, which
+  Kythira does not make configurable. Every replica applies the same
+  change, since `PFADD` and `PFMERGE` are log records.
+- `PFCOUNT` answers a valid cached cardinality as Redis does and
+  otherwise counts, every time: it never stores the count (D14), so a
+  `GET` of a sketch can differ from Redis's in bytes 8-15 after a count,
+  and nowhere else.
+- `PFCOUNT` over several keys reads each where it lives, so its keys may
+  sit on different groups. `PFMERGE` merges its destination with its
+  sources, as Redis does; with sources on another group it is a
+  transaction, or `CROSSSLOT` without transactions.
+- Outside the user's mutable prefixes `PFADD` and `PFMERGE` may create a
+  sketch or leave it as it is, but not change it.
+- The commands queue inside `MULTI` and run in scripts. `PFADD` and
+  `PFMERGE` raise the `pfadd` notification, as Redis does.
+- `PFDEBUG` and `PFSELFTEST`, Redis's testing commands, are not served.
 
 ## Serialization and key migration
 
@@ -2900,7 +2937,7 @@ and snapshot format (`0x03` records, the `KRV3` snapshot marker). A binary's
 records, level 3 adds the typed-value records, level 4 the catalog group
 level 5 the `script` record, level 6 the stream fence and level 7 the
 shared-chunk snapshot, level 8 sorted sets, level 9 streams, level 10
-stream consumer groups and level 11 the bit commands (a build
+stream consumer groups and level 11 the bit and HyperLogLog commands (a build
 without Lua stops at 4, and `UPGRADE 5` or higher names it as below the
 level). Each node reports its level
 as `kythira_format_level` in `INFO`, as the module's `format_level` health

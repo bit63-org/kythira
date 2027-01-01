@@ -345,6 +345,17 @@ namespace detail {
             }
             break;
         }
+        case c::pfadd:
+            if (reply._kind == redis_reply_kind::integer && reply._integer == 1) {
+                add(string, "pfadd", key);
+            }
+            break;
+        case c::pfmerge:
+            // Redis raises pfadd for a merge, "a mass-add of elements".
+            if (!reply.is_error()) {
+                add(string, "pfadd", key);
+            }
+            break;
         case c::bitop:
             // `dst OP src...`: an empty result deletes the destination.
             if (reply._kind == redis_reply_kind::integer) {

@@ -384,7 +384,10 @@ enum class acl_decision : std::uint8_t {
         upper_name == "BRPOPLPUSH" || upper_name == "BLMPOP" || upper_name == "MIGRATE" ||
         upper_name == "ZINCRBY" || upper_name == "ZPOPMIN" || upper_name == "ZPOPMAX" ||
         upper_name == "ZMPOP" || upper_name == "BZPOPMIN" || upper_name == "BZPOPMAX" ||
-        upper_name == "BZMPOP" || upper_name == "SETBIT" || upper_name == "BITFIELD") {
+        upper_name == "BZMPOP" || upper_name == "SETBIT" || upper_name == "BITFIELD" ||
+        // PFCOUNT too: Redis's key spec says RW, because Redis writes the
+        // cached count back (this gateway does not, deviation D14).
+        upper_name == "PFADD" || upper_name == "PFCOUNT") {
         return read | write;
     }
     // XGROUP is a container with no flags of its own; every subcommand
@@ -427,6 +430,9 @@ enum class acl_decision : std::uint8_t {
         upper_name == "ZINTERSTORE" || upper_name == "ZUNIONSTORE" || upper_name == "ZDIFFSTORE" ||
         upper_name == "ZRANGESTORE" || upper_name == "GEOSEARCHSTORE" || upper_name == "BITOP") {
         return index == 0 ? write : read;
+    }
+    if (upper_name == "PFMERGE") {
+        return index == 0 ? read | write : read;
     }
     // The source, then a STORE or STOREDIST destination (task 38).
     if (upper_name == "GEORADIUS" || upper_name == "GEORADIUSBYMEMBER") {

@@ -1283,6 +1283,11 @@ protected:
     /// answered where the key lives.
     auto handle_bitmap(session& s, const redis_command_info& info, const resp_command& cmd)
         -> std::string;
+    /// The HyperLogLog commands (task 41, Requirements 41.2 and 41.3):
+    /// `PFADD` and `PFMERGE` proposed as `exec` records, `PFCOUNT` read
+    /// where each key lives and counted here.
+    auto handle_hll(session& s, const redis_command_info& info, const resp_command& cmd)
+        -> std::string;
     /// The sorted-set commands naming several keys: `ZUNION`, `ZINTER`,
     /// `ZDIFF` and `ZINTERCARD` read each key where it lives and combine
     /// here; their `STORE` forms, `ZRANGESTORE` and `ZMPOP` are `exec`
