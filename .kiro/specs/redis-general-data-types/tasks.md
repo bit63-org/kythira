@@ -469,7 +469,7 @@ is extended as the rest land.
 
 ## Phase 3 — the rest of Redis
 
-- [ ] 37. Sorted sets
+- [x] 37. Sorted sets
   - `zset` type (score/member chunks plus member index), every `Z*`
     command, blocking `BZPOPMIN`/`BZPOPMAX`/`BZMPOP` on key watches,
     shortest round-trip score printing, engine rows, format gate level
@@ -484,8 +484,10 @@ is extended as the rest land.
     `ZMPOP`, `ZSCAN`, `ZINTER`/`ZUNION`/`ZDIFF` (+ `STORE`),
     `ZINTERCARD`, sorted sets in `MULTI` and scripts, and the blocking
     `BZPOPMIN` `BZPOPMAX` `BZMPOP`, with redis-py's, go-redis's and
-    ioredis's sorted-set tests in the client suites. Left: the
-    differential generator's sorted-set shapes.
+    ioredis's sorted-set tests in the client suites, and the differential
+    generator's sorted-set shapes (generator version 3, recorded against
+    Redis 7.2 and Valkey 8). The AWS recordings stay at version 2 until
+    the next AWS interop run, which needs Clark's go.
 
 - [ ] 38. Geo
   - Geohash scores over zsets; reads on the serving node;

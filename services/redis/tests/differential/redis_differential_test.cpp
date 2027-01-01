@@ -61,6 +61,9 @@
 //   KYTHIRA_DIFF_OUT               output directory (default
 //                                  ./redis-differential-out)
 //   KYTHIRA_DIFF_KEEP_UP           non-empty: leave the containers running
+//   KYTHIRA_DIFF_FORMAT_LEVEL      the level the gateways are raised to
+//                                  (default 8, sorted sets); a build
+//                                  without Lua stops at 4
 //
 // Every service publishes its RESP port on a loopback port chosen here with
 // tests/test_ports.hpp and handed to compose as KYTHIRA_DIFF_PORT_<SERVICE>
@@ -323,18 +326,24 @@ BOOST_AUTO_TEST_CASE(differential_against_reference_servers) {
             wait_ready(e, e.server == "kythira" ? 120s : 60s);
         }
         if (!kythira_services.empty()) {
-            // The typed commands need the format gate raised first.
+            // The typed commands need the format gate raised first: typed
+            // values (3) and, through the catalog and the levels between,
+            // sorted sets (8; KYTHIRA_DIFF_FORMAT_LEVEL lowers it).
             auto admin = open_session(s.find(kythira_services[0]), 2);
-            diff::reply up;
-            for (int i = 0; i < 60; ++i) {
-                up = admin->call({"KYTHIRA.FORMAT", "UPGRADE", "3"});
-                if (up.kind != diff::reply_kind::error) {
-                    break;
+            const auto top = std::stoi(env_or("KYTHIRA_DIFF_FORMAT_LEVEL", "8"));
+            for (int level = 3; level <= top; ++level) {
+                diff::reply up;
+                for (int i = 0; i < 60; ++i) {
+                    up = admin->call({"KYTHIRA.FORMAT", "UPGRADE", std::to_string(level)});
+                    if (up.kind != diff::reply_kind::error) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(500ms);
                 }
-                std::this_thread::sleep_for(500ms);
-            }
-            if (up.kind == diff::reply_kind::error) {
-                throw std::runtime_error("KYTHIRA.FORMAT UPGRADE 3 refused: " + up.text);
+                if (up.kind == diff::reply_kind::error) {
+                    throw std::runtime_error("KYTHIRA.FORMAT UPGRADE " + std::to_string(level) +
+                                             " refused: " + up.text);
+                }
             }
         }
     } catch (...) {

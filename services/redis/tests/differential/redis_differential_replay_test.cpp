@@ -379,9 +379,13 @@ auto transient(const diff::reply& r) -> bool {
            (r.text.find(", retry") != std::string::npos || r.text.rfind("TRYAGAIN", 0) == 0);
 }
 
-auto load_recordings() -> std::map<std::uint64_t, std::map<std::string, diff::recording>> {
+auto load_recordings(const std::filesystem::path& dir = KYTHIRA_REDIS_DIFF_RECS_DIR)
+    -> std::map<std::uint64_t, std::map<std::string, diff::recording>> {
     std::map<std::uint64_t, std::map<std::string, diff::recording>> out;
-    for (const auto& f : std::filesystem::directory_iterator(KYTHIRA_REDIS_DIFF_RECS_DIR)) {
+    if (!std::filesystem::exists(dir)) {
+        return out;
+    }
+    for (const auto& f : std::filesystem::directory_iterator(dir)) {
         if (f.path().extension() != ".json") {
             continue;
         }
@@ -516,8 +520,13 @@ auto replay(const port_for_fn& port_for, const diff::recording& first,
 
 namespace {
 
-/// The typed commands need the format gate raised (Requirement 2).
-void raise_format_gate(std::uint16_t port) {
+/// The typed commands need the format gate raised (Requirement 2), and
+/// the sorted sets level 8. This cluster has no catalog group, which
+/// UPGRADE needs from level 4 on, so the peers' gate raises each shard
+/// through a key it owns ("a" below the "e" cut, "f" above), on its
+/// leader, and every replica is awaited.
+void raise_format_gate(cluster& c) {
+    const auto port = c.port(1);
     resp_client admin(port);
     BOOST_REQUIRE(diff::parse_one(admin.call_raw({"AUTH", "ops", "ops-secret"})).kind !=
                   diff::reply_kind::error);
@@ -530,6 +539,26 @@ void raise_format_gate(std::uint16_t port) {
         std::this_thread::sleep_for(std::chrono::milliseconds{200});
     }
     BOOST_REQUIRE_MESSAGE(up.kind != diff::reply_kind::error, diff::display(up));
+    if constexpr (gateway_type::k_node_format_level >= kythira::k_redis_zset_level) {
+        const auto level = std::to_string(gateway_type::k_node_format_level);
+        for (const auto& [group, key] : {std::pair<group_id_type, std::string>{1, "a"}, {2, "f"}}) {
+            resp_client peer(c.port(c.leader_of(group)));
+            BOOST_REQUIRE_EQUAL(peer.call_raw({"AUTH", "kythira-internal", "internal-secret"}),
+                                "+OK\r\n");
+            BOOST_REQUIRE_EQUAL(peer.call_raw({"KYTHIRA.FORMAT", "GATE", level, key}), "+OK\r\n");
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        for (node_id_t n = 1; n <= k_node_count; ++n) {
+            resp_client r(c.port(n));
+            BOOST_REQUIRE_EQUAL(r.call_raw({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+            for (const std::string key : {"a:gate", "f:gate"}) {
+                while (r.call_raw({"ZCARD", key}) != ":0\r\n" &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+                }
+            }
+        }
+    }
 }
 
 /// Every recorded stream, in RESP2 and RESP3, against the gateway on the
@@ -576,23 +605,35 @@ BOOST_AUTO_TEST_CASE(aws_recordings_replay_against_the_gateway, *boost::unit_tes
         return;
     }
 
+    // The engine split needs Redis 7.2's and Valkey 8's answers to the same
+    // stream: the local recordings when the AWS run used this generator,
+    // else the ones it was compared with, kept in recs/aws/reference/.
     const auto local = load_recordings();
+    const auto reference = load_recordings(dir / "reference");
     cluster c;
     BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
-    raise_format_gate(c.port(1));
+    raise_format_gate(c);
     std::string report;
     std::size_t differs = 0;
     for (const auto& rec : recordings) {
         engine_split split;
-        if (const auto it = local.find(rec.seed);
-            it != local.end() && it->second.contains("redis") && it->second.contains("valkey") &&
-            it->second.at("redis").length == rec.length) {
+        const auto& refs =
+            !local.empty() &&
+                    local.begin()->second.begin()->second.generator_version == rec.generator_version
+                ? local
+                : reference;
+        if (const auto it = refs.find(rec.seed);
+            it != refs.end() && it->second.contains("redis") && it->second.contains("valkey") &&
+            it->second.at("redis").length == rec.length &&
+            it->second.at("redis").generator_version == rec.generator_version) {
             split.redis = &it->second.at("redis");
             split.valkey = &it->second.at("valkey");
             diff::generator_options from;
             diff::generator_options to;
             from.tag = split.redis->key_tag();
             to.tag = rec.key_tag();
+            from.version = split.redis->generator_version;
+            to.version = rec.generator_version;
             const auto a = diff::stream_keys(from);
             const auto b = diff::stream_keys(to);
             for (std::size_t k = 0; k < a.size(); ++k) {
@@ -635,7 +676,7 @@ BOOST_AUTO_TEST_CASE(elasticache_access_strings_grant_what_redis_grants,
 
     cluster c;
     BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
-    raise_format_gate(c.port(1));
+    raise_format_gate(c);
     auto acl = acl_text();
     for (std::size_t i = 0; i < rec.decisions.size(); ++i) {
         BOOST_REQUIRE_EQUAL(rec.decisions[i].first, diff::access_strings()[i]);
@@ -703,7 +744,7 @@ BOOST_AUTO_TEST_CASE(elasticache_access_strings_grant_what_redis_grants,
 BOOST_AUTO_TEST_CASE(recorded_streams_replay_against_the_gateway, *boost::unit_test::timeout(600)) {
     cluster c;
     BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
-    raise_format_gate(c.port(1));
+    raise_format_gate(c);
     replay_all([&c](std::uint64_t seed, int protocol) {
         return c.port(static_cast<node_id_t>(1 + ((seed + protocol) % k_node_count)));
     });
@@ -716,7 +757,7 @@ BOOST_AUTO_TEST_CASE(recorded_streams_replay_through_a_front_end_without_data,
                      *boost::unit_test::timeout(600)) {
     cluster c;
     BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
-    raise_format_gate(c.port(1));
+    raise_format_gate(c);
     auto& fe = c.add_front_end();
     replay_all([&fe](std::uint64_t, int) { return fe.port(); });
 }
@@ -728,7 +769,7 @@ BOOST_AUTO_TEST_CASE(recorded_streams_replay_through_three_layers_apart,
                      *boost::unit_test::timeout(600)) {
     cluster c;
     BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
-    raise_format_gate(c.port(1));
+    raise_format_gate(c);
     auto& fe1 = c.add_front_end();
     auto& fe2 = c.add_front_end();
     auto& gw = c.add_gateway({fe1.port(), fe2.port()});

@@ -12,7 +12,8 @@ reply is compared.
 | `redis_differential_replay_test.cpp` | `recs/` replayed against an in-process three-node gateway cluster (snapshot isolation, shards cut at "e"), in CTest: the quick check for a command PR |
 | `redis_differential_test.cpp` | the container run (`docker-redis-differential-tests`): the daemon, live reference servers, Docker and rootless Podman |
 | `recs/` | what Redis 7.2 and Valkey 8 answered to the default streams (seeds 1-3, 600 commands) |
-| `recs/aws/` | what ElastiCache Serverless (Valkey, Redis OSS) and MemoryDB answered to the same streams with hash-tagged keys (Requirement 25.1), from the AWS interop bundle (run 48552291154, 2026-12-10) |
+| `recs/aws/` | what ElastiCache Serverless (Valkey, Redis OSS) and MemoryDB answered to the same streams with hash-tagged keys (Requirement 25.1), from the AWS interop bundle (run 48552291154, 2026-12-10, generator version 2) |
+| `recs/aws/reference/` | Redis 7.2 and Valkey 8's answers to the generator version the AWS recordings were made with, for the replay's engine split (see below) |
 | `recs/acl/access-strings.json` | what Redis 7.2 and Valkey 8's `ACL DRYRUN` say of each ElastiCache access string and probe in `redis_acl_probes.hpp` (Requirement 25.3) |
 | `redis_acl_probes.hpp` | the access strings, the probes (an argument vector per command) and that recording's format |
 | `redis_differential_record.cpp` | the recorder the AWS bundle runs in the VPC: one endpoint, plaintext or TLS, password or IAM token (`services/redis/aws-interop/`) |
@@ -58,21 +59,36 @@ Environment knobs are documented at the top of `redis_differential_test.cpp`
 
 ## Adding a command
 
-Generator version 2 covers every shipped command but those listed, with a
-reason, in `excluded_commands()` (identity, whole-server, random and
-Kythira-only commands); the unit test fails when a shipped command is in
+Generator version 3 covers every shipped command but those listed, with a
+reason, in `excluded_commands()` (identity, whole-server, random, blocking
+and Kythira-only commands); the unit test fails when a shipped command is in
 neither place. When a task ships a command, add its shape to `shapes()` (or
 an exclusion) and bump `k_generator_version`, then regenerate `recs/` and
 update the fingerprint in `seed_one_is_stable`. Delete any `G<n>` rule the
 task closes.
 
+A new shape or key family goes in with `since` set to the new version, so
+`generator_options::version` can still reproduce every older stream
+exactly: the AWS recordings keep the version they were made with (a run
+costs money and needs Clark's go), and the unit test checks each against
+the stream of its own version. Version 3 added the sorted-set shapes and
+the `<letter>:z:<tag>` keys; version 2's stream is pinned by a second
+fingerprint in `seed_one_is_stable`. When `recs/` moves to a new version,
+copy the old local recordings to `recs/aws/reference/` first if the AWS
+recordings still use that version, since the replay takes the other
+engine's answer for a split from recordings of the same version.
+
 Random commands are generated so their answers are deterministic: `SPOP`,
 `SRANDMEMBER` and `HRANDFIELD` take a count past any collection's size, and
 `SCAN`/`HSCAN`/`SSCAN` a `COUNT` past the stream's key space, so every server
-answers in one call with cursor 0. Collection keys are `<letter>:h|s|l:<tag>`;
-one key in twelve comes from another family, so `WRONGTYPE` is compared too.
-Both the container run and the replay raise the format gate
-(`KYTHIRA.FORMAT UPGRADE 3`) before streaming.
+answers in one call with cursor 0 (`ZSCAN` and `ZRANDMEMBER` too).
+Collection keys are `<letter>:h|s|l|z:<tag>`; one key in twelve comes from
+another family, so `WRONGTYPE` is compared too. Both the container run and
+the replay raise the format gate before streaming: `KYTHIRA.FORMAT UPGRADE`
+to level 8 (sorted sets) in the container run (`KYTHIRA_DIFF_FORMAT_LEVEL`
+lowers it), and in the replay, whose cluster has no catalog group to carry
+an `UPGRADE` past 4, `UPGRADE 3` and then `KYTHIRA.FORMAT GATE 8` on each
+shard's leader.
 
 ## AWS recordings and access strings
 

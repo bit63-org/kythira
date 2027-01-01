@@ -338,7 +338,7 @@ inline auto encode_command(std::span<const std::string> argv) -> std::string {
 
 /// Bumped whenever a seed's output changes; recordings carry it, and the
 /// unit test refuses recordings from another version.
-inline constexpr int k_generator_version = 2;
+inline constexpr int k_generator_version = 3;
 
 /// splitmix64: tiny, fast, and specified bit for bit.
 class rng {
@@ -382,6 +382,11 @@ struct generator_options {
     /// MULTI/EXEC/DISCARD/WATCH blocks, MSET, MGET and multi-key DEL: the
     /// gateway serves these only with KYTHIRA_REDIS_TRANSACTIONS=on.
     bool transactions = true;
+    /// The generator version to reproduce: an older one leaves out the
+    /// shapes and key families added since, so a recording made with it
+    /// (the AWS ones, whose runs cost money) still checks against its
+    /// stream. Version 3 added sorted sets.
+    int version = k_generator_version;
 };
 
 class stream_builder {
@@ -418,13 +423,16 @@ public:
         return std::to_string(_rng.between(lo, hi));
     }
     /// A key of one type family: `<letter>:<kind>:<tag>`, kind `h` (hash),
-    /// `s` (set) or `l` (list); strings keep the plain `<letter>:<tag>`.
+    /// `s` (set), `l` (list) or `z` (sorted set); strings keep the plain
+    /// `<letter>:<tag>`.
     /// One time in twelve the key comes from another family, so WRONGTYPE
     /// replies are compared too.
     auto typed_key(char kind) -> std::string {
-        static constexpr std::array<char, 4> kinds{'h', 's', 'l', 0};
+        static constexpr std::array<char, 5> kinds{'h', 's', 'l', 'z', 0};
+        static constexpr std::array<char, 4> kinds_v2{'h', 's', 'l', 0};
         if (_rng.below(12) == 0) {
-            kind = kinds[_rng.below(kinds.size())];
+            kind = _opt.version >= 3 ? kinds[_rng.below(kinds.size())]
+                                     : kinds_v2[_rng.below(kinds_v2.size())];
         }
         const auto n = std::max<std::size_t>(1, std::min<std::size_t>(_opt.key_space, 26));
         const char letter = static_cast<char>('a' + _rng.below(n));
@@ -457,6 +465,41 @@ public:
     }
     /// List elements: few distinct values, so LREM, LPOS and LINSERT find them.
     auto element() -> std::string { return "e" + std::to_string(_rng.below(5)); }
+    /// Sorted-set members z0..z5 (so lexicographic ranges find them) and
+    /// scores: mostly small integers, some halves and tenths (whose sums
+    /// exercise the score printing), now and then an infinity.
+    auto zmember() -> std::string { return "z" + std::to_string(_rng.below(6)); }
+    auto score() -> std::string {
+        switch (_rng.below(10)) {
+            case 0:
+                return _rng.chance(50) ? "-inf" : "+inf";
+            case 1:
+                return std::to_string(_rng.between(-9, 9)) + ".5";
+            case 2:
+                return "0." + std::to_string(_rng.below(10));
+            default:
+                return std::to_string(_rng.between(-3, 9));
+        }
+    }
+    /// A score bound: a score, exclusive now and then, or an infinity.
+    auto score_bound() -> std::string {
+        if (_rng.chance(15)) {
+            return _rng.chance(50) ? "-inf" : "+inf";
+        }
+        auto v = std::to_string(_rng.between(-3, 9));
+        return _rng.chance(25) ? "(" + v : v;
+    }
+    /// A lexicographic bound over z0..z5.
+    auto lex_bound() -> std::string {
+        switch (_rng.below(6)) {
+            case 0:
+                return "-";
+            case 1:
+                return "+";
+            default:
+                return (_rng.chance(50) ? "[" : "(") + zmember();
+        }
+    }
     auto random() -> rng& { return _rng; }
     [[nodiscard]] auto options() const -> const generator_options& { return _opt; }
 
@@ -472,6 +515,8 @@ struct shape {
     unsigned weight;
     bool needs_transactions;
     std::function<std::vector<std::vector<std::string>>(stream_builder&)> emit;
+    /// The generator version that added it; older versions leave it out.
+    int since = 2;
 };
 
 namespace detail {
@@ -589,50 +634,10 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
          "migration task 6; starts a replication stream, checked by the replicate-out tests"},
         {"REPLCONF", "migration task 6; replica handshake, checked by the replicate-out tests"},
         {"WAIT", "migration task 6; counts external replicas, checked by the replicate-out tests"},
-        // Phase 3 task 37: sorted sets need format level 8, which the streams'
-        // gate (UPGRADE 3) and the AWS recordings predate. Their unit tests
-        // pin Redis 7.4's answers; the generator takes them once the whole
-        // group has shipped, with new recordings.
-        {"ZADD", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZINCRBY", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZREM", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZCARD", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZCOUNT", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZLEXCOUNT", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZSCORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZMSCORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZRANK", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZREVRANK", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZRANGE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZRANGEBYSCORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZREVRANGEBYSCORE",
-         "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZRANGEBYLEX", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZREVRANGEBYLEX",
-         "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZREVRANGE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZREMRANGEBYRANK",
-         "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZREMRANGEBYSCORE",
-         "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZREMRANGEBYLEX",
-         "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZPOPMIN", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZPOPMAX", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZRANDMEMBER", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZRANGESTORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZMPOP", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZSCAN", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZINTER", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZUNION", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZDIFF", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZINTERSTORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZUNIONSTORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        // Phase 3 task 37: the blocking sorted-set pops, like the list ones.
         {"BZPOPMIN", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZPOPMAX", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZMPOP", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
-        {"ZDIFFSTORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
-        {"ZINTERCARD", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
     };
     return table;
 }
@@ -1214,6 +1219,234 @@ inline auto shapes() -> const std::vector<shape>& {
                      return {{"SCAN", "x"}};
              }
          }},
+        // Sorted sets (phase 3 task 37, format level 8).
+        {"zset_write", 10, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             auto k = b.typed_key('z');
+             switch (r.below(12)) {
+                 case 0:
+                 case 1:
+                 case 2: {
+                     std::vector<std::string> argv{"ZADD", k};
+                     const auto n = 1 + r.below(3);
+                     for (std::uint64_t i = 0; i < n; ++i) {
+                         argv.push_back(b.score());
+                         argv.push_back(b.zmember());
+                     }
+                     return {argv};
+                 }
+                 case 3: {
+                     // One flag or a legal pair; now and then INCR.
+                     static constexpr std::array<std::string_view, 6> flags{"NX", "XX", "GT",
+                                                                            "LT", "CH", "XX"};
+                     std::vector<std::string> argv{"ZADD", k,
+                                                   std::string(flags[r.below(flags.size())])};
+                     if (r.chance(30)) {
+                         argv.emplace_back("CH");
+                     }
+                     if (r.chance(25)) {
+                         argv.emplace_back("INCR");
+                     }
+                     argv.push_back(b.score());
+                     argv.push_back(b.zmember());
+                     return {argv};
+                 }
+                 case 4:
+                 case 5: {
+                     static constexpr std::array<std::string_view, 4> by{"1", "0.1", "-2.5", "3"};
+                     return {{"ZINCRBY", k, std::string(by[r.below(by.size())]), b.zmember()}};
+                 }
+                 case 6:
+                     return {{"ZREM", k, b.zmember(), b.zmember()}};
+                 case 7:
+                     return {r.chance(50)
+                                 ? std::vector<std::string>{"ZPOPMIN", k}
+                                 : std::vector<std::string>{"ZPOPMIN", k, b.small_int(0, 3)}};
+                 case 8:
+                     return {r.chance(50)
+                                 ? std::vector<std::string>{"ZPOPMAX", k}
+                                 : std::vector<std::string>{"ZPOPMAX", k, b.small_int(0, 3)}};
+                 case 9:
+                     return {{"ZREMRANGEBYRANK", k, b.small_int(-3, 2), b.small_int(-2, 3)}};
+                 case 10:
+                     return {{"ZREMRANGEBYSCORE", k, b.score_bound(), b.score_bound()}};
+                 default:
+                     return {{"ZREMRANGEBYLEX", k, b.lex_bound(), b.lex_bound()}};
+             }
+         },
+         3},
+        {"zset_read", 12, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             auto k = b.typed_key('z');
+             const auto with = [&](std::vector<std::string> argv) {
+                 if (r.chance(50)) {
+                     argv.emplace_back("WITHSCORES");
+                 }
+                 return argv;
+             };
+             switch (r.below(16)) {
+                 case 0:
+                     return {{"ZSCORE", k, b.zmember()}};
+                 case 1:
+                     return {{"ZMSCORE", k, b.zmember(), b.zmember(), b.zmember()}};
+                 case 2:
+                     return {{"ZCARD", k}};
+                 case 3:
+                     return {{"ZCOUNT", k, b.score_bound(), b.score_bound()}};
+                 case 4:
+                     return {{"ZLEXCOUNT", k, b.lex_bound(), b.lex_bound()}};
+                 case 5: {
+                     std::vector<std::string> argv{r.chance(50) ? "ZRANK" : "ZREVRANK", k,
+                                                   b.zmember()};
+                     if (r.chance(40)) {
+                         argv.emplace_back("WITHSCORE");
+                     }
+                     return {argv};
+                 }
+                 case 6:
+                 case 7: {
+                     std::vector<std::string> argv{"ZRANGE", k, b.small_int(-4, 2),
+                                                   b.small_int(-2, 5)};
+                     if (r.chance(30)) {
+                         argv.emplace_back("REV");
+                     }
+                     return {with(std::move(argv))};
+                 }
+                 case 8: {
+                     const bool rev = r.chance(40);
+                     std::vector<std::string> argv{"ZRANGE", k, b.score_bound(), b.score_bound(),
+                                                   "BYSCORE"};
+                     if (rev) {
+                         argv.emplace_back("REV");
+                     }
+                     if (r.chance(40)) {
+                         argv.emplace_back("LIMIT");
+                         argv.push_back(b.small_int(0, 2));
+                         argv.push_back(b.small_int(-1, 3));
+                     }
+                     return {with(std::move(argv))};
+                 }
+                 case 9: {
+                     std::vector<std::string> argv{"ZRANGE", k, b.lex_bound(), b.lex_bound(),
+                                                   "BYLEX"};
+                     if (r.chance(40)) {
+                         argv.emplace_back("REV");
+                     }
+                     return {argv};
+                 }
+                 case 10:
+                     return {with({r.chance(50) ? "ZRANGEBYSCORE" : "ZREVRANGEBYSCORE", k,
+                                   b.score_bound(), b.score_bound()})};
+                 case 11:
+                     return {{r.chance(50) ? "ZRANGEBYLEX" : "ZREVRANGEBYLEX", k, b.lex_bound(),
+                              b.lex_bound()}};
+                 case 12:
+                     return {with({"ZREVRANGE", k, b.small_int(-4, 2), b.small_int(-2, 5)})};
+                 case 13:
+                     // Every set here is listpack-sized, so one call returns it
+                     // whole, in score order, with cursor 0.
+                     return {{"ZSCAN", k, "0", "COUNT", "1000"}};
+                 case 14:
+                     // A count past the size returns every member once.
+                     return {{"ZRANDMEMBER", k, "100"}};
+                 default:
+                     return {{"ZRANGE", k, "0", "-1", "WITHSCORES"}};
+             }
+         },
+         3},
+        {"zset_algebra", 6, true,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             // A plain set takes part in the algebra too, with score 1.
+             auto keys = b.distinct_typed_keys(r.chance(85) ? 'z' : 's', 1 + r.below(2));
+             if (r.chance(60)) {
+                 auto more = b.distinct_typed_keys('z', 1);
+                 if (std::find(keys.begin(), keys.end(), more.front()) == keys.end()) {
+                     keys.push_back(more.front());
+                 }
+             }
+             static constexpr std::array<std::string_view, 8> ops{
+                 "ZUNION",      "ZINTER",      "ZDIFF",      "ZINTERCARD",
+                 "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "ZRANGESTORE"};
+             const auto op = std::string(ops[r.below(ops.size())]);
+             if (op == "ZRANGESTORE") {
+                 auto dst = b.distinct_typed_keys('z', 1).front();
+                 if (r.chance(50)) {
+                     return {{op, dst, keys.front(), b.small_int(-3, 1), b.small_int(-1, 4)}};
+                 }
+                 return {{op, dst, keys.front(), b.score_bound(), b.score_bound(), "BYSCORE"}};
+             }
+             std::vector<std::string> argv{op};
+             if (op.ends_with("STORE")) {
+                 argv.push_back(b.distinct_typed_keys('z', 1).front());
+             }
+             argv.push_back(std::to_string(keys.size()));
+             for (const auto& k : keys) {
+                 argv.push_back(k);
+             }
+             if (op == "ZINTERCARD") {
+                 if (r.chance(30)) {
+                     argv.emplace_back("LIMIT");
+                     argv.push_back(b.small_int(0, 3));
+                 }
+                 return {argv};
+             }
+             if (op != "ZDIFF" && op != "ZDIFFSTORE") {
+                 if (r.chance(35)) {
+                     static constexpr std::array<std::string_view, 4> weights{"1", "2", "0.5",
+                                                                              "-1"};
+                     argv.emplace_back("WEIGHTS");
+                     for (std::size_t i = 0; i < keys.size(); ++i) {
+                         argv.emplace_back(weights[r.below(weights.size())]);
+                     }
+                 }
+                 if (r.chance(35)) {
+                     static constexpr std::array<std::string_view, 3> how{"SUM", "MIN", "MAX"};
+                     argv.emplace_back("AGGREGATE");
+                     argv.emplace_back(how[r.below(how.size())]);
+                 }
+             }
+             if (!op.ends_with("STORE") && r.chance(50)) {
+                 argv.emplace_back("WITHSCORES");
+             }
+             return {argv};
+         },
+         3},
+        {"zmpop", 2, true,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             auto keys = b.distinct_typed_keys('z', 1 + r.below(2));
+             std::vector<std::string> argv{"ZMPOP", std::to_string(keys.size())};
+             for (auto& k : keys) {
+                 argv.push_back(std::move(k));
+             }
+             argv.emplace_back(r.chance(50) ? "MIN" : "MAX");
+             if (r.chance(50)) {
+                 argv.emplace_back("COUNT");
+                 argv.push_back(b.small_int(1, 3));
+             }
+             return {argv};
+         },
+         3},
+        {"zset_errors", 1, false,
+         [](stream_builder& b) -> cmds {
+             auto k = b.typed_key('z');
+             switch (b.random().below(5)) {
+                 case 0:
+                     return {{"ZADD", k, "nan", "z0"}};
+                 case 1:
+                     return {{"ZADD", k, "NX", "XX", "1", "z0"}};
+                 case 2:
+                     return {{"ZADD", k, "INCR", "1", "z0", "2", "z1"}};
+                 case 3:
+                     return {{"ZRANGE", k, "0", "1", "BYLEX"}};
+                 default:
+                     return {{"ZINCRBY", k, "x", "z0"}};
+             }
+         },
+         3},
     };
     return table;
 }
@@ -1226,7 +1459,7 @@ inline auto generate(std::uint64_t seed, const generator_options& opt) -> std::v
     std::vector<const shape*> usable;
     unsigned total = 0;
     for (const auto& s : shapes()) {
-        if (!s.needs_transactions || opt.transactions) {
+        if ((!s.needs_transactions || opt.transactions) && s.since <= opt.version) {
             usable.push_back(&s);
             total += s.weight;
         }
@@ -1258,7 +1491,10 @@ inline auto stream_keys(const generator_options& opt) -> std::vector<std::string
     for (std::size_t i = 0; i < n; ++i) {
         const std::string letter(1, static_cast<char>('a' + i));
         out.push_back(letter + ":" + opt.tag);
-        for (const char* kind : {"h", "s", "l"}) {
+        for (const char* kind : {"h", "s", "l", "z"}) {
+            if (*kind == 'z' && opt.version < 3) {
+                continue;
+            }
             out.push_back(letter + ":" + kind + ":" + opt.tag);
         }
     }
@@ -1456,8 +1692,8 @@ inline auto rules() -> const std::vector<rule>& {
          "collections come back in byte order; Redis promises no order",
          [](const command& c, const reply& e, const reply& a) {
              static const std::vector<std::string> unordered_cmds{
-                 "HKEYS", "HVALS", "SMEMBERS", "SINTER",      "SUNION",
-                 "SDIFF", "KEYS",  "SPOP",     "SRANDMEMBER", "HRANDFIELD"};
+                 "HKEYS", "HVALS", "SMEMBERS",    "SINTER",     "SUNION",     "SDIFF",
+                 "KEYS",  "SPOP",  "SRANDMEMBER", "HRANDFIELD", "ZRANDMEMBER"};
              const auto name = detail::upper(c.argv.front());
              if (name == "HGETALL") {
                  return detail::unordered_pairs(e) == detail::unordered_pairs(a);

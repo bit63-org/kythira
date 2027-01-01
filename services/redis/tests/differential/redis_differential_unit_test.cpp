@@ -114,9 +114,15 @@ BOOST_AUTO_TEST_CASE(seed_one_is_stable) {
     diff::generator_options opt;
     opt.tag = "s1";
     const auto stream = diff::generate(1, opt);
-    BOOST_TEST(diff::k_generator_version == 2);
-    BOOST_TEST(diff::fingerprint(stream) == 0x57d751085589e14cULL,
+    BOOST_TEST(diff::k_generator_version == 3);
+    BOOST_TEST(diff::fingerprint(stream) == 0x22f435478243b1aeULL,
                std::hex << diff::fingerprint(stream));
+    // Version 2's stream is still reproduced exactly, so the AWS recordings
+    // made with it stay checkable.
+    opt.version = 2;
+    const auto v2 = diff::generate(1, opt);
+    BOOST_TEST(diff::fingerprint(v2) == 0x57d751085589e14cULL, std::hex << diff::fingerprint(v2));
+    BOOST_TEST(diff::stream_keys(opt).size() == 32U);
 }
 
 BOOST_AUTO_TEST_CASE(keys_stay_in_the_key_space_and_blocks_are_whole) {
@@ -127,7 +133,7 @@ BOOST_AUTO_TEST_CASE(keys_stay_in_the_key_space_and_blocks_are_whole) {
     BOOST_TEST(stream.size() >= opt.length);
     const auto all_keys = diff::stream_keys(opt);
     const std::set<std::string> keys(all_keys.begin(), all_keys.end());
-    BOOST_TEST(keys.size() == 32U);
+    BOOST_TEST(keys.size() == 40U);
     std::set<std::string> shapes;
     int depth = 0;
     for (const auto& c : stream) {
@@ -332,6 +338,7 @@ BOOST_AUTO_TEST_CASE(committed_recordings_match_the_generator) {
         diff::generator_options opt;
         opt.length = rec.length;
         opt.tag = rec.key_tag();
+        opt.version = rec.generator_version;
         const auto stream = diff::generate(rec.seed, opt);
         BOOST_REQUIRE_EQUAL(stream.size(), rec.entries.size());
         for (std::size_t i = 0; i < stream.size(); ++i) {
@@ -386,6 +393,7 @@ BOOST_AUTO_TEST_CASE(committed_aws_recordings_match_the_generator) {
         diff::generator_options opt;
         opt.length = rec.length;
         opt.tag = rec.key_tag();
+        opt.version = rec.generator_version;
         const auto stream = diff::generate(rec.seed, opt);
         BOOST_REQUIRE_EQUAL(stream.size(), rec.entries.size());
         for (std::size_t i = 0; i < stream.size(); ++i) {
