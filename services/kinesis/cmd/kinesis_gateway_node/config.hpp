@@ -187,6 +187,13 @@ struct node_options {
     /// routes on; default this host's name and the internal (else API)
     /// listener's port.
     std::string _advertise;
+    /// `KINESIS_OTLP_ENDPOINT`: an OTLP/HTTP collector's base URL (such as
+    /// `http://otel-collector:4318`); set, every layer records a span per
+    /// call and sends it to `/v1/traces`, and calls between layers carry a
+    /// W3C `traceparent` (task 17). `KINESIS_OTLP_HEADERS`: `k=v,...` sent
+    /// with every export (an API key, say).
+    std::string _otlp_endpoint;
+    std::vector<std::pair<std::string, std::string>> _otlp_headers;
     /// `KINESIS_PLACEMENT_GROUP`: the capacity placement group this node
     /// counts in (default "default").
     std::string _placement_group{"default"};

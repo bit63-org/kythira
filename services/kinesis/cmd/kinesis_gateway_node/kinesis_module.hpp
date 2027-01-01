@@ -84,6 +84,9 @@
 #include <raft/kms_https_client.hpp>
 #include <raft/layer_load_meter.hpp>
 #include <raft/layer_revocation.hpp>
+#ifdef KYTHIRA_KINESIS_OTLP
+#include <raft/otlp_traces.hpp>
+#endif
 #include <raft/metrics.hpp>
 #include <raft/module_interfaces.hpp>
 #include <raft/module_registry.hpp>
@@ -469,6 +472,7 @@ public:
                     "virtual HSM is co-located");
             }
         }
+        start_tracing();
         if (_raft) {
             _raft->start();
         }
@@ -691,6 +695,11 @@ public:
         if (_raft) {
             _raft->stop();
         }
+        if (_tracing) {
+            // The exporter sends what is queued as the last copy goes.
+            kythira::tracing::set_span_sink({});
+            _tracing = false;
+        }
         _started = false;
         // Everything that refers to the host goes before it.
         _channels.reset();
@@ -770,6 +779,21 @@ public:
             out.push_back({"front_end_failovers", static_cast<double>(st._failovers.load()), {}});
             out.push_back({"front_end_unplaced", static_cast<double>(st._unplaced.load()), {}});
             out.push_back({"front_end_unanswered", static_cast<double>(st._unanswered.load()), {}});
+            for (const auto& [address, n] : _remote_fe->answered_by_front_end()) {
+                out.push_back(
+                    {"front_end_answered", static_cast<double>(n), {{"front_end", address}}});
+            }
+        }
+        // A data node: its segment barriers, the wait on the segment
+        // layer when its segments live on a segment node.
+        if (_raft) {
+            const auto& b = kythira::kinesis::barrier_timing();
+            out.push_back({"segment_barriers", static_cast<double>(b._count.load()), {}});
+            out.push_back(
+                {"segment_barrier_seconds", static_cast<double>(b._nanos.load()) / 1e9, {}});
+            out.push_back({"segment_barrier_max_seconds",
+                           static_cast<double>(b._max_nanos.load()) / 1e9,
+                           {}});
         }
         if (_fe_server) {
             const auto& st = _fe_server->stats();
@@ -1337,6 +1361,14 @@ private:
             line("streams_broken", static_cast<double>(st._streams_broken.load()));
             line("front_ends", static_cast<double>(_remote_fe->front_ends().addresses().size()));
             line("front_ends_suspect", static_cast<double>(_remote_fe->front_ends().suspects()));
+            const auto answered = _remote_fe->answered_by_front_end();
+            if (!answered.empty()) {
+                out << "# TYPE kythira_kinesis_gateway_front_end_answered_total counter\n";
+                for (const auto& [address, n] : answered) {
+                    out << "kythira_kinesis_gateway_front_end_answered_total{front_end=\""
+                        << address << "\"} " << n << '\n';
+                }
+            }
         }
         if (_gateway) {
             line("in_flight", static_cast<double>(_gateway->in_flight()));
@@ -1400,6 +1432,28 @@ private:
         wire_layers(
             [this](const kinesis::authenticated_call& c) { return _remote_leases->execute(c); },
             [this] { return _remote_service->metrics_text(); });
+    }
+
+    /// OTLP traces (task 17): a span per call on every layer, sent from the
+    /// exporter's own thread. One sink per process: kythira_node's other
+    /// modules record no spans.
+    void start_tracing() {
+#ifdef KYTHIRA_KINESIS_OTLP
+        if (_opt._otlp_endpoint.empty()) {
+            return;
+        }
+        kythira::otlp_export_config cfg;
+        cfg.endpoint_base_url = _opt._otlp_endpoint;
+        cfg.headers = _opt._otlp_headers;
+        kythira::otlp_resource res;
+        res.service_name = "kythira-kinesis";
+        res.service_instance_id = kythira::host_node_id_text(_opt._node_id);
+        res.extra_attributes.emplace_back("kythira.roles", _opt._roles.to_string());
+        kythira::tracing::set_span_sink(
+            kythira::tracing::make_otlp_span_sink(std::move(cfg), std::move(res)));
+        _tracing = true;
+        log_info("kinesis: OTLP traces to " + _opt._otlp_endpoint + "/v1/traces");
+#endif
     }
 
     /// Whether this node holds a replica of the layer membership group.
@@ -1986,13 +2040,24 @@ private:
         }
     }
 
-    /// The data-layer API counters in the Prometheus text format.
+    /// The data-layer API counters and the segment barriers' timing in the
+    /// Prometheus text format.
     [[nodiscard]] auto data_api_metrics_text() const -> std::string {
+        std::ostringstream out;
+        if (_raft) {
+            const auto& b = kythira::kinesis::barrier_timing();
+            out << "# TYPE kythira_kinesis_segment_barrier_seconds summary\n"
+                << "kythira_kinesis_segment_barrier_seconds_count " << b._count.load() << '\n'
+                << "kythira_kinesis_segment_barrier_seconds_sum "
+                << static_cast<double>(b._nanos.load()) / 1e9 << '\n'
+                << "# TYPE kythira_kinesis_segment_barrier_max_seconds gauge\n"
+                << "kythira_kinesis_segment_barrier_max_seconds "
+                << static_cast<double>(b._max_nanos.load()) / 1e9 << '\n';
+        }
         const std::scoped_lock lock(_data_api_mu);
         if (_data_api_calls.empty()) {
-            return {};
+            return out.str();
         }
-        std::ostringstream out;
         out << "# TYPE kythira_kinesis_data_api_served_total counter\n";
         for (const auto& [k, n] : _data_api_calls) {
             out << "kythira_kinesis_data_api_served_total{kind=\"" << k.first << "\",status=\""
@@ -2540,6 +2605,8 @@ private:
     std::condition_variable _member_cv;
     bool _member_running = false;
     std::thread _member_thread;
+    /// Whether this module installed the process's span sink.
+    bool _tracing = false;
     std::atomic<bool> _started{false};
 };
 

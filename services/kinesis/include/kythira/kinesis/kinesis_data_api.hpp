@@ -101,6 +101,7 @@
 #include <raft/record_segment_store.hpp>
 #include <raft/route_cache.hpp>
 #include <raft/shard_types.hpp>
+#include <raft/trace_context.hpp>
 
 #include <boost/beast/http.hpp>
 
@@ -1366,6 +1367,10 @@ template<typename Client>
         // (task 17). Not signed: it names, never authorizes.
         if (auto id = sanitized_request_id(current_request_id()); !id.empty()) {
             headers.emplace_back(std::string(k_request_id_header), std::move(id));
+        }
+        // The span this call is made in, so the data node's is its child.
+        if (auto tp = tracing::current_traceparent(); !tp.empty()) {
+            headers.emplace_back(std::string(tracing::k_traceparent_header), std::move(tp));
         }
         if (deadline_ms != 0) {
             headers.emplace_back(std::string(forward::k_deadline_header),

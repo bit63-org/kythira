@@ -98,6 +98,7 @@
 #include <raft/record_segment_store.hpp>
 #include <raft/remote_segment_store.hpp>
 #include <raft/segment_volume_service.hpp>
+#include <raft/trace_context.hpp>
 
 #include <boost/beast/http.hpp>
 #include <boost/json.hpp>
@@ -257,6 +258,16 @@ namespace gateway_detail {
 }
 
 /// The operations whose answers are event streams.
+/// `Kinesis.<Operation>` from an `x-amz-target` such as
+/// `Kinesis_20131202.PutRecord`; `Kinesis` when it names none.
+[[nodiscard]] inline auto span_name(std::string_view target) -> std::string {
+    const auto dot = target.rfind('.');
+    if (dot == std::string_view::npos || dot + 1 == target.size()) {
+        return "Kinesis";
+    }
+    return "Kinesis." + std::string(target.substr(dot + 1));
+}
+
 [[nodiscard]] inline auto is_streaming_target(std::string_view target) -> bool {
     return target == "Kinesis_20131202.SubscribeToShard";
 }
@@ -417,7 +428,11 @@ public:
             return std::nullopt;
         }
         const auto fr = gateway_detail::to_front_end_request(req, ctx);
+        // The subscription's set-up; its events are pulled later.
+        tracing::scoped_span span("Kinesis.SubscribeToShard", tracing::span_kind::server,
+                                  incoming_trace(req));
         auto r = _remote ? remote_stream(fr) : _front_end.handle_streaming(fr);
+        note_answer(span, "gateway", r._response.status, r._response.headers);
         https::streaming_response out;
         out.head = https::response{static_cast<http::status>(r._response.status), req.version()};
         for (const auto& [k, v] : r._response.headers) {
@@ -640,12 +655,19 @@ private:
             return not_a_gateway(req);
         }
         const auto fr = gateway_detail::to_front_end_request(req, ctx);
+        const bool lease = path.starts_with(k_lease_path_prefix);
+        // The call's root span on this layer (task 17), a child of the
+        // client's when it sent a traceparent.
+        tracing::scoped_span span(
+            lease ? std::string("Kinesis.Lease") : gateway_detail::span_name(req["x-amz-target"]),
+            tracing::span_kind::server, incoming_trace(req));
         aws_json::http_response r;
-        if (path.starts_with(k_lease_path_prefix) && (_leases || (_remote && _lease_auth))) {
+        if (lease && (_leases || (_remote && _lease_auth))) {
             r = _remote ? remote_lease(fr) : _leases(fr);
         } else {
             r = _remote ? remote_call(fr) : _front_end.handle(fr);
         }
+        note_answer(span, "gateway", r.status, r.headers);
         https::response res{static_cast<http::status>(r.status), req.version()};
         for (const auto& [k, v] : r.headers) {
             res.set(k, v);
@@ -721,8 +743,17 @@ private:
             !_secret.empty() && signed_by_peer(req, front_end_api::signed_text(path, req.body()));
         const bool identity_ok =
             !signed_ok && _guard && _guard->check(req, ctx).kind == layers::verdict_kind::allowed;
+        tracing::scoped_span span("kinesis.front_end_api", tracing::span_kind::server,
+                                  incoming_trace(req));
         auto a = _fe_server->serve(signed_ok || identity_ok, std::string_view(req.method_string()),
                                    path, req.body());
+        if (a && span.recording()) {
+            span.set_attribute("kythira.layer", "front_end");
+            span.set_attribute("http.response.status_code", std::to_string(a->_status));
+            if (a->_status >= 500 && !a->_not_executed) {
+                span.set_error("front-end API status " + std::to_string(a->_status));
+            }
+        }
         if (!a) {
             return gateway_detail::reply(req, 404, "not found\n", "text/plain");
         }
@@ -868,6 +899,9 @@ private:
         const auto id_it = req.find(k_request_id_header);
         const scoped_request_id request_scope(
             id_it == req.end() ? std::string() : sanitized_request_id(id_it->value()));
+        tracing::scoped_span span(
+            "kinesis.data_api " + std::string(path.substr(path.rfind('/') + 1)),
+            tracing::span_kind::server, incoming_trace(req));
         const auto d = req.find(forward::k_deadline_header);
         const auto a = serve_data_api(*_data_api, signed_ok || identity_ok,
                                       std::string_view(req.method_string()), path, req.body(),
@@ -883,7 +917,48 @@ private:
         if (_data_api_observer) {
             _data_api_observer(path, a->_status, current_request_id());
         }
+        if (span.recording()) {
+            span.set_attribute("kythira.layer", "data");
+            span.set_attribute("aws.request_id", current_request_id());
+            span.set_attribute("http.response.status_code", std::to_string(a->_status));
+            if (a->_status >= 500) {
+                span.set_error("data-layer status " + std::to_string(a->_status));
+            }
+        }
         return gateway_detail::reply(req, a->_status, a->_body, "application/octet-stream");
+    }
+
+    /// The caller's span, from its traceparent; nullopt when it sent none
+    /// or the header is malformed (the span then starts a trace), and when
+    /// tracing is off.
+    [[nodiscard]] static auto incoming_trace(const https::request& req)
+        -> std::optional<tracing::trace_context> {
+        if (!tracing::tracing_on()) {
+            return std::nullopt;
+        }
+        const auto it = req.find(tracing::k_traceparent_header);
+        return it == req.end() ? std::nullopt : tracing::parse_traceparent(it->value());
+    }
+
+    /// The answer's status and request id on the span.
+    template<typename Headers>
+    void note_answer(tracing::scoped_span& span, std::string_view layer, unsigned status,
+                     const Headers& headers) const {
+        if (!span.recording()) {
+            return;
+        }
+        span.set_attribute("kythira.layer", std::string(layer));
+        span.set_attribute("rpc.system", "aws-api");
+        span.set_attribute("rpc.service", "Kinesis");
+        span.set_attribute("http.response.status_code", std::to_string(status));
+        for (const auto& [k, v] : headers) {
+            if (boost::beast::iequals(k, "x-amzn-RequestId")) {
+                span.set_attribute("aws.request_id", v);
+            }
+        }
+        if (status >= 500) {
+            span.set_error("status " + std::to_string(status));
+        }
     }
 
     auto refuse(const https::request& req, unsigned status, std::string_view why)

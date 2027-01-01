@@ -234,6 +234,12 @@ target_link_libraries(kinesis_gateway_apart_test PRIVATE kythira_test_support)
 # core's capacity loop on the group's leader over a scripted quorum manager.
 kythira_kinesis_test(kinesis_membership_test kinesis_membership_test.cpp)
 target_link_libraries(kinesis_membership_test PRIVATE kythira_test_support)
+# Independent layers task 17: traceparent between layers, span nesting,
+# and the OTLP/JSON export, which sends with cpp-httplib.
+if(httplib_FOUND)
+    kythira_kinesis_test(kinesis_tracing_test kinesis_tracing_test.cpp)
+    target_link_libraries(kinesis_tracing_test PRIVATE httplib::httplib)
+endif()
 # Independent layers task 3: which layer may call each internal route,
 # and a node's check of its own layer identity at start (certificates from
 # the test CA).

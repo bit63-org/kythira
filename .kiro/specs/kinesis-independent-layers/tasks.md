@@ -460,7 +460,7 @@ every role (7, 8, 10).
     needs Clark's go
   - _Requirements: 15.8_
 
-- [ ] 17. Observability and documentation
+- [x] 17. Observability and documentation
   - Per-role metrics, request id across layers in logs and OTLP traces,
     admin listing of nodes, roles and volumes
   - `services/kinesis/doc/independent-layers.md`: layers, settings,
@@ -479,11 +479,18 @@ every role (7, 8, 10).
     `kythira_node`). `--admin GET node` shows a data node (roles, groups
     held and led, where its segments are, health); `GET cluster` adds
     every other data node, each segment node with its room, and the
-    catalog's volume assignments. Still open: OTLP traces (the project
-    exports OTLP logs and metrics, no spans yet), gateways and front ends
-    in the listing (they come with task 11's membership group), the
-    gateway's calls-per-front-end and the segment store's barrier latency
-    metrics. The document is `services/kinesis/doc/independent-layers.md`
+    catalog's volume assignments. With the membership group (task 11)
+    `GET cluster` lists every gateway and front end too, with its drain
+    state and load. OTLP traces: `KINESIS_OTLP_ENDPOINT` makes every
+    layer record a span per call (core `include/raft/trace_context.hpp`,
+    exported as OTLP/JSON to `/v1/traces` by `include/raft/otlp_traces.hpp`
+    over the project's batch exporter), and calls from gateway to front
+    end and from front end to data node carry a W3C `traceparent`, so one
+    client call is one trace across the layers
+    (`kinesis_tracing_test`). A gateway counts the calls each front end
+    answered (`kythira_kinesis_gateway_front_end_answered_total`) and a
+    data node times its segment barriers
+    (`kythira_kinesis_segment_barrier_seconds`). The document is `services/kinesis/doc/independent-layers.md`
     (layers and layouts, settings by layer, identity, sizing, trade-offs,
     failure behaviour, observing, and the migration runbook both ways),
     linked from `kinesis.md`'s roles row and from the Kinesis design

@@ -60,6 +60,8 @@ if(httplib_FOUND)
         kinesis_gateway_node/kinesis_layer_capacity_docker.cpp)
     target_link_libraries(kythira_kinesis_module_stack PRIVATE httplib::httplib)
     target_compile_definitions(kythira_kinesis_node_common PUBLIC KYTHIRA_KINESIS_LAYER_CAPACITY)
+    # OTLP traces (task 17): the exporter sends with cpp-httplib too.
+    target_compile_definitions(kythira_kinesis_node_common PUBLIC KYTHIRA_KINESIS_OTLP)
 endif()
 
 # run_host.cpp holds the daemon's node and runner, main.cpp the options.

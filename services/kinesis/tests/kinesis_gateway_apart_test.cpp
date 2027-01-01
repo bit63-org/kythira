@@ -573,6 +573,7 @@ BOOST_AUTO_TEST_CASE(a_call_moves_on_only_when_it_cannot_have_run) {
     g.ok("CreateStream", {{"StreamName", "orders"}, {"ShardCount", 1}});
 
     // A crashed front end: every call lands on the other.
+    const auto answered_before = g.gw.link().answered_by_front_end();
     a.served.stop();
     for (int i = 0; i < 6; ++i) {
         g.ok("PutRecord",
@@ -580,6 +581,19 @@ BOOST_AUTO_TEST_CASE(a_call_moves_on_only_when_it_cannot_have_run) {
     }
     BOOST_TEST(g.gw.link().stats()._failovers.load() > 0U);
     BOOST_TEST(g.gw.link().front_ends().suspects() == 1U);
+    // Task 17: the answers are counted by the front end that gave them,
+    // and the crashed one gave none of these six.
+    {
+        const auto count = [](const auto& m, const std::string& address) -> std::uint64_t {
+            const auto it = m.find(address);
+            return it == m.end() ? 0U : it->second;
+        };
+        const auto answered = g.gw.link().answered_by_front_end();
+        BOOST_TEST(count(answered, a.served.address()) ==
+                   count(answered_before, a.served.address()));
+        BOOST_TEST(count(answered, b.served.address()) ==
+                   count(answered_before, b.served.address()) + 6U);
+    }
     a.served.start();
 
     // A draining front end says it did not run the call.
