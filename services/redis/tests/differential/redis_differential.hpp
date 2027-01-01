@@ -620,6 +620,16 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"ZPOPMIN", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
         {"ZPOPMAX", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
         {"ZRANDMEMBER", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZRANGESTORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZMPOP", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZSCAN", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZINTER", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZUNION", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZDIFF", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZINTERSTORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZUNIONSTORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZDIFFSTORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"ZINTERCARD", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
     };
     return table;
 }

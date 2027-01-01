@@ -62,6 +62,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -612,6 +613,554 @@ inline auto range_entries(const redis_zset& z, const read_query& q)
     return out;
 }
 
+/// `ZUNION`/`ZINTER`/`ZDIFF`, their `STORE` forms and `ZINTERCARD`.
+enum class zset_op : std::uint8_t {
+    union_of,
+    inter_of,
+    diff_of
+};
+
+/// `AGGREGATE SUM|MIN|MAX`, in the record as 0, 1, 2.
+enum class zset_aggregate : std::uint8_t {
+    sum,
+    min,
+    max
+};
+
+/// One input of a set operation: a sorted set, a plain set (each member
+/// scored 1, as Redis reads one), or nothing (an absent key), with its
+/// weight.
+struct zset_operand {
+    const redis_zset* _zset = nullptr;
+    const redis_set* _set = nullptr;
+    double _weight = 1;
+
+    [[nodiscard]] auto size() const -> std::size_t {
+        if (_zset != nullptr) {
+            return _zset->size();
+        }
+        return _set != nullptr ? _set->size() : 0;
+    }
+    template<typename F> auto for_each(F&& f) const -> void {
+        if (_zset != nullptr) {
+            _zset->for_each([&](const redis_zset_entry& e) { return f(e._member, e._score); });
+        } else if (_set != nullptr) {
+            _set->for_each([&](const std::string& m) { return f(m, 1.0); });
+        }
+    }
+    [[nodiscard]] auto find(const std::string& member) const -> std::optional<double> {
+        if (_zset != nullptr) {
+            return _zset->score(member);
+        }
+        if (_set != nullptr && _set->contains(member)) {
+            return 1.0;
+        }
+        return std::nullopt;
+    }
+};
+
+/// A weighted score; NaN (infinity times 0) counts as 0, as in Redis.
+[[nodiscard]] inline auto weighted(double score, double weight) noexcept -> double {
+    const double v = score * weight;
+    return std::isnan(v) ? 0.0 : v;
+}
+
+/// Redis's zunionInterAggregate: a sum of opposite infinities is 0.
+inline auto aggregate_into(double& target, double v, zset_aggregate how) noexcept -> void {
+    switch (how) {
+        case zset_aggregate::sum:
+            target += v;
+            if (std::isnan(target)) {
+                target = 0.0;
+            }
+            break;
+        case zset_aggregate::min:
+            target = v < target ? v : target;
+            break;
+        case zset_aggregate::max:
+            target = v > target ? v : target;
+            break;
+    }
+}
+
+/// The result of a set operation in (score, member) order, as Redis's
+/// zunionInterDiffGenericCommand computes it: a union or intersection
+/// takes its inputs smallest first (a stable sort; glibc's qsort, which
+/// Redis calls, merges, so equal sizes keep their order), which fixes the
+/// order the scores are added in and so the floating-point sum; a
+/// difference keeps the first input's scores. `limit` (ZINTERCARD, 0 for
+/// none) stops an intersection once it has that many members.
+[[nodiscard]] inline auto zset_combine(zset_op op, std::vector<zset_operand> src,
+                                       zset_aggregate how, std::size_t limit = 0)
+    -> std::vector<redis_zset_entry> {
+    std::vector<redis_zset_entry> out;
+    if (src.empty()) {
+        return out;
+    }
+    if (op == zset_op::diff_of) {
+        src[0].for_each([&](const std::string& m, double score) {
+            for (std::size_t j = 1; j < src.size(); ++j) {
+                if (src[j].find(m)) {
+                    return;
+                }
+            }
+            out.push_back({score, m});
+        });
+    } else {
+        std::ranges::stable_sort(src, {}, &zset_operand::size);
+        if (op == zset_op::inter_of) {
+            bool done = false;
+            src[0].for_each([&](const std::string& m, double score) {
+                if (done) {
+                    return;
+                }
+                double total = weighted(score, src[0]._weight);
+                for (std::size_t j = 1; j < src.size(); ++j) {
+                    const auto s = src[j].find(m);
+                    if (!s) {
+                        return;
+                    }
+                    aggregate_into(total, weighted(*s, src[j]._weight), how);
+                }
+                out.push_back({total, m});
+                done = limit != 0 && out.size() >= limit;
+            });
+        } else {
+            std::unordered_map<std::string, double> acc;
+            for (const auto& o : src) {
+                o.for_each([&](const std::string& m, double score) {
+                    const double v = weighted(score, o._weight);
+                    const auto [it, fresh] = acc.try_emplace(m, v);
+                    if (!fresh) {
+                        aggregate_into(it->second, v, how);
+                    }
+                });
+            }
+            out.reserve(acc.size());
+            for (auto& [m, v] : acc) {
+                out.push_back({v, m});
+            }
+        }
+    }
+    std::ranges::sort(out, [](const redis_zset_entry& x, const redis_zset_entry& y) {
+        return redis_zset_less(x._score, x._member, y._score, y._member);
+    });
+    return out;
+}
+
+/// What a set operation asks, as `parse_combine` reads it.
+struct combine_query {
+    zset_op _op = zset_op::union_of;
+    std::vector<std::string> _keys;
+    std::vector<double> _weights;
+    zset_aggregate _how = zset_aggregate::sum;
+    bool _with_scores = false;
+    std::size_t _limit = 0;
+};
+
+/// Reads `numkeys key [key ...]` and the options of `id` (`args` start at
+/// numkeys: after the name, and after the destination of a `STORE`
+/// form), with Redis's errors in Redis's order. `name` is the command's
+/// lowercase name, which one of the errors quotes.
+[[nodiscard]] inline auto parse_combine(redis_command_id id, std::span<const std::string> args,
+                                        std::string_view name)
+    -> std::variant<combine_query, redis_reply> {
+    using c = redis_command_id;
+    const auto error = [](std::string_view text) { return redis_reply::error(std::string(text)); };
+    const auto syntax = [&] { return error(redis_string_detail::k_syntax); };
+    combine_query q;
+    q._op = id == c::zinter || id == c::zinterstore || id == c::zintercard ? zset_op::inter_of
+            : id == c::zdiff || id == c::zdiffstore                        ? zset_op::diff_of
+                                                                           : zset_op::union_of;
+    const bool store = id == c::zunionstore || id == c::zinterstore || id == c::zdiffstore;
+    const bool card = id == c::zintercard;
+    if (args.empty()) {
+        return syntax();
+    }
+    const auto n = redis_string_detail::parse_int64(args[0]);
+    if (!n) {
+        return error(k_not_integer);
+    }
+    if (*n < 1) {
+        return error("ERR at least 1 input key is needed for '" + std::string(name) + "' command");
+    }
+    if (static_cast<std::uint64_t>(*n) > args.size() - 1) {
+        return syntax();
+    }
+    const auto numkeys = static_cast<std::size_t>(*n);
+    q._keys.assign(args.begin() + 1, args.begin() + 1 + static_cast<std::ptrdiff_t>(numkeys));
+    q._weights.assign(numkeys, 1.0);
+    for (std::size_t j = numkeys + 1; j < args.size(); ++j) {
+        const auto opt = resp_to_upper(args[j]);
+        const auto left = args.size() - j - 1;
+        if (card) {
+            if (opt != "LIMIT" || left < 1) {
+                return syntax();
+            }
+            const auto v = redis_string_detail::parse_int64(args[j + 1]);
+            if (!v || *v < 0) {
+                return error("ERR LIMIT can't be negative");
+            }
+            q._limit = static_cast<std::size_t>(*v);
+            ++j;
+        } else if (q._op != zset_op::diff_of && opt == "WEIGHTS" && left >= numkeys) {
+            for (std::size_t k = 0; k < numkeys; ++k) {
+                const auto w = parse_score(args[j + 1 + k]);
+                if (!w) {
+                    return error("ERR weight value is not a float");
+                }
+                q._weights[k] = *w;
+            }
+            j += numkeys;
+        } else if (q._op != zset_op::diff_of && opt == "AGGREGATE" && left >= 1) {
+            const auto how = resp_to_upper(args[j + 1]);
+            if (how == "SUM") {
+                q._how = zset_aggregate::sum;
+            } else if (how == "MIN") {
+                q._how = zset_aggregate::min;
+            } else if (how == "MAX") {
+                q._how = zset_aggregate::max;
+            } else {
+                return syntax();
+            }
+            ++j;
+        } else if (!store && opt == "WITHSCORES") {
+            q._with_scores = true;
+        } else {
+            return syntax();
+        }
+    }
+    return q;
+}
+
+/// The arguments of a `ZUNIONSTORE`/`ZINTERSTORE`/`ZDIFFSTORE` record:
+/// destination, the limits, the aggregate, numkeys, the keys, then each
+/// weight as `score_arg`.
+[[nodiscard]] inline auto combine_args(const std::string& dst, const combine_query& q,
+                                       std::uint64_t max_bytes, std::uint64_t max_count)
+    -> std::vector<std::string> {
+    std::vector<std::string> out{dst, std::to_string(max_bytes), std::to_string(max_count),
+                                 std::to_string(static_cast<unsigned>(q._how)),
+                                 std::to_string(q._keys.size())};
+    out.insert(out.end(), q._keys.begin(), q._keys.end());
+    for (const auto w : q._weights) {
+        out.push_back(score_arg(w));
+    }
+    return out;
+}
+
+/// The arguments of a `ZRANGESTORE` record: destination, source, the
+/// limits, then the range as its kind (`r`, `s`, `l`), direction (0 or 1),
+/// both ends (integers, `bound_arg`s, or lex bounds as the client wrote
+/// them), offset and limit.
+[[nodiscard]] inline auto range_store_args(const std::string& dst, const std::string& src,
+                                           const read_query& q, std::uint64_t max_bytes,
+                                           std::uint64_t max_count) -> std::vector<std::string> {
+    const auto lex_text = [](const lex_bound& b) -> std::string {
+        switch (b._kind) {
+            case lex_bound::kind::min:
+                return "-";
+            case lex_bound::kind::max:
+                return "+";
+            default:
+                return (b._exclusive ? "(" : "[") + b._value;
+        }
+    };
+    std::vector<std::string> out{dst, src, std::to_string(max_bytes), std::to_string(max_count)};
+    switch (q._kind) {
+        case read_query::kind::rank:
+            out.insert(out.end(), {"r", q._reverse ? "1" : "0", std::to_string(q._start),
+                                   std::to_string(q._stop)});
+            break;
+        case read_query::kind::score:
+            out.insert(out.end(), {"s", q._reverse ? "1" : "0", bound_arg(q._score_min),
+                                   bound_arg(q._score_max)});
+            break;
+        case read_query::kind::lex:
+            out.insert(out.end(),
+                       {"l", q._reverse ? "1" : "0", lex_text(q._lex_min), lex_text(q._lex_max)});
+            break;
+    }
+    out.push_back(std::to_string(q._offset));
+    out.push_back(std::to_string(q._limit));
+    return out;
+}
+
+/// The range a `range_store_args` record names (`args` from its kind on).
+[[nodiscard]] inline auto parse_range_store(std::span<const std::string> args)
+    -> std::optional<read_query> {
+    if (args.size() != 6 || (args[1] != "0" && args[1] != "1")) {
+        return std::nullopt;
+    }
+    read_query q;
+    q._reverse = args[1] == "1";
+    const auto offset = redis_string_detail::parse_int64(args[4]);
+    const auto limit = redis_string_detail::parse_int64(args[5]);
+    if (!offset || !limit) {
+        return std::nullopt;
+    }
+    q._offset = *offset;
+    q._limit = *limit;
+    if (args[0] == "r") {
+        q._kind = read_query::kind::rank;
+        const auto a = redis_string_detail::parse_int64(args[2]);
+        const auto b = redis_string_detail::parse_int64(args[3]);
+        if (!a || !b) {
+            return std::nullopt;
+        }
+        q._start = *a;
+        q._stop = *b;
+    } else if (args[0] == "s") {
+        q._kind = read_query::kind::score;
+        const auto a = parse_bound_arg(args[2]);
+        const auto b = parse_bound_arg(args[3]);
+        if (!a || !b) {
+            return std::nullopt;
+        }
+        q._score_min = *a;
+        q._score_max = *b;
+    } else if (args[0] == "l") {
+        q._kind = read_query::kind::lex;
+        auto a = parse_lex_bound(args[2]);
+        auto b = parse_lex_bound(args[3]);
+        if (!a || !b) {
+            return std::nullopt;
+        }
+        q._lex_min = std::move(*a);
+        q._lex_max = std::move(*b);
+    } else {
+        return std::nullopt;
+    }
+    return q;
+}
+
+/// A store result as a sorted set, with -0 written as 0 if the result is
+/// small enough for a listpack (as Redis converts one).
+[[nodiscard]] inline auto zset_of_result(std::vector<redis_zset_entry> entries) -> redis_zset {
+    std::size_t longest = 0;
+    for (const auto& e : entries) {
+        longest = std::max(longest, e._member.size());
+    }
+    for (auto& e : entries) {
+        e._score = stored_score(e._score, entries.size(), longest);
+    }
+    return redis_zset::from_sorted(std::move(entries));
+}
+
+/// The multi-key sorted-set writes (`ZRANGESTORE`, `ZMPOP` and the
+/// `STORE` set operations), applied by `apply_redis_zset_store_exec`.
+[[nodiscard]] inline auto is_zset_multi_key_write(redis_command_id id) noexcept -> bool {
+    switch (id) {
+        case redis_command_id::zrangestore:
+        case redis_command_id::zmpop:
+        case redis_command_id::zunionstore:
+        case redis_command_id::zinterstore:
+        case redis_command_id::zdiffstore:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// The normal-form `exec` arguments of a single-key sorted-set write from
+/// a client's `argv` (the name first), or the error Redis answers before
+/// it looks at the key. The gateway and scripts both build records here.
+[[nodiscard]] inline auto write_args(redis_command_id id, std::span<const std::string> a,
+                                     std::uint64_t max_bytes, std::uint64_t max_count)
+    -> std::variant<std::vector<std::string>, redis_reply> {
+    const auto error = [](std::string_view text) { return redis_reply::error(std::string(text)); };
+    const auto& key = a[1];
+    const auto bytes = std::to_string(max_bytes);
+    const auto count_limit = std::to_string(max_count);
+    std::vector<std::string> args{key};
+    switch (id) {
+        case redis_command_id::zadd: {
+            unsigned flags = 0;
+            std::size_t at = 2;
+            for (; at < a.size(); ++at) {
+                const auto opt = resp_to_upper(a[at]);
+                if (opt == "NX") {
+                    flags |= k_nx;
+                } else if (opt == "XX") {
+                    flags |= k_xx;
+                } else if (opt == "CH") {
+                    flags |= k_ch;
+                } else if (opt == "INCR") {
+                    flags |= k_incr;
+                } else if (opt == "GT") {
+                    flags |= k_gt;
+                } else if (opt == "LT") {
+                    flags |= k_lt;
+                } else {
+                    break;
+                }
+            }
+            const auto elements = a.size() - at;
+            if (elements == 0 || elements % 2 != 0) {
+                return error(redis_string_detail::k_syntax);
+            }
+            const bool nx = (flags & k_nx) != 0;
+            const bool xx = (flags & k_xx) != 0;
+            const bool gt = (flags & k_gt) != 0;
+            const bool lt = (flags & k_lt) != 0;
+            if (nx && xx) {
+                return error("ERR XX and NX options at the same time are not compatible");
+            }
+            if ((gt && nx) || (lt && nx) || (gt && lt)) {
+                return error("ERR GT, LT, and/or NX options at the same time are not compatible");
+            }
+            if ((flags & k_incr) != 0 && elements > 2) {
+                return error("ERR INCR option supports a single increment-element pair");
+            }
+            args.insert(args.end(), {bytes, count_limit, std::to_string(flags)});
+            for (std::size_t i = at; i < a.size(); i += 2) {
+                const auto score = parse_score(a[i]);
+                if (!score) {
+                    return error(k_not_float);
+                }
+                args.push_back(score_arg(*score));
+                args.push_back(a[i + 1]);
+            }
+            return args;
+        }
+        case redis_command_id::zincrby: {
+            const auto incr = parse_score(a[2]);
+            if (!incr) {
+                return error(k_not_float);
+            }
+            args.insert(args.end(), {bytes, count_limit, score_arg(*incr), a[3]});
+            return args;
+        }
+        case redis_command_id::zrem:
+            args.insert(args.end(), a.begin() + 2, a.end());
+            return args;
+        case redis_command_id::zpopmin:
+        case redis_command_id::zpopmax: {
+            std::int64_t count = -1;
+            if (a.size() == 3) {
+                const auto v = redis_string_detail::parse_int64(a[2]);
+                if (!v || *v < 0) {
+                    return error("ERR value is out of range, must be positive");
+                }
+                count = *v;
+            }
+            args.push_back(std::to_string(count));
+            return args;
+        }
+        case redis_command_id::zremrangebyrank:
+            if (!redis_string_detail::parse_int64(a[2]) ||
+                !redis_string_detail::parse_int64(a[3])) {
+                return error(k_not_integer);
+            }
+            args.insert(args.end(), {a[2], a[3]});
+            return args;
+        case redis_command_id::zremrangebyscore: {
+            const auto lo = parse_score_bound(a[2]);
+            const auto hi = parse_score_bound(a[3]);
+            if (!lo || !hi) {
+                return error(k_bad_score_range);
+            }
+            args.insert(args.end(), {bound_arg(*lo), bound_arg(*hi)});
+            return args;
+        }
+        case redis_command_id::zremrangebylex:
+            if (!parse_lex_bound(a[2]) || !parse_lex_bound(a[3])) {
+                return error(k_bad_lex_range);
+            }
+            args.insert(args.end(), {a[2], a[3]});
+            return args;
+        default:
+            return error("ERR unknown command id " + std::to_string(static_cast<unsigned>(id)));
+    }
+}
+
+/// As `write_args` for the multi-key writes (`is_zset_multi_key_write`):
+/// `ZUNIONSTORE`/`ZINTERSTORE`/`ZDIFFSTORE`, `ZRANGESTORE` and `ZMPOP`.
+/// `name` is the command's lowercase name, which one error quotes.
+[[nodiscard]] inline auto multi_key_write_args(redis_command_id id, std::span<const std::string> a,
+                                               std::string_view name, std::uint64_t max_bytes,
+                                               std::uint64_t max_count)
+    -> std::variant<std::vector<std::string>, redis_reply> {
+    using c = redis_command_id;
+    const auto error = [](std::string_view text) { return redis_reply::error(std::string(text)); };
+    switch (id) {
+        case c::zunionstore:
+        case c::zinterstore:
+        case c::zdiffstore: {
+            auto parsed = parse_combine(id, a.subspan(2), name);
+            if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+                return std::move(*refusal);
+            }
+            return combine_args(a[1], std::get<combine_query>(parsed), max_bytes, max_count);
+        }
+        case c::zrangestore: {
+            // Redis takes no WITHSCORES here: a syntax error where the
+            // option stands.
+            for (std::size_t j = 5; j < a.size(); ++j) {
+                const auto opt = resp_to_upper(a[j]);
+                if (opt == "WITHSCORES") {
+                    return error(redis_string_detail::k_syntax);
+                }
+                if (opt == "LIMIT") {
+                    j += 2;
+                }
+            }
+            auto parsed = parse_range(c::zrange, a.subspan(3));
+            if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+                return std::move(*refusal);
+            }
+            return range_store_args(a[1], a[2], std::get<read_query>(parsed), max_bytes, max_count);
+        }
+        case c::zmpop: {
+            const auto n = redis_string_detail::parse_int64(a[1]);
+            if (!n || *n <= 0) {
+                return error("ERR numkeys should be greater than 0");
+            }
+            const auto numkeys = static_cast<std::size_t>(*n);
+            if (a.size() < numkeys + 3) {
+                return error(redis_string_detail::k_syntax);
+            }
+            const auto end = resp_to_upper(a[numkeys + 2]);
+            if (end != "MIN" && end != "MAX") {
+                return error(redis_string_detail::k_syntax);
+            }
+            std::string count = "1";
+            if (a.size() == numkeys + 5 && resp_to_upper(a[numkeys + 3]) == "COUNT") {
+                const auto v = redis_string_detail::parse_int64(a[numkeys + 4]);
+                if (!v || *v <= 0) {
+                    return error("ERR count should be greater than 0");
+                }
+                count = std::to_string(*v);
+            } else if (a.size() != numkeys + 3) {
+                return error(redis_string_detail::k_syntax);
+            }
+            std::vector<std::string> args{std::to_string(numkeys)};
+            args.insert(args.end(), a.begin() + 2,
+                        a.begin() + 2 + static_cast<std::ptrdiff_t>(numkeys));
+            args.push_back(end);
+            args.push_back(count);
+            return args;
+        }
+        default:
+            return error("ERR unknown command id " + std::to_string(static_cast<unsigned>(id)));
+    }
+}
+
+/// The reply of a `ZUNION`/`ZINTER`/`ZDIFF` (`ZINTERCARD`: the count) in
+/// its RESP3 shape.
+[[nodiscard]] inline auto combine_reply(const combine_query& q, redis_command_id id,
+                                        std::vector<redis_zset_entry> result) -> redis_reply {
+    if (id == redis_command_id::zintercard) {
+        return redis_reply::integer(static_cast<std::int64_t>(result.size()));
+    }
+    std::vector<redis_reply> out;
+    out.reserve(result.size());
+    for (auto& e : result) {
+        out.push_back(q._with_scores ? pair_reply(e) : redis_reply::bulk(std::move(e._member)));
+    }
+    return redis_reply::array(std::move(out));
+}
+
 }  // namespace redis_zset_detail
 
 /// Applies one sorted-set `exec` record at command time `t`. `Store` is the
@@ -918,6 +1467,217 @@ auto apply_redis_zset_exec(Store& store, const redis_kv_exec_command& c, std::ui
                 const auto [first, end] =
                     smin ? score_span(z, *smin, *smax) : lex_span(z, *lmin, *lmax);
                 return remove_ranks(e, first, end);
+            }
+            default:
+                return std::nullopt;
+        }
+    }
+}
+
+/// Applies one multi-key sorted-set `exec` record at command time `t`:
+///
+/// | command id     | arguments after the name                              | reply        |
+/// |----------------|-------------------------------------------------------|--------------|
+/// | `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE` | dst max-bytes max-count aggregate numkeys key...
+/// weight... | members stored | | `ZRANGESTORE`  | dst src max-bytes max-count (`range_store_args`)
+/// | members stored | | `ZMPOP`        | numkeys key... MIN\|MAX count                         |
+/// nil, or key and pairs |
+///
+/// Every key is in this group: the front end plans the record as one
+/// group's, or as a multi-Raft transaction whose view this store is. A
+/// destination is replaced whatever it held and loses its deadline, and
+/// an empty result deletes it, as in Redis. Returns `nullopt` for a
+/// command id this function does not apply.
+template<typename Store>
+auto apply_redis_zset_store_exec(Store& store, const redis_kv_exec_command& c, std::uint64_t t)
+    -> std::optional<redis_reply> {
+    using namespace redis_string_detail;
+    using namespace redis_zset_detail;
+    const auto id = static_cast<redis_command_id>(c._command_id);
+    if (!is_zset_multi_key_write(id)) {
+        return std::nullopt;
+    }
+    const auto& a = c._args;
+    const auto syntax = [] { return redis_reply::error(std::string(k_syntax)); };
+    const auto wrongtype = [] { return redis_reply::error(std::string(k_redis_wrongtype)); };
+    const auto conflict = [] { return redis_reply::error(std::string(k_conflict)); };
+    const auto live = [&](const std::string& key) {
+        auto e = store.find(key);
+        if (e && e->_expire_at_ms != 0 && e->_expire_at_ms <= t) {
+            e = nullptr;
+        }
+        return e;
+    };
+    using handle_type = decltype(live(std::string{}));
+    using entry_type = std::remove_cvref_t<decltype(*std::declval<handle_type>())>;
+    if constexpr (!requires(entry_type e) {
+                      e._zset;
+                      e._set;
+                  }) {
+        return redis_reply::error("ERR sorted sets are not supported on this store");
+    } else {
+        // Replaces `dst` with `result` (deleting it when empty), as the
+        // writer of key position 0. The result's size is checked against
+        // the limits first.
+        const auto store_result = [&](const std::string& dst, std::vector<redis_zset_entry> result,
+                                      std::uint64_t max_bytes,
+                                      std::uint64_t max_count) -> redis_reply {
+            const auto old = live(dst);
+            if (old && !may_mutate_key(c, 0)) {
+                return conflict();
+            }
+            const auto n = static_cast<std::int64_t>(result.size());
+            if (result.empty()) {
+                if (old) {
+                    (void)store.erase(dst);
+                }
+                return redis_reply::integer(0);
+            }
+            auto next = zset_of_result(std::move(result));
+            if (next.size() > max_count) {
+                return redis_hash_detail::limit_error(max_count, "elements");
+            }
+            if (next.bytes() > max_bytes) {
+                return redis_hash_detail::limit_error(max_bytes, "bytes");
+            }
+            auto e = std::make_shared<entry_type>();
+            e->_type = redis_value_type::zset;
+            e->_zset = std::make_shared<const redis_zset>(std::move(next));
+            store.put_entry(dst, std::move(e));
+            return redis_reply::integer(n);
+        };
+
+        switch (id) {
+            case redis_command_id::zunionstore:
+            case redis_command_id::zinterstore:
+            case redis_command_id::zdiffstore: {
+                if (a.size() < 6) {
+                    return syntax();
+                }
+                const auto max_bytes = parse_u64(a[1]);
+                const auto max_count = parse_u64(a[2]);
+                const auto how = parse_u64(a[3]);
+                const auto n = parse_u64(a[4]);
+                if (!max_bytes || !max_count || !how || *how > 2 || !n || *n == 0 ||
+                    a.size() != 5 + 2 * *n) {
+                    return syntax();
+                }
+                std::vector<handle_type> held;
+                std::vector<zset_operand> src;
+                held.reserve(*n);
+                src.reserve(*n);
+                for (std::size_t k = 0; k < *n; ++k) {
+                    const auto w = parse_score_arg(a[5 + *n + k]);
+                    if (!w) {
+                        return syntax();
+                    }
+                    auto e = live(a[5 + k]);
+                    zset_operand o;
+                    o._weight = *w;
+                    if (e) {
+                        const auto type = redis_entry_type(*e);
+                        if (type == redis_value_type::zset) {
+                            o._zset = e->_zset.get();
+                        } else if (type == redis_value_type::set) {
+                            o._set = e->_set.get();
+                        } else {
+                            return wrongtype();
+                        }
+                    }
+                    held.push_back(std::move(e));
+                    src.push_back(o);
+                }
+                const auto op = id == redis_command_id::zunionstore   ? zset_op::union_of
+                                : id == redis_command_id::zinterstore ? zset_op::inter_of
+                                                                      : zset_op::diff_of;
+                auto result = zset_combine(op, std::move(src), static_cast<zset_aggregate>(*how));
+                return store_result(a[0], std::move(result), *max_bytes, *max_count);
+            }
+            case redis_command_id::zrangestore: {
+                if (a.size() != 10) {
+                    return syntax();
+                }
+                const auto max_bytes = parse_u64(a[2]);
+                const auto max_count = parse_u64(a[3]);
+                const auto q = parse_range_store(std::span(a).subspan(4));
+                if (!max_bytes || !max_count || !q) {
+                    return syntax();
+                }
+                const auto e = live(a[1]);
+                if (e && redis_entry_type(*e) != redis_value_type::zset) {
+                    return wrongtype();
+                }
+                std::vector<redis_zset_entry> result;
+                if (e) {
+                    for (const auto* x : range_entries(*e->_zset, *q)) {
+                        result.push_back(*x);
+                    }
+                    // A reversed range lists the highest first; the set
+                    // stores in order.
+                    if (q->_reverse) {
+                        std::ranges::reverse(result);
+                    }
+                }
+                return store_result(a[0], std::move(result), *max_bytes, *max_count);
+            }
+            case redis_command_id::zmpop: {
+                const auto numkeys = a.empty() ? std::nullopt : parse_u64(a[0]);
+                if (!numkeys || *numkeys == 0 || a.size() != *numkeys + 3) {
+                    return syntax();
+                }
+                const auto& end = a[*numkeys + 1];
+                const auto count = parse_u64(a[*numkeys + 2]);
+                if ((end != "MIN" && end != "MAX") || !count || *count == 0) {
+                    return syntax();
+                }
+                for (std::size_t k = 0; k < *numkeys; ++k) {
+                    const auto& key = a[1 + k];
+                    const auto e = live(key);
+                    if (!e) {
+                        continue;
+                    }
+                    if (redis_entry_type(*e) != redis_value_type::zset) {
+                        return wrongtype();
+                    }
+                    if (!may_mutate_key(c, k)) {
+                        return conflict();
+                    }
+                    const auto& z = *e->_zset;
+                    const auto n =
+                        static_cast<std::size_t>(std::min<std::uint64_t>(*count, z.size()));
+                    std::vector<redis_zset_entry> popped;
+                    popped.reserve(n);
+                    const auto take = [&](std::size_t, const redis_zset_entry& x) {
+                        popped.push_back(x);
+                        return true;
+                    };
+                    if (end == "MIN") {
+                        z.visit(0, n - 1, take);
+                    } else {
+                        z.visit_backwards(z.size() - 1, z.size() - n, take);
+                    }
+                    redis_zset next = z;
+                    for (const auto& x : popped) {
+                        next.erase(x._member);
+                    }
+                    if (next.empty()) {
+                        (void)store.erase(key);
+                    } else {
+                        auto fresh = std::make_shared<entry_type>();
+                        fresh->_type = redis_value_type::zset;
+                        fresh->_expire_at_ms = e->_expire_at_ms;
+                        fresh->_zset = std::make_shared<const redis_zset>(std::move(next));
+                        store.put_entry(key, std::move(fresh));
+                    }
+                    std::vector<redis_reply> pairs;
+                    pairs.reserve(popped.size());
+                    for (const auto& x : popped) {
+                        pairs.push_back(pair_reply(x));
+                    }
+                    return redis_reply::array(
+                        {redis_reply::bulk(key), redis_reply::array(std::move(pairs))});
+                }
+                return redis_reply::null_array();
             }
             default:
                 return std::nullopt;

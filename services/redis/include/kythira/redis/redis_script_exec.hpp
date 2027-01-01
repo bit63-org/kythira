@@ -48,6 +48,7 @@
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_server_identity.hpp>
 #include <kythira/redis/redis_typed_read.hpp>
+#include <kythira/redis/redis_zset_exec.hpp>
 
 #if defined(KYTHIRA_REDIS_SCRIPTING) && KYTHIRA_REDIS_SCRIPTING
 #include <kythira/redis/lua_sandbox.hpp>
@@ -672,6 +673,9 @@ private:
             default:
                 break;
         }
+        if (auto r = zset(info, a)) {
+            return std::move(*r);
+        }
         if (auto r = string_write(id, name, a)) {
             return std::move(*r);
         }
@@ -1119,6 +1123,87 @@ private:
             out.push_back(redis_reply::bulk(std::move(m)));
         }
         return redis_reply::set(std::move(out));
+    }
+
+    /// Sorted sets (task 37): writes built as the gateway builds them,
+    /// reads evaluated on this group's entries, replies flattened to the
+    /// RESP2 form a script sees from Redis (`ZMPOP` nests in both).
+    /// `nullopt` for a command of another group.
+    auto zset(const redis_command_info& info, std::span<const std::string> a)
+        -> std::optional<redis_reply> {
+        using namespace redis_zset_detail;
+        if (info.group != "sortedset") {
+            return std::nullopt;
+        }
+        const auto id = static_cast<redis_command_id>(info.id);
+        const auto flat = [&](redis_reply r) {
+            return id == redis_command_id::zmpop ? r : redis_flatten_pairs(std::move(r));
+        };
+        std::string lower(info.name);
+        std::ranges::transform(lower, lower.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        if (is_zset_write(id) || is_zset_multi_key_write(id)) {
+            auto built =
+                is_zset_write(id)
+                    ? write_args(id, a, _env._max_collection_bytes, _env._max_collection_elements)
+                    : multi_key_write_args(id, a, lower, _env._max_collection_bytes,
+                                           _env._max_collection_elements);
+            if (auto* refusal = std::get_if<redis_reply>(&built)) {
+                return std::move(*refusal);
+            }
+            return flat(exec(id, std::get<std::vector<std::string>>(std::move(built))));
+        }
+        switch (id) {
+            case redis_command_id::zunion:
+            case redis_command_id::zinter:
+            case redis_command_id::zdiff:
+            case redis_command_id::zintercard: {
+                auto parsed = parse_combine(id, a.subspan(1), lower);
+                if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+                    return std::move(*refusal);
+                }
+                const auto& q = std::get<combine_query>(parsed);
+                std::vector<decltype(_store.find(std::string{}))> held;
+                std::vector<zset_operand> src;
+                for (std::size_t k = 0; k < q._keys.size(); ++k) {
+                    auto e = _store.find(q._keys[k]);
+                    zset_operand o;
+                    o._weight = q._weights[k];
+                    if (live(e)) {
+                        const auto type = redis_entry_type(*e);
+                        if (type == redis_value_type::zset) {
+                            o._zset = e->_zset.get();
+                        } else if (type == redis_value_type::set) {
+                            o._set = e->_set.get();
+                        } else {
+                            return redis_reply::error(std::string(k_redis_wrongtype));
+                        }
+                    }
+                    held.push_back(std::move(e));
+                    src.push_back(o);
+                }
+                return flat(
+                    combine_reply(q, id, zset_combine(q._op, std::move(src), q._how, q._limit)));
+            }
+            case redis_command_id::zrandmember:
+                return redis_reply::error(
+                    "ERR ZRANDMEMBER is not allowed in a script: its result "
+                    "is random, and every replica must reach the same one");
+            case redis_command_id::zscan:
+                return redis_reply::error(std::string(k_redis_script_not_allowed));
+            default:
+                break;
+        }
+        if (is_zset_read(id)) {
+            const std::vector<std::string> args(a.begin() + 2, a.end());
+            auto parsed = parse_zset_read(id, args);
+            if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+                return std::move(*refusal);
+            }
+            return flat(read(id, a[1], args));
+        }
+        return redis_reply::error(std::string(k_redis_script_not_allowed));
     }
 
     auto collection_write(redis_command_id id, std::span<const std::string> a)
