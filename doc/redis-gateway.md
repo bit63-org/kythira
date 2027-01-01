@@ -1384,16 +1384,29 @@ and a replica below 9 never sees a stream.
   level 9 gets the format refusal for a stream command (and below 8 for
   a sorted-set or geo one), since the script record itself only needs
   level 5.
-- Not yet (later parts of task 39): `DUMP`/`RESTORE` and RDB files with
-  streams (the RDB encoder refuses a stream as an unsupported type).
-  Consumer groups are task 40.
+- `DUMP`, `RESTORE`, RDB import and export, the key copier and the
+  verifier carry streams. Kythira writes type 21 (type 19 for RDB 10),
+  splitting nodes as a stream built by `XADD` alone would be split at the
+  default `stream-node-max-bytes 4096` and `stream-node-max-entries 100`:
+  without LZF its bytes are exactly those every server in
+  `services/redis/tests/golden/rdb/` writes (`streams.dumps`), and with it
+  only the compressed nodes differ, since Kythira's LZF is not liblzf.
+  It reads types 15, 19 and 21, drops Redis's deleted-entry tombstones and
+  keeps the last ID, entries-added, the largest deleted ID and the
+  recorded first ID. Each restored entry gets the next ordinal, so a
+  restored stream's 128-entry runs (D13) start afresh. Below level 9 a
+  `RESTORE` of a stream answers the format refusal, and an import or key
+  copy refuses each stream as `unsupported` (`ERR streams need format
+  level 9`). A stream with consumer groups is refused by type until task
+  40; a key copy that falls back to reads without `DUMP` still refuses
+  streams by name.
 
 ## Serialization and key migration
 
 `DUMP`, `RESTORE` and `MIGRATE` move single values in Redis's own RDB
 serialization (Requirement 44 of `.kiro/specs/redis-general-data-types/`),
-for strings, hashes, sets and lists, with the same stores, format level and
-limits as the typed commands.
+for strings, hashes, sets, lists, sorted sets and streams, with the same
+stores, format level and limits as the typed commands.
 
 | Command | Notes |
 |---|---|
@@ -1407,9 +1420,9 @@ limits as the typed commands.
   servers write: listpacks, intsets, quicklists and, from older files,
   ziplists and zipmaps. Malformed blobs are refused as Redis's
   `sanitize-dump-payload yes` would refuse them, with the reason after
-  `-ERR Bad data format`. Sorted sets, streams, module values and hashes
-  with field expirations are refused the same way until Kythira holds
-  them. The log carries the decoded value, not the payload, so replicas
+  `-ERR Bad data format`. Streams with consumer groups, module values and
+  hashes with field expirations are refused the same way until Kythira
+  holds them. The log carries the decoded value, not the payload, so replicas
   never decode RDB, and the stored value is exactly what a `HSET`, `SADD`
   or `RPUSH` of the same elements would hold.
 - A relative TTL counts from the command's time in the log. An `ABSTTL`
