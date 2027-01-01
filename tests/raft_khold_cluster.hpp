@@ -474,11 +474,25 @@ struct cluster {
         while (std::chrono::steady_clock::now() < end) {
             tick();
             for (auto& n : nodes) {
-                if (n && n->is_leader()) {
+                if (!n) {
+                    continue;
+                }
+                // The term read on both sides of is_leader(): each call
+                // locks the node on its own, so a leader that steps down
+                // between the two reads would otherwise be recorded under
+                // the newer term it stepped down to, beside that term's
+                // real leader, and the caller saw two leaders in one term
+                // (raft_witness_voter_test, khold module job on PR 1493).
+                // A term that did not move across the read is the term the
+                // node led in.
+                const auto before = n->get_current_term();
+                const bool leads = n->is_leader();
+                const auto after = n->get_current_term();
+                if (leads) {
                     BOOST_REQUIRE_MESSAGE(!witnesses.contains(n->get_node_id()),
                                           "a witness became leader");
-                    if (leaders_by_term != nullptr) {
-                        (*leaders_by_term)[n->get_current_term()].insert(n->get_node_id());
+                    if (leaders_by_term != nullptr && before == after) {
+                        (*leaders_by_term)[after].insert(n->get_node_id());
                     }
                 }
             }
