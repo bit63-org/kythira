@@ -339,7 +339,7 @@ inline auto encode_command(std::span<const std::string> argv) -> std::string {
 
 /// Bumped whenever a seed's output changes; recordings carry it, and the
 /// unit test refuses recordings from another version.
-inline constexpr int k_generator_version = 7;
+inline constexpr int k_generator_version = 8;
 
 /// splitmix64: tiny, fast, and specified bit for bit.
 class rng {
@@ -817,10 +817,6 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"BZPOPMAX", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZMPOP", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         // Phase 3 task 42: shapes arrive with the rest of the task (42d).
-        {"LCS", "phase 3 task 42; shapes arrive in 42d, checked by the LCS unit test"},
-        {"SUBSTR", "phase 3 task 42; shapes arrive in 42d, checked by the LCS unit test"},
-        {"SORT", "phase 3 task 42; shapes arrive in 42d, checked by the SORT unit test"},
-        {"SORT_RO", "phase 3 task 42; shapes arrive in 42d, checked by the SORT unit test"},
         // Hash field expiry is Redis 7.4's: the reference servers (Redis 7.2,
         // Valkey 8) have none of it.
         {"HEXPIRE", "Redis 7.4 hash field expiry; checked by the hash TTL unit test"},
@@ -2303,6 +2299,72 @@ inline auto shapes() -> const std::vector<shape>& {
              return {argv};
          },
          7},
+        // ---- LCS, SUBSTR and SORT (task 42), generator version 8. SORT
+        // never uses BY nosort, whose order is the value's own (D2), nor
+        // BY or GET patterns naming other keys (D15): GET # only. Numeric
+        // sorts meet members that are not numbers, for the error.
+        {"lcs", 3, true,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             std::vector<std::string> argv{"LCS", b.key(),
+                                           r.chance(90) ? b.key() : b.typed_key('h')};
+             switch (r.below(4)) {
+                 case 0:
+                     argv.emplace_back("LEN");
+                     break;
+                 case 1:
+                     argv.emplace_back("IDX");
+                     if (r.chance(50)) {
+                         argv.insert(argv.end(), {"MINMATCHLEN", b.small_int(0, 3)});
+                     }
+                     if (r.chance(50)) {
+                         argv.emplace_back("WITHMATCHLEN");
+                     }
+                     break;
+                 default:
+                     break;
+             }
+             return {argv};
+         },
+         8},
+        {"substr", 2, false,
+         [](stream_builder& b) -> cmds {
+             return {{"SUBSTR", b.key(), b.small_int(-15, 15), b.small_int(-15, 15)}};
+         },
+         8},
+        {"sort", 5, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             static constexpr std::array<char, 3> kinds{'l', 's', 'z'};
+             std::vector<std::string> argv{r.chance(50) ? "SORT" : "SORT_RO",
+                                           b.typed_key(kinds[r.below(kinds.size())])};
+             if (r.chance(25)) {
+                 argv.insert(argv.end(), {"LIMIT", b.small_int(-1, 3), b.small_int(-1, 4)});
+             }
+             if (r.chance(20)) {
+                 argv.insert(argv.end(), {"GET", "#"});
+             }
+             if (r.chance(40)) {
+                 argv.emplace_back(r.chance(50) ? "ASC" : "DESC");
+             }
+             if (r.chance(60)) {
+                 argv.emplace_back("ALPHA");
+             }
+             return {argv};
+         },
+         8},
+        {"sort_store", 2, true,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             static constexpr std::array<char, 3> kinds{'l', 's', 'z'};
+             std::vector<std::string> argv{"SORT", b.typed_key(kinds[r.below(kinds.size())])};
+             if (r.chance(70)) {
+                 argv.emplace_back("ALPHA");
+             }
+             argv.insert(argv.end(), {"STORE", b.typed_key('l')});
+             return {argv};
+         },
+         8},
     };
     return table;
 }
@@ -2534,6 +2596,14 @@ inline auto rules() -> const std::vector<rule>& {
                         2000;
              }
              return name == "EXPIRETIME" || name == "PEXPIRETIME";
+         }},
+        {"bitcount", "Redis 7.4 bitcountCommand",
+         "Redis 7.4 and 8 read BITCOUNT's range before the key, so a malformed range is a "
+         "syntax error even on a missing key; Redis 7.2 and Valkey 8, the references, look "
+         "the key up first and answer 0. Kythira answers as 7.4 does",
+         [](const command& c, const reply& e, const reply& a) {
+             return detail::upper(c.argv.front()) == "BITCOUNT" && e.kind == reply_kind::integer &&
+                    e.integer == 0 && a.kind == reply_kind::error && a.text == "ERR syntax error";
          }},
         {"D1", "design.md difference table D1",
          "INCRBYFLOAT and HINCRBYFLOAT compute in binary128; amd64 Redis uses 80-bit long "

@@ -114,9 +114,14 @@ BOOST_AUTO_TEST_CASE(seed_one_is_stable) {
     diff::generator_options opt;
     opt.tag = "s1";
     const auto stream = diff::generate(1, opt);
-    BOOST_TEST(diff::k_generator_version == 7);
-    BOOST_TEST(diff::fingerprint(stream) == 0x690433f6ca195c8fULL,
+    BOOST_TEST(diff::k_generator_version == 8);
+    BOOST_TEST(diff::fingerprint(stream) == 0xbf871d86cedc4eeeULL,
                std::hex << diff::fingerprint(stream));
+    // Version 7's stream (the bitmap and HyperLogLog shapes' version) is
+    // reproduced too.
+    auto v7opt = opt;
+    v7opt.version = 7;
+    BOOST_TEST(diff::fingerprint(diff::generate(1, v7opt)) == 0x690433f6ca195c8fULL);
     // Version 6's stream (the consumer-group shapes' version) is reproduced
     // too.
     auto v6opt = opt;
@@ -317,7 +322,7 @@ BOOST_AUTO_TEST_CASE(rules_are_named_and_gaps_name_their_task) {
             BOOST_TEST(r.reference.find("task") != std::string::npos, r.id);
         }
     }
-    const std::set<std::string> expected{"clock", "D1", "D2", "D13", "idle"};
+    const std::set<std::string> expected{"clock", "bitcount", "D1", "D2", "D13", "idle"};
     BOOST_TEST((ids == expected));
 }
 

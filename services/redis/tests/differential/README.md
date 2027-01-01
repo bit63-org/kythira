@@ -59,7 +59,7 @@ Environment knobs are documented at the top of `redis_differential_test.cpp`
 
 ## Adding a command
 
-Generator version 7 covers every shipped command but those listed, with a
+Generator version 8 covers every shipped command but those listed, with a
 reason, in `excluded_commands()` (identity, whole-server, random, blocking
 and Kythira-only commands); the unit test fails when a shipped command is in
 neither place. When a task ships a command, add its shape to `shapes()` (or
@@ -76,7 +76,10 @@ the `<letter>:z:<tag>` keys, version 4 the geo shapes and the
 `<letter>:g:<tag>` keys, version 5 the stream shapes and the
 `<letter>:x:<tag>` keys, version 6 the consumer-group shapes and the
 `<letter>:y:<tag>` keys, version 7 the bitmap and HyperLogLog shapes and
-the `<letter>:b:<tag>` and `<letter>:p:<tag>` keys; version 2's stream is pinned by a second
+the `<letter>:b:<tag>` and `<letter>:p:<tag>` keys, version 8 `LCS`,
+`SUBSTR`, `SORT` and `SORT_RO` (no `BY nosort`, whose order is the value's
+own, and no `BY` or `GET` pattern naming other keys, D15: `GET #` only);
+version 2's stream is pinned by a second
 fingerprint in `seed_one_is_stable`. When `recs/` moves to a new version,
 copy the old local recordings to `recs/aws/reference/` first if the AWS
 recordings still use that version, since the replay takes the other
@@ -115,10 +118,15 @@ claim. `XREADGROUP` never blocks here; `redis_blocking_test` covers it.
 Collection keys are `<letter>:h|s|l|z|g|x:<tag>` (and `y` for groups); one
 key in twelve comes from another family, so `WRONGTYPE` is compared too.
 Both the container run and the replay raise the format gate before
-streaming: `KYTHIRA.FORMAT UPGRADE` to level 11 (bitmaps and HyperLogLog)
+streaming: `KYTHIRA.FORMAT UPGRADE` to level 12 (`SORT … STORE`)
 in the container run (`KYTHIRA_DIFF_FORMAT_LEVEL` lowers it), and in the
 replay, whose cluster has no catalog group to carry an `UPGRADE` past 4,
 `UPGRADE 3` and then `KYTHIRA.FORMAT GATE 9` on each shard's leader.
+
+The `bitcount` rule covers the one place the references are older than
+the Redis Kythira follows: Redis 7.4 reads `BITCOUNT`'s range before the
+key, so a malformed range is a syntax error on a missing key too, where
+Redis 7.2 and Valkey 8 answer 0.
 
 ## AWS recordings and access strings
 
