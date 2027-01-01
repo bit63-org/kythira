@@ -508,7 +508,10 @@ This document lists the dependencies required to build and use the network simul
   their QEMU check (`metal_discovery_boot`, the Metal Module workflow's
   images job).
 - **Version**: the kernel is any Linux tree `services/metal/images/kernel/
-  build.sh --src` is given; CI uses Ubuntu 24.04's `linux-source-6.8.0`.
+  build.sh --src` is given; CI uses Ubuntu 24.04's `linux-source-6.8.0`,
+  fetched once per Metal Module run by `scripts/fetch-linux-source.sh`
+  (tries the runner's mirror, then Canonical's and kernel.org's) and
+  handed to the QEMU jobs as an artifact.
   The EFI stub and `ukify` are Ubuntu 24.04's systemd 255; `images/uki/
   pcr11.py` predicts PCR 11 for that stub's section order.
 - **Host tools**: the kernel's build dependencies, `systemd-ukify`,
