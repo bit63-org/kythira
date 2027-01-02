@@ -269,12 +269,47 @@ noted.
       host that booted from its cached copy while its boot node was down
       contacts metal again only at its next renewal or reboot, so it can
       be listed as still silent though it serves.
-  - [ ] 12b. The khold controller library. The library is on main
-    (`controller/controller.hpp`) and can hold one now, withholding its
-    replacements and drains. Only its start-up inputs (the servers in
-    service and those linked) come from the controller's host, the EC2
-    data layer of khold task 21, so wiring it into a running daemon waits
-    on that.
+  - [x] 12b. The khold controller library (January 2, 2027)
+    - Held in the controller (`controller/controller.hpp`, "Recovery
+      mode"), in the leader's memory, not committed: each controller
+      starts on a volume group's new leader, and 7.1 says to judge when it
+      starts. A new leader that still finds the fleet coming back enters
+      again from what it sees, and its 30 minutes count from its own
+      start; a drill ends with its leader's term. A rebuild within one
+      leadership (a failed commit) keeps it.
+    - Entry (7.1): `HostedController::take_leadership` starts it from the
+      host's link evidence (`set_links`). In ec2_node a storage server is
+      linked when the server group has it up, connected and seen in the
+      last 60 seconds (`server_linked`); the records still say connected
+      after a power loss, but the last time seen is from before it. A
+      server the group has no record of gives no evidence and counts as
+      linked, and a host that passes none never enters. The servers in
+      service are those registered and not declared lost. `begin_recovery`
+      starts a drill.
+    - Withheld (6.2, 7.2), in `schedule`: no replacement for a failed
+      store, a lag, a drain or a full drive. A replica on a server the
+      operator declared lost, and `move_replica`, still move: 7.2 holds
+      the controller's own actions. Drains and declarations are still
+      accepted and committed; only the moves wait. Layouts, attaches,
+      snapshots and migrations carry on (7.3): they need the servers they
+      touch to answer.
+    - Exit (7.4): 95 % of the servers in service sent the controller any
+      report since it began, its time ran out (default 30 minutes), or
+      `end_recovery`. The servers still silent are listed in the exit
+      event. khold replaces nothing for silence alone; a silent server is
+      replaced once its groups' leaders have held it lagging for the
+      resync window, so at the exit every lag clock restarts, and the
+      replicas held lagging all along move one window later, within each
+      server's rebuild allowance, not all at the next tick.
+    - Events and metrics (7.5): `take_recovery_events` (entries and exits,
+      with the servers still silent), which the hosted controller hands to
+      `set_recovery_events`; ec2_node logs them and exports
+      `khold_recovery_active`, `_servers_in_service`, `_servers_reported`,
+      `_servers_silent`, `_replacements_held`, `_entries` and `_exits`.
+    - Not yet: an admin call for `BeginRecovery`/`EndRecovery` on khold's
+      controller in ec2_node (they are library calls, reached through
+      `HostedController::call`); that and `DescribeRecovery` go with 12c
+      and task 14.
   - [ ] 12c. The EC2 controller.
 
 - [ ] 13. Customer instance restart after a cold start

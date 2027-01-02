@@ -429,3 +429,21 @@ BOOST_AUTO_TEST_CASE(the_storage_policy_is_set_and_audited_through_the_admin_api
     BOOST_TEST(dsst == 200U);
     BOOST_TEST(ds.at("Servers").as_array()[0].at("Admission").as_string() == "pending");
 }
+
+// az-cold-start task 12b: recovery mode's start-up evidence. A server the
+// group does not know gives none (linked); one registered but never
+// connected is not linked; a connected one is, until it has not been seen
+// for the silence window, as after a power loss the records still say.
+BOOST_AUTO_TEST_CASE(server_linked_reads_the_records_as_a_cold_start_needs) {
+    groups g;
+    BOOST_TEST(ec2::server_linked(g.servers, s7, 1'000, 60'000));
+    auto [st, _] = g.admin(register_7());
+    BOOST_REQUIRE(st == 200U);
+    BOOST_TEST(!ec2::server_linked(g.servers, s7, 1'000, 60'000));
+    BOOST_REQUIRE(ec2::server_group_proposer(g.servers)(
+        s7, ec2::encode_command(
+                ec2::link_up_command{._server_id = s7, ._boot_id = 1, ._now_ms = 1'000})));
+    BOOST_TEST(ec2::server_linked(g.servers, s7, 30'000, 60'000));
+    BOOST_TEST(!ec2::server_linked(g.servers, s7, 3'600'000, 60'000));
+    BOOST_TEST(ec2::server_linked(g.servers, 9, 3'600'000, 60'000));
+}

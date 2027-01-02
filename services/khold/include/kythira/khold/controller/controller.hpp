@@ -80,6 +80,8 @@
 #include <kythira/khold/khold_proto.hpp>
 #include <kythira/khold/snapshot_geometry.hpp>
 
+#include <raft/recovery_mode.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -431,6 +433,10 @@ struct Options {
     // fast restore's.
     std::uint32_t hydrate_mib_per_s{64};
     std::uint32_t fast_hydrate_mib_per_s{1000};
+    // Recovery mode (az-cold-start Requirement 7): the mass-silence
+    // fraction that enters it at start, the reported fraction that ends
+    // it, and its longest run.
+    raft::recovery_config recovery{};
 };
 
 // Why a replica is being replaced.
@@ -441,6 +447,62 @@ enum class MoveReason : std::uint8_t {
     drain,         // its server is draining
     drive_full,    // its drive is above the refusal watermark
     requested,     // move_replica()
+};
+
+// Recovery mode (az-cold-start Requirement 7, task 12b). A controller
+// that starts on a new leader after a whole-AZ power loss finds most of
+// its servers not yet back, and their groups' leaders soon hold them
+// lagging; replacing those replicas would rebuild the fleet onto the few
+// servers that booted first. So while recovery mode holds, tick()
+// replaces nothing by itself (no replacement for a failed store, a lag,
+// a drain or a full drive: Requirements 6.2 and 7.2) and keeps doing
+// everything else (layouts, attaches, reports, snapshots: 7.3). What the
+// operator asks for still runs: a replica on a server the operator
+// declared lost, and move_replica().
+//
+// It is entered by start_recovery() on a new leader when more than the
+// mass-silence fraction of the servers in service (registered, not
+// declared lost) is not linked, as the host's evidence says, or by
+// begin_recovery() (a drill). It ends (7.4) once the reported fraction of
+// them has sent this controller a report, its time since the start ran
+// out, or end_recovery(). At the end the lag clocks of every replica held
+// lagging restart (7.4's hand-off): a server still silent is replaced one
+// resync window later, within each server's rebuild allowance, never all
+// at once. Entry and exit are events (7.5) the host takes with
+// take_recovery_events().
+//
+// Recovery mode is the leader's, not committed: each new leader judges
+// afresh from the links it sees, as 7.1 says (when they start), and its
+// time counts from its own start. A drill therefore ends with its
+// leader's term. A rebuild within one leadership (a failed commit) keeps
+// it: recovery_carry() and carry_recovery().
+using RecoveryMode = raft::recovery_mode<std::uint64_t>;
+
+struct RecoveryEvent {
+    bool entered{true};  // false: exited
+    Time at{0};
+    std::optional<raft::recovery_entry> entry;  // entered
+    std::optional<raft::recovery_exit> exit;    // exited
+    // Exited: the servers in service that never reported.
+    std::vector<std::uint64_t> still_silent;
+    friend auto operator==(const RecoveryEvent&, const RecoveryEvent&) -> bool = default;
+};
+
+struct RecoveryStatus {
+    raft::recovery_status mode;
+    std::uint64_t entries{0};  // times this controller entered it
+    std::size_t held{0};       // replacements the last tick held back
+    // Active: the servers in service that have not reported yet. Else the
+    // ones still silent when it last ended.
+    std::vector<std::uint64_t> silent;
+};
+
+// What a rebuild within one leadership keeps.
+struct RecoveryCarry {
+    RecoveryMode mode;
+    std::uint64_t entries{0};
+    std::vector<std::uint64_t> last_silent;
+    std::vector<RecoveryEvent> events;
 };
 
 enum class ServerHealth : std::uint8_t {
@@ -1136,6 +1198,63 @@ public:
         return declare_lost(*server, now);
     }
 
+    // ---- recovery mode (az-cold-start task 12b) -------------------------
+
+    // On a new leader, once restored: enters recovery mode when more than
+    // Options::recovery's mass-silence fraction of the servers in service
+    // is not `linked`. Without evidence (an empty function) every server
+    // counts as linked and it does not enter. Call once per leadership.
+    auto start_recovery(Time now, const std::function<bool(std::uint64_t)>& linked) -> void {
+        const bool was = _recovery.active();
+        auto in = in_service();
+        std::set<std::uint64_t> up;
+        for (const auto id : in) {
+            if (!linked || linked(id)) {
+                up.insert(id);
+            }
+        }
+        _recovery.start(clock_of(now), std::move(in), up);
+        observe_recovery(was, now);
+    }
+    // BeginRecovery: a drill, counted from now.
+    auto begin_recovery(Time now) -> std::expected<void, Error> {
+        const bool was = _recovery.active();
+        _recovery.set_in_service(clock_of(now), in_service());
+        _recovery.begin(clock_of(now));
+        observe_recovery(was, now);
+        return {};
+    }
+    // EndRecovery.
+    auto end_recovery(Time now) -> std::expected<void, Error> {
+        const bool was = _recovery.active();
+        _recovery.end(clock_of(now));
+        observe_recovery(was, now);
+        return {};
+    }
+    [[nodiscard]] auto recovering() const noexcept -> bool { return _recovery.active(); }
+    [[nodiscard]] auto recovery() const -> RecoveryStatus {
+        return {.mode = _recovery.status(),
+                .entries = _recovery_entries,
+                .held = _recovery_held,
+                .silent = _recovery.active() ? _recovery.silent_hosts() : _recovery_last_silent};
+    }
+    // Entries and exits since the last call, oldest first (at most 16).
+    [[nodiscard]] auto take_recovery_events() -> std::vector<RecoveryEvent> {
+        return std::exchange(_recovery_events, {});
+    }
+    [[nodiscard]] auto recovery_carry() const -> RecoveryCarry {
+        return {.mode = _recovery,
+                .entries = _recovery_entries,
+                .last_silent = _recovery_last_silent,
+                .events = _recovery_events};
+    }
+    auto carry_recovery(RecoveryCarry c) -> void {
+        _recovery = std::move(c.mode);
+        _recovery_entries = c.entries;
+        _recovery_last_silent = std::move(c.last_silent);
+        _recovery_events = std::move(c.events);
+    }
+
     // Requirement 10.5: moves one replica of a group to a server placement
     // picks, at the next tick() that has room for it.
     [[nodiscard]] auto move_replica(std::uint64_t volume, std::size_t group, std::uint64_t server)
@@ -1494,6 +1613,10 @@ public:
 
     auto on_report(const proto::Report& report, Time now) -> void {
         _heard[report.server_id] = now;
+        if (_recovery.active()) {
+            _recovery.host_reported(clock_of(now), report.server_id);
+            observe_recovery(true, now);
+        }
         if (const auto* s = std::get_if<proto::GroupStatus>(&report.body)) {
             for (const auto& e : s->entries) {
                 const std::pair key{e.group_id, report.server_id};
@@ -1564,6 +1687,10 @@ public:
     auto tick(Time now) -> void {
         if (!_started) {
             _started = now;
+        }
+        if (_recovery.active()) {
+            _recovery.set_in_service(clock_of(now), in_service());  // polls too
+            observe_recovery(true, now);
         }
         finish_retiring();
         schedule(now);
@@ -2096,6 +2223,62 @@ private:
         }
     }
 
+    // ---- recovery mode ----------------------------------------------------
+
+    [[nodiscard]] static auto clock_of(Time now) -> std::chrono::steady_clock::time_point {
+        return std::chrono::steady_clock::time_point{
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(now)};
+    }
+    // The servers recovery mode waits for: registered, not declared lost.
+    [[nodiscard]] auto in_service() const -> std::set<std::uint64_t> {
+        std::set<std::uint64_t> out;
+        for (const auto& [id, _] : _inventory->servers()) {
+            if (!_lost.contains(id)) {
+                out.insert(id);
+            }
+        }
+        return out;
+    }
+    // Requirement 7.2: tick() replaces nothing by itself; a replica on a
+    // server the operator declared lost, or one the operator asked to
+    // move, still moves.
+    [[nodiscard]] auto held_in_recovery(MoveReason why, std::uint64_t server) const -> bool {
+        if (_recovery.allows(raft::recovery_withheld_action::replace_replica)) {
+            return false;
+        }
+        return why != MoveReason::server_lost && why != MoveReason::requested &&
+               !_lost.contains(server);
+    }
+    // Records an entry or exit the last recovery call made.
+    auto observe_recovery(bool was, Time now) -> void {
+        constexpr std::size_t max_events = 16;
+        const bool is = _recovery.active();
+        if (was == is) {
+            return;
+        }
+        RecoveryEvent e;
+        e.entered = is;
+        e.at = now;
+        if (is) {
+            ++_recovery_entries;
+            e.entry = _recovery.status().entry;
+        } else {
+            e.exit = _recovery.status().last_exit;
+            e.still_silent = _recovery.silent_hosts();
+            _recovery_last_silent = e.still_silent;
+            // Requirement 7.4: the silence rules start from the end, so the
+            // replicas held lagging all along are not all replaced at the
+            // next tick.
+            for (auto& [_, since] : _lagging_since) {
+                since = std::max(since, now);
+            }
+        }
+        if (_recovery_events.size() == max_events) {
+            _recovery_events.erase(_recovery_events.begin());
+        }
+        _recovery_events.push_back(std::move(e));
+    }
+
     [[nodiscard]] auto move_reason(
         const VolumeRecord& rec, const proto::StripeGroup& g, const proto::LayoutMember& m,
         Time now, bool busy, std::set<std::pair<std::uint64_t, std::uint8_t>>& full_taken) const
@@ -2141,6 +2324,7 @@ private:
     // proposes one layout per volume that carries them.
     auto schedule(Time now) -> void {
         _last_moves.clear();
+        _recovery_held = 0;
         std::map<std::uint64_t, std::size_t> load;
         std::set<std::pair<std::uint64_t, std::uint8_t>> full_taken;
         for (const auto& [_, rec] : _volumes) {
@@ -2168,6 +2352,10 @@ private:
                     rec.retiring, [&](const Retiring& r) { return r.group == gi; });
                 for (const auto& m : g.members) {
                     if (const auto why = move_reason(rec, g, m, now, busy, full_taken)) {
+                        if (held_in_recovery(*why, m.server_id)) {
+                            ++_recovery_held;
+                            continue;
+                        }
                         candidates.push_back({in_sync_data(g), id, gi, m.server_id, *why});
                     }
                 }
@@ -3763,6 +3951,12 @@ private:
     std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>,
              std::pair<std::uint64_t, std::uint64_t>>
         _progress;
+    // Recovery mode (task 12b): the leader's, not committed.
+    RecoveryMode _recovery{_options.recovery};
+    std::uint64_t _recovery_entries{0};
+    std::size_t _recovery_held{0};
+    std::vector<std::uint64_t> _recovery_last_silent;
+    std::vector<RecoveryEvent> _recovery_events;
 };
 
 }  // namespace kythira::khold::controller

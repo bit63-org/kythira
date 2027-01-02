@@ -197,6 +197,12 @@ kythira_khold_test(khold_host_link_test khold_host_link_test.cpp)
 # leader; and seeded mutations of the records a new leader decodes
 # (KYTHIRA_KHOLD_FUZZ_ITERATIONS).
 kythira_khold_test(khold_hosted_controller_test khold_hosted_controller_test.cpp)
+# az-cold-start task 12b (Requirements 6.2, 7.1-7.5): the controller's
+# recovery mode: entry from the host's link evidence or a drill, the
+# replacements it holds and the operator's moves it does not, its three
+# exits with the servers still silent, the lag clocks restarting at its
+# end, and the hosted controller keeping it over a rebuild.
+kythira_khold_test(khold_controller_recovery_test khold_controller_recovery_test.cpp)
 kythira_khold_test(khold_controller_records_fuzz_test khold_controller_records_fuzz_test.cpp)
 
 # The mirror migration's copier (task 18, Requirement 15.3): hydrate

@@ -165,6 +165,23 @@ namespace kythira::ec2 {
     return out;
 }
 
+/// Whether `server` is linked now on this member's replica: up, connected
+/// and heard within `silence_ms` (`server_group_state_machine::reachable`).
+/// A server with no record gives no evidence and counts as linked. After a
+/// whole-AZ power loss the records still say connected, but the last time
+/// each server was seen is from before the outage, so none counts. For
+/// recovery mode's start-up inputs (`.kiro/specs/az-cold-start/` task 12b).
+[[nodiscard]] inline auto server_linked(const data_group& servers, std::uint64_t server,
+                                        std::int64_t now_ms, std::int64_t silence_ms) -> bool {
+    bool linked = true;
+    servers.read([&](const data_state_machine& sm) {
+        if (sm.servers().server(server) != nullptr) {
+            linked = sm.servers().reachable(server, now_ms, silence_ms);
+        }
+    });
+    return linked;
+}
+
 /// Commits a key-table command through `catalog`.
 [[nodiscard]] inline auto propose_key_table(data_group& catalog, const key_table_command& c)
     -> std::optional<key_table_status> {
