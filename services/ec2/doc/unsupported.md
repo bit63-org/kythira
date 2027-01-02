@@ -11,7 +11,9 @@ is placed.
 The pinned model has 811 operations. `ec2_node` implements the region
 describes (DescribeRegions, DescribeAvailabilityZones, DescribeInstanceTypes)
 task 10's VPC, subnet, route-table and network-interface operations,
-task 11's EBS encryption-by-default calls, and task 14's key pairs;
+task 11's EBS encryption-by-default calls, task 14's key pairs, and
+task 13's empty lists for the describes of transit gateways, Spot,
+dedicated hosts and placement groups (Requirement 14.2);
 every operation listed here is answered with EC2's `UnsupportedOperation` error (HTTP 400, in EC2's
 `<Response><Errors><Error>` document), never with an empty success, so a
 caller cannot mistake a refusal for an accepted change (Requirement 14.1).
@@ -353,9 +355,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeFlowLogs` | none (out of scope) | Flow logs have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeFpgaImageAttribute` | none (out of scope) | FPGA images have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeFpgaImages` | none (out of scope) | FPGA images have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeHostReservationOfferings` | task 13 (empty list) | Dedicated hosts have no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeHostReservations` | task 13 (empty list) | Dedicated hosts have no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeHosts` | task 13 (empty list) | Dedicated hosts have no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeIamInstanceProfileAssociations` | none (out of scope) | Instance profiles arrive with instance metadata (task 14) as RunInstances' IamInstanceProfile; association calls are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeIdFormat` | none (out of scope) | EC2's long-ID opt-in is over; Kythira IDs always have the long form. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeIdentityIdFormat` | none (out of scope) | EC2's long-ID opt-in is over; Kythira IDs always have the long form. | `UnsupportedOperation`, HTTP 400 |
@@ -401,7 +400,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeLocalGatewayVirtualInterfaces` | none (out of scope) | Outposts local gateways have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeLocalGateways` | none (out of scope) | Outposts local gateways have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeLockedSnapshots` | none (out of scope) | Snapshot locks are not in the spec. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeMacHosts` | task 13 (empty list) | Dedicated hosts have no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeMacModificationTasks` | none (out of scope) | Mac instances have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeManagedPrefixLists` | none (out of scope) | Managed prefix lists have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeMovingAddresses` | task 13 (empty list) | Elastic IP addresses have no antikythera backing yet (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
@@ -414,7 +412,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeNetworkInterfaceAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeNetworkInterfacePermissions` | none (out of scope) | Cross-account interface permissions are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeOutpostLags` | none (out of scope) | Outposts have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DescribePlacementGroups` | task 13 (empty list) | Placement groups have no antikythera backing yet (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribePrefixLists` | none (out of scope) | Managed prefix lists have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DescribePrincipalIdFormat` | none (out of scope) | EC2's long-ID opt-in is over; Kythira IDs always have the long form. | `UnsupportedOperation`, HTTP 400 |
 | `DescribePublicIpv4Pools` | none (out of scope) | Public IPv4 pools have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -439,12 +436,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeSnapshotAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeSnapshotTierStatus` | none (out of scope) | Snapshot archive tiers have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeSnapshots` | task 13 | Built (`ec2_snapshots.hpp` over the volume backend; khold's only); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeSpotDatafeedSubscription` | task 13 (empty list) | Spot capacity has no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeSpotFleetInstances` | task 13 (empty list) | Spot capacity has no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeSpotFleetRequestHistory` | task 13 (empty list) | Spot capacity has no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeSpotFleetRequests` | task 13 (empty list) | Spot capacity has no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeSpotInstanceRequests` | task 13 (empty list) | Spot capacity has no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeSpotPriceHistory` | task 13 (empty list) | Spot capacity has no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeStaleSecurityGroups` | task 13 (empty list) | Security groups have no antikythera backing yet (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeStoreImageTasks` | none (out of scope) | Storing AMIs in S3 is not in the spec; images are kept in the configured store already. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeTags` | task 4 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
@@ -452,17 +443,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeTrafficMirrorFilters` | none (out of scope) | Traffic mirroring has no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeTrafficMirrorSessions` | none (out of scope) | Traffic mirroring has no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeTrafficMirrorTargets` | none (out of scope) | Traffic mirroring has no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeTransitGatewayAttachments` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeTransitGatewayConnectPeers` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeTransitGatewayConnects` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeTransitGatewayMeteringPolicies` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeTransitGatewayMulticastDomains` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeTransitGatewayPeeringAttachments` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeTransitGatewayPolicyTables` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeTransitGatewayRouteTableAnnouncements` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeTransitGatewayRouteTables` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeTransitGatewayVpcAttachments` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeTransitGateways` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeTrunkInterfaceAssociations` | none (out of scope) | Trunk interfaces have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeVerifiedAccessEndpoints` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeVerifiedAccessGroups` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -584,7 +564,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `GetEnabledIpamPolicy` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `GetFlowLogsIntegrationTemplate` | none (out of scope) | Flow logs have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `GetGroupsForCapacityReservation` | none (out of scope) | Capacity reservations have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `GetHostReservationPurchasePreview` | task 13 (empty list) | Dedicated hosts have no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `GetImageAncestry` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `GetImageBlockPublicAccessState` | none (out of scope) | Block public access settings are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `GetImageFindings` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
@@ -625,17 +604,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `GetSecurityGroupsForVpc` | task 13 (empty list) | Security groups have no antikythera backing yet (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `GetSerialConsoleAccessStatus` | none (out of scope) | The serial console is not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `GetSnapshotBlockPublicAccessState` | none (out of scope) | Block public access settings are not in the spec. | `UnsupportedOperation`, HTTP 400 |
-| `GetSpotPlacementScores` | task 13 (empty list) | Spot capacity has no Kythira counterpart (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `GetSubnetCidrReservations` | none (out of scope) | Subnet CIDR reservations are not in the spec. | `UnsupportedOperation`, HTTP 400 |
-| `GetTransitGatewayAttachmentNatConfiguration` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `GetTransitGatewayAttachmentPropagations` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `GetTransitGatewayMeteringPolicyEntries` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `GetTransitGatewayMulticastDomainAssociations` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `GetTransitGatewayPolicyTableAssociations` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `GetTransitGatewayPolicyTableEntries` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `GetTransitGatewayPrefixListReferences` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `GetTransitGatewayRouteTableAssociations` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `GetTransitGatewayRouteTablePropagations` | task 13 (empty list) | Transit gateways have no antikythera backing (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `GetVerifiedAccessEndpointPolicy` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `GetVerifiedAccessEndpointTargets` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `GetVerifiedAccessGroupPolicy` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |

@@ -59,6 +59,14 @@
 /// and those with `DeleteOnTermination` deleted, by `resume`, so a
 /// launch that compensated cleans up the same way as a termination.
 ///
+/// ### Exits and lost servers
+///
+/// `observe` reads a server record for the leader's sweep: a `vm_exited`
+/// report stops the instance (or terminates it, for a guest power-off
+/// with `InstanceInitiatedShutdownBehavior = terminate`) as EC2 does for
+/// the exit reason (Requirement 7.6), and a server declared lost
+/// terminates the instances on it with `Server.InternalError`.
+///
 /// Built only under `KYTHIRA_EC2_FLEET`.
 
 #include <kythira/ec2/ec2_client_token.hpp>
@@ -70,12 +78,15 @@
 #include <kythira/ec2/ec2_network_group.hpp>
 #include <kythira/ec2/ec2_placement.hpp>
 #include <kythira/ec2/ec2_region.hpp>
+#include <kythira/ec2/ec2_server_group.hpp>
 #include <kythira/ec2/ec2_tags.hpp>
 #include <kythira/ec2/ec2_vpc_service.hpp>
 #include <kythira/ec2/ec2_workflows.hpp>
 
 #include <raft/aws_ec2_protocol.hpp>
 #include <raft/aws_query_protocol.hpp>
+
+#include "proto/report.hpp"
 
 #include <algorithm>
 #include <array>
@@ -250,6 +261,38 @@ public:
         }
     }
 
+    /// What a server's committed state says about its instances
+    /// (Requirement 7.6 and server loss), for the leader's sweep to call
+    /// with each server record:
+    ///
+    /// - a server declared lost: every instance on it that no workflow is
+    ///   moving goes to `shutting-down` and a terminate workflow (reason
+    ///   `Server.InternalError`). Its instance-store volumes went with the
+    ///   server, so it could never start again; the workflow's commands
+    ///   count as done on a lost server and it releases the reservation.
+    /// - `vm_exited` reports: a running instance whose VM hull did not
+    ///   stop goes to `stopping` (or `shutting-down` when its
+    ///   `InstanceInitiatedShutdownBehavior` is `terminate` and the guest
+    ///   powered off) and a lifecycle workflow named after the report
+    ///   (`exit/<instance>/<boot>/<seq>`). The name is how a report seen
+    ///   again (reports stay until the next inventory) is told apart from
+    ///   a new one: a report whose workflow exists is done.
+    auto observe(const server_record& s) -> void {
+        if (s._status == server_status::lost) {
+            lost(s._server_id);
+            return;
+        }
+        for (const auto& bytes : s._reports) {
+            const auto rep = ak::proto::decode_report(bytes);
+            if (!rep) {
+                continue;
+            }
+            if (const auto* e = std::get_if<ak::proto::VmExitedReport>(&rep->body)) {
+                exited(s._server_id, s._boot_id, rep->report_seq, *e);
+            }
+        }
+    }
+
     /// The workflow `v._workflow` names, built from the record and the
     /// network group; nullopt for a name it does not know.
     [[nodiscard]] auto workflow_of(const instance_record& v) const
@@ -262,8 +305,11 @@ public:
                                           ._params = encode_launch_params(p),
                                           ._steps = launch_steps(p)};
         }
-        const bool term = id.starts_with("terminate/");
-        if (term || id.starts_with("stop/")) {
+        // A termination the caller asked for, a lost server's, or a guest
+        // exit that moved the record to shutting-down.
+        const bool term = id.starts_with("terminate/") || id.starts_with("lost/") ||
+                          (id.starts_with("exit/") && v._phase == instance_phase::shutting_down);
+        if (term || id.starts_with("stop/") || id.starts_with("exit/")) {
             lifecycle_params p;
             p._account = v._account;
             p._instance = v._id;
@@ -275,7 +321,7 @@ public:
                 }
             }
             p._terminate = term;
-            p._reason = "Client.UserInitiatedShutdown";
+            p._reason = v._state_reason.empty() ? "Client.UserInitiatedShutdown" : v._state_reason;
             return start_workflow_command{
                 ._id = id,
                 ._kind = std::string(term ? k_terminate_kind : k_stop_kind),
@@ -409,6 +455,98 @@ private:
                 }
             }
         }
+    }
+
+    // ---- server reports and loss ------------------------------------------------------
+
+    [[nodiscard]] auto workflow_exists(const std::string& id) const -> bool {
+        bool known = false;
+        _instances.read_workflows(
+            [&](const workflow_state_machine& wf) { known = wf.workflow(id) != nullptr; });
+        return known;
+    }
+
+    [[nodiscard]] auto moving(const instance_record& v) const -> bool {
+        if (v._workflow.empty()) {
+            return false;
+        }
+        bool open = false;
+        _instances.read_workflows([&](const workflow_state_machine& wf) {
+            const auto* w = wf.workflow(v._workflow);
+            open = w != nullptr && !w->finished();
+        });
+        return open;
+    }
+
+    /// Moves `v` and starts the workflow the move names.
+    auto move_and_start(const instance_record& v, phase_set from, instance_phase to,
+                        std::string workflow, std::string reason) -> void {
+        transition_instance_command t;
+        t._account = v._account;
+        t._id = v._id;
+        t._from = from;
+        t._to = to;
+        t._workflow = std::move(workflow);
+        t._state_reason = std::move(reason);
+        t._now_ms = lifecycle_detail::now_ms();
+        const auto r = _instances.submit(t);
+        if (!r || *r != instance_status::ok) {
+            return;  // moved on meanwhile, or the next sweep tries again
+        }
+        auto moved = v;
+        moved._phase = to;
+        moved._workflow = t._workflow;
+        moved._state_reason = t._state_reason;
+        if (const auto cmd = workflow_of(moved)) {
+            (void)_instances.propose_workflow(encode_command(*cmd));
+        }
+    }
+
+    auto lost(std::uint64_t server) -> void {
+        std::vector<instance_record> on;
+        _instances.read([&](const instance_state_machine& sm) {
+            for (const auto& [id, v] : sm.instances()) {
+                if (v._server == server && v._phase != instance_phase::terminated) {
+                    on.push_back(v);
+                }
+            }
+        });
+        for (const auto& v : on) {
+            if (moving(v) || v._phase == instance_phase::shutting_down) {
+                continue;  // its own workflow ends it (a lost server fails launches)
+            }
+            move_and_start(v,
+                           phases(instance_phase::pending, instance_phase::running,
+                                  instance_phase::stopping, instance_phase::stopped),
+                           instance_phase::shutting_down, "lost/" + std::to_string(v._id),
+                           std::string(k_reason_internal));
+        }
+    }
+
+    auto exited(std::uint64_t server, std::uint64_t boot, std::uint64_t seq,
+                const ak::proto::VmExitedReport& e) -> void {
+        const auto name = "exit/" + std::to_string(e.vm_id) + "/" + std::to_string(boot) + "/" +
+                          std::to_string(seq);
+        if (workflow_exists(name)) {
+            return;
+        }
+        std::optional<instance_record> v;
+        _instances.read([&](const instance_state_machine& sm) {
+            if (const auto* r = sm.find(e.vm_id); r != nullptr && r->_server == server) {
+                v = *r;
+            }
+        });
+        // Only a running instance no workflow is moving: an exit during a
+        // launch fails the launch's own steps, and one during a stop or a
+        // termination is what that workflow is doing anyway.
+        if (!v || v->_phase != instance_phase::running || moving(*v)) {
+            return;
+        }
+        const bool guest = e.reason == ak::proto::ExitReason::guest_shutdown;
+        const bool terminate = guest && v->_shutdown == shutdown_behavior::terminate;
+        move_and_start(*v, phases(instance_phase::running),
+                       terminate ? instance_phase::shutting_down : instance_phase::stopping, name,
+                       guest ? "Client.InstanceInitiatedShutdown" : std::string(k_reason_internal));
     }
 
     // ---- RunInstances ---------------------------------------------------------------
