@@ -136,22 +136,29 @@ class Gen:
         r = self.r
         a = ["BF.INSERT", k]
         opts = ["CAPACITY", "ERROR", "EXPANSION", "NOCREATE", "NONSCALING"]
+        # The module knows an option by a letter or two.
+        spellings = {"CAPACITY": ["C", "capx"], "ERROR": ["ER", "eRRx"],
+                     "EXPANSION": ["E", "EZ", "ex"], "NOCREATE": ["NOC", "noCx"],
+                     "NONSCALING": ["N", "NC", "nox"], "ITEMS": ["I", "itemsx"]}
+
+        def spell(o):
+            return r.choice(spellings[o]) if r.random() < 0.2 else o
         for _ in range(r.choice([0, 0, 1, 1, 2, 3])):
             o = r.choice(opts)
             if o == "CAPACITY":
-                a += [o, self.capacity()]
+                a += [spell(o), self.capacity()]
             elif o == "ERROR":
-                a += [o, self.error_rate()]
+                a += [spell(o), self.error_rate()]
             elif o == "EXPANSION":
-                a += [o, self.expansion()]
+                a += [spell(o), self.expansion()]
             else:
-                a += [o]
+                a += [spell(o)]
         c = r.random()
         if c < 0.03:
-            a += ["JUNK"]
+            a += [r.choice(["JUNK", ""])]
         if c < 0.06:
             return a
-        a += ["ITEMS"] + [self.item() for _ in range(r.choice([0, 1, 2, 5, 10]))]
+        a += [spell("ITEMS")] + [self.item() for _ in range(r.choice([0, 1, 2, 5, 10]))]
         return a
 
     def call(self):
@@ -230,10 +237,6 @@ def connect(host, port):
         except OSError:
             time.sleep(1)
     raise SystemExit("the server did not come back")
-
-
-def hexw(w):
-    return w.hex() if w else "-"
 
 
 def hexw(w):

@@ -1737,10 +1737,12 @@ module's quirks are kept: `BF.RESERVE` finds `EXPANSION` and `NONSCALING`
 anywhere among its words (a key named `nonscaling` makes a filter that
 does not scale) and ignores words it does not know; an error rate above
 0.25 is taken as 0.25; `BF.MADD` and `BF.INSERT` stop at the first item a
-full, non-scaling filter refuses; `BF.INSERT`'s option errors and
-`BF.SCANDUMP`'s cursor error have no `ERR` prefix. RESP3 answers booleans
-and `BF.INFO` a map. `services/redis/tests/golden/redis/bloom_vectors.txt`
-holds Redis 8.0.6's answers to 9,613 seeded calls in RESP2 and RESP3,
+full, non-scaling filter refuses; `BF.INSERT` knows an option by its first
+letter or two (`C`, `ER`, `E`, `NOC`, `N`, `I`), so `CAPX` is `CAPACITY`;
+`BF.INSERT`'s option errors and `BF.SCANDUMP`'s cursor error have no `ERR`
+prefix. RESP3 answers booleans and `BF.INFO` a map.
+`services/redis/tests/golden/redis/bloom_vectors.txt` holds Redis 8.0.6's
+answers to 9,714 seeded calls in RESP2 and RESP3,
 each write followed by the key's `BF.DEBUG` and first chunk of bits, and
 filters copied between keys through `SCANDUMP` and `LOADCHUNK`, which the
 unit tests replay (`services/redis/tools/generate_bloom_vectors.py`

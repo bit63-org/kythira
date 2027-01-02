@@ -13,7 +13,9 @@
 ///   refuses more than seven. `EXPANSION 0` makes a filter that does not
 ///   scale.
 /// - `BF.INSERT` reads its options up to `ITEMS`; everything after it is
-///   an item, `ITEMS` included. Its errors have no `ERR` prefix.
+///   an item, `ITEMS` included. It knows an option by a letter or two
+///   (`C`, `ER`, `E`, `NOC`, `N`, `I`: `CAPX` is CAPACITY). Its errors
+///   have no `ERR` prefix.
 /// - `BF.EXISTS` and `BF.MEXISTS` answer 0 for a key of another type.
 /// - `BF.SCANDUMP`'s refusal of a cursor that is not a number has no `ERR`
 ///   prefix; `BF.LOADCHUNK`'s has.
@@ -191,6 +193,27 @@ struct create_options {
     return o;
 }
 
+/// The `BF.INSERT` option `word` names, read as the module does: by its
+/// first letter, any case, then its second (`ER`ror, else `E`xpansion) or
+/// third (`NOC`reate, else `N`onscaling); empty if none.
+[[nodiscard]] inline auto option_of(std::string_view word) -> std::string_view {
+    const auto at = [&](std::size_t i) {
+        return i < word.size() ? upper(word.substr(i, 1))[0] : '\0';
+    };
+    switch (at(0)) {
+        case 'I':
+            return "ITEMS";
+        case 'C':
+            return "CAPACITY";
+        case 'E':
+            return at(1) == 'R' ? "ERROR" : "EXPANSION";
+        case 'N':
+            return at(2) == 'C' ? "NOCREATE" : "NONSCALING";
+        default:
+            return {};
+    }
+}
+
 /// `BF.INSERT`'s options, and where its items start.
 struct insert_request {
     create_options _create;
@@ -205,7 +228,7 @@ struct insert_request {
     std::size_t i = 2;
     bool items = false;
     while (i < argv.size()) {
-        const auto word = upper(argv[i]);
+        const auto word = option_of(argv[i]);
         if (word == "ITEMS") {
             ++i;
             items = true;
@@ -221,7 +244,7 @@ struct insert_request {
             ++i;
             continue;
         }
-        if (word != "CAPACITY" && word != "ERROR" && word != "EXPANSION") {
+        if (word.empty()) {
             return redis_reply::error("Unknown argument received");
         }
         if (i + 1 >= argv.size()) {
