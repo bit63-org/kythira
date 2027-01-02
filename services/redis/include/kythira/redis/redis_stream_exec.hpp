@@ -36,6 +36,8 @@
 #include <kythira/redis/redis_value.hpp>
 #include <kythira/redis/resp_protocol.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -91,6 +93,7 @@ inline constexpr std::int64_t k_default_approx_limit = 10000;
         case redis_command_id::xrange:
         case redis_command_id::xrevrange:
         case redis_command_id::xlen:
+        case redis_command_id::xinfo:
             return true;
         default:
             return false;
@@ -478,6 +481,231 @@ struct range_query {
     return redis_reply::array(std::move(out));
 }
 
+/// `XREAD`'s parsed options (xreadCommand's argument loop).
+struct xread_query {
+    /// 0: no limit.
+    std::int64_t _count = 0;
+    /// Milliseconds; empty without `BLOCK`, 0 waits forever.
+    std::optional<std::int64_t> _block;
+    std::vector<std::string> _keys;
+    /// As given: `$`, `+` or an ID, checked per key in order.
+    std::vector<std::string> _ids;
+};
+
+/// Parses `XREAD [COUNT n] [BLOCK ms] STREAMS key... id...` (the whole
+/// command), with Redis's errors in its order; the IDs are checked later,
+/// key by key, after each key's type, as Redis checks them.
+[[nodiscard]] inline auto parse_xread(std::span<const std::string> a)
+    -> std::variant<xread_query, redis_reply> {
+    xread_query q;
+    const auto is = [](const std::string& word, std::string_view want) {
+        return std::ranges::equal(word, want, [](char x, char y) {
+            return std::tolower(static_cast<unsigned char>(x)) == y;
+        });
+    };
+    std::size_t streams_at = 0;
+    for (std::size_t i = 1; i < a.size(); ++i) {
+        const bool more = i + 1 < a.size();
+        if (is(a[i], "block") && more) {
+            ++i;
+            // getTimeoutFromObjectOrReply in milliseconds.
+            const auto t = redis_string_detail::parse_int64(a[i]);
+            if (!t) {
+                return error("ERR timeout is not an integer or out of range");
+            }
+            if (*t < 0) {
+                return error("ERR timeout is negative");
+            }
+            q._block = t;
+        } else if (is(a[i], "count") && more) {
+            ++i;
+            const auto n = redis_string_detail::parse_int64(a[i]);
+            if (!n) {
+                return error("ERR value is not an integer or out of range");
+            }
+            q._count = *n < 0 ? 0 : *n;
+        } else if (is(a[i], "streams") && more) {
+            streams_at = i + 1;
+            if ((a.size() - streams_at) % 2 != 0) {
+                return error(
+                    "ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' "
+                    "must be specified.");
+            }
+            break;
+        } else if (is(a[i], "group") && i + 2 < a.size()) {
+            return error(
+                "ERR The GROUP option is only supported by XREADGROUP. You called XREAD "
+                "instead.");
+        } else if (is(a[i], "noack")) {
+            return error(
+                "ERR The NOACK option is only supported by XREADGROUP. You called XREAD "
+                "instead.");
+        } else {
+            return error(redis_string_detail::k_syntax);
+        }
+    }
+    if (streams_at == 0) {
+        return error(redis_string_detail::k_syntax);
+    }
+    const auto n = (a.size() - streams_at) / 2;
+    q._keys.assign(a.begin() + static_cast<std::ptrdiff_t>(streams_at),
+                   a.begin() + static_cast<std::ptrdiff_t>(streams_at + n));
+    q._ids.assign(a.begin() + static_cast<std::ptrdiff_t>(streams_at + n), a.end());
+    return q;
+}
+
+/// An `XREAD` ID other than `$` and `+`: `>` is XREADGROUP's, and the rest
+/// parse strictly with a missing sequence of 0.
+[[nodiscard]] inline auto parse_xread_id(std::string_view text)
+    -> std::variant<redis_stream_id, redis_reply> {
+    if (text == ">") {
+        return error(
+            "ERR The > ID can be specified only when calling XREADGROUP using the GROUP "
+            "<group> <consumer> option.");
+    }
+    if (auto id = parse_id(text, 0, true)) {
+        return *id;
+    }
+    return error(k_invalid_id);
+}
+
+/// `XINFO`'s help text (addReplyHelp around xinfoCommand's lines).
+[[nodiscard]] inline auto xinfo_help() -> redis_reply {
+    std::vector<redis_reply> lines;
+    for (const auto* line :
+         {"XINFO <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+          "CONSUMERS <key> <groupname>", "    Show consumers of <groupname>.", "GROUPS <key>",
+          "    Show the stream consumer groups.", "STREAM <key> [FULL [COUNT <count>]",
+          "    Show information about the stream.", "HELP", "    Print this help."}) {
+        lines.push_back(redis_reply::simple(line));
+    }
+    return redis_reply::array(std::move(lines));
+}
+
+/// What `XINFO <sub> ...` asks, checked as Redis checks it before the key
+/// is looked up: the subcommand must exist and have its arity
+/// (`stream` -3, `groups` 3, `consumers` 4, `help` 2). `HELP` answers
+/// here; otherwise nothing, and the key is `a[2]`.
+[[nodiscard]] inline auto xinfo_precheck(std::span<const std::string> a)
+    -> std::optional<redis_reply> {
+    std::string sub = a[1];
+    std::ranges::transform(sub, sub.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+    std::string lower = sub;
+    std::ranges::transform(lower, lower.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    const auto n = a.size();
+    const auto arity = [&](bool ok) -> std::optional<redis_reply> {
+        if (ok) {
+            return std::nullopt;
+        }
+        return error("ERR wrong number of arguments for 'xinfo|" + lower + "' command");
+    };
+    if (sub == "HELP") {
+        if (auto e = arity(n == 2)) {
+            return e;
+        }
+        return xinfo_help();
+    }
+    if (sub == "STREAM") {
+        return arity(n >= 3);
+    }
+    if (sub == "GROUPS") {
+        return arity(n == 3);
+    }
+    if (sub == "CONSUMERS") {
+        return arity(n == 4);
+    }
+    return error("ERR unknown subcommand '" + a[1].substr(0, 128) + "'. Try XINFO HELP.");
+}
+
+/// `XINFO`'s answer on `s` once the key holds a stream: `args` is the
+/// subcommand, the key and the rest (xinfoCommand,
+/// xinfoReplyWithStreamInfo). A stream has no consumer groups until
+/// task 40, so `GROUPS` is empty and `CONSUMERS` names no group. The
+/// radix-tree counts are Kythira's 128-entry runs (D13): Redis's node
+/// layout depends on its settings and history, and for a stream that fits
+/// one Redis node the numbers agree (one key, two nodes; an empty stream
+/// zero and one).
+[[nodiscard]] inline auto xinfo_reply(const redis_stream& s, std::span<const std::string> args)
+    -> redis_reply {
+    std::string sub = args[0];
+    std::ranges::transform(sub, sub.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+    if (sub == "GROUPS") {
+        return redis_reply::array({});
+    }
+    if (sub == "CONSUMERS") {
+        return error("NOGROUP No such consumer group '" + args[2] + "' for key name '" + args[1] +
+                     "'");
+    }
+    const auto opts = args.subspan(2);
+    const auto syntax = [&] {
+        return error("ERR unknown subcommand or wrong number of arguments for '" +
+                     args[0].substr(0, 128) + "'. Try XINFO HELP.");
+    };
+    const auto is = [](const std::string& word, std::string_view want) {
+        return std::ranges::equal(word, want, [](char x, char y) {
+            return std::tolower(static_cast<unsigned char>(x)) == y;
+        });
+    };
+    bool full = false;
+    std::int64_t count = 10;
+    if (!opts.empty()) {
+        if ((opts.size() != 1 && opts.size() != 3) || !is(opts[0], "full")) {
+            return syntax();
+        }
+        full = true;
+        if (opts.size() == 3) {
+            if (!is(opts[1], "count")) {
+                return syntax();
+            }
+            const auto n = redis_string_detail::parse_int64(opts[2]);
+            if (!n) {
+                return error("ERR value is not an integer or out of range");
+            }
+            count = *n < 0 ? 10 : *n;
+        }
+    }
+    const auto& m = s.meta();
+    const auto keys = static_cast<std::int64_t>(s.chunks().size());
+    std::vector<redis_reply> out{
+        redis_reply::bulk("length"),
+        redis_reply::integer(static_cast<std::int64_t>(s.size())),
+        redis_reply::bulk("radix-tree-keys"),
+        redis_reply::integer(keys),
+        redis_reply::bulk("radix-tree-nodes"),
+        redis_reply::integer(keys + 1),
+        redis_reply::bulk("last-generated-id"),
+        redis_reply::bulk(m._last_id.text()),
+        redis_reply::bulk("max-deleted-entry-id"),
+        redis_reply::bulk(m._max_deleted_id.text()),
+        redis_reply::bulk("entries-added"),
+        redis_reply::integer(static_cast<std::int64_t>(m._entries_added)),
+        redis_reply::bulk("recorded-first-entry-id"),
+        redis_reply::bulk(m._first_id.text()),
+    };
+    if (!full) {
+        out.push_back(redis_reply::bulk("groups"));
+        out.push_back(redis_reply::integer(0));
+        out.push_back(redis_reply::bulk("first-entry"));
+        out.push_back(s.first() != nullptr ? entry_reply(*s.first()) : redis_reply::null());
+        out.push_back(redis_reply::bulk("last-entry"));
+        out.push_back(s.last() != nullptr ? entry_reply(*s.last()) : redis_reply::null());
+    } else {
+        std::vector<redis_reply> entries;
+        s.visit(redis_stream_id{}, redis_stream_id::max(), false, [&](const redis_stream_entry& e) {
+            entries.push_back(entry_reply(e));
+            return count == 0 || std::cmp_less(entries.size(), count);
+        });
+        out.push_back(redis_reply::bulk("entries"));
+        out.push_back(redis_reply::array(std::move(entries)));
+        out.push_back(redis_reply::bulk("groups"));
+        out.push_back(redis_reply::array({}));
+    }
+    return redis_reply::map(std::move(out));
+}
+
 /// Builds a write's record arguments from the whole command, or answers
 /// the argument error Redis would, before any key is looked up.
 [[nodiscard]] inline auto write_args(redis_command_id id, std::span<const std::string> a,
@@ -832,6 +1060,12 @@ auto apply_redis_stream_exec(Store& store, const redis_kv_exec_command& c, std::
             }
             return range_reply(*stream, std::get<range_query>(parsed));
         }
+        case redis_command_id::xinfo:
+            // `args` is the subcommand, the key and the rest.
+            if (stream == nullptr) {
+                return error("ERR no such key");
+            }
+            return xinfo_reply(*stream, args);
         default:
             return std::nullopt;
     }

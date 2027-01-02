@@ -508,9 +508,10 @@ is extended as the rest land.
   - Progress (2027-01-01): the `stream` type at format level 9 in every
     store, snapshot and `KYTHIRA.INSTALL`, and `XADD`, `XRANGE`,
     `XREVRANGE`, `XLEN`, `XDEL`, `XTRIM` and `XSETID` checked against
-    Redis 7.4; approximate trims by runs of 128 entries (D13). Left:
-    `XREAD` with `BLOCK`, `XINFO STREAM`, `MULTI` and scripts, RDB and
-    `DUMP`/`RESTORE`, then the differential shapes and client suites.
+    Redis 7.4; approximate trims by runs of 128 entries (D13). Then
+    `XREAD` (with `BLOCK`, parked as the blocking pops are) and `XINFO`,
+    and streams in `MULTI` and scripts. Left: RDB and `DUMP`/`RESTORE`,
+    then the differential shapes and client suites.
 
 - [ ] 40. Stream consumer groups
   - `XGROUP …`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`,

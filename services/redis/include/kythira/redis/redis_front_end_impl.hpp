@@ -1693,6 +1693,9 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         if ((info->arity > 0 && argc != info->arity) || (info->arity < 0 && argc < -info->arity)) {
             return *arity(std::numeric_limits<std::size_t>::max(), 0);
         }
+        if (info->id == static_cast<std::uint16_t>(redis_command_id::xread)) {
+            return handle_xread(s, cmd);
+        }
         return handle_stream(s, *info, cmd);
     }
     if (const auto* info = find_redis_command(upper);
@@ -3901,7 +3904,7 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
         info != nullptr &&
         (info->group == "string" || info->group == "generic" || info->group == "hash" ||
          info->group == "set" || info->group == "list" || info->group == "sortedset" ||
-         info->group == "geo");
+         info->group == "geo" || info->group == "stream");
     // A script runs against the transaction's view at EXEC (task 26).
     const bool script = info != nullptr && _config._scripting && k_redis_has_scripting &&
                         !k_string_only_store &&
@@ -3921,8 +3924,11 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
         (keyed_group && serves(info) && (info->flags & redis_command_flag::no_multi) == 0 &&
          // A blocking command runs without blocking at EXEC (task 24,
          // Requirement 27.5), where the build accepts it at all.
-         ((info->flags & redis_command_flag::blocking) == 0 || _config._blocking) &&
-         (info->first_key > 0 || (info->flags & redis_command_flag::movablekeys) != 0) &&
+         // XREAD blocks only with BLOCK, which EXEC ignores.
+         ((info->flags & redis_command_flag::blocking) == 0 || _config._blocking ||
+          info->id == static_cast<std::uint16_t>(redis_command_id::xread)) &&
+         (info->first_key > 0 || (info->flags & redis_command_flag::movablekeys) != 0 ||
+          info->id == static_cast<std::uint16_t>(redis_command_id::xinfo)) &&
          !k_string_only_store);
     if (!queueable) {
         return refuse(s._writer.error("ERR " + std::string(upper) +
@@ -7799,17 +7805,30 @@ auto redis_front_end<Host, Logger, Metrics>::handle_stream(session& s,
     using namespace redis_stream_detail;
     const auto id = static_cast<redis_command_id>(info.id);
     const auto& a = cmd._argv;
-    const auto& key = a[1];
-    const std::string upper(info.name);
     const auto version = s._writer.version();
+    std::string upper(info.name);
+    if (id == redis_command_id::xinfo) {
+        // HELP, an unknown subcommand and a wrong arity answer before the
+        // key is read; the key is the third word.
+        if (auto answered = xinfo_precheck(a)) {
+            return render_redis_reply(*answered, version);
+        }
+        upper += "|" + resp_to_upper(a[1]);
+    }
+    const auto& key = id == redis_command_id::xinfo ? a[2] : a[1];
     const auto error = [&](std::string_view text) { return s._writer.error(std::string(text)); };
     // A reply relayed from another node in RESP2, in the client's protocol
-    // (stream replies have one shape in both but for a null array).
+    // (stream replies have one shape in both but for a null array, and
+    // `XINFO STREAM`'s map).
+    const bool info_map = id == redis_command_id::xinfo && resp_to_upper(a[1]) == "STREAM";
     const auto shaped = [&](std::string reply) -> std::string {
         if (version < 3 || reply.starts_with('-')) {
             return reply;
         }
         if (auto tree = parse_resp2_reply(reply)) {
+            if (info_map && tree->_kind == redis_reply_kind::array) {
+                tree->_kind = redis_reply_kind::map;
+            }
             return render_redis_reply(*tree, version);
         }
         return reply;
@@ -7836,7 +7855,8 @@ auto redis_front_end<Host, Logger, Metrics>::handle_stream(session& s,
     if (auto e = authorize(s, upper, {key})) {
         return *e;
     }
-    std::vector<std::string> args(a.begin() + 2, a.end());
+    // XINFO's: the subcommand, the key and the rest.
+    std::vector<std::string> args(a.begin() + (id == redis_command_id::xinfo ? 1 : 2), a.end());
     if (id == redis_command_id::xrange || id == redis_command_id::xrevrange) {
         auto parsed = parse_range(id == redis_command_id::xrevrange, args);
         if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
@@ -7869,6 +7889,184 @@ auto redis_front_end<Host, Logger, Metrics>::handle_stream(session& s,
     } else {
         return error(k_redis_string_only_store_error);
     }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::stream_read(session& s,
+                                                         const std::vector<std::string>& argv)
+    -> std::variant<redis_reply, std::string> {
+    const auto* info = find_redis_command(resp_to_upper(argv[0]));
+    if (info == nullptr) {
+        return s._writer.error("ERR internal error");
+    }
+    const auto id = static_cast<redis_command_id>(info->id);
+    // XINFO's key is its third word, and its arguments start at the
+    // subcommand.
+    const bool xinfo = id == redis_command_id::xinfo;
+    const auto& key = argv[xinfo ? 2 : 1];
+    auto r = read_local(s, key);
+    if (r._error.empty()) {
+        if constexpr (requires(const entry_type& e) {
+                          e._value;
+                          e._expire_at_ms;
+                      }) {
+            const std::vector<std::string> args(argv.begin() + (xinfo ? 1 : 2), argv.end());
+            if (auto reply = evaluate_redis_read(r._entry.get(), id, args, now_ms())) {
+                return std::move(*reply);
+            }
+            return s._writer.error("ERR unknown command id " + std::to_string(info->id));
+        } else {
+            return s._writer.error(std::string(k_redis_string_only_store_error));
+        }
+    }
+    if (r._forward_to) {
+        if (auto reply = forward_argv(argv, *r._forward_to, info->name)) {
+            if (auto tree = parse_resp2_reply(*reply)) {
+                return std::move(*tree);
+            }
+            return *reply;
+        }
+    }
+    return r._error;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_xread(session& s, const resp_command& cmd)
+    -> std::string {
+    using namespace redis_stream_detail;
+    const auto version = s._writer.version();
+    auto parsed = parse_xread(cmd._argv);
+    if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+        return render_redis_reply(*refusal, version);
+    }
+    auto& q = std::get<xread_query>(parsed);
+    {
+        std::vector<std::string_view> keys(q._keys.begin(), q._keys.end());
+        if (auto e = authorize(s, "XREAD", keys, redis_key_access::read)) {
+            return *e;
+        }
+    }
+    if (auto refused = format_refusal(s, q._keys.front(), k_redis_stream_level)) {
+        return *refused;
+    }
+    // Each ID, key by key in order as Redis checks them: the key's type
+    // first, then the ID. `$` is the stream's last ID now; `+` reads the
+    // last entry, if there is one (Redis 7.4.12).
+    std::vector<redis_stream_id> after;
+    after.reserve(q._keys.size());
+    for (std::size_t i = 0; i < q._keys.size(); ++i) {
+        const auto& key = q._keys[i];
+        const auto& given = q._ids[i];
+        if (given == "$" || given == "+") {
+            auto read = given == "$" ? stream_read(s, {"XINFO", "STREAM", key})
+                                     : stream_read(s, {"XREVRANGE", key, "+", "-", "COUNT", "1"});
+            if (auto* e = std::get_if<std::string>(&read)) {
+                return *e;
+            }
+            auto& tree = std::get<redis_reply>(read);
+            redis_stream_id at{};
+            if (tree.is_error()) {
+                if (given == "+" || tree._text != "ERR no such key") {
+                    return render_redis_reply(tree, version);
+                }
+            } else if (given == "$") {
+                for (std::size_t k = 0; k + 1 < tree._elements.size(); k += 2) {
+                    if (tree._elements[k]._text == "last-generated-id") {
+                        at = parse_id(tree._elements[k + 1]._text, 0, true).value_or(at);
+                    }
+                }
+            } else if (tree._elements.empty() || tree._elements[0]._elements.empty()) {
+                at = redis_stream_id::max();  // nothing to read
+            } else {
+                at = parse_id(tree._elements[0]._elements[0]._text, 0, true).value_or(at);
+                at.decrement();
+            }
+            after.push_back(at);
+            continue;
+        }
+        auto id = parse_xread_id(given);
+        if (auto* refusal = std::get_if<redis_reply>(&id)) {
+            // The key's type is reported before its ID.
+            auto probe = stream_read(s, {"XLEN", key});
+            if (auto* e = std::get_if<std::string>(&probe)) {
+                return *e;
+            }
+            if (std::get<redis_reply>(probe).is_error()) {
+                return render_redis_reply(std::get<redis_reply>(probe), version);
+            }
+            return render_redis_reply(*refusal, version);
+        }
+        after.push_back(std::get<redis_stream_id>(id));
+    }
+    // What each stream holds past its ID.
+    std::vector<redis_reply> out;
+    for (std::size_t i = 0; i < q._keys.size(); ++i) {
+        if (after[i] == redis_stream_id::max()) {
+            continue;
+        }
+        std::vector<std::string> argv{"XRANGE", q._keys[i], "(" + after[i].text(), "+"};
+        if (q._count > 0) {
+            argv.emplace_back("COUNT");
+            argv.push_back(std::to_string(q._count));
+        }
+        auto read = stream_read(s, argv);
+        if (auto* e = std::get_if<std::string>(&read)) {
+            return *e;
+        }
+        auto& tree = std::get<redis_reply>(read);
+        if (tree.is_error()) {
+            return render_redis_reply(tree, version);
+        }
+        if (tree._elements.empty()) {
+            continue;
+        }
+        if (version >= 3) {
+            out.push_back(redis_reply::bulk(q._keys[i]));
+            out.push_back(std::move(tree));
+        } else {
+            out.push_back(redis_reply::array({redis_reply::bulk(q._keys[i]), std::move(tree)}));
+        }
+    }
+    if (!out.empty()) {
+        return render_redis_reply(
+            version >= 3 ? redis_reply::map(std::move(out)) : redis_reply::array(std::move(out)),
+            version);
+    }
+    if (!q._block || s._txn_view != nullptr) {
+        // Inside MULTI, as in Redis, BLOCK never blocks.
+        return s._writer.null_array();
+    }
+    if (!_config._blocking) {
+        return s._writer.error("ERR blocking reads are not built in");
+    }
+    if (!s._can_block) {
+        return s._writer.error(
+            "ERR blocking commands are parked at the client's gateway, which "
+            "must be upgraded to send them");
+    }
+    // Parked: each attempt reads past the IDs resolved now, so `$` keeps
+    // meaning "after what the stream held when XREAD arrived".
+    redis_blocking::request r;
+    r._id = redis_command_id::xread;
+    std::vector<std::string> attempt{"XREAD"};
+    if (q._count > 0) {
+        attempt.emplace_back("COUNT");
+        attempt.push_back(std::to_string(q._count));
+    }
+    attempt.emplace_back("STREAMS");
+    attempt.insert(attempt.end(), q._keys.begin(), q._keys.end());
+    for (const auto& id : after) {
+        attempt.push_back(id.text());
+    }
+    r._attempts.push_back(std::move(attempt));
+    r._keys = q._keys;
+    r._timeout = std::chrono::milliseconds{*q._block};
+    r._null_array = true;
+    auto client = std::make_shared<blocked_client>();
+    client->_session = &s;
+    client->_request = std::move(r);
+    s._block = std::move(client);
+    return {};
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -9976,6 +10174,9 @@ auto redis_front_end<Host, Logger, Metrics>::block_attempt(session& s,
         if (info->group == "sortedset") {
             return handle_zset(s, *info, c);
         }
+        if (info->group == "stream") {
+            return handle_xread(s, c);
+        }
         return handle_collection(s, *info, c);
     };
     std::optional<std::string> transient;
@@ -9985,7 +10186,8 @@ auto redis_front_end<Host, Logger, Metrics>::block_attempt(session& s,
         // CROSSSLOT error), pop only when some key may hold an element; an
         // error such as WRONGTYPE is the pop's to report.
         std::vector<std::string> lists;
-        if (!probe) {
+        if (!probe || argv[0] == "XREAD") {
+            // An XREAD attempt is only reads.
         } else if (argv[0] == "LMPOP" || argv[0] == "ZMPOP") {
             lists = r._keys;
         } else if (argv.size() > 1) {

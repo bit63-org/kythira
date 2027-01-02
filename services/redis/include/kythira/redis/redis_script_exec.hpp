@@ -49,6 +49,7 @@
 #include <kythira/redis/redis_server_identity.hpp>
 #include <kythira/redis/redis_typed_read.hpp>
 #include <kythira/redis/redis_geo.hpp>
+#include <kythira/redis/redis_stream_exec.hpp>
 #include <kythira/redis/redis_zset_exec.hpp>
 
 #if defined(KYTHIRA_REDIS_SCRIPTING) && KYTHIRA_REDIS_SCRIPTING
@@ -368,6 +369,12 @@ public:
         _mine.insert_or_assign(key, nullptr);
         return true;
     }
+    /// The store's format level, where it has one.
+    [[nodiscard]] auto format_level() const noexcept -> std::uint16_t
+    requires requires(const Store& s) { s.format_level(); }
+    {
+        return _store.format_level();
+    }
 
     /// Each key the script changed (null: deleted), in key order.
     [[nodiscard]] auto writes() const -> const std::map<std::string, entry_handle>& {
@@ -681,7 +688,8 @@ private:
             default:
                 break;
         }
-        if ((info.flags & redis_command_flag::blocking) != 0) {
+        // XREAD blocks only with BLOCK, and answers as without it here.
+        if ((info.flags & redis_command_flag::blocking) != 0 && id != redis_command_id::xread) {
             return blocking(id, a);
         }
         switch (id) {
@@ -698,10 +706,11 @@ private:
             default:
                 break;
         }
-        // Streams reach scripts with task 39b; until then a stream command
-        // is refused rather than falling through to the generic readers.
-        if (info.group == "stream") {
-            return redis_reply::error(std::string(k_redis_script_not_allowed));
+        if (auto r = below_level(info)) {
+            return std::move(*r);
+        }
+        if (auto r = stream(info, a)) {
+            return std::move(*r);
         }
         if (auto r = zset(info, a)) {
             return std::move(*r);
@@ -1245,6 +1254,132 @@ private:
             return flat(read(id, a[1], args));
         }
         return redis_reply::error(std::string(k_redis_script_not_allowed));
+    }
+
+    /// The format refusal for a command whose values this group's level
+    /// cannot hold yet: a sorted set or geo command below level 8, a
+    /// stream command below 9. A script record only needs level 5, so
+    /// without this a script could write a value an older replica of the
+    /// same group cannot apply or snapshot. Every replica of a group
+    /// shares its level, so they all refuse alike.
+    auto below_level(const redis_command_info& info) -> std::optional<redis_reply> {
+        if constexpr (requires { _store.format_level(); }) {
+            const auto needs = info.group == "stream" ? k_redis_stream_level
+                               : info.group == "sortedset" || info.group == "geo"
+                                   ? k_redis_zset_level
+                                   : std::uint16_t{0};
+            if (needs != 0 && _store.format_level() < needs) {
+                return redis_reply::error(std::string(k_redis_format_gate_error));
+            }
+        }
+        return std::nullopt;
+    }
+
+    /// Streams (task 39): the writes as the front end's normal form, with
+    /// `*` IDs from the record's command time like every replica's, and
+    /// the reads on this group's entries. `nullopt` for a command of
+    /// another group.
+    auto stream(const redis_command_info& info, std::span<const std::string> a)
+        -> std::optional<redis_reply> {
+        using namespace redis_stream_detail;
+        if (info.group != "stream") {
+            return std::nullopt;
+        }
+        const auto id = static_cast<redis_command_id>(info.id);
+        if (is_stream_write(id)) {
+            auto built =
+                write_args(id, a, _env._max_collection_bytes, _env._max_collection_elements);
+            if (auto* refusal = std::get_if<redis_reply>(&built)) {
+                return std::move(*refusal);
+            }
+            return exec(id, std::get<std::vector<std::string>>(std::move(built)));
+        }
+        if (id == redis_command_id::xread) {
+            return xread(a);
+        }
+        if (id == redis_command_id::xinfo) {
+            if (auto answered = xinfo_precheck(a)) {
+                return answered;
+            }
+            const std::vector<std::string> args(a.begin() + 1, a.end());
+            return read(id, a[2], args);
+        }
+        if (is_stream_read(id)) {
+            const std::vector<std::string> args(a.begin() + 2, a.end());
+            if (id == redis_command_id::xrange || id == redis_command_id::xrevrange) {
+                auto parsed = parse_range(id == redis_command_id::xrevrange, args);
+                if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+                    return std::move(*refusal);
+                }
+            }
+            return read(id, a[1], args);
+        }
+        return redis_reply::error(std::string(k_redis_script_not_allowed));
+    }
+
+    /// `XREAD` on this group's streams. A script never blocks, so `BLOCK`
+    /// answers as without it (nothing new: a null array).
+    auto xread(std::span<const std::string> a) -> redis_reply {
+        using namespace redis_stream_detail;
+        auto parsed = parse_xread(a);
+        if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+            return std::move(*refusal);
+        }
+        const auto& q = std::get<xread_query>(parsed);
+        std::vector<decltype(_store.find(std::string{}))> held;
+        std::vector<const redis_stream*> streams;
+        std::vector<redis_stream_id> after;
+        for (std::size_t i = 0; i < q._keys.size(); ++i) {
+            auto e = _store.find(q._keys[i]);
+            const redis_stream* st = nullptr;
+            if (live(e)) {
+                if constexpr (requires { e->_stream; }) {
+                    if (redis_entry_type(*e) != redis_value_type::stream) {
+                        return redis_reply::error(std::string(k_redis_wrongtype));
+                    }
+                    st = e->_stream.get();
+                } else {
+                    return redis_reply::error(std::string(k_redis_wrongtype));
+                }
+            }
+            redis_stream_id at{};
+            if (q._ids[i] == "$") {
+                if (st != nullptr) {
+                    at = st->meta()._last_id;
+                }
+            } else if (q._ids[i] == "+") {
+                // The last entry, if there is one (Redis 7.4.12).
+                if (st != nullptr && st->last() != nullptr) {
+                    at = st->last()->_id;
+                    at.decrement();
+                } else {
+                    at = redis_stream_id::max();
+                }
+            } else {
+                auto id = parse_xread_id(q._ids[i]);
+                if (auto* refusal = std::get_if<redis_reply>(&id)) {
+                    return std::move(*refusal);
+                }
+                at = std::get<redis_stream_id>(id);
+            }
+            held.push_back(std::move(e));
+            streams.push_back(st);
+            after.push_back(at);
+        }
+        std::vector<redis_reply> out;
+        for (std::size_t i = 0; i < streams.size(); ++i) {
+            auto from = after[i];
+            if (streams[i] == nullptr || !from.increment()) {
+                continue;
+            }
+            const range_query r{from, redis_stream_id::max(), false, q._count > 0 ? q._count : -1};
+            auto entries = range_reply(*streams[i], r);
+            if (entries._elements.empty()) {
+                continue;
+            }
+            out.push_back(redis_reply::array({redis_reply::bulk(q._keys[i]), std::move(entries)}));
+        }
+        return out.empty() ? redis_reply::null_array() : redis_reply::array(std::move(out));
     }
 
     /// Geo (task 38): `GEOADD` as the `ZADD` it stands for, and `GEOPOS`

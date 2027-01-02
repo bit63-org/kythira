@@ -993,6 +993,11 @@ private:
             _sm.insert_or_replace(key, std::move(entry));
         }
         auto erase(const key_type& key) -> bool { return _sm.erase(key); }
+        /// The group's format level, so a script refuses a command whose
+        /// values need a higher one.
+        [[nodiscard]] auto format_level() const noexcept -> std::uint16_t {
+            return _sm.format_level();
+        }
     };
 
     /// A `script` record at its command time (task 26).

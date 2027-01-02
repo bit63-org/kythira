@@ -3367,6 +3367,126 @@ BOOST_AUTO_TEST_CASE(stream_commands, *boost::unit_test::timeout(180)) {
     BOOST_CHECK_EQUAL(v3.call({"XLEN", "a/s"}), ":0\r\n");
 }
 
+// Task 39: XREAD (without BLOCK; redis_blocking_test parks it) and XINFO
+// from a follower, with Redis 7.4.12's bytes: "a/r" sits on the other
+// group, so XREAD reads each stream where it lives. `+` reads the last
+// entry there is, and XINFO's radix-tree counts agree with Redis's for a
+// stream this small (D13).
+BOOST_AUTO_TEST_CASE(stream_reads_and_info, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_stream_level) {
+        return;
+    }
+    auto c = typed_cluster();
+    raise_both_groups(*c);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+    const std::string wrongtype =
+        "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/r", "1-1", "a", "1"}), "$3\r\n1-1\r\n");
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/r", "2-1", "b", "2"}), "$3\r\n2-1\r\n");
+    BOOST_CHECK_EQUAL(call({"XADD", "a/r", "3-0", "c", "3"}), "$3\r\n3-0\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "STREAMS", "sccache/r", "a/r", "0", "0"}),
+                      "*2\r\n*2\r\n$9\r\nsccache/"
+                      "r\r\n*2\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n*2\r\n$3\r\n2-"
+                      "1\r\n*2\r\n$1\r\nb\r\n$1\r\n2\r\n*2\r\n$3\r\na/"
+                      "r\r\n*1\r\n*2\r\n$3\r\n3-0\r\n*2\r\n$1\r\nc\r\n$1\r\n3\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "COUNT", "1", "STREAMS", "sccache/r", "a/r", "1-1", "0-0"}),
+                      "*2\r\n*2\r\n$9\r\nsccache/"
+                      "r\r\n*1\r\n*2\r\n$3\r\n2-1\r\n*2\r\n$1\r\nb\r\n$1\r\n2\r\n*2\r\n$3\r\na/"
+                      "r\r\n*1\r\n*2\r\n$3\r\n3-0\r\n*2\r\n$1\r\nc\r\n$1\r\n3\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "STREAMS", "sccache/r", "$"}), "*-1\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"XREAD", "STREAMS", "sccache/r", "+"}),
+        "*1\r\n*2\r\n$9\r\nsccache/r\r\n*1\r\n*2\r\n$3\r\n2-1\r\n*2\r\n$1\r\nb\r\n$1\r\n2\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "STREAMS", "sccache/none", "0"}), "*-1\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "STREAMS", "sccache/none", "+"}), "*-1\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "STREAMS", "sccache/r", "x"}),
+                      "-ERR Invalid stream ID specified as stream command argument\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "STREAMS", "sccache/r", ">"}),
+                      "-ERR The > ID can be specified only when calling XREADGROUP using the GROUP "
+                      "<group> <consumer> option.\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "STREAMS", "sccache/r", "a/r", "0"}),
+                      "-ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' "
+                      "must be specified.\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "COUNT", "x", "STREAMS", "sccache/r", "0"}),
+                      "-ERR value is not an integer or out of range\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "BLOCK", "-1", "STREAMS", "sccache/r", "0"}),
+                      "-ERR timeout is negative\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "BLOCK", "x", "STREAMS", "sccache/r", "0"}),
+                      "-ERR timeout is not an integer or out of range\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"XREAD", "GROUP", "g", "c", "STREAMS", "sccache/r", "0"}),
+        "-ERR The GROUP option is only supported by XREADGROUP. You called XREAD instead.\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"XREAD", "NOACK", "STREAMS", "sccache/r", "0"}),
+        "-ERR The NOACK option is only supported by XREADGROUP. You called XREAD instead.\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "FOO", "STREAMS", "sccache/r", "0"}), "-ERR syntax error\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "COUNT", "1", "sccache/r", "0"}), "-ERR syntax error\r\n");
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/str", "v"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"XREAD", "STREAMS", "sccache/str", "sccache/r", "x", "0"}), wrongtype);
+    BOOST_CHECK_EQUAL(call({"XREAD", "STREAMS", "sccache/r", "sccache/str", "x", "0"}),
+                      "-ERR Invalid stream ID specified as stream command argument\r\n");
+    BOOST_CHECK_EQUAL(call({"XDEL", "sccache/r", "2-1"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"XREAD", "STREAMS", "sccache/r", "+"}),
+        "*1\r\n*2\r\n$9\r\nsccache/r\r\n*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"XREAD", "STREAMS", "sccache/r", "18446744073709551615-18446744073709551615"}),
+        "*-1\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"XINFO", "STREAM", "sccache/r"}),
+        "*20\r\n$6\r\nlength\r\n:1\r\n$15\r\nradix-tree-keys\r\n:1\r\n$16\r\nradix-tree-nodes\r\n:"
+        "2\r\n$17\r\nlast-generated-id\r\n$3\r\n2-1\r\n$20\r\nmax-deleted-entry-id\r\n$3\r\n2-"
+        "1\r\n$13\r\nentries-added\r\n:2\r\n$23\r\nrecorded-first-entry-id\r\n$3\r\n1-1\r\n$"
+        "6\r\ngroups\r\n:0\r\n$11\r\nfirst-entry\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\na\r\n$"
+        "1\r\n1\r\n$10\r\nlast-entry\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n");
+    BOOST_CHECK_EQUAL(call({"XINFO", "STREAM", "sccache/r", "FULL", "COUNT", "1"}),
+                      "*18\r\n$6\r\nlength\r\n:1\r\n$15\r\nradix-tree-keys\r\n:1\r\n$16\r\nradix-"
+                      "tree-nodes\r\n:2\r\n$17\r\nlast-generated-id\r\n$3\r\n2-1\r\n$20\r\nmax-"
+                      "deleted-entry-id\r\n$3\r\n2-1\r\n$13\r\nentries-added\r\n:2\r\n$"
+                      "23\r\nrecorded-first-entry-id\r\n$3\r\n1-1\r\n$7\r\nentries\r\n*1\r\n*2\r\n$"
+                      "3\r\n1-1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n$6\r\ngroups\r\n*0\r\n");
+    BOOST_CHECK_EQUAL(call({"XINFO", "STREAM", "sccache/none"}), "-ERR no such key\r\n");
+    BOOST_CHECK_EQUAL(call({"XINFO", "GROUPS", "sccache/r"}), "*0\r\n");
+    BOOST_CHECK_EQUAL(call({"XINFO", "CONSUMERS", "sccache/r", "g"}),
+                      "-NOGROUP No such consumer group 'g' for key name 'sccache/r'\r\n");
+    BOOST_CHECK_EQUAL(call({"XINFO", "NOPE", "sccache/r"}),
+                      "-ERR unknown subcommand 'NOPE'. Try XINFO HELP.\r\n");
+    BOOST_CHECK_EQUAL(call({"XINFO", "STREAM"}),
+                      "-ERR wrong number of arguments for 'xinfo|stream' command\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"XINFO", "STREAM", "sccache/r", "COUNT", "1"}),
+        "-ERR unknown subcommand or wrong number of arguments for 'STREAM'. Try XINFO HELP.\r\n");
+    BOOST_CHECK_EQUAL(call({"XINFO", "STREAM", "sccache/str"}), wrongtype);
+    BOOST_CHECK_EQUAL(
+        call({"XINFO", "HELP"}),
+        "*9\r\n+XINFO <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\r\n+CONSUMERS <key> "
+        "<groupname>\r\n+    Show consumers of <groupname>.\r\n+GROUPS <key>\r\n+    Show the "
+        "stream consumer groups.\r\n+STREAM <key> [FULL [COUNT <count>]\r\n+    Show information "
+        "about the stream.\r\n+HELP\r\n+    Print this help.\r\n");
+
+    // RESP3: XINFO STREAM and XREAD answer maps, and nothing is a null.
+    resp_client v3(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE(v3.call({"HELLO", "3", "AUTH", "ops", "ops-secret"}).starts_with('%'));
+    BOOST_CHECK_EQUAL(v3.call({"XINFO", "STREAM", "sccache/r"}),
+                      "%10\r\n$6\r\nlength\r\n:1\r\n$15\r\nradix-tree-keys\r\n:1\r\n$16\r\n"
+                      "radix-tree-nodes\r\n:2\r\n$17\r\nlast-generated-id\r\n$3\r\n2-1\r\n$20\r\n"
+                      "max-deleted-entry-id\r\n$3\r\n2-1\r\n$13\r\nentries-added\r\n:2\r\n$23\r\n"
+                      "recorded-first-entry-id\r\n$3\r\n1-1\r\n$6\r\ngroups\r\n:0\r\n$11\r\n"
+                      "first-entry\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n$10\r\n"
+                      "last-entry\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n");
+    BOOST_CHECK_EQUAL(v3.call({"XREAD", "STREAMS", "sccache/r", "a/r", "0", "0"}),
+                      "%2\r\n$9\r\nsccache/r\r\n*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\na\r\n$1"
+                      "\r\n1\r\n$3\r\na/r\r\n*1\r\n*2\r\n$3\r\n3-0\r\n*2\r\n$1\r\nc\r\n$1\r\n3"
+                      "\r\n");
+    BOOST_CHECK_EQUAL(v3.call({"XREAD", "STREAMS", "sccache/r", "$"}), "_\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"COMMAND", "GETKEYS", "XREAD", "COUNT", "1", "STREAMS", "a", "b", "0", "0"}),
+        "*2\r\n$1\r\na\r\n$1\r\nb\r\n");
+}
+
 // Task 9: lists end to end from a follower; the blocking forms stay
 // unknown until phase 2.
 

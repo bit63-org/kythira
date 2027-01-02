@@ -708,6 +708,8 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"XDEL", "phase 3 streams; shapes come with generator version 5"},
         {"XTRIM", "phase 3 streams; shapes come with generator version 5"},
         {"XSETID", "phase 3 streams; shapes come with generator version 5"},
+        {"XREAD", "phase 3 streams; shapes come with generator version 5"},
+        {"XINFO", "phase 3 streams; shapes come with generator version 5"},
     };
     return table;
 }
