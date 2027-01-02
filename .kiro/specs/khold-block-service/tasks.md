@@ -751,7 +751,7 @@ start at once). 30-31 close the spec.
     (antikythera adds it with the volume `hydrated` state, 28d)
   - _Requirements: 17.1, 17.2_
 
-- [ ] 28c. Hydration on the leader
+- [x] 28c. Hydration on the leader
   - On-demand fetch for reads and zeros of unhydrated chunks, the
     background walker at `hydrate_mib_per_s / G`, `not_hydrated` for
     foreign-key sources, `read_cut` on the peer channel for clones;
@@ -777,12 +777,16 @@ start at once). 30-31 close the spec.
   - Done, part 3: khold_node's fetch_source reads snapshot and image
     sources from the stores in KYTHIRA_KHOLD_SNAPSHOT_STORES
     (`HydrationSources`); the cross layouts came with 28d
-  - Left: a replica added to a sourced group starts unhydrated and
-    re-fetches what its log never marked (the group snapshot could carry
-    the bitmap)
+  - Done, part 4: group snapshots carry the hydration bitmap, so a
+    replica that catches up through one (new, or back after being away)
+    keeps the chunks already hydrated; before, once elected it fetched
+    them again and the hydrate refilled, on every replica, blocks the
+    guest had zeroed (sim case
+    restore_follower_back_after_hydration_keeps_zeros,
+    khold_stripe_group_cut_test)
   - _Requirements: 17.1, 17.2_
 
-- [ ] 28d. Controller restores and clones
+- [x] 28d. Controller restores and clones
   - Create from snapshot, image or a clone cut; fast restore keeps the
     volume `creating` until hydrated; clone cut ends when every clone
     group is hydrated; volume `hydrated` state for the EC2 module;
@@ -814,11 +818,17 @@ start at once). 30-31 close the spec.
     found `CloneVolume` going out with replica generation 0, which the
     wire refuses, so no clone could start on a real node (now 1; the
     snapshot test transport encodes every op)
-  - Left: snapshots of a volume still hydrating
-    (EBS allows them: the upload would have to fetch unhydrated chunks
-    first); a hydrated clone's layout keeps naming the ended cut, so a
-    replica added to it later cannot fetch (drop the source section once
-    hydrated, which the node must then accept)
+  - Done, part 4: snapshots of a volume still hydrating, as EBS allows:
+    a cut records, when its entry applies, the chunks still to hydrate
+    (`cutN/unhydrated`), and the upload fills the blocks never written
+    in them from the source; the source snapshot, or a clone's source
+    cut, stays until such a snapshot is done. Foreign-key sources still
+    refuse (`hydrating`). A hydrated clone's layout may keep naming its
+    ended cut: a replica added later gets the bitmap (28c part 4), so
+    it never fetches from it (node test
+    a_snapshot_of_a_volume_still_hydrating_takes_the_source_blocks)
+  - Not covered: cloning a volume that is itself still hydrating stays
+    refused (peer `read_cut` would need the same fill from the source)
   - _Requirements: 17.1, 17.2_
 
 - [ ] 29. Re-striping

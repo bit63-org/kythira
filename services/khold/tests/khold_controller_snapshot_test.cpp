@@ -777,8 +777,8 @@ BOOST_AUTO_TEST_CASE(a_restore_names_its_source_in_the_first_layout,
 // Requirement 11.5 and design "Fast restore": a fast restore is creating,
 // and refuses attachments, until every group's leader reports its column
 // hydrated; the walk runs at the fast rate. Until then the volume cannot be
-// snapshotted or grown, nor its snapshot deleted; once hydrated, a later
-// report of chunks left does not make it creating again.
+// grown, nor its snapshot deleted; once hydrated, a later report of chunks
+// left does not make it creating again.
 BOOST_AUTO_TEST_CASE(a_fast_restore_is_creating_until_every_group_is_hydrated,
                      *boost::unit_test::timeout(30)) {
     World w;
@@ -798,7 +798,6 @@ BOOST_AUTO_TEST_CASE(a_fast_restore_is_creating_until_every_group_is_hydrated,
     BOOST_CHECK(h->creating);
     BOOST_CHECK_EQUAL(h->unhydrated_chunks, 5U * rec.layout.groups.size());
     const kc::SnapshotSpec snap{.snapshot_id = 60, .volume_id = 2};
-    BOOST_CHECK(w.c.create_snapshots({&snap, 1}, w.now).error() == Error::hydrating);
     BOOST_CHECK(w.c.resize(2, 20 * gib / 4096, w.now).error() == Error::hydrating);
     BOOST_CHECK(w.c.delete_snapshot(50, w.now).error() == Error::hydrating);
 
@@ -826,7 +825,38 @@ BOOST_AUTO_TEST_CASE(a_fast_restore_is_creating_until_every_group_is_hydrated,
     BOOST_CHECK(w.c.volume_health(2)->hydrated);
     BOOST_CHECK(w.c.create_snapshots({&snap, 1}, w.now).has_value());
     w.commit_all();
+    // Its source stays while that snapshot is in flight (task 28), and
+    // goes once it is not.
+    BOOST_CHECK(w.c.delete_snapshot(50, w.now).error() == Error::hydrating);
+    BOOST_REQUIRE(w.c.delete_snapshot(60, w.now).has_value());
+    w.commit_all();
     BOOST_CHECK(w.c.delete_snapshot(50, w.now).has_value());
+}
+
+// Task 28: a volume still hydrating can be snapshotted, as EBS allows
+// (the upload fetches what was unhydrated at the cut), except from a
+// source under another key, which khold cannot read. The snapshot it was
+// restored from stays until the new snapshot is done, even once the
+// volume is hydrated: the upload may still read it.
+BOOST_AUTO_TEST_CASE(a_volume_still_hydrating_can_be_snapshotted, *boost::unit_test::timeout(30)) {
+    World w;
+    w.volume(1, 100);
+    w.completed(50, 1, 7);
+    w.restored(2, 100, {.snapshot_id = 50});
+    w.report(2, 4);
+    const kc::SnapshotSpec snap{.snapshot_id = 60, .volume_id = 2};
+    BOOST_REQUIRE(w.c.create_snapshots({&snap, 1}, w.now).has_value());
+    w.commit_all();
+    BOOST_REQUIRE(w.c.snapshot(60) != nullptr);
+    w.report(2, 0);
+    BOOST_REQUIRE(w.c.volume_health(2)->hydrated);
+    BOOST_CHECK(w.c.delete_snapshot(50, w.now).error() == Error::hydrating);  // 60 reads it
+
+    // Under another lineage the source is foreign-keyed: refused.
+    w.restored(3, 200, {.snapshot_id = 50});
+    w.report(3, 4);
+    const kc::SnapshotSpec foreign{.snapshot_id = 61, .volume_id = 3};
+    BOOST_CHECK(w.c.create_snapshots({&foreign, 1}, w.now).error() == Error::hydrating);
 }
 
 // A restore that is not fast attaches at once (reads wait for the source).
