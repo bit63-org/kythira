@@ -203,6 +203,25 @@ BOOST_FIXTURE_TEST_CASE(ranges_ranks_and_counts, fixture) {
     BOOST_CHECK(read(redis_command_id::zlexcount, "l", {"-", "+"}) == redis_reply::integer(5));
     BOOST_CHECK(read(redis_command_id::zlexcount, "l", {"(e", "+"}) == redis_reply::integer(0));
 
+    // Lex ranges over several scores: Redis calls the answer undefined, and
+    // a listpack-sized set answers as its walk finds. These are Redis 7.4's
+    // answers for a set ordered b z4 z2 z0 a by score.
+    BOOST_CHECK(zadd("mixed", 0, {{5, "z2"}, {7, "z0"}, {3, "z4"}, {1, "b"}, {9, "a"}}) ==
+                redis_reply::integer(5));
+    BOOST_CHECK(read(redis_command_id::zrangebylex, "mixed", {"-", "[z1"}) ==
+                redis_reply::array(bulks({"b"})));
+    BOOST_CHECK(read(redis_command_id::zrangebylex, "mixed", {"-", "+"}) ==
+                redis_reply::array(bulks({"b", "z4", "z2", "z0", "a"})));
+    BOOST_CHECK(read(redis_command_id::zrangebylex, "mixed", {"[b", "[z2"}) ==
+                redis_reply::array({}));
+    BOOST_CHECK(read(redis_command_id::zrevrangebylex, "mixed", {"+", "-"}) ==
+                redis_reply::array(bulks({"a", "z0", "z2", "z4", "b"})));
+    BOOST_CHECK(read(redis_command_id::zrevrangebylex, "mixed", {"[z4", "-", "LIMIT", "1", "2"}) ==
+                redis_reply::array(bulks({"z0", "z2"})));
+    BOOST_CHECK(read(redis_command_id::zlexcount, "mixed", {"[b", "+"}) == redis_reply::integer(0));
+    BOOST_CHECK(read(redis_command_id::zlexcount, "l", {"-", "-"}) == redis_reply::integer(0));
+    BOOST_CHECK(read(redis_command_id::zlexcount, "l", {"[c", "(c"}) == redis_reply::integer(0));
+
     // Missing keys read as empty sets.
     BOOST_CHECK(read(redis_command_id::zcard, "none") == redis_reply::integer(0));
     BOOST_CHECK(read(redis_command_id::zrange, "none", {"0", "-1"}) == redis_reply::array({}));

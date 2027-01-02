@@ -114,8 +114,8 @@ BOOST_AUTO_TEST_CASE(seed_one_is_stable) {
     diff::generator_options opt;
     opt.tag = "s1";
     const auto stream = diff::generate(1, opt);
-    BOOST_TEST(diff::k_generator_version == 3);
-    BOOST_TEST(diff::fingerprint(stream) == 0x22f435478243b1aeULL,
+    BOOST_TEST(diff::k_generator_version == 4);
+    BOOST_TEST(diff::fingerprint(stream) == 0x3ca28167a36c1a8dULL,
                std::hex << diff::fingerprint(stream));
     // Version 2's stream is still reproduced exactly, so the AWS recordings
     // made with it stay checkable.
@@ -133,7 +133,7 @@ BOOST_AUTO_TEST_CASE(keys_stay_in_the_key_space_and_blocks_are_whole) {
     BOOST_TEST(stream.size() >= opt.length);
     const auto all_keys = diff::stream_keys(opt);
     const std::set<std::string> keys(all_keys.begin(), all_keys.end());
-    BOOST_TEST(keys.size() == 40U);
+    BOOST_TEST(keys.size() == 48U);
     std::set<std::string> shapes;
     int depth = 0;
     for (const auto& c : stream) {

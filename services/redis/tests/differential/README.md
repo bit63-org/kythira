@@ -59,7 +59,7 @@ Environment knobs are documented at the top of `redis_differential_test.cpp`
 
 ## Adding a command
 
-Generator version 3 covers every shipped command but those listed, with a
+Generator version 4 covers every shipped command but those listed, with a
 reason, in `excluded_commands()` (identity, whole-server, random, blocking
 and Kythira-only commands); the unit test fails when a shipped command is in
 neither place. When a task ships a command, add its shape to `shapes()` (or
@@ -72,7 +72,8 @@ A new shape or key family goes in with `since` set to the new version, so
 exactly: the AWS recordings keep the version they were made with (a run
 costs money and needs Clark's go), and the unit test checks each against
 the stream of its own version. Version 3 added the sorted-set shapes and
-the `<letter>:z:<tag>` keys; version 2's stream is pinned by a second
+the `<letter>:z:<tag>` keys, version 4 the geo shapes and the
+`<letter>:g:<tag>` keys; version 2's stream is pinned by a second
 fingerprint in `seed_one_is_stable`. When `recs/` moves to a new version,
 copy the old local recordings to `recs/aws/reference/` first if the AWS
 recordings still use that version, since the replay takes the other
@@ -81,8 +82,12 @@ engine's answer for a split from recordings of the same version.
 Random commands are generated so their answers are deterministic: `SPOP`,
 `SRANDMEMBER` and `HRANDFIELD` take a count past any collection's size, and
 `SCAN`/`HSCAN`/`SSCAN` a `COUNT` past the stream's key space, so every server
-answers in one call with cursor 0 (`ZSCAN` and `ZRANDMEMBER` too).
-Collection keys are `<letter>:h|s|l|z:<tag>`; one key in twelve comes from
+answers in one call with cursor 0 (`ZSCAN` and `ZRANDMEMBER` too). Geo
+points and search centres keep to three places a degree across, so
+searches find members. Members at exactly the same distance can come back
+in another order after a `COUNT` cut (design D12); no recorded stream has
+such a tie, and a regenerated one that does needs a rule.
+Collection keys are `<letter>:h|s|l|z|g:<tag>`; one key in twelve comes from
 another family, so `WRONGTYPE` is compared too. Both the container run and
 the replay raise the format gate before streaming: `KYTHIRA.FORMAT UPGRADE`
 to level 8 (sorted sets) in the container run (`KYTHIRA_DIFF_FORMAT_LEVEL`

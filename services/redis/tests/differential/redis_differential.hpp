@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <map>
 #include <optional>
@@ -338,7 +339,7 @@ inline auto encode_command(std::span<const std::string> argv) -> std::string {
 
 /// Bumped whenever a seed's output changes; recordings carry it, and the
 /// unit test refuses recordings from another version.
-inline constexpr int k_generator_version = 3;
+inline constexpr int k_generator_version = 4;
 
 /// splitmix64: tiny, fast, and specified bit for bit.
 class rng {
@@ -428,11 +429,13 @@ public:
     /// One time in twelve the key comes from another family, so WRONGTYPE
     /// replies are compared too.
     auto typed_key(char kind) -> std::string {
-        static constexpr std::array<char, 5> kinds{'h', 's', 'l', 'z', 0};
+        static constexpr std::array<char, 6> kinds{'h', 's', 'l', 'z', 'g', 0};
+        static constexpr std::array<char, 5> kinds_v3{'h', 's', 'l', 'z', 0};
         static constexpr std::array<char, 4> kinds_v2{'h', 's', 'l', 0};
         if (_rng.below(12) == 0) {
-            kind = _opt.version >= 3 ? kinds[_rng.below(kinds.size())]
-                                     : kinds_v2[_rng.below(kinds_v2.size())];
+            kind = _opt.version >= 4   ? kinds[_rng.below(kinds.size())]
+                   : _opt.version >= 3 ? kinds_v3[_rng.below(kinds_v3.size())]
+                                       : kinds_v2[_rng.below(kinds_v2.size())];
         }
         const auto n = std::max<std::size_t>(1, std::min<std::size_t>(_opt.key_space, 26));
         const char letter = static_cast<char>('a' + _rng.below(n));
@@ -500,6 +503,63 @@ public:
                 return (_rng.chance(50) ? "[" : "(") + zmember();
         }
     }
+    /// A geo member, g0..g5.
+    auto gmember() -> std::string { return "g" + std::to_string(_rng.below(6)); }
+    /// A longitude and latitude near one of three cities, to six decimals,
+    /// so points are distinct (Redis orders equal distances after COUNT
+    /// its own way, D12) and searches find a few; now and then outside
+    /// the indexable range.
+    auto geo_point() -> std::array<std::string, 2> {
+        static constexpr std::array<std::array<double, 2>, 3> centres{
+            {{13.36, 38.11}, {-122.42, 37.77}, {151.21, -33.87}}};
+        if (_rng.chance(3)) {
+            return {"200", "10"};
+        }
+        const auto& c = centres[_rng.below(centres.size())];
+        const auto off = [&] {
+            return static_cast<double>(_rng.between(-1000000, 1000000)) / 1000000.0;
+        };
+        std::array<char, 64> lon{};
+        std::array<char, 64> lat{};
+        (void)std::snprintf(lon.data(), lon.size(), "%.6f", c[0] + off());
+        (void)std::snprintf(lat.data(), lat.size(), "%.6f", c[1] + off());
+        return {lon.data(), lat.data()};
+    }
+    auto geo_unit() -> std::string {
+        static constexpr std::array<const char*, 5> units{"m", "km", "mi", "ft", "KM"};
+        return units[_rng.below(units.size())];
+    }
+    /// A radius in kilometres' worth of the unit, rounded to three places.
+    auto geo_radius(const std::string& unit) -> std::string {
+        const double km = static_cast<double>(_rng.between(1, 300));
+        const double to_m = unit == "m" ? 1 : unit == "mi" ? 1609.34 : unit == "ft" ? 0.3048 : 1000;
+        std::array<char, 64> out{};
+        (void)std::snprintf(out.data(), out.size(), "%.3f", km * 1000 / to_m);
+        return out.data();
+    }
+    /// A search's trailing options: order, COUNT (with ANY), WITH* flags.
+    auto geo_options(bool store) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        if (_rng.chance(40)) {
+            out.emplace_back(_rng.chance(50) ? "ASC" : "DESC");
+        }
+        if (_rng.chance(35)) {
+            out.emplace_back("COUNT");
+            out.push_back(std::to_string(_rng.between(1, 4)));
+            if (_rng.chance(25)) {
+                out.emplace_back("ANY");
+            }
+        }
+        if (!store) {
+            for (const char* with : {"WITHDIST", "WITHCOORD", "WITHHASH"}) {
+                if (_rng.chance(30)) {
+                    out.emplace_back(with);
+                }
+            }
+        }
+        return out;
+    }
+
     auto random() -> rng& { return _rng; }
     [[nodiscard]] auto options() const -> const generator_options& { return _opt; }
 
@@ -638,18 +698,6 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"BZPOPMIN", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZPOPMAX", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZMPOP", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
-        // Phase 3 task 38: geo, until its shapes land (checked against Redis
-        // 7.4 by redis_geo_unit_test meanwhile).
-        {"GEOADD", "phase 3 geo; shapes follow task 38's first PR"},
-        {"GEODIST", "phase 3 geo; shapes follow task 38's first PR"},
-        {"GEOHASH", "phase 3 geo; shapes follow task 38's first PR"},
-        {"GEOPOS", "phase 3 geo; shapes follow task 38's first PR"},
-        {"GEORADIUS", "phase 3 geo; shapes follow task 38's first PR"},
-        {"GEORADIUSBYMEMBER", "phase 3 geo; shapes follow task 38's first PR"},
-        {"GEORADIUS_RO", "phase 3 geo; shapes follow task 38's first PR"},
-        {"GEORADIUSBYMEMBER_RO", "phase 3 geo; shapes follow task 38's first PR"},
-        {"GEOSEARCH", "phase 3 geo; shapes follow task 38's first PR"},
-        {"GEOSEARCHSTORE", "phase 3 geo; shapes follow task 38's first PR"},
     };
     return table;
 }
@@ -1459,6 +1507,132 @@ inline auto shapes() -> const std::vector<shape>& {
              }
          },
          3},
+        // ---- geo (task 38), generator version 4
+        {"geo_write", 6, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             std::vector<std::string> argv{"GEOADD", b.typed_key('g')};
+             if (r.chance(15)) {
+                 argv.emplace_back(r.chance(50) ? "NX" : "XX");
+             }
+             if (r.chance(20)) {
+                 argv.emplace_back("CH");
+             }
+             for (auto n = r.between(1, 3); n > 0; --n) {
+                 const auto p = b.geo_point();
+                 argv.push_back(p[0]);
+                 argv.push_back(p[1]);
+                 argv.push_back(b.gmember());
+             }
+             return {argv};
+         },
+         4},
+        {"geo_read", 8, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             auto k = b.typed_key('g');
+             const auto with_options = [&](std::vector<std::string> argv) {
+                 for (auto& o : b.geo_options(false)) {
+                     argv.push_back(std::move(o));
+                 }
+                 return argv;
+             };
+             switch (r.below(8)) {
+                 case 0:
+                     return {{"GEOPOS", k, b.gmember(), b.gmember()}};
+                 case 1:
+                     return {{"GEOHASH", k, b.gmember(), b.gmember()}};
+                 case 2: {
+                     std::vector<std::string> argv{"GEODIST", k, b.gmember(), b.gmember()};
+                     if (r.chance(60)) {
+                         argv.push_back(b.geo_unit());
+                     }
+                     return {argv};
+                 }
+                 case 3:
+                 case 4: {
+                     std::vector<std::string> argv{"GEOSEARCH", k};
+                     if (r.chance(50)) {
+                         argv.insert(argv.end(), {"FROMMEMBER", b.gmember()});
+                     } else {
+                         const auto p = b.geo_point();
+                         argv.insert(argv.end(), {"FROMLONLAT", p[0], p[1]});
+                     }
+                     const auto unit = b.geo_unit();
+                     if (r.chance(50)) {
+                         argv.insert(argv.end(), {"BYRADIUS", b.geo_radius(unit), unit});
+                     } else {
+                         argv.insert(argv.end(),
+                                     {"BYBOX", b.geo_radius(unit), b.geo_radius(unit), unit});
+                     }
+                     return {with_options(std::move(argv))};
+                 }
+                 case 5:
+                 case 6: {
+                     const auto p = b.geo_point();
+                     const auto unit = b.geo_unit();
+                     return {with_options({r.chance(50) ? "GEORADIUS" : "GEORADIUS_RO", k, p[0],
+                                           p[1], b.geo_radius(unit), unit})};
+                 }
+                 default: {
+                     const auto unit = b.geo_unit();
+                     return {
+                         with_options({r.chance(50) ? "GEORADIUSBYMEMBER" : "GEORADIUSBYMEMBER_RO",
+                                       k, b.gmember(), b.geo_radius(unit), unit})};
+                 }
+             }
+         },
+         4},
+        {"geo_store", 3, false,
+         [](stream_builder& b) -> cmds {
+             auto& r = b.random();
+             const auto keys = b.distinct_typed_keys('g', 2);
+             const auto& dst = keys.back();
+             const auto& src = keys.front();
+             const auto unit = b.geo_unit();
+             std::vector<std::string> argv;
+             if (r.chance(50)) {
+                 argv = {"GEOSEARCHSTORE",   dst, src, "FROMMEMBER", b.gmember(), "BYRADIUS",
+                         b.geo_radius(unit), unit};
+                 if (r.chance(40)) {
+                     argv.emplace_back("STOREDIST");
+                 }
+             } else {
+                 const auto p = b.geo_point();
+                 argv = {"GEORADIUS",
+                         src,
+                         p[0],
+                         p[1],
+                         b.geo_radius(unit),
+                         unit,
+                         r.chance(40) ? "STOREDIST" : "STORE",
+                         dst};
+             }
+             for (auto& o : b.geo_options(true)) {
+                 argv.push_back(std::move(o));
+             }
+             return {argv, {"ZRANGE", dst, "0", "-1", "WITHSCORES"}};
+         },
+         4},
+        {"geo_errors", 1, false,
+         [](stream_builder& b) -> cmds {
+             auto k = b.typed_key('g');
+             switch (b.random().below(6)) {
+                 case 0:
+                     return {{"GEOADD", k, "10", "86", "g0"}};
+                 case 1:
+                     return {{"GEOADD", k, "NX", "XX", "10", "10", "g0"}};
+                 case 2:
+                     return {{"GEOSEARCH", k, "FROMLONLAT", "1", "1", "COUNT", "1"}};
+                 case 3:
+                     return {{"GEORADIUS", k, "15", "37", "-1", "km"}};
+                 case 4:
+                     return {{"GEODIST", k, "g0", "g1", "parsecs"}};
+                 default:
+                     return {{"GEOSEARCH", k, "FROMMEMBER", "g0", "BYRADIUS", "1", "km", "ANY"}};
+             }
+         },
+         4},
     };
     return table;
 }
@@ -1503,8 +1677,8 @@ inline auto stream_keys(const generator_options& opt) -> std::vector<std::string
     for (std::size_t i = 0; i < n; ++i) {
         const std::string letter(1, static_cast<char>('a' + i));
         out.push_back(letter + ":" + opt.tag);
-        for (const char* kind : {"h", "s", "l", "z"}) {
-            if (*kind == 'z' && opt.version < 3) {
+        for (const char* kind : {"h", "s", "l", "z", "g"}) {
+            if ((*kind == 'z' && opt.version < 3) || (*kind == 'g' && opt.version < 4)) {
                 continue;
             }
             out.push_back(letter + ":" + kind + ":" + opt.tag);
@@ -1691,14 +1865,31 @@ inline auto rules() -> const std::vector<rule>& {
          }},
         {"D1", "design.md difference table D1",
          "INCRBYFLOAT and HINCRBYFLOAT compute in binary128; amd64 Redis uses 80-bit long "
-         "double, so the last digits may differ",
+         "double, so the last digits may differ, in their replies and in later reads of the "
+         "value they stored",
          [](const command& c, const reply& e, const reply& a) {
+             static const std::vector<std::string> single{
+                 "INCRBYFLOAT", "HINCRBYFLOAT", "GET", "GETSET", "GETDEL", "GETEX", "SET", "HGET"};
+             static const std::vector<std::string> several{"MGET", "HMGET", "HVALS"};
              const auto name = detail::upper(c.argv.front());
-             if ((name != "INCRBYFLOAT" && name != "HINCRBYFLOAT") || e.kind != a.kind ||
-                 (e.kind != reply_kind::bulk && e.kind != reply_kind::simple)) {
+             const auto close = [](const reply& x, const reply& y) {
+                 return x.kind == y.kind &&
+                        (x.kind == reply_kind::bulk || x.kind == reply_kind::simple) &&
+                        detail::close_decimals(x.text, y.text);
+             };
+             if (std::find(single.begin(), single.end(), name) != single.end()) {
+                 return close(e, a);
+             }
+             if (std::find(several.begin(), several.end(), name) == several.end() ||
+                 e.kind != a.kind || e.items.size() != a.items.size()) {
                  return false;
              }
-             return detail::close_decimals(e.text, a.text);
+             for (std::size_t i = 0; i < e.items.size(); ++i) {
+                 if (e.items[i] != a.items[i] && !close(e.items[i], a.items[i])) {
+                     return false;
+                 }
+             }
+             return true;
          }},
         {"D2", "design.md difference table D2",
          "collections come back in byte order; Redis promises no order",
