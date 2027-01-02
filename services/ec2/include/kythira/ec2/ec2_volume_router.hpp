@@ -82,6 +82,25 @@ public:
         return unheld([&](volume_backend& b) { return b.enable_io(id); });
     }
 
+    auto attach(const block_attach_spec& a) -> block_attach_result override {
+        if (auto* owner = holder(a._volume)) {
+            return owner->attach(a);
+        }
+        // As unheld(): unknown only if every backend says so.
+        auto r = _hold.attach(a);
+        if (r || r.error() != volume_refusal::unknown || _khold == nullptr) {
+            return r;
+        }
+        return _khold->attach(a);
+    }
+
+    auto detach(std::uint64_t volume, std::uint64_t attachment) -> volume_refusal override {
+        if (auto* owner = holder(volume)) {
+            return owner->detach(volume, attachment);
+        }
+        return unheld([&](volume_backend& b) { return b.detach(volume, attachment); });
+    }
+
     [[nodiscard]] auto condition(std::uint64_t id) const
         -> std::optional<volume_condition> override {
         if (auto c = _hold.condition(id)) {

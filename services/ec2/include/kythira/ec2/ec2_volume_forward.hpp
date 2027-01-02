@@ -64,8 +64,12 @@ enum class volume_call : std::uint8_t {
     /// Not a backend call: registers a storage server with the master
     /// (the admin call AddStorageServer, task 12a-3c).
     add_storage_server = 7,
+    /// EC2 task 13: an attachment (answered with its generation or a
+    /// refusal) and its retirement.
+    attach = 8,
+    detach = 9,
 };
-inline constexpr std::uint8_t k_max_volume_call = 7;
+inline constexpr std::uint8_t k_max_volume_call = 9;
 /// At most this many reports or grants in one message.
 inline constexpr std::size_t k_max_volume_reports = 4096;
 inline constexpr std::uint8_t k_max_volume_refusal =
@@ -131,6 +135,22 @@ inline auto get_condition(codec::reader& r) -> block_volume_condition {
     -> std::vector<std::byte> {
     codec::writer w;
     w.u8(k_volume_call_version).u8(static_cast<std::uint8_t>(op)).u64(id);
+    return w.take();
+}
+
+[[nodiscard]] inline auto encode_volume_attach(const block_attach_spec& a)
+    -> std::vector<std::byte> {
+    codec::writer w;
+    w.u8(k_volume_call_version).u8(static_cast<std::uint8_t>(volume_call::attach));
+    w.u64(a._volume).u64(a._attachment).u64(a._server).boolean(a._read_only);
+    return w.take();
+}
+
+[[nodiscard]] inline auto encode_volume_detach(std::uint64_t volume, std::uint64_t attachment)
+    -> std::vector<std::byte> {
+    codec::writer w;
+    w.u8(k_volume_call_version).u8(static_cast<std::uint8_t>(volume_call::detach));
+    w.u64(volume).u64(attachment);
     return w.take();
 }
 
@@ -361,6 +381,29 @@ using storage_server_fn = std::function<storage_server_answer(
             case volume_call::reports:
             case volume_call::add_storage_server:
                 break;  // not backend calls: serve_volume_reports, serve_add_storage_server
+            case volume_call::attach: {
+                block_attach_spec a;
+                a._volume = r.u64();
+                a._attachment = r.u64();
+                a._server = r.u64();
+                a._read_only = r.boolean();
+                r.expect_end("volume call");
+                // Refusal `none` and the generation, or the refusal.
+                const auto g = backend.attach(a);
+                codec::writer w;
+                w.u8(k_volume_call_version);
+                w.u8(static_cast<std::uint8_t>(g ? block_volume_refusal::none : g.error()));
+                if (g) {
+                    w.u32(*g);
+                }
+                return w.take();
+            }
+            case volume_call::detach: {
+                const auto volume = r.u64();
+                const auto attachment = r.u64();
+                r.expect_end("volume call");
+                return d::refusal_answer(backend.detach(volume, attachment));
+            }
             case volume_call::condition: {
                 const auto id = r.u64();
                 r.expect_end("volume call");
@@ -395,6 +438,31 @@ using storage_server_fn = std::function<storage_server_answer(
         const auto f = r.enumeration<block_volume_refusal>(k_max_volume_refusal);
         r.expect_end("volume answer");
         return f;
+    } catch (const ec2_codec_error&) {
+        return block_volume_refusal::unavailable;
+    }
+}
+
+/// The generation an attach answer carries, or its refusal
+/// (`unavailable` for no answer or one that does not decode).
+[[nodiscard]] inline auto decode_volume_attach(const std::optional<std::vector<std::byte>>& answer)
+    -> block_attach_result {
+    if (!answer) {
+        return block_volume_refusal::unavailable;
+    }
+    try {
+        codec::reader r(*answer);
+        if (r.u8() != k_volume_call_version) {
+            return block_volume_refusal::unavailable;
+        }
+        const auto f = r.enumeration<block_volume_refusal>(k_max_volume_refusal);
+        if (f != block_volume_refusal::none) {
+            r.expect_end("attach answer");
+            return f;
+        }
+        const auto g = r.u32();
+        r.expect_end("attach answer");
+        return g;
     } catch (const ec2_codec_error&) {
         return block_volume_refusal::unavailable;
     }
@@ -442,6 +510,12 @@ public:
     }
     auto enable_io(std::uint64_t id) -> block_volume_refusal override {
         return decode_volume_refusal(_send(encode_volume_call(volume_call::enable_io, id)));
+    }
+    auto attach(const block_attach_spec& a) -> block_attach_result override {
+        return decode_volume_attach(_send(encode_volume_attach(a)));
+    }
+    auto detach(std::uint64_t volume, std::uint64_t attachment) -> block_volume_refusal override {
+        return decode_volume_refusal(_send(encode_volume_detach(volume, attachment)));
     }
     [[nodiscard]] auto condition(std::uint64_t id) const
         -> std::optional<block_volume_condition> override {

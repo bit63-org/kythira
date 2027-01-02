@@ -934,9 +934,21 @@ struct volume_limits {
 
 inline constexpr std::uint32_t k_ebs_block_size = 512;
 
+/// One instance's attachment of a volume, as DescribeVolumes shows it
+/// (task 13: the instance records hold them).
+struct volume_attachment_view {
+    std::string _instance{};  ///< `i-...`
+    std::string _device{};
+    std::string _status{};  ///< attaching, attached, detaching
+    std::int64_t _attached_ms = 0;
+    bool _delete_on_termination = false;
+};
+
 class volume_service {
 public:
     using default_key_fn = std::function<std::string(const call_context&)>;
+    using attachments_fn =
+        std::function<std::vector<volume_attachment_view>(std::string_view account, std::uint64_t)>;
 
     volume_service(catalog_store& catalog, volume_record_store& records, volume_backend& backend,
                    lineage_keys& keys, region_config region,
@@ -950,6 +962,54 @@ public:
           _sealer(std::move(sealer)),
           _default_key(std::move(default_key)),
           _limits(limits) {}
+
+    /// Where DescribeVolumes finds each volume's attachments (the instance
+    /// service's records); without it every `attachmentSet` is empty.
+    auto set_attachments(attachments_fn f) -> void { _attachments = std::move(f); }
+
+    /// A volume a launch creates for an instance (RunInstances' block
+    /// device mappings and snapshot roots, task 13): CreateVolume's checks
+    /// and steps on `p`, which holds CreateVolume's parameters, for the
+    /// caller in `ctx`.
+    auto create_for_instance(const call_context& ctx, const aws_ec2::params& p)
+        -> aws_ec2::result<volume_record> {
+        auto in = create_inputs(ctx, p);
+        if (!in) {
+            return in.err();
+        }
+        return make_volume(ctx, *in);
+    }
+
+    /// Deletes volume `id` of `account` as DeleteVolume does, for a
+    /// termination or a launch undone: true once it is gone (or never
+    /// was), false while the backend still holds an attachment or cannot
+    /// answer.
+    auto delete_for_instance(std::string_view account, std::uint64_t id) -> bool {
+        std::optional<volume_record> v;
+        _records.read([&](const volume_record_state_machine& sm) {
+            if (const auto* r = sm.find(account, id)) {
+                v = *r;
+            }
+        });
+        if (!v || v->_deleted_ms != 0) {
+            return true;
+        }
+        return delete_record(*v) == volume_refusal::none;
+    }
+
+    /// Volume `id` of `account`, if it exists and is neither deleted nor
+    /// failed.
+    [[nodiscard]] auto live_volume(std::string_view account, std::uint64_t id) const
+        -> std::optional<volume_record> {
+        std::optional<volume_record> out;
+        _records.read([&](const volume_record_state_machine& sm) {
+            const auto* r = sm.find(account, id);
+            if (r != nullptr && r->_deleted_ms == 0 && !r->_failed) {
+                out = *r;
+            }
+        });
+        return out;
+    }
 
     template<class FrontEnd> void register_with(FrontEnd& fe) {
         const auto bind = [this](auto prep, auto exec) -> operation_handler {
@@ -1027,6 +1087,7 @@ private:
     std::shared_ptr<const aws_query::marker_sealer> _sealer;
     default_key_fn _default_key;
     volume_limits _limits;
+    attachments_fn _attachments{};
 
     using result_xml = aws_ec2::result<std::string>;
     using plan_result = aws_ec2::result<authz_plan>;
@@ -1487,6 +1548,14 @@ private:
 
     // ---- execute ----------------------------------------------------------------
 
+    [[nodiscard]] auto attachments(const volume_record& v) const
+        -> std::vector<volume_attachment_view> {
+        if (!_attachments || v._deleted_ms != 0) {
+            return {};
+        }
+        return _attachments(v._account, v._id);
+    }
+
     auto render_volume(aws_query::xml_writer& w, const volume_record& v,
                        const std::optional<volume_condition>& c) const -> void {
         const auto id = render_id(id_kind::volume, v._id);
@@ -1497,7 +1566,19 @@ private:
             .element("status", state_of(v, c))
             .element("createTime", aws_ec2::timestamp(std::chrono::system_clock::time_point(
                                        std::chrono::milliseconds(v._created_ms))))
-            .raw("<attachmentSet/>")
+            .open("attachmentSet");
+        for (const auto& a : attachments(v)) {
+            w.open("item")
+                .element("attachTime", aws_ec2::timestamp(std::chrono::system_clock::time_point(
+                                           std::chrono::milliseconds(a._attached_ms))))
+                .element("device", a._device)
+                .element("instanceId", a._instance)
+                .element("status", a._status)
+                .element("volumeId", id)
+                .boolean("deleteOnTermination", a._delete_on_termination)
+                .close();
+        }
+        w.close()
             .element("volumeType", volume_type_name(v._type))
             .element("iops", std::to_string(v._iops));
         if (v._type == volume_type::gp3) {
@@ -1526,62 +1607,72 @@ private:
             if (!in) {
                 return in.err();
             }
-            const auto ids = _catalog.catalog(allocate_ids_command{id_kind::volume, 1});
-            if (!ids) {
-                return unavailable();
-            }
-            if (ids->_status != catalog_status::ok) {
-                return aws_ec2::make_error(aws_ec2::codes::internal_error,
-                                           "The region has run out of volume identifiers.");
-            }
-            volume_record v;
-            v._id = ids->_first;
-            v._account = ctx._principal.account;
-            v._zone = in->_zone;
-            v._type = in->_shape._type;
-            v._size_gib = in->_shape._size;
-            v._iops = in->_shape._iops;
-            v._throughput = in->_shape._throughput;
-            v._multi_attach = in->_shape._multi_attach;
-            v._kms_key = in->_kms_key;
-            // A new volume starts its own lineage (IDs are never reused); a
-            // restore joins its snapshot's, whose key reads its chunks.
-            v._lineage = in->_snapshot ? in->_snapshot->_lineage : v._id;
-            v._snapshot = in->_snapshot ? in->_snapshot->_id : 0;
-            v._initialization_rate = in->_hydrate_mib_per_s;
-            v._created_ms = now_ms();
-            v._tags = in->_tags;
-            // Fast snapshot restore on for this snapshot in this zone: the
-            // backend copies it at its fast rate and keeps it `creating`
-            // until every block is there.
-            v._fast_restored = in->_snapshot && read_records([&](const auto& sm) {
-                                   return sm.fast_restore(in->_snapshot->_id, v._zone).has_value();
-                               });
-            const auto put = _records.submit(put_volume_command{v});
-            if (!put ||
-                (*put != volume_record_status::ok && *put != volume_record_status::duplicate)) {
-                return unavailable();
-            }
-            if (auto e = _keys.provision(v._account, v._lineage, v._kms_key, ctx._principal)) {
-                (void)_records.submit(fail_volume_command{v._account, v._id});
-                return *e;
-            }
-            auto spec = spec_of(v._id, v._lineage, in->_shape);
-            if (in->_snapshot) {
-                spec._source = volume_source{._kind = volume_source::kind::snapshot,
-                                             ._id = in->_snapshot->_id,
-                                             ._fast = v._fast_restored,
-                                             ._hydrate_mib_per_s = in->_hydrate_mib_per_s};
-            }
-            const auto r = _backend.create(spec);
-            if (r != volume_refusal::none) {
-                (void)_records.submit(fail_volume_command{v._account, v._id});
-                return refusal_error(r, render_id(id_kind::volume, v._id));
+            auto v = make_volume(ctx, *in);
+            if (!v) {
+                return v.err();
             }
             aws_query::xml_writer w;
-            render_volume(w, v, _backend.condition(v._id));
+            render_volume(w, *v, _backend.condition(v->_id));
             return w.str();
         });
+    }
+
+    /// CreateVolume's record, key and backend volume for `in`; the record
+    /// is marked failed when the key or the backend refuses.
+    auto make_volume(const call_context& ctx, const create_input& in)
+        -> aws_ec2::result<volume_record> {
+        const auto ids = _catalog.catalog(allocate_ids_command{id_kind::volume, 1});
+        if (!ids) {
+            return unavailable();
+        }
+        if (ids->_status != catalog_status::ok) {
+            return aws_ec2::make_error(aws_ec2::codes::internal_error,
+                                       "The region has run out of volume identifiers.");
+        }
+        volume_record v;
+        v._id = ids->_first;
+        v._account = ctx._principal.account;
+        v._zone = in._zone;
+        v._type = in._shape._type;
+        v._size_gib = in._shape._size;
+        v._iops = in._shape._iops;
+        v._throughput = in._shape._throughput;
+        v._multi_attach = in._shape._multi_attach;
+        v._kms_key = in._kms_key;
+        // A new volume starts its own lineage (IDs are never reused); a
+        // restore joins its snapshot's, whose key reads its chunks.
+        v._lineage = in._snapshot ? in._snapshot->_lineage : v._id;
+        v._snapshot = in._snapshot ? in._snapshot->_id : 0;
+        v._initialization_rate = in._hydrate_mib_per_s;
+        v._created_ms = now_ms();
+        v._tags = in._tags;
+        // Fast snapshot restore on for this snapshot in this zone: the
+        // backend copies it at its fast rate and keeps it `creating`
+        // until every block is there.
+        v._fast_restored = in._snapshot && read_records([&](const auto& sm) {
+                               return sm.fast_restore(in._snapshot->_id, v._zone).has_value();
+                           });
+        const auto put = _records.submit(put_volume_command{v});
+        if (!put || (*put != volume_record_status::ok && *put != volume_record_status::duplicate)) {
+            return unavailable();
+        }
+        if (auto e = _keys.provision(v._account, v._lineage, v._kms_key, ctx._principal)) {
+            (void)_records.submit(fail_volume_command{v._account, v._id});
+            return *e;
+        }
+        auto spec = spec_of(v._id, v._lineage, in._shape);
+        if (in._snapshot) {
+            spec._source = volume_source{._kind = volume_source::kind::snapshot,
+                                         ._id = in._snapshot->_id,
+                                         ._fast = v._fast_restored,
+                                         ._hydrate_mib_per_s = in._hydrate_mib_per_s};
+        }
+        const auto r = _backend.create(spec);
+        if (r != volume_refusal::none) {
+            (void)_records.submit(fail_volume_command{v._account, v._id});
+            return refusal_error(r, render_id(id_kind::volume, v._id));
+        }
+        return v;
     }
 
     // ---- CopyVolumes -------------------------------------------------------------
@@ -1772,22 +1863,36 @@ private:
         if (!v || v->_deleted_ms != 0) {
             return not_found(rendered);
         }
-        if (!v->_failed) {
-            const auto r = _backend.destroy(id);
-            if (r != volume_refusal::none && r != volume_refusal::unknown) {
-                return refusal_error(r, rendered);
-            }
-        }
-        const auto d = _records.submit(delete_volume_record_command{v->_account, id, now_ms()});
-        if (!d) {
+        const auto r = delete_record(*v);
+        if (r == volume_refusal::unavailable) {
             return unavailable();
         }
-        const auto in_use = read_records(
-            [&](const volume_record_state_machine& sm) { return sm.lineage_in_use(v->_lineage); });
-        if (!in_use) {
-            (void)_keys.retire(v->_account, v->_lineage);  // purge() retries a failure
+        if (r != volume_refusal::none) {
+            return refusal_error(r, rendered);
         }
         return std::string(aws_ec2::return_true);
+    }
+
+    /// DeleteVolume's steps: the backend's volume, the record, then the
+    /// lineage's key once nothing else uses it. `unavailable` when the
+    /// record group cannot commit.
+    auto delete_record(const volume_record& v) -> volume_refusal {
+        if (!v._failed) {
+            const auto r = _backend.destroy(v._id);
+            if (r != volume_refusal::none && r != volume_refusal::unknown) {
+                return r;
+            }
+        }
+        const auto d = _records.submit(delete_volume_record_command{v._account, v._id, now_ms()});
+        if (!d) {
+            return volume_refusal::unavailable;
+        }
+        const auto in_use = read_records(
+            [&](const volume_record_state_machine& sm) { return sm.lineage_in_use(v._lineage); });
+        if (!in_use) {
+            (void)_keys.retire(v._account, v._lineage);  // purge() retries a failure
+        }
+        return volume_refusal::none;
     }
 
     auto write_modification(aws_query::xml_writer& w, const volume_record& v,
@@ -2077,7 +2182,25 @@ private:
                 return v._snapshot == 0 ? std::vector<std::string>{}
                                         : std::vector{render_id(id_kind::snapshot, v._snapshot)};
             }
-            return {};  // attachment.*: none yet
+            if (n.starts_with("attachment.")) {
+                std::vector<std::string> out;
+                for (const auto& a : attachments(v)) {
+                    if (n == "attachment.attach-time") {
+                        out.push_back(aws_ec2::timestamp(std::chrono::system_clock::time_point(
+                            std::chrono::milliseconds(a._attached_ms))));
+                    } else if (n == "attachment.delete-on-termination") {
+                        out.emplace_back(a._delete_on_termination ? "true" : "false");
+                    } else if (n == "attachment.device") {
+                        out.push_back(a._device);
+                    } else if (n == "attachment.instance-id") {
+                        out.push_back(a._instance);
+                    } else if (n == "attachment.status") {
+                        out.push_back(a._status);
+                    }
+                }
+                return out;
+            }
+            return {};
         };
         return describe(ctx, p, "VolumeId", "volumeSet",
                         {"attachment.attach-time", "attachment.delete-on-termination",

@@ -315,7 +315,11 @@ BOOST_AUTO_TEST_CASE(older_snapshots_restore_without_the_newer_fields) {
     group_cluster g;
     g.run(register_cmd(s7));
     g.run(create_vm(1));
-    const auto v6 = g.leader.get_state();
+    const auto v7 = g.leader.get_state();
+    // Version 7 appended per reservation its volume functions: nothing
+    // with no reservations, so version 6 is the same bytes.
+    auto v6 = v7;
+    v6[0] = std::byte{6};
     // Version 6 appended, per server after the storage modes, the block
     // slot (u8) and function count (u16), and per reservation its block
     // functions (none here): 3 bytes before the storage policy's 7.
@@ -335,18 +339,18 @@ BOOST_AUTO_TEST_CASE(older_snapshots_restore_without_the_newer_fields) {
     v4[0] = std::byte{4};
     std::vector<std::byte> v3(v5.begin(), v5.end() - 22);
     v3[0] = std::byte{3};
-    for (const auto* old : {&v5, &v4, &v3}) {
+    for (const auto* old : {&v6, &v5, &v4, &v3}) {
         ec2::server_group_state_machine restored;
         restored.restore_from_snapshot(*old, 9);
-        BOOST_TEST((restored.get_state() == v6));
+        BOOST_TEST((restored.get_state() == v7));
         BOOST_TEST(!restored.storage_policy_now()._set);
     }
     ec2::server_group_state_machine restored;
     v3[0] = std::byte{2};
     BOOST_CHECK_THROW(restored.restore_from_snapshot(v3, 9), ec2::ec2_codec_error);
-    auto v7 = v6;
-    v7[0] = std::byte{7};
-    BOOST_CHECK_THROW(restored.restore_from_snapshot(v7, 9), ec2::ec2_codec_error);
+    auto v8 = v7;
+    v8[0] = std::byte{8};
+    BOOST_CHECK_THROW(restored.restore_from_snapshot(v8, 9), ec2::ec2_codec_error);
 }
 
 // ---- the relay ----------------------------------------------------------------

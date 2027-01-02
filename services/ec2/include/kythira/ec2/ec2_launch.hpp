@@ -73,6 +73,8 @@
 #include <kythira/ec2/ec2_signer.hpp>
 #include <kythira/ec2/ec2_workflows.hpp>
 
+#include <raft/block_volume_backend.hpp>
+
 #include "helm/mailbox.hpp"
 #include "proto/report.hpp"
 
@@ -113,6 +115,36 @@ struct launch_local {
 };
 
 /// What one instance's launch needs; the workflow's parameters.
+/// A network volume an instance has attached (EC2 task 13): a start
+/// attaches it again, a stop or termination retires its attachment, and a
+/// termination deletes it when it carries `DeleteOnTermination`.
+struct ebs_attachment {
+    std::uint64_t _volume = 0;
+    std::uint64_t _attachment = 0;
+    bool _delete_on_termination = false;
+    friend auto operator==(const ebs_attachment&, const ebs_attachment&) -> bool = default;
+};
+
+namespace detail {
+inline auto write_ebs(codec::writer& w, const std::vector<ebs_attachment>& v) -> void {
+    w.u32(static_cast<std::uint32_t>(v.size()));
+    for (const auto& e : v) {
+        w.u64(e._volume).u64(e._attachment).boolean(e._delete_on_termination);
+    }
+}
+inline auto read_ebs(codec::reader& r) -> std::vector<ebs_attachment> {
+    std::vector<ebs_attachment> out;
+    for (auto n = r.count(17); n > 0; --n) {
+        ebs_attachment e;
+        e._volume = r.u64();
+        e._attachment = r.u64();
+        e._delete_on_termination = r.boolean();
+        out.push_back(e);
+    }
+    return out;
+}
+}  // namespace detail
+
 struct launch_params {
     std::string _account{};
     std::uint64_t _vm_id = 0;
@@ -127,11 +159,14 @@ struct launch_params {
     bool _instance = false;
     bool _start = false;
     std::vector<launch_local> _locals{};
+    /// Network volumes a start attaches again (encoded last, only when
+    /// there are some).
+    std::vector<ebs_attachment> _ebs{};
     friend auto operator==(const launch_params&, const launch_params&) -> bool = default;
 };
 
 [[nodiscard]] inline auto encode_launch_params(const launch_params& p) -> std::vector<std::byte> {
-    const bool v2 = p._instance || p._start || !p._locals.empty();
+    const bool v2 = p._instance || p._start || !p._locals.empty() || !p._ebs.empty();
     codec::writer w;
     w.u8(v2 ? 2 : 1).str(p._account).u64(p._vm_id).u64(p._server);
     detail::write_path(w, p._path);
@@ -149,6 +184,9 @@ struct launch_params {
                 .u16(l._image_store)
                 .raw(l._image_name)
                 .boolean(l._create);
+        }
+        if (!p._ebs.empty()) {
+            detail::write_ebs(w, p._ebs);
         }
     }
     return w.take();
@@ -187,6 +225,9 @@ struct launch_params {
             l._create = r.boolean();
             p._locals.push_back(l);
         }
+        if (r.remaining() != 0) {
+            p._ebs = detail::read_ebs(r);
+        }
     }
     r.expect_end("launch params");
     return p;
@@ -206,6 +247,13 @@ struct launch_params {
     steps.emplace_back("create_vm");
     for (std::size_t i = 0; i < p._locals.size(); ++i) {
         steps.push_back("attach_volume/" + std::to_string(i));
+    }
+    for (std::size_t i = 0; i < p._ebs.size(); ++i) {
+        // The volume backend's attachment (a new generation), a storage
+        // function, then hull's attach.
+        steps.push_back("ebs_attach/" + std::to_string(i));
+        steps.push_back("ebs_claim/" + std::to_string(i));
+        steps.push_back("ebs_plug/" + std::to_string(i));
     }
     for (std::size_t i = 0; i < p._nics.size(); ++i) {
         steps.push_back("attach_nic/" + std::to_string(i));
@@ -240,6 +288,12 @@ struct launch_context {
     /// Whether workflow `id` has finished (or never existed).
     std::function<bool(const std::string& id)> _finished{};
     std::function<std::int64_t()> _now_ms{};
+    /// The volume backend, for network volumes' attachments (task 13).
+    block_volume_backend* _volumes = nullptr;
+    /// Deletes a network volume a termination takes with it (the volume
+    /// service's DeleteVolume, without its caller checks); true once done
+    /// or already gone.
+    std::function<bool(const std::string& account, std::uint64_t volume)> _delete_volume{};
 };
 
 /// EC2's state reason for a refused command.
@@ -424,6 +478,112 @@ protected:
         }
         return step_outcome::done();
     }
+
+    // ---- network volumes (task 13) ----------------------------------------------
+
+    /// The volume backend's attachment; its result is the generation.
+    auto backend_attach(const block_attach_spec& a) -> step_outcome {
+        if (_ctx._volumes == nullptr) {
+            return step_outcome::failed(std::string(k_reason_internal));
+        }
+        const auto g = _ctx._volumes->attach(a);
+        if (g) {
+            codec::writer w;
+            w.u32(*g);
+            return step_outcome::done(w.take());
+        }
+        // Unavailable: no leader yet. Busy: the volume is still being
+        // created or hydrated (a launch's new volumes).
+        if (g.error() == block_volume_refusal::unavailable ||
+            g.error() == block_volume_refusal::busy) {
+            return step_outcome::waiting();
+        }
+        return step_outcome::failed(std::string(k_reason_internal));
+    }
+
+    /// Retires an attachment; never fails (gone counts as done).
+    auto backend_detach(std::uint64_t volume, std::uint64_t attachment) -> step_outcome {
+        if (_ctx._volumes == nullptr) {
+            return step_outcome::done();
+        }
+        const auto r = _ctx._volumes->detach(volume, attachment);
+        if (r == block_volume_refusal::unavailable || r == block_volume_refusal::busy) {
+            return step_outcome::waiting();
+        }
+        return step_outcome::done();
+    }
+
+    auto claim(std::uint64_t server, const std::string& reservation, std::uint64_t volume)
+        -> step_outcome {
+        const auto r =
+            _ctx._propose(server, encode_command(claim_blk_command{server, reservation, volume}));
+        if (!r) {
+            return step_outcome::waiting();
+        }
+        const auto st = decode_server_result(*r)._status;
+        if (st == server_group_status::ok) {
+            return step_outcome::done();
+        }
+        return step_outcome::failed(st == server_group_status::insufficient
+                                        ? std::string(k_reason_capacity)
+                                        : std::string(k_reason_internal));
+    }
+
+    auto unclaim(std::uint64_t server, const std::string& reservation, std::uint64_t volume)
+        -> step_outcome {
+        const auto r =
+            _ctx._propose(server, encode_command(free_blk_command{server, reservation, volume}));
+        return r ? step_outcome::done() : step_outcome::waiting();
+    }
+
+    /// The storage function volume `volume` claimed in `reservation`.
+    auto volume_function(std::uint64_t server, const std::string& reservation, std::uint64_t volume)
+        -> std::optional<ak::helm::mailbox::DeviceRef> {
+        const auto rec = _ctx._read(server);
+        if (!rec) {
+            return std::nullopt;
+        }
+        const auto it = rec->_reservations.find(reservation);
+        if (it == rec->_reservations.end()) {
+            return std::nullopt;
+        }
+        const auto f = it->second._volume_functions.find(volume);
+        if (f == it->second._volume_functions.end()) {
+            return std::nullopt;
+        }
+        return ak::helm::mailbox::DeviceRef{.slot = rec->_blk_slot,
+                                            .type = ak::helm::mailbox::DeviceType::blk_fn,
+                                            .function = f->second};
+    }
+
+    /// hull's attach of a network volume through its claimed function.
+    auto plug(std::uint64_t server, const std::string& origin, const std::string& reservation,
+              std::uint64_t volume, std::uint64_t vm) -> step_outcome {
+        namespace mb = ak::helm::mailbox;
+        const auto fn = volume_function(server, reservation, volume);
+        if (!fn) {
+            return step_outcome::failed(std::string(k_reason_internal));
+        }
+        return command(
+            server, origin, mb::Type::attach_volume,
+            mb::encode_body(mb::AttachVolume{.volume_id = volume, .vm_id = vm, .device = *fn}));
+    }
+
+    /// Undoes `plug` (recorded as `forward`): a forced detach.
+    auto unplug(std::uint64_t server, const std::string& forward, const std::string& reservation,
+                std::uint64_t volume, std::uint64_t vm) -> step_outcome {
+        namespace mb = ak::helm::mailbox;
+        const auto fn = volume_function(server, reservation, volume);
+        if (!fn) {
+            return step_outcome::done();  // never claimed: nothing plugged
+        }
+        return undo(server, forward, mb::Type::detach_volume,
+                    mb::encode_body(mb::DetachVolume{.volume_id = volume,
+                                                     .vm_id = vm,
+                                                     .device = *fn,
+                                                     .timeout_s = 30,
+                                                     .policy = mb::DetachPolicy::force}));
+    }
 };
 
 class launch_definition final : public workflow_definition, private server_steps {
@@ -470,6 +630,21 @@ public:
                 p._server, origin(wf, step), mb::Type::attach_volume,
                 mb::encode_body(mb::AttachVolume{
                     .volume_id = p._locals[n]._volume_id, .vm_id = p._vm_id, .device = *fn}));
+        }
+        if (name.starts_with("ebs_")) {
+            const auto n = index_of(name);
+            if (n >= p._ebs.size()) {
+                return step_outcome::failed(std::string(k_reason_internal));
+            }
+            const auto& e = p._ebs[n];
+            if (name.starts_with("ebs_attach/")) {
+                return backend_attach(
+                    {._volume = e._volume, ._attachment = e._attachment, ._server = p._server});
+            }
+            if (name.starts_with("ebs_claim/")) {
+                return claim(p._server, wf._id, e._volume);
+            }
+            return plug(p._server, origin(wf, step), wf._id, e._volume, p._vm_id);
         }
         if (name.starts_with("attach_nic/")) {
             const auto body = attach_body(wf, p, index_of(name));
@@ -528,6 +703,20 @@ public:
                                                          .device = *fn,
                                                          .timeout_s = 30,
                                                          .policy = mb::DetachPolicy::force}));
+        }
+        if (name.starts_with("ebs_")) {
+            const auto n = index_of(name);
+            if (n >= p._ebs.size()) {
+                return step_outcome::done();
+            }
+            const auto& e = p._ebs[n];
+            if (name.starts_with("ebs_attach/")) {
+                return backend_detach(e._volume, e._attachment);
+            }
+            if (name.starts_with("ebs_claim/")) {
+                return unclaim(p._server, wf._id, e._volume);
+            }
+            return unplug(p._server, origin(wf, step), wf._id, e._volume, p._vm_id);
         }
         if (name.starts_with("attach_nic/")) {
             const auto fn = nic_function(wf, index_of(name));
@@ -673,6 +862,9 @@ struct lifecycle_params {
     std::vector<std::uint64_t> _locals{};  ///< local volumes (deleted by a termination)
     bool _terminate = false;
     std::string _reason{};  ///< the state reason the record ends with
+    /// Network volumes whose attachments it retires (encoded last, only
+    /// when there are some).
+    std::vector<ebs_attachment> _ebs{};
     friend auto operator==(const lifecycle_params&, const lifecycle_params&) -> bool = default;
 };
 
@@ -685,6 +877,9 @@ struct lifecycle_params {
         w.u64(v);
     }
     w.boolean(p._terminate).str(p._reason);
+    if (!p._ebs.empty()) {
+        detail::write_ebs(w, p._ebs);
+    }
     return w.take();
 }
 
@@ -704,15 +899,28 @@ struct lifecycle_params {
     }
     p._terminate = r.boolean();
     p._reason = r.str();
+    if (r.remaining() != 0) {
+        p._ebs = detail::read_ebs(r);
+    }
     r.expect_end("lifecycle params");
     return p;
 }
 
 [[nodiscard]] inline auto lifecycle_steps(const lifecycle_params& p) -> std::vector<std::string> {
     std::vector<std::string> steps{"wait", "destroy_vm"};
+    // Every network volume's attachment retires with the VM (Requirement
+    // 7.4: before the instance can start anywhere else).
+    for (std::size_t i = 0; i < p._ebs.size(); ++i) {
+        steps.push_back("retire/" + std::to_string(i));
+    }
     if (p._terminate) {
         for (std::size_t i = 0; i < p._locals.size(); ++i) {
             steps.push_back("delete_volume/" + std::to_string(i));
+        }
+        for (std::size_t i = 0; i < p._ebs.size(); ++i) {
+            if (p._ebs[i]._delete_on_termination) {
+                steps.push_back("delete_ebs/" + std::to_string(i));
+            }
         }
     }
     steps.emplace_back("release");
@@ -744,6 +952,20 @@ public:
             return attempt(p._server, origin(wf, step), mb::Type::destroy_vm,
                            mb::encode_body(mb::DestroyVm{.vm_id = p._instance,
                                                          .persist_volumes = !p._terminate}));
+        }
+        if (name.starts_with("retire/") || name.starts_with("delete_ebs/")) {
+            const auto n = index_of(name);
+            if (n >= p._ebs.size()) {
+                return step_outcome::done();
+            }
+            if (name.starts_with("retire/")) {
+                return backend_detach(p._ebs[n]._volume, p._ebs[n]._attachment);
+            }
+            if (!_ctx._delete_volume) {
+                return step_outcome::done();
+            }
+            return _ctx._delete_volume(p._account, p._ebs[n]._volume) ? step_outcome::done()
+                                                                      : step_outcome::waiting();
         }
         if (name.starts_with("delete_volume/")) {
             const auto n = index_of(name);
@@ -780,6 +1002,159 @@ private:
         }
         return move(p._account, p._instance, phases(instance_phase::stopping),
                     instance_phase::stopped, p._reason);
+    }
+};
+
+// ---- AttachVolume and DetachVolume (task 13) -------------------------------------
+
+inline constexpr std::string_view k_attach_kind = "attach";
+inline constexpr std::string_view k_detach_kind = "detach";
+
+/// One network volume's attachment to a running instance, or its detach.
+struct volume_attach_params {
+    std::string _account{};
+    std::uint64_t _instance = 0;  ///< also the VM ID
+    std::uint64_t _server = 0;
+    std::string _reservation{};  ///< the placement workflow's ID
+    instance_device _device{};   ///< name, volume, size, attachment ID, DeleteOnTermination
+    friend auto operator==(const volume_attach_params&, const volume_attach_params&)
+        -> bool = default;
+};
+
+[[nodiscard]] inline auto encode_volume_attach_params(const volume_attach_params& p)
+    -> std::vector<std::byte> {
+    codec::writer w;
+    w.u8(1).str(p._account).u64(p._instance).u64(p._server).str(p._reservation);
+    instance_codec::put_device(w, p._device);
+    return w.take();
+}
+
+[[nodiscard]] inline auto decode_volume_attach_params(std::span<const std::byte> bytes)
+    -> volume_attach_params {
+    codec::reader r(bytes);
+    if (r.u8() != 1) {
+        throw ec2_codec_error("ec2 codec: unknown volume attach params version");
+    }
+    volume_attach_params p;
+    p._account = r.str();
+    p._instance = r.u64();
+    p._server = r.u64();
+    p._reservation = r.str();
+    p._device = instance_codec::get_device(r);
+    r.expect_end("volume attach params");
+    return p;
+}
+
+/// `attach`: the record shows the device `attaching`, the backend's
+/// attachment, a storage function, hull's attach, then `attached`; a
+/// failure undoes them in reverse and the device goes from the record.
+[[nodiscard]] inline auto attach_steps() -> std::vector<std::string> {
+    return {"record", "backend", "claim", "plug", "attached"};
+}
+/// `detach`: `detaching`, hull's detach, the attachment retired, the
+/// function given back, the device gone from the record. None fails.
+[[nodiscard]] inline auto detach_steps() -> std::vector<std::string> {
+    return {"detaching", "unplug", "retire", "unclaim", "remove"};
+}
+
+class volume_attach_definition final : public workflow_definition, private server_steps {
+public:
+    explicit volume_attach_definition(launch_context ctx) : server_steps{std::move(ctx)} {}
+
+    [[nodiscard]] auto run(const workflow_record& wf, std::uint32_t step) -> step_outcome override {
+        const auto p = decode_volume_attach_params(wf._params);
+        const auto& name = wf._steps[step]._name;
+        const auto volume = p._device._volume_id;
+        if (wf._kind == k_attach_kind) {
+            if (name == "record" || name == "attached") {
+                auto d = p._device;
+                d._state = name == "record" ? device_state::attaching : device_state::attached;
+                return set(p, d, false, name == "record");
+            }
+            if (name == "backend") {
+                return backend_attach({._volume = volume,
+                                       ._attachment = p._device._attachment_id,
+                                       ._server = p._server});
+            }
+            if (name == "claim") {
+                return claim(p._server, p._reservation, volume);
+            }
+            if (name == "plug") {
+                return plug(p._server, origin(wf, step), p._reservation, volume, p._instance);
+            }
+            return step_outcome::done();
+        }
+        if (name == "detaching") {
+            auto d = p._device;
+            d._state = device_state::detaching;
+            return set(p, d, false, false);
+        }
+        if (name == "unplug") {
+            namespace mb = ak::helm::mailbox;
+            const auto fn = volume_function(p._server, p._reservation, volume);
+            if (!fn) {
+                return step_outcome::done();
+            }
+            return attempt(p._server, origin(wf, step), mb::Type::detach_volume,
+                           mb::encode_body(mb::DetachVolume{.volume_id = volume,
+                                                            .vm_id = p._instance,
+                                                            .device = *fn,
+                                                            .timeout_s = 30,
+                                                            .policy = mb::DetachPolicy::force}));
+        }
+        if (name == "retire") {
+            return backend_detach(volume, p._device._attachment_id);
+        }
+        if (name == "unclaim") {
+            return unclaim(p._server, p._reservation, volume);
+        }
+        if (name == "remove") {
+            return set(p, p._device, true, false);
+        }
+        return step_outcome::done();
+    }
+
+    [[nodiscard]] auto compensate(const workflow_record& wf, std::uint32_t step)
+        -> step_outcome override {
+        const auto p = decode_volume_attach_params(wf._params);
+        const auto& name = wf._steps[step]._name;
+        const auto volume = p._device._volume_id;
+        if (wf._kind != k_attach_kind) {
+            return step_outcome::done();  // no detach step fails
+        }
+        if (name == "record") {
+            return set(p, p._device, true, false);
+        }
+        if (name == "backend") {
+            return backend_detach(volume, p._device._attachment_id);
+        }
+        if (name == "claim") {
+            return unclaim(p._server, p._reservation, volume);
+        }
+        if (name == "plug") {
+            return unplug(p._server, origin(wf, step), p._reservation, volume, p._instance);
+        }
+        return step_outcome::done();
+    }
+
+private:
+    /// Puts (or removes) the device in the record. The first step of an
+    /// attach fails when the record refuses it (the name taken meanwhile,
+    /// the instance gone); every other change is done once answered.
+    auto set(const volume_attach_params& p, const instance_device& d, bool remove, bool first)
+        -> step_outcome {
+        if (!_ctx._instances) {
+            return step_outcome::done();
+        }
+        const auto r = _ctx._instances(set_device_command{
+            ._account = p._account, ._id = p._instance, ._device = d, ._remove = remove});
+        if (!r) {
+            return step_outcome::waiting();
+        }
+        if (first && *r != instance_status::ok) {
+            return step_outcome::failed(std::string(k_reason_internal));
+        }
+        return step_outcome::done();
     }
 };
 

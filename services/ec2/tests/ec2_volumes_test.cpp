@@ -669,3 +669,70 @@ BOOST_AUTO_TEST_CASE(record_group_round_trips) {
     BOOST_TEST(st(ec2::purge_volumes_command{1000 + ec2::k_deleted_shown_ms + 1}, 15) == 0);
     BOOST_TEST(sm.volumes().empty());
 }
+
+BOOST_FIXTURE_TEST_CASE(attachments_come_from_the_instance_records, fixture) {
+    const auto id = make();
+    const auto other = make();
+    BOOST_TEST(element(ok("Action=DescribeVolumes&VolumeId.1=" + id), "attachmentSet").empty());
+    svc.set_attachments([&](std::string_view account, std::uint64_t v) {
+        std::vector<ec2::volume_attachment_view> out;
+        if (account == "111122223333" && v == id_of(id)) {
+            out.push_back({._instance = "i-0000000000000000a",
+                           ._device = "/dev/sdf",
+                           ._status = "attached",
+                           ._attached_ms = 1000,
+                           ._delete_on_termination = false});
+        }
+        return out;
+    });
+    const auto d = ok("Action=DescribeVolumes&VolumeId.1=" + id);
+    const auto set = element(d, "attachmentSet");
+    BOOST_TEST(element(set, "instanceId") == "i-0000000000000000a");
+    BOOST_TEST(element(set, "device") == "/dev/sdf");
+    BOOST_TEST(element(set, "status") == "attached");
+    BOOST_TEST(element(set, "volumeId") == id);
+    BOOST_TEST(element(set, "deleteOnTermination") == "false");
+    const auto f =
+        ok("Action=DescribeVolumes&Filter.1.Name=attachment.instance-id"
+           "&Filter.1.Value.1=i-0000000000000000a");
+    BOOST_TEST(f.find(id) != std::string::npos);
+    BOOST_TEST(f.find(other) == std::string::npos);
+    const auto g =
+        ok("Action=DescribeVolumes&Filter.1.Name=attachment.status"
+           "&Filter.1.Value.1=attached");
+    BOOST_TEST(g.find(other) == std::string::npos);
+}
+
+BOOST_FIXTURE_TEST_CASE(launches_create_and_delete_through_the_service, fixture) {
+    ec2::call_context ctx;
+    ctx._principal.account = "111122223333";
+    ctx._region = "us-east-1";
+    ctx._partition = "aws";
+    ctx._operation = "RunInstances";
+    const auto made = svc.create_for_instance(
+        ctx, kythira::aws_ec2::params({{"AvailabilityZone", "us-east-1a"},
+                                       {"Size", "12"},
+                                       {"VolumeType", "gp3"},
+                                       {"TagSpecification.1.ResourceType", "volume"},
+                                       {"TagSpecification.1.Tag.1.Key", "team"},
+                                       {"TagSpecification.1.Tag.1.Value", "db"}}));
+    BOOST_REQUIRE(made.has_value());
+    BOOST_TEST(made->_size_gib == 12U);
+    BOOST_TEST(backend._specs.contains(made->_id));
+    BOOST_TEST(svc.live_volume("111122223333", made->_id).has_value());
+    BOOST_TEST(!svc.live_volume("444455556666", made->_id).has_value());
+    const auto id = ec2::render_id(ec2::id_kind::volume, made->_id);
+    const auto d = ok("Action=DescribeVolumes&VolumeId.1=" + id);
+    BOOST_TEST(element(d, "value") == "db");
+    // CreateVolume's rules apply.
+    const auto bad = svc.create_for_instance(
+        ctx, kythira::aws_ec2::params({{"AvailabilityZone", "us-east-1a"}}));
+    BOOST_TEST(!bad.has_value());
+    // Attached: the backend refuses, the call says to try again.
+    backend._next = ec2::volume_refusal::attached;
+    BOOST_TEST(!svc.delete_for_instance("111122223333", made->_id));
+    BOOST_TEST(svc.delete_for_instance("111122223333", made->_id));
+    BOOST_TEST(!svc.live_volume("111122223333", made->_id).has_value());
+    BOOST_TEST(svc.delete_for_instance("111122223333", made->_id));  // gone: done
+    BOOST_TEST(svc.delete_for_instance("111122223333", 0x424242));   // never was
+}
