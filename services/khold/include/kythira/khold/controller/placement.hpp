@@ -254,6 +254,9 @@ public:
         const auto it = _servers.find(id);
         return it == _servers.end() ? nullptr : &it->second;
     }
+    [[nodiscard]] auto servers() const -> const std::map<std::uint64_t, StorageServer>& {
+        return _servers;
+    }
     [[nodiscard]] auto pool() const -> const PoolPolicy& { return _pool; }
 
     // Reserved bytes on a drive, and a server's reserved leader budget

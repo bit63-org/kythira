@@ -59,6 +59,17 @@
 //
 // The leader must have applied everything committed before
 // take_leadership (Raft's no-op of the new term).
+//
+// ### Recovery mode (az-cold-start task 12b)
+//
+// take_leadership starts the controller's recovery mode from the host's
+// link evidence (set_links: whether a server is linked now, as the EC2
+// data layer's server group says), so a leader that starts while much of
+// the fleet is still booting holds back its replacements until the fleet
+// has reported (controller.hpp, "Recovery mode"). It is the leader's:
+// nothing of it is committed, a rebuild after a failed commit keeps it,
+// and a new leader judges afresh. Its entries and exits go to the
+// set_recovery_events callback as they happen.
 
 #include <kythira/khold/controller/controller.hpp>
 #include <kythira/khold/controller/controller_records.hpp>
@@ -136,7 +147,24 @@ public:
 
     // ---- leadership ------------------------------------------------------
 
-    auto take_leadership(time now) -> bool override { return rebuild(now); }
+    auto take_leadership(time now) -> bool override {
+        if (!rebuild(now)) {
+            return false;
+        }
+        _controller->start_recovery(now, _linked);
+        forward_recovery_events();
+        return true;
+    }
+
+    // Whether a server is linked now: recovery mode's evidence at each
+    // take_leadership. Unset, every server counts as linked.
+    auto set_links(std::function<bool(std::uint64_t)> linked) -> void {
+        _linked = std::move(linked);
+    }
+    // Gets recovery mode's entries and exits (Requirement 7.5).
+    auto set_recovery_events(std::function<void(const RecoveryEvent&)> sink) -> void {
+        _on_recovery = std::move(sink);
+    }
     auto step_down() -> void override {
         _controller.reset();
         _inventory.reset();
@@ -440,7 +468,9 @@ private:
             return std::unexpected(HostedFailure::of(HostedFailureKind::not_leader));
         }
         auto result = f(*_controller);
-        if (!settle(now)) {
+        const bool settled = settle(now);
+        forward_recovery_events();
+        if (!settled) {
             return std::unexpected(failed());
         }
         if (!result) {
@@ -513,8 +543,24 @@ private:
         }
     }
 
+    auto forward_recovery_events() -> void {
+        if (!_controller) {
+            return;
+        }
+        for (const auto& e : _controller->take_recovery_events()) {
+            if (_on_recovery) {
+                _on_recovery(e);
+            }
+        }
+    }
+
     auto rebuild(time now) -> bool {
         _now = now;
+        // Within one leadership (a failed commit) recovery mode carries on.
+        std::optional<RecoveryCarry> carry;
+        if (_controller) {
+            carry = _controller->recovery_carry();
+        }
         step_down();
         auto view = _read();
         if (!view) {
@@ -535,6 +581,9 @@ private:
         }
         _controller.emplace(_buffer, *_inventory, _options);
         _controller->restore(state->controller);
+        if (carry) {
+            _controller->carry_recovery(std::move(*carry));
+        }
         _committed = std::move(*view);
         return true;
     }
@@ -552,6 +601,8 @@ private:
     std::optional<Controller> _controller;
     kythira::record_view _committed;
     time _now{0};
+    std::function<bool(std::uint64_t)> _linked;
+    std::function<void(const RecoveryEvent&)> _on_recovery;
 };
 
 }  // namespace kythira::khold::controller

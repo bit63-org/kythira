@@ -616,7 +616,7 @@ public:
         // only when a class uses it: an idle controller would still rebuild
         // on every takeover.
         if (_options._volume_backends.uses(e::volume_backend_kind::khold)) {
-            _khold = std::make_unique<ec2_khold>(volume, *_volume_sink, now);
+            _khold = std::make_unique<ec2_khold>(volume, servers, *_volume_sink, now);
             khold = &_khold->backend();
         }
 #endif
@@ -789,6 +789,29 @@ public:
             out.push_back({"khold_volume_deleted_deferred",
                            static_cast<double>(_khold->transport().deleted()),
                            {}});
+            // Recovery mode (az-cold-start task 12b, Requirement 7.5).
+            out.push_back(
+                {"khold_recovery_entries", static_cast<double>(_khold->recovery_entries()), {}});
+            out.push_back(
+                {"khold_recovery_exits", static_cast<double>(_khold->recovery_exits()), {}});
+            std::optional<kc::RecoveryStatus> recovery;
+            (void)_volume_host->with_khold([&](kythira::hosted_block_volume_backend::time /*now*/) {
+                recovery = _khold->recovery();
+            });
+            if (recovery) {
+                out.push_back({"khold_recovery_active", recovery->mode.active ? 1.0 : 0.0, {}});
+                out.push_back({"khold_recovery_servers_in_service",
+                               static_cast<double>(recovery->mode.in_service),
+                               {}});
+                out.push_back({"khold_recovery_servers_reported",
+                               static_cast<double>(recovery->mode.reported),
+                               {}});
+                out.push_back({"khold_recovery_servers_silent",
+                               static_cast<double>(recovery->silent.size()),
+                               {}});
+                out.push_back(
+                    {"khold_recovery_replacements_held", static_cast<double>(recovery->held), {}});
+            }
         }
 #endif
         if (_link_backend) {
