@@ -4,8 +4,8 @@
 # The fleet-cells spec's tests (.kiro/specs/fleet-cells/). Entered from
 # ../tests/CMakeLists.txt, so kythira_ec2_test and _ec2_dir are defined.
 # Keeping the spec's tests here leaves tests/CMakeLists.txt to the open EC2
-# PRs. Only the cell key test needs antikythera's codecs; the others run on
-# every toolchain.
+# PRs. Only the cell key test needs antikythera's codecs, and only the CA
+# test needs the certificate_authority library.
 
 # Tasks 1 and 2, Requirements 1.1, 1.2, 1.5, 2.2: role sets, group
 # scope, cell-scoped group IDs, the cell directory (with a property test
@@ -35,4 +35,15 @@ kythira_ec2_test(ec2_cell_router_test "${_ec2_dir}tests/ec2_cell_router_test.cpp
 if(KYTHIRA_EC2_FLEET)
     kythira_ec2_test(ec2_cell_keys_test "${_ec2_dir}tests/ec2_cell_keys_test.cpp")
     target_link_libraries(ec2_cell_keys_test PRIVATE kythira_ec2_fleet)
+endif()
+
+# Task 4, CA half, Requirements 6.1-6.4: a regional root issuing an
+# intermediate per cell and purpose, verifiers refusing another cell's
+# storage roles and accepting its VTEPs, leaf lifetimes and renewal, and
+# storage role key rotation. It issues real chains, so it needs the CA.
+if(TARGET certificate_authority)
+    kythira_ec2_test(ec2_cell_ca_test "${_ec2_dir}tests/ec2_cell_ca_test.cpp")
+    target_link_libraries(ec2_cell_ca_test PRIVATE certificate_authority)
+else()
+    message(STATUS "ec2_cell_ca_test: skipped (needs certificate_authority)")
 endif()
