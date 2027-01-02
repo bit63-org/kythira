@@ -196,6 +196,14 @@ if(KYTHIRA_EC2_FLEET)
     kythira_ec2_test(ec2_workflow_test ec2_workflow_test.cpp)
     target_link_libraries(ec2_workflow_test PRIVATE kythira_ec2_fleet)
 
+    # Task 13, Requirements 7.1-7.4 and 14.1: RunInstances, Stop-, Start-
+    # and TerminateInstances through the front end, the launch and
+    # lifecycle workflows on simulated helms (compensation, the sweep
+    # that starts a lost workflow, interfaces cleaned up), and the
+    # server group's storage functions.
+    kythira_ec2_test(ec2_instance_lifecycle_test ec2_instance_lifecycle_test.cpp)
+    target_link_libraries(ec2_instance_lifecycle_test PRIVATE kythira_ec2_fleet)
+
     # Task 9, Requirements 9.3-9.5 and 16.2: the volume group's committed
     # state, the adapter around antikythera's volume master (decisions
     # committed before release, lost and stale commits, the lease rule

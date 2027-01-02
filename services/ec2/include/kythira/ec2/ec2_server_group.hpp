@@ -296,6 +296,9 @@ struct reservation {
     std::uint32_t _vcpus = 0;
     std::uint32_t _pages_1g = 0;
     std::vector<std::uint16_t> _nic_functions{};  ///< on the server's NIC slot
+    /// Storage (blk_fn) functions on the server's block slot, one per
+    /// volume the instance attaches (EC2 task 13).
+    std::vector<std::uint16_t> _blk_functions{};
     friend auto operator==(const reservation&, const reservation&) -> bool = default;
 };
 
@@ -336,6 +339,8 @@ struct server_record {
     std::vector<std::string> _storage_addresses{};
     std::uint8_t _nic_slot = 0;        ///< backplane slot of the NIC VFs
     std::uint16_t _nic_functions = 0;  ///< VFs on it placement may hand out
+    std::uint8_t _blk_slot = 0;        ///< backplane slot of the storage functions
+    std::uint16_t _blk_functions = 0;  ///< blk_fn functions placement may hand out
     server_status _status = server_status::registered;
     // link
     bool _connected = false;
@@ -466,6 +471,11 @@ struct register_server_command {
     std::vector<std::string> _storage_addresses{};
     std::uint8_t _nic_slot = 0;
     std::uint16_t _nic_functions = 0;
+    /// The storage functions volumes attach through (EC2 task 13). Encoded
+    /// last and only when there are some, so a register without them
+    /// encodes as before.
+    std::uint8_t _blk_slot = 0;
+    std::uint16_t _blk_functions = 0;
 };
 struct link_up_command {
     std::uint64_t _server_id = 0;
@@ -546,6 +556,7 @@ struct reserve_command {
     std::uint32_t _vcpus = 0;
     std::uint32_t _pages_1g = 0;
     std::uint16_t _nics = 0;
+    std::uint16_t _blks = 0;  ///< storage functions; encoded last, only when non-zero
 };
 struct release_command {
     std::uint64_t _server_id = 0;
@@ -626,7 +637,7 @@ struct server_group_result {
 }
 
 inline constexpr std::uint8_t k_server_command_version = 1;
-inline constexpr std::uint8_t k_server_snapshot_version = 5;
+inline constexpr std::uint8_t k_server_snapshot_version = 6;
 /// The oldest snapshot `restore_from_snapshot` still reads: version 3 has
 /// no identity or service VM reports (task 16b), which restore empty;
 /// version 4 has no storage acceptance, which restores as no policy set
@@ -713,6 +724,9 @@ inline auto read_policy(codec::reader& r) -> storage_policy {
                 detail::write_domain(w, v._domain);
                 detail::write_strings(w, v._storage_addresses);
                 w.u8(v._nic_slot).u16(v._nic_functions);
+                if (v._blk_functions != 0) {
+                    w.u8(v._blk_slot).u16(v._blk_functions);
+                }
             } else if constexpr (std::is_same_v<T, link_up_command>) {
                 w.u64(v._server_id).u64(v._boot_id).i64(v._now_ms);
             } else if constexpr (std::is_same_v<T, link_down_command>) {
@@ -749,6 +763,9 @@ inline auto read_policy(codec::reader& r) -> storage_policy {
             } else if constexpr (std::is_same_v<T, reserve_command>) {
                 w.u64(v._server_id).str(v._id).str(v._account).u64(v._vm_id).u32(v._vcpus);
                 w.u32(v._pages_1g).u16(v._nics);
+                if (v._blks != 0) {
+                    w.u16(v._blks);
+                }
             } else if constexpr (std::is_same_v<T, release_command>) {
                 w.u64(v._server_id).str(v._id);
             } else if constexpr (std::is_same_v<T, drop_frames_command>) {
@@ -778,6 +795,10 @@ inline auto read_policy(codec::reader& r) -> storage_policy {
             c._storage_addresses = detail::read_strings(r);
             c._nic_slot = r.u8();
             c._nic_functions = r.u16();
+            if (r.remaining() != 0) {
+                c._blk_slot = r.u8();
+                c._blk_functions = r.u16();
+            }
             out = std::move(c);
             break;
         }
@@ -880,6 +901,9 @@ inline auto read_policy(codec::reader& r) -> storage_policy {
             c._vcpus = r.u32();
             c._pages_1g = r.u32();
             c._nics = r.u16();
+            if (r.remaining() != 0) {
+                c._blks = r.u16();
+            }
             out = std::move(c);
             break;
         }
@@ -1000,8 +1024,10 @@ inline auto read_policy(codec::reader& r) -> storage_policy {
     std::int64_t cores = inv.cores_free;
     std::int64_t pages = inv.pages_1g_free;
     std::size_t nics = 0;
+    std::size_t blks = 0;
     for (const auto& [id, r] : s._reservations) {
         nics += r._nic_functions.size();
+        blks += r._blk_functions.size();
         if (!running.contains(r._vm_id)) {
             cores -= r._vcpus;
             pages -= r._pages_1g;
@@ -1011,6 +1037,8 @@ inline auto read_policy(codec::reader& r) -> storage_policy {
     c._free_pages_1g = static_cast<std::uint32_t>(std::max<std::int64_t>(pages, 0));
     c._free_nics =
         nics >= s._nic_functions ? 0U : static_cast<std::uint32_t>(s._nic_functions - nics);
+    c._free_blks =
+        blks >= s._blk_functions ? 0U : static_cast<std::uint32_t>(s._blk_functions - blks);
     return c;
 }
 
@@ -1103,6 +1131,15 @@ public:
                 w.bytes(rep);
             }
             w.boolean(s._admitted).u8(s._refused).u8(s._cordoned);
+            // Version 6: the storage functions, then each reservation's, in
+            // the order the reservations were written.
+            w.u8(s._blk_slot).u16(s._blk_functions);
+            for (const auto& [rid, res] : s._reservations) {
+                w.u32(static_cast<std::uint32_t>(res._blk_functions.size()));
+                for (const auto f : res._blk_functions) {
+                    w.u16(f);
+                }
+            }
         }
         detail::write_policy(w, _policy);
         w.u32(static_cast<std::uint32_t>(_policy_changes.size()));
@@ -1236,6 +1273,15 @@ public:
                     throw ec2_codec_error("ec2 codec: unknown storage mode in a server record");
                 }
             }
+            if (version >= 6) {
+                s._blk_slot = r.u8();
+                s._blk_functions = r.u16();
+                for (auto& [rid, res] : s._reservations) {
+                    for (auto f = r.count(2); f > 0; --f) {
+                        res._blk_functions.push_back(r.u16());
+                    }
+                }
+            }
             const auto id = s._server_id;
             servers.emplace(id, std::move(s));
         }
@@ -1323,6 +1369,8 @@ private:
         s._storage_addresses = c._storage_addresses;
         s._nic_slot = c._nic_slot;
         s._nic_functions = c._nic_functions;
+        s._blk_slot = c._blk_slot;
+        s._blk_functions = c._blk_functions;
         return {};
     }
 
@@ -1752,12 +1800,14 @@ private:
         }
         const auto cap = capacity_of(*s);
         if (cap._free_cores < c._vcpus || cap._free_pages_1g < c._pages_1g ||
-            cap._free_nics < c._nics) {
+            cap._free_nics < c._nics || cap._free_blks < c._blks) {
             return {._status = server_group_status::insufficient};
         }
         std::set<std::uint16_t> held;
+        std::set<std::uint16_t> held_blk;
         for (const auto& [id, r] : s->_reservations) {
             held.insert(r._nic_functions.begin(), r._nic_functions.end());
+            held_blk.insert(r._blk_functions.begin(), r._blk_functions.end());
         }
         reservation r{._account = c._account,
                       ._vm_id = c._vm_id,
@@ -1766,6 +1816,11 @@ private:
         for (std::uint16_t f = 0; f < s->_nic_functions && r._nic_functions.size() < c._nics; ++f) {
             if (!held.contains(f)) {
                 r._nic_functions.push_back(f);
+            }
+        }
+        for (std::uint16_t f = 0; f < s->_blk_functions && r._blk_functions.size() < c._blks; ++f) {
+            if (!held_blk.contains(f)) {
+                r._blk_functions.push_back(f);
             }
         }
         s->_reservations[c._id] = std::move(r);

@@ -349,6 +349,7 @@ struct placement_candidate {
     std::uint32_t _free_cores = 0;
     std::uint32_t _free_pages_1g = 0;
     std::uint32_t _free_nics = 0;
+    std::uint32_t _free_blks = 0;  ///< storage functions (volume attachments)
 };
 
 struct placement_request {
@@ -358,6 +359,7 @@ struct placement_request {
     std::uint32_t _vcpus = 1;
     std::uint32_t _pages_1g = 0;
     std::uint32_t _nics = 1;
+    std::uint32_t _blks = 0;                        ///< storage functions each instance needs
     std::optional<std::uint64_t> _pinned_server{};  ///< a local volume's server
 };
 
@@ -396,7 +398,7 @@ struct placement_choice {
                 continue;
             }
             if (c._free_cores < req._vcpus || c._free_pages_1g < req._pages_1g ||
-                c._free_nics < req._nics) {
+                c._free_nics < req._nics || c._free_blks < req._blks) {
                 continue;
             }
             const auto& p = paths[k];
@@ -419,6 +421,7 @@ struct placement_choice {
         c._free_cores -= req._vcpus;
         c._free_pages_1g -= req._pages_1g;
         c._free_nics -= req._nics;
+        c._free_blks -= req._blks;
         seen.add(paths[*best]);  // the call's own placements count at once
         out._servers.push_back(c._server);
         out._paths.push_back(paths[*best]);

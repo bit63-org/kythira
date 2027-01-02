@@ -602,6 +602,27 @@ is one PR unless noted.
     creates instances yet: the launch, stop, start and terminate
     workflows come next, and `ec2_node` serves none of it until it hosts
     the instance group (kind 6, parts 20 and 21).
+  - Part done (January 1, 2027): `RunInstances`, `StopInstances`,
+    `StartInstances` and `TerminateInstances`
+    (`ec2_instance_lifecycle.hpp`, built with `KYTHIRA_EC2_FLEET`).
+    RunInstances validates everything, places (MinCount that does not
+    fit makes nothing), creates each primary interface (in the default
+    VPC's subnet for the zone when no subnet is named), commits the
+    records `pending`, attaches the interfaces and starts one launch
+    workflow per instance: reserve (now with the server's storage
+    functions, server group snapshot v6), create the local root from the
+    image's manifest, create the VM, attach, then `running`; a failure
+    compensates in reverse and leaves the record `terminated` with EC2's
+    reason. Stop, start and terminate move the record first, then run a
+    lifecycle workflow (wait for the launch, destroy the VM, delete local
+    volumes on terminate, release). A start returns to the server its
+    local root is on (Requirement 7.4), so instance-store roots can stop,
+    a deliberate difference from EC2. The leader's sweep (`resume`)
+    starts any workflow a record names that the group lacks and cleans
+    up terminated instances' interfaces. Snapshot roots, block device
+    mappings, security groups and existing interfaces at launch answer
+    UnsupportedOperation until parts 4 and 5. Tested by
+    `ec2_instance_lifecycle_test`.
 
 - [ ] 13a. Hydration and local ↔ network conversion
   - Per-replica `total_bytes` / `hydrated_bytes` from `replica_status`

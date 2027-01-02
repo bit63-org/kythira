@@ -6,19 +6,33 @@
 /// @file ec2_launch.hpp
 /// @brief The launch workflow and the placement call that starts it
 ///        (`.kiro/specs/ec2-compatible-api/` task 7; Requirements 7.1,
-///        7.2, 7a and 16.4). Task 13's `RunInstances` adds the instance
-///        record, the root volume and the API shapes on top.
+///        7.2, 7a and 16.4), and the instance lifecycle workflows task 13
+///        adds on top: launches and starts that move an instance record,
+///        local volumes, stops and terminations (Requirements 7.1, 7.3,
+///        7.4).
 ///
 /// ### Steps (controller-interface Requirement 6.1's order)
 ///
+/// 0. `instance` (with an instance record): nothing to do; its
+///    compensation, the last to run, moves the record: a failed launch
+///    leaves the instance `terminated`, a failed start leaves it
+///    `stopped`, with the workflow's state reason.
 /// 1. `reserve`: the reservation in the server's group, keyed by the
 ///    workflow ID, then the footprint delta (best effort: the footprint is
 ///    derived state). Refused for capacity:
 ///    `Server.InsufficientInstanceCapacity`.
-/// 2. `create_vm`: `CREATE_VM` through the server's outbox, done when its
+/// 2. `create_volume/<n>`: `CREATE_VOLUME` for each local volume the
+///    launch makes (an image root under its throwaway overlay, or a blank
+///    `ephemeralN` disk). A start reuses the volumes it made before.
+/// 3. `create_vm`: `CREATE_VM` through the server's outbox, done when its
 ///    `command_outcome` reports `ok`.
-/// 3. `attach_nic/<n>`: `ATTACH_DEVICE` with the NIC function the
+/// 4. `attach_volume/<n>`: `ATTACH_VOLUME` of each local volume through a
+///    storage function the reservation holds.
+/// 5. `attach_nic/<n>`: `ATTACH_DEVICE` with the NIC function the
 ///    reservation holds, the VPC's VNI, the NIC ID and its MAC.
+/// 6. `running` (with an instance record): the record moves from
+///    `pending` to `running`. A record another workflow moved on meanwhile
+///    (a termination) is left as it is.
 ///
 /// A command step records its command with the origin
 /// `<workflow>/<step>`, so a re-run returns the same sequence number
@@ -28,16 +42,32 @@
 ///
 /// ### Compensation, in reverse
 ///
-/// `attach_nic`: `DETACH_DEVICE` (force); `create_vm`: `DESTROY_VM`;
-/// `reserve`: release and the footprint's removal. A command step whose
-/// command was never recorded, or failed, has nothing to undo; on a lost
-/// server nothing can be undone and the operator's loss handling takes
-/// over.
+/// `attach_nic`: `DETACH_DEVICE` (force); `attach_volume`:
+/// `DETACH_VOLUME` (force); `create_vm`: `DESTROY_VM`; `create_volume`:
+/// `DELETE_VOLUME`; `reserve`: release and the footprint's removal;
+/// `instance`: the record's move. A command step whose command was never
+/// recorded, or failed, has nothing to undo; on a lost server nothing can
+/// be undone and the operator's loss handling takes over.
+///
+/// ### Stops and terminations
+///
+/// `lifecycle_definition` runs `stop` and `terminate` workflows: `wait`
+/// until the launch or start that placed the instance has finished (so a
+/// termination during a launch never races it), `destroy_vm`
+/// (`DESTROY_VM`, `persist_volumes` for a stop), for a termination
+/// `delete_volume/<n>` of each local volume, `release` of the
+/// reservation, and `finish`, which moves the record to `stopped` or
+/// `terminated`. None of these steps fails: hull refusing a command for a
+/// passing reason gets up to three attempts, "already gone" counts as
+/// done, and a lost server has nothing left to stop. Local volumes
+/// survive a stop and pin the instance to their server (Requirement
+/// 7.4).
 ///
 /// Built only under `KYTHIRA_EC2_FLEET`.
 
 #include <kythira/ec2/ec2_codec.hpp>
 #include <kythira/ec2/ec2_fleet.hpp>
+#include <kythira/ec2/ec2_instances.hpp>
 #include <kythira/ec2/ec2_placement.hpp>
 #include <kythira/ec2/ec2_server_group.hpp>
 #include <kythira/ec2/ec2_signer.hpp>
@@ -59,6 +89,8 @@
 namespace kythira::ec2 {
 
 inline constexpr std::string_view k_launch_kind = "launch";
+inline constexpr std::string_view k_stop_kind = "stop";
+inline constexpr std::string_view k_terminate_kind = "terminate";
 inline constexpr std::string_view k_reason_capacity = "Server.InsufficientInstanceCapacity";
 inline constexpr std::string_view k_reason_internal = "Server.InternalError";
 
@@ -67,6 +99,17 @@ struct launch_nic {
     std::uint64_t _nic_id = 0;
     std::array<std::byte, 6> _mac{};
     friend auto operator==(const launch_nic&, const launch_nic&) -> bool = default;
+};
+
+/// One local volume of the instance: made by the launch (`_create`), or
+/// made before and attached again by a start.
+struct launch_local {
+    std::uint64_t _volume_id = 0;
+    std::uint32_t _size_gib = 0;
+    std::uint16_t _image_store = 0;  ///< non-zero: an image volume
+    ak::helm::mailbox::ImageName _image_name{};
+    bool _create = true;
+    friend auto operator==(const launch_local&, const launch_local&) -> bool = default;
 };
 
 /// What one instance's launch needs; the workflow's parameters.
@@ -79,24 +122,42 @@ struct launch_params {
     std::uint32_t _memory_mib = 512;
     std::uint32_t _pages_1g = 0;
     std::vector<launch_nic> _nics{};
+    // Version 2 (task 13): the instance record the launch moves (its ID is
+    // `_vm_id`), whether this is a start, and the local volumes.
+    bool _instance = false;
+    bool _start = false;
+    std::vector<launch_local> _locals{};
     friend auto operator==(const launch_params&, const launch_params&) -> bool = default;
 };
 
 [[nodiscard]] inline auto encode_launch_params(const launch_params& p) -> std::vector<std::byte> {
+    const bool v2 = p._instance || p._start || !p._locals.empty();
     codec::writer w;
-    w.u8(1).str(p._account).u64(p._vm_id).u64(p._server);
+    w.u8(v2 ? 2 : 1).str(p._account).u64(p._vm_id).u64(p._server);
     detail::write_path(w, p._path);
     w.u32(p._vcpus).u32(p._memory_mib).u32(p._pages_1g);
     w.u32(static_cast<std::uint32_t>(p._nics.size()));
     for (const auto& n : p._nics) {
         w.u32(n._vni).u64(n._nic_id).raw(n._mac);
     }
+    if (v2) {
+        w.boolean(p._instance).boolean(p._start);
+        w.u32(static_cast<std::uint32_t>(p._locals.size()));
+        for (const auto& l : p._locals) {
+            w.u64(l._volume_id)
+                .u32(l._size_gib)
+                .u16(l._image_store)
+                .raw(l._image_name)
+                .boolean(l._create);
+        }
+    }
     return w.take();
 }
 
 [[nodiscard]] inline auto decode_launch_params(std::span<const std::byte> bytes) -> launch_params {
     codec::reader r(bytes);
-    if (r.u8() != 1) {
+    const auto version = r.u8();
+    if (version != 1 && version != 2) {
         throw ec2_codec_error("ec2 codec: unknown launch params version");
     }
     launch_params p;
@@ -114,20 +175,58 @@ struct launch_params {
         std::ranges::copy(r.take(nic._mac.size()), nic._mac.begin());
         p._nics.push_back(nic);
     }
+    if (version == 2) {
+        p._instance = r.boolean();
+        p._start = r.boolean();
+        for (auto n = r.count(47); n > 0; --n) {
+            launch_local l;
+            l._volume_id = r.u64();
+            l._size_gib = r.u32();
+            l._image_store = r.u16();
+            std::ranges::copy(r.take(l._image_name.size()), l._image_name.begin());
+            l._create = r.boolean();
+            p._locals.push_back(l);
+        }
+    }
     r.expect_end("launch params");
     return p;
 }
 
 [[nodiscard]] inline auto launch_steps(const launch_params& p) -> std::vector<std::string> {
-    std::vector<std::string> steps{"reserve", "create_vm"};
+    std::vector<std::string> steps;
+    if (p._instance) {
+        steps.emplace_back("instance");
+    }
+    steps.emplace_back("reserve");
+    for (std::size_t i = 0; i < p._locals.size(); ++i) {
+        if (p._locals[i]._create) {
+            steps.push_back("create_volume/" + std::to_string(i));
+        }
+    }
+    steps.emplace_back("create_vm");
+    for (std::size_t i = 0; i < p._locals.size(); ++i) {
+        steps.push_back("attach_volume/" + std::to_string(i));
+    }
     for (std::size_t i = 0; i < p._nics.size(); ++i) {
         steps.push_back("attach_nic/" + std::to_string(i));
+    }
+    if (p._instance) {
+        steps.emplace_back("running");
     }
     return steps;
 }
 
+/// The workflow that places instance `id` at generation `generation`
+/// (a launch, then one start per stop), whose ID keys its reservation.
+[[nodiscard]] inline auto placement_workflow_id(std::uint64_t id, std::uint32_t generation)
+    -> std::string {
+    return generation == 0 ? "launch/" + std::to_string(id)
+                           : "start/" + std::to_string(id) + "/" + std::to_string(generation);
+}
+
 /// The reaches a launch needs: the server groups, the footprint group,
-/// and the signing key and signer of the data layer it runs in.
+/// the signing key and signer of the data layer it runs in, and (task 13)
+/// the instance group and the workflows it shares.
 struct launch_context {
     server_group_propose _propose{};  ///< to the group of the server named
     server_group_read _read{};
@@ -136,6 +235,11 @@ struct launch_context {
         _footprint{};
     std::function<std::optional<signing_key>()> _signing_key{};
     signer* _signer = nullptr;
+    /// To the instance group holding the record (launches with `_instance`).
+    std::function<std::optional<instance_status>(const instance_command&)> _instances{};
+    /// Whether workflow `id` has finished (or never existed).
+    std::function<bool(const std::string& id)> _finished{};
+    std::function<std::int64_t()> _now_ms{};
 };
 
 /// EC2's state reason for a refused command.
@@ -146,153 +250,22 @@ struct launch_context {
     return std::string(k_reason_internal);
 }
 
-class launch_definition final : public workflow_definition {
+/// What launch and lifecycle steps share: recording, signing and waiting
+/// for one server command, undoing one, and moving the instance record.
+class server_steps {
 public:
-    explicit launch_definition(launch_context ctx) : _ctx{std::move(ctx)} {}
+    explicit server_steps(launch_context ctx) : _ctx{std::move(ctx)} {}
 
-    [[nodiscard]] auto run(const workflow_record& wf, std::uint32_t step) -> step_outcome override {
-        const auto p = decode_launch_params(wf._params);
-        const auto& name = wf._steps[step]._name;
-        if (name == "reserve") {
-            return reserve(wf, p);
-        }
-        if (name == "create_vm") {
-            namespace mb = ak::helm::mailbox;
-            return command(
-                p._server, origin(wf, step), mb::Type::create_vm,
-                mb::encode_body(mb::CreateVm{.vm_id = p._vm_id,
-                                             .vcpus = static_cast<std::uint16_t>(p._vcpus),
-                                             .memory_mib = p._memory_mib}));
-        }
-        if (name.starts_with("attach_nic/")) {
-            const auto body = attach_body(wf, p, nic_index(name));
-            if (!body) {
-                return step_outcome::failed(std::string(k_reason_internal));
-            }
-            return command(p._server, origin(wf, step), ak::helm::mailbox::Type::attach_device,
-                           *body);
-        }
-        return step_outcome::failed(std::string(k_reason_internal));
-    }
+protected:
+    launch_context _ctx;
 
-    [[nodiscard]] auto compensate(const workflow_record& wf, std::uint32_t step)
-        -> step_outcome override {
-        namespace mb = ak::helm::mailbox;
-        const auto p = decode_launch_params(wf._params);
-        const auto& name = wf._steps[step]._name;
-        if (name == "reserve") {
-            const auto r = _ctx._propose(
-                p._server, encode_command(release_command{._server_id = p._server, ._id = wf._id}));
-            if (!r) {
-                return step_outcome::waiting();
-            }
-            if (_ctx._footprint) {
-                (void)_ctx._footprint(
-                    p._account, encode_command(remove_placement_command{._reservation = wf._id}));
-            }
-            return step_outcome::done();
-        }
-        if (name == "create_vm") {
-            return undo(
-                p._server, origin(wf, step), mb::Type::destroy_vm,
-                mb::encode_body(mb::DestroyVm{.vm_id = p._vm_id, .persist_volumes = false}));
-        }
-        if (name.starts_with("attach_nic/")) {
-            const auto fn = nic_function(wf, p, nic_index(name));
-            if (!fn) {
-                return step_outcome::done();  // never reserved: nothing attached
-            }
-            return undo(p._server, origin(wf, step), mb::Type::detach_device,
-                        mb::encode_body(mb::DetachDevice{.vm_id = p._vm_id,
-                                                         .device = *fn,
-                                                         .timeout_s = 30,
-                                                         .policy = mb::DetachPolicy::force}));
-        }
-        return step_outcome::done();
-    }
+    static constexpr int k_undo_attempts = 3;
 
-private:
     static auto origin(const workflow_record& wf, std::uint32_t step) -> std::string {
         return wf._id + "/" + wf._steps[step]._name;
     }
-    static auto nic_index(const std::string& name) -> std::size_t {
+    static auto index_of(const std::string& name) -> std::size_t {
         return static_cast<std::size_t>(std::stoul(name.substr(name.find('/') + 1)));
-    }
-
-    auto reserve(const workflow_record& wf, const launch_params& p) -> step_outcome {
-        const auto r = _ctx._propose(
-            p._server,
-            encode_command(reserve_command{._server_id = p._server,
-                                           ._id = wf._id,
-                                           ._account = p._account,
-                                           ._vm_id = p._vm_id,
-                                           ._vcpus = p._vcpus,
-                                           ._pages_1g = p._pages_1g,
-                                           ._nics = static_cast<std::uint16_t>(p._nics.size())}));
-        if (!r) {
-            return step_outcome::waiting();
-        }
-        const auto st = decode_server_result(*r)._status;
-        if (st == server_group_status::insufficient) {
-            return step_outcome::failed(std::string(k_reason_capacity));
-        }
-        if (st != server_group_status::ok) {
-            return step_outcome::failed(std::string(k_reason_internal));
-        }
-        if (_ctx._footprint) {
-            (void)_ctx._footprint(
-                p._account, encode_command(add_placement_command{
-                                ._reservation = wf._id, ._account = p._account, ._path = p._path}));
-        }
-        // The result records the NIC functions held, in NIC order.
-        const auto rec = _ctx._read(p._server);
-        codec::writer w;
-        if (rec) {
-            const auto it = rec->_reservations.find(wf._id);
-            if (it != rec->_reservations.end()) {
-                w.u8(rec->_nic_slot)
-                    .u32(static_cast<std::uint32_t>(it->second._nic_functions.size()));
-                for (const auto f : it->second._nic_functions) {
-                    w.u16(f);
-                }
-                return step_outcome::done(w.take());
-            }
-        }
-        return step_outcome::waiting();  // committed, not readable here yet
-    }
-
-    /// The NIC function `n` of the reservation, from the reserve step's result.
-    static auto nic_function(const workflow_record& wf, const launch_params& /*p*/, std::size_t n)
-        -> std::optional<ak::helm::mailbox::DeviceRef> {
-        const auto* res = wf.result("reserve");
-        if (res == nullptr) {
-            return std::nullopt;
-        }
-        codec::reader r(*res);
-        const auto slot = r.u8();
-        std::vector<std::uint16_t> fns;
-        for (auto k = r.count(2); k > 0; --k) {
-            fns.push_back(r.u16());
-        }
-        if (n >= fns.size()) {
-            return std::nullopt;
-        }
-        return ak::helm::mailbox::DeviceRef{
-            .slot = slot, .type = ak::helm::mailbox::DeviceType::nic_vf, .function = fns[n]};
-    }
-
-    static auto attach_body(const workflow_record& wf, const launch_params& p, std::size_t n)
-        -> std::optional<std::vector<std::byte>> {
-        const auto fn = nic_function(wf, p, n);
-        if (!fn || n >= p._nics.size()) {
-            return std::nullopt;
-        }
-        namespace mb = ak::helm::mailbox;
-        return mb::encode_body(mb::AttachDevice{.vm_id = p._vm_id,
-                                                .device = *fn,
-                                                .vni = p._nics[n]._vni,
-                                                .nic_id = p._nics[n]._nic_id,
-                                                .mac = p._nics[n]._mac});
     }
 
     /// The outcome of the command with `origin`, if it closed.
@@ -313,6 +286,8 @@ private:
         }
         return closed(rec, origin) != nullptr;
     }
+
+    [[nodiscard]] auto now() const -> std::int64_t { return _ctx._now_ms ? _ctx._now_ms() : 0; }
 
     /// Records (once), signs and waits for one command.
     auto command(std::uint64_t server, const std::string& origin, ak::helm::mailbox::Type type,
@@ -349,6 +324,37 @@ private:
         return step_outcome::waiting();
     }
 
+    /// Sends a command that must happen but may already have (a destroy,
+    /// a delete): "already gone" counts as done, a passing refusal gets a
+    /// fresh attempt up to `k_undo_attempts`, after which what is left is
+    /// reconciliation's; a lost server has nothing left to act on.
+    auto attempt(std::uint64_t server, const std::string& base, ak::helm::mailbox::Type type,
+                 const std::vector<std::byte>& body) -> step_outcome {
+        namespace p_ = ak::proto;
+        const auto rec = _ctx._read(server);
+        if (!rec) {
+            return step_outcome::waiting();
+        }
+        if (rec->_status == server_status::lost) {
+            return step_outcome::done();
+        }
+        for (int n = 1; n <= k_undo_attempts; ++n) {
+            const auto origin = base + "/" + std::to_string(n);
+            const auto* o = closed(*rec, origin);
+            if (o == nullptr) {
+                const auto out = command(server, origin, type, body);
+                return out._kind == step_outcome::kind::waiting ? out : step_outcome::done();
+            }
+            const auto st = static_cast<p_::CommandStatus>(o->_status);
+            if (st == p_::CommandStatus::ok || st == p_::CommandStatus::unknown_vm ||
+                st == p_::CommandStatus::unknown_device ||
+                st == p_::CommandStatus::unknown_volume) {
+                return step_outcome::done();
+            }
+        }
+        return step_outcome::done();
+    }
+
     /// Undoes the command recorded as `forward`, unless it never ran or
     /// failed. hull refusing the undo for a passing reason (anything but
     /// "already gone") gets a fresh attempt, up to `k_undo_attempts`; after
@@ -368,23 +374,8 @@ private:
             o != nullptr && o->_status != static_cast<std::uint16_t>(p_::CommandStatus::ok)) {
             return step_outcome::done();  // it did not happen
         }
-        for (int n = 1; n <= k_undo_attempts; ++n) {
-            const auto origin = forward + "/undo/" + std::to_string(n);
-            const auto* o = closed(*rec, origin);
-            if (o == nullptr) {
-                const auto out = command(server, origin, type, body);
-                return out._kind == step_outcome::kind::waiting ? out : step_outcome::done();
-            }
-            const auto st = static_cast<p_::CommandStatus>(o->_status);
-            if (st == p_::CommandStatus::ok || st == p_::CommandStatus::unknown_vm ||
-                st == p_::CommandStatus::unknown_device) {
-                return step_outcome::done();
-            }
-        }
-        return step_outcome::done();
+        return attempt(server, forward + "/undo", type, body);
     }
-
-    static constexpr int k_undo_attempts = 3;
 
     auto sign(std::uint64_t server) -> void {
         if (_ctx._signer == nullptr || !_ctx._signing_key) {
@@ -397,7 +388,399 @@ private:
         }
     }
 
-    launch_context _ctx;
+    /// Moves instance `id` of `account` from `from` to `to`; done unless the
+    /// proposal went unanswered. A record already moved on is left alone.
+    auto move(const std::string& account, std::uint64_t id, phase_set from, instance_phase to,
+              std::string reason, std::string workflow = {}) -> step_outcome {
+        if (!_ctx._instances) {
+            return step_outcome::done();
+        }
+        transition_instance_command t;
+        t._account = account;
+        t._id = id;
+        t._from = from;
+        t._to = to;
+        t._state_reason = std::move(reason);
+        t._workflow = std::move(workflow);
+        t._now_ms = now();
+        const auto r = _ctx._instances(t);
+        if (!r) {
+            return step_outcome::waiting();
+        }
+        return step_outcome::done();
+    }
+
+    /// Releases reservation `key` on `server` and its footprint entry.
+    auto release(std::uint64_t server, const std::string& account, const std::string& key)
+        -> step_outcome {
+        const auto r = _ctx._propose(
+            server, encode_command(release_command{._server_id = server, ._id = key}));
+        if (!r) {
+            return step_outcome::waiting();
+        }
+        if (_ctx._footprint) {
+            (void)_ctx._footprint(account,
+                                  encode_command(remove_placement_command{._reservation = key}));
+        }
+        return step_outcome::done();
+    }
+};
+
+class launch_definition final : public workflow_definition, private server_steps {
+public:
+    explicit launch_definition(launch_context ctx) : server_steps{std::move(ctx)} {}
+
+    [[nodiscard]] auto run(const workflow_record& wf, std::uint32_t step) -> step_outcome override {
+        namespace mb = ak::helm::mailbox;
+        const auto p = decode_launch_params(wf._params);
+        const auto& name = wf._steps[step]._name;
+        if (name == "instance") {
+            return step_outcome::done();
+        }
+        if (name == "reserve") {
+            return reserve(wf, p);
+        }
+        if (name.starts_with("create_volume/")) {
+            const auto n = index_of(name);
+            if (n >= p._locals.size()) {
+                return step_outcome::failed(std::string(k_reason_internal));
+            }
+            const auto& l = p._locals[n];
+            return command(p._server, origin(wf, step), mb::Type::create_volume,
+                           mb::encode_body(mb::CreateVolume{.volume_id = l._volume_id,
+                                                            .owner_vm = p._vm_id,
+                                                            .size_gib = l._size_gib,
+                                                            .image_store = l._image_store,
+                                                            .image_name = l._image_name}));
+        }
+        if (name == "create_vm") {
+            return command(
+                p._server, origin(wf, step), mb::Type::create_vm,
+                mb::encode_body(mb::CreateVm{.vm_id = p._vm_id,
+                                             .vcpus = static_cast<std::uint16_t>(p._vcpus),
+                                             .memory_mib = p._memory_mib}));
+        }
+        if (name.starts_with("attach_volume/")) {
+            const auto n = index_of(name);
+            const auto fn = blk_function(wf, n);
+            if (!fn || n >= p._locals.size()) {
+                return step_outcome::failed(std::string(k_reason_internal));
+            }
+            return command(
+                p._server, origin(wf, step), mb::Type::attach_volume,
+                mb::encode_body(mb::AttachVolume{
+                    .volume_id = p._locals[n]._volume_id, .vm_id = p._vm_id, .device = *fn}));
+        }
+        if (name.starts_with("attach_nic/")) {
+            const auto body = attach_body(wf, p, index_of(name));
+            if (!body) {
+                return step_outcome::failed(std::string(k_reason_internal));
+            }
+            return command(p._server, origin(wf, step), mb::Type::attach_device, *body);
+        }
+        if (name == "running") {
+            return move(p._account, p._vm_id, phases(instance_phase::pending),
+                        instance_phase::running, {});
+        }
+        return step_outcome::failed(std::string(k_reason_internal));
+    }
+
+    [[nodiscard]] auto compensate(const workflow_record& wf, std::uint32_t step)
+        -> step_outcome override {
+        namespace mb = ak::helm::mailbox;
+        const auto p = decode_launch_params(wf._params);
+        const auto& name = wf._steps[step]._name;
+        if (name == "instance") {
+            const auto reason = wf._reason.empty() ? std::string(k_reason_internal) : wf._reason;
+            if (p._start) {
+                return move(p._account, p._vm_id, phases(instance_phase::pending),
+                            instance_phase::stopped, reason);
+            }
+            return move(p._account, p._vm_id,
+                        phases(instance_phase::pending, instance_phase::shutting_down),
+                        instance_phase::terminated, reason);
+        }
+        if (name == "reserve") {
+            return release(p._server, p._account, wf._id);
+        }
+        if (name.starts_with("create_volume/")) {
+            const auto n = index_of(name);
+            if (n >= p._locals.size()) {
+                return step_outcome::done();
+            }
+            return undo(p._server, origin(wf, step), mb::Type::delete_volume,
+                        mb::encode_body(mb::DeleteVolume{.volume_id = p._locals[n]._volume_id}));
+        }
+        if (name == "create_vm") {
+            return undo(
+                p._server, origin(wf, step), mb::Type::destroy_vm,
+                mb::encode_body(mb::DestroyVm{.vm_id = p._vm_id, .persist_volumes = p._start}));
+        }
+        if (name.starts_with("attach_volume/")) {
+            const auto n = index_of(name);
+            const auto fn = blk_function(wf, n);
+            if (!fn || n >= p._locals.size()) {
+                return step_outcome::done();
+            }
+            return undo(p._server, origin(wf, step), mb::Type::detach_volume,
+                        mb::encode_body(mb::DetachVolume{.volume_id = p._locals[n]._volume_id,
+                                                         .vm_id = p._vm_id,
+                                                         .device = *fn,
+                                                         .timeout_s = 30,
+                                                         .policy = mb::DetachPolicy::force}));
+        }
+        if (name.starts_with("attach_nic/")) {
+            const auto fn = nic_function(wf, index_of(name));
+            if (!fn) {
+                return step_outcome::done();  // never reserved: nothing attached
+            }
+            return undo(p._server, origin(wf, step), mb::Type::detach_device,
+                        mb::encode_body(mb::DetachDevice{.vm_id = p._vm_id,
+                                                         .device = *fn,
+                                                         .timeout_s = 30,
+                                                         .policy = mb::DetachPolicy::force}));
+        }
+        return step_outcome::done();  // running: the compensation of `instance` moves the record
+    }
+
+private:
+    auto reserve(const workflow_record& wf, const launch_params& p) -> step_outcome {
+        const auto r = _ctx._propose(
+            p._server,
+            encode_command(reserve_command{._server_id = p._server,
+                                           ._id = wf._id,
+                                           ._account = p._account,
+                                           ._vm_id = p._vm_id,
+                                           ._vcpus = p._vcpus,
+                                           ._pages_1g = p._pages_1g,
+                                           ._nics = static_cast<std::uint16_t>(p._nics.size()),
+                                           ._blks = static_cast<std::uint16_t>(p._locals.size())}));
+        if (!r) {
+            return step_outcome::waiting();
+        }
+        const auto st = decode_server_result(*r)._status;
+        if (st == server_group_status::insufficient) {
+            return step_outcome::failed(std::string(k_reason_capacity));
+        }
+        if (st != server_group_status::ok) {
+            return step_outcome::failed(std::string(k_reason_internal));
+        }
+        if (_ctx._footprint) {
+            (void)_ctx._footprint(
+                p._account, encode_command(add_placement_command{
+                                ._reservation = wf._id, ._account = p._account, ._path = p._path}));
+        }
+        // The result records the functions held: the NIC slot and its
+        // functions in NIC order, then (with local volumes) the storage
+        // slot and its functions in volume order.
+        const auto rec = _ctx._read(p._server);
+        codec::writer w;
+        if (rec) {
+            const auto it = rec->_reservations.find(wf._id);
+            if (it != rec->_reservations.end()) {
+                w.u8(rec->_nic_slot)
+                    .u32(static_cast<std::uint32_t>(it->second._nic_functions.size()));
+                for (const auto f : it->second._nic_functions) {
+                    w.u16(f);
+                }
+                if (!p._locals.empty()) {
+                    w.u8(rec->_blk_slot)
+                        .u32(static_cast<std::uint32_t>(it->second._blk_functions.size()));
+                    for (const auto f : it->second._blk_functions) {
+                        w.u16(f);
+                    }
+                }
+                return step_outcome::done(w.take());
+            }
+        }
+        return step_outcome::waiting();  // committed, not readable here yet
+    }
+
+    struct held_functions {
+        std::uint8_t _nic_slot = 0;
+        std::vector<std::uint16_t> _nics;
+        std::uint8_t _blk_slot = 0;
+        std::vector<std::uint16_t> _blks;
+    };
+
+    static auto held(const workflow_record& wf) -> std::optional<held_functions> {
+        const auto* res = wf.result("reserve");
+        if (res == nullptr) {
+            return std::nullopt;
+        }
+        codec::reader r(*res);
+        held_functions h;
+        h._nic_slot = r.u8();
+        for (auto k = r.count(2); k > 0; --k) {
+            h._nics.push_back(r.u16());
+        }
+        if (r.remaining() != 0) {
+            h._blk_slot = r.u8();
+            for (auto k = r.count(2); k > 0; --k) {
+                h._blks.push_back(r.u16());
+            }
+        }
+        return h;
+    }
+
+    /// The NIC function `n` of the reservation, from the reserve step's result.
+    static auto nic_function(const workflow_record& wf, std::size_t n)
+        -> std::optional<ak::helm::mailbox::DeviceRef> {
+        const auto h = held(wf);
+        if (!h || n >= h->_nics.size()) {
+            return std::nullopt;
+        }
+        return ak::helm::mailbox::DeviceRef{.slot = h->_nic_slot,
+                                            .type = ak::helm::mailbox::DeviceType::nic_vf,
+                                            .function = h->_nics[n]};
+    }
+
+    /// The storage function of local volume `n`.
+    static auto blk_function(const workflow_record& wf, std::size_t n)
+        -> std::optional<ak::helm::mailbox::DeviceRef> {
+        const auto h = held(wf);
+        if (!h || n >= h->_blks.size()) {
+            return std::nullopt;
+        }
+        return ak::helm::mailbox::DeviceRef{.slot = h->_blk_slot,
+                                            .type = ak::helm::mailbox::DeviceType::blk_fn,
+                                            .function = h->_blks[n]};
+    }
+
+    static auto attach_body(const workflow_record& wf, const launch_params& p, std::size_t n)
+        -> std::optional<std::vector<std::byte>> {
+        const auto fn = nic_function(wf, n);
+        if (!fn || n >= p._nics.size()) {
+            return std::nullopt;
+        }
+        namespace mb = ak::helm::mailbox;
+        return mb::encode_body(mb::AttachDevice{.vm_id = p._vm_id,
+                                                .device = *fn,
+                                                .vni = p._nics[n]._vni,
+                                                .nic_id = p._nics[n]._nic_id,
+                                                .mac = p._nics[n]._mac});
+    }
+};
+
+// ---- stops and terminations ---------------------------------------------------------
+
+/// A stop's or termination's parameters.
+struct lifecycle_params {
+    std::string _account{};
+    std::uint64_t _instance = 0;           ///< also the VM ID
+    std::uint64_t _server = 0;             ///< 0: never placed, nothing to destroy
+    std::string _placement{};              ///< the workflow whose reservation it holds
+    std::vector<std::uint64_t> _locals{};  ///< local volumes (deleted by a termination)
+    bool _terminate = false;
+    std::string _reason{};  ///< the state reason the record ends with
+    friend auto operator==(const lifecycle_params&, const lifecycle_params&) -> bool = default;
+};
+
+[[nodiscard]] inline auto encode_lifecycle_params(const lifecycle_params& p)
+    -> std::vector<std::byte> {
+    codec::writer w;
+    w.u8(1).str(p._account).u64(p._instance).u64(p._server).str(p._placement);
+    w.u32(static_cast<std::uint32_t>(p._locals.size()));
+    for (const auto v : p._locals) {
+        w.u64(v);
+    }
+    w.boolean(p._terminate).str(p._reason);
+    return w.take();
+}
+
+[[nodiscard]] inline auto decode_lifecycle_params(std::span<const std::byte> bytes)
+    -> lifecycle_params {
+    codec::reader r(bytes);
+    if (r.u8() != 1) {
+        throw ec2_codec_error("ec2 codec: unknown lifecycle params version");
+    }
+    lifecycle_params p;
+    p._account = r.str();
+    p._instance = r.u64();
+    p._server = r.u64();
+    p._placement = r.str();
+    for (auto n = r.count(8); n > 0; --n) {
+        p._locals.push_back(r.u64());
+    }
+    p._terminate = r.boolean();
+    p._reason = r.str();
+    r.expect_end("lifecycle params");
+    return p;
+}
+
+[[nodiscard]] inline auto lifecycle_steps(const lifecycle_params& p) -> std::vector<std::string> {
+    std::vector<std::string> steps{"wait", "destroy_vm"};
+    if (p._terminate) {
+        for (std::size_t i = 0; i < p._locals.size(); ++i) {
+            steps.push_back("delete_volume/" + std::to_string(i));
+        }
+    }
+    steps.emplace_back("release");
+    steps.emplace_back("finish");
+    return steps;
+}
+
+class lifecycle_definition final : public workflow_definition, private server_steps {
+public:
+    explicit lifecycle_definition(launch_context ctx) : server_steps{std::move(ctx)} {}
+
+    [[nodiscard]] auto run(const workflow_record& wf, std::uint32_t step) -> step_outcome override {
+        namespace mb = ak::helm::mailbox;
+        const auto p = decode_lifecycle_params(wf._params);
+        const auto& name = wf._steps[step]._name;
+        if (name == "wait") {
+            const bool finished =
+                !_ctx._finished || p._placement.empty() || _ctx._finished(p._placement);
+            return finished ? step_outcome::done() : step_outcome::waiting();
+        }
+        if (p._server == 0) {
+            // Never placed: no VM, no volumes, no reservation.
+            if (name == "finish") {
+                return finish(wf, p);
+            }
+            return step_outcome::done();
+        }
+        if (name == "destroy_vm") {
+            return attempt(p._server, origin(wf, step), mb::Type::destroy_vm,
+                           mb::encode_body(mb::DestroyVm{.vm_id = p._instance,
+                                                         .persist_volumes = !p._terminate}));
+        }
+        if (name.starts_with("delete_volume/")) {
+            const auto n = index_of(name);
+            if (n >= p._locals.size()) {
+                return step_outcome::done();
+            }
+            return attempt(p._server, origin(wf, step), mb::Type::delete_volume,
+                           mb::encode_body(mb::DeleteVolume{.volume_id = p._locals[n]}));
+        }
+        if (name == "release") {
+            return p._placement.empty() ? step_outcome::done()
+                                        : release(p._server, p._account, p._placement);
+        }
+        if (name == "finish") {
+            return finish(wf, p);
+        }
+        return step_outcome::done();
+    }
+
+    /// Nothing to undo: no lifecycle step fails.
+    [[nodiscard]] auto compensate(const workflow_record& /*wf*/, std::uint32_t /*step*/)
+        -> step_outcome override {
+        return step_outcome::done();
+    }
+
+private:
+    auto finish(const workflow_record& /*wf*/, const lifecycle_params& p) -> step_outcome {
+        if (p._terminate) {
+            return move(
+                p._account, p._instance,
+                phases(instance_phase::shutting_down, instance_phase::pending,
+                       instance_phase::running, instance_phase::stopping, instance_phase::stopped),
+                instance_phase::terminated, p._reason);
+        }
+        return move(p._account, p._instance, phases(instance_phase::stopping),
+                    instance_phase::stopped, p._reason);
+    }
 };
 
 // ---- the call ------------------------------------------------------------------------
