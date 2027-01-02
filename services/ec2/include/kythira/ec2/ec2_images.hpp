@@ -7,7 +7,8 @@
 /// @brief The AMI operations (`.kiro/specs/ec2-compatible-api/` task 12,
 ///        Requirements 8.1, 8.3 and 8.4): RegisterImage, DescribeImages,
 ///        DeregisterImage, and the image attributes (launch permissions,
-///        description, IMDS support), over the image group's records.
+///        description, IMDS support), over the image records (in
+///        ec2_node, the catalog group's images part).
 ///
 /// ### What an image is
 ///
@@ -368,7 +369,7 @@ inline constexpr std::uint8_t k_image_command_version = 1;
     return out;
 }
 
-/// The image group's state machine.
+/// The image records' state machine (a part of the catalog group in ec2_node).
 class image_state_machine {
 public:
     auto apply(const std::vector<std::byte>& command, std::uint64_t index)
@@ -502,7 +503,7 @@ private:
     std::uint64_t _last_applied = 0;
 };
 
-/// The image group, as the service reaches it.
+/// The image records, as the service reaches them.
 class image_store {
 public:
     image_store() = default;

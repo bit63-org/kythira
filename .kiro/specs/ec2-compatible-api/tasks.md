@@ -390,7 +390,7 @@ is one PR unless noted.
     sweeping keys a lost `CreateKey` answer left behind (found by their
     description).
 
-- [ ] 12. Snapshots and images
+- [x] 12. Snapshots and images
   - `CreateSnapshot`, `CreateSnapshots`, `DeleteSnapshot`,
     `DescribeSnapshots`, fast snapshot restores, `CopyVolumes`; snapshot
     manifests in the configured S3-compatible store
@@ -458,6 +458,19 @@ is one PR unless noted.
     source until the cut is taken and reads creating meanwhile. A fast
     restore from an image is refused (khold fast-restores only under the
     volume's own lineage).
+  - Part done (January 1, 2027): `ec2_node` serves them. With the volume
+    operations (`EC2_KMS_ENDPOINT`) the data layer registers the snapshot
+    service (snapshots, fast snapshot restores) and the image service
+    beside `volume_service`; the images are a part of the catalog kind
+    (`data_part::images`, regional and account-wide, so no kind of their
+    own), the snapshots' image hook asks it, and the volume group's
+    leader sweeps every 30 s (`volume_service::purge`, then the image
+    records). `EC2_IMAGE_STORE=ID=PATH` names the region's image store
+    in antikythera's store file format; `ImageLocation` reads manifests
+    there (`cmd/ec2_node/ec2_image_manifests.hpp`) and must be an
+    unencrypted image at its own key, so the restoring nodes find it by
+    name. The operations stay in `unsupported.md` while ec2_node answers
+    them only with a KMS, as the volume operations do.
 
 - [ ] 12a. The data and fleet layers in `ec2_node`
   - Added December 28, 2026. Tasks 5-11 built the state machines, the

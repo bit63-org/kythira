@@ -586,6 +586,15 @@ BOOST_AUTO_TEST_CASE(refused_settings) {
     BOOST_TEST(refusal([](env_map& env) {
                    env["EC2_VOLUME_INTERVAL_MS"] = "1";
                }).find("EC2_VOLUME_INTERVAL_MS") != std::string::npos);
+    // The image store (task 12): ID=PATH, a file khold's client can open.
+    for (const auto* bad : {"store.conf", "0=/x", "x=/x", "2="}) {
+        BOOST_TEST(refusal([&](env_map& env) {
+                       env["EC2_IMAGE_STORE"] = bad;
+                   }).find("EC2_IMAGE_STORE") != std::string::npos);
+    }
+    BOOST_TEST(refusal([](env_map& env) {
+                   env["EC2_IMAGE_STORE"] = "2=/nonexistent/store.conf";
+               }).find("EC2_IMAGE_STORE") != std::string::npos);
     // A heartbeat too slow to renew the groups' leader lease.
     BOOST_TEST(refusal([](env_map& env) {
                    env["KYTHIRA_HEARTBEAT_INTERVAL_MS"] = "100";
@@ -655,10 +664,38 @@ BOOST_AUTO_TEST_CASE(the_volume_master_runs_on_the_volume_groups_leader) {
     BOOST_TEST(metric(*follower, "volume_calls_forwarded") >= 3.0);
     BOOST_TEST(metric(*leader, "volume_calls_served") >= 3.0);
 
-    // Without EC2_KMS_ENDPOINT the volume operations are not served.
-    const auto [status, body] = call(follower->port(), "Action=DescribeVolumes");
-    BOOST_TEST(status == 400U);
-    BOOST_TEST(body.find("<Code>UnsupportedOperation</Code>") != std::string::npos);
+    // Without EC2_KMS_ENDPOINT the volume operations are not served, nor
+    // the snapshots and images served with them (task 12).
+    for (const auto* action :
+         {"Action=DescribeVolumes", "Action=DescribeSnapshots", "Action=DescribeImages"}) {
+        const auto [status, body] = call(follower->port(), action);
+        BOOST_TEST(status == 400U);
+        BOOST_TEST(body.find("<Code>UnsupportedOperation</Code>") != std::string::npos);
+    }
+
+    // The images part rides the catalog group: written through one member,
+    // read on every other.
+    e::image_record image;
+    image._id = 0x51;
+    image._account = "111122223333";
+    image._name = "base";
+    image._root_device = "/dev/xvda";
+    image._mappings.push_back({._device = "/dev/xvda", ._snapshot = 9, ._ebs = true});
+    e::replicated_image_store images(follower->module().group(e::group_kind::catalog));
+    BOOST_TEST((images.submit(e::put_image_command{image}) == e::image_status::ok));
+    for (auto& m : c.members) {
+        bool seen = false;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!seen && std::chrono::steady_clock::now() < end) {
+            m->module().group(e::group_kind::catalog).read([&](const e::data_state_machine& sm) {
+                seen = sm.images().find(0x51) != nullptr;
+            });
+            if (!seen) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+        BOOST_TEST(seen);
+    }
 
     // The leader stops: the next one rebuilds the master and answers.
     leader->stop();
