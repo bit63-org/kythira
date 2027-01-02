@@ -19,8 +19,15 @@ reply; `U` before a `C` marks a JSON.GET of several paths, whose object's
 members Redis orders by hash (Kythira keeps the argument order), so the
 test compares them as a map.
 
+With --ops it records json_ops_vectors.txt instead: the other commands
+(NUMINCRBY, NUMMULTBY, STRAPPEND, STRLEN, ARRAPPEND, ARRINDEX, ARRINSERT,
+ARRLEN, ARRPOP, ARRTRIM, OBJKEYS, OBJLEN, CLEAR, TOGGLE, MERGE, RESP and
+JSON.GET's FORMAT EXPAND / EXPAND1 in RESP3), each write followed by a
+JSON.GET of each key. `U` also marks FORMAT EXPAND, whose RESP3 maps Redis
+orders by hash.
+
 Usage:
-    generate_json_vectors.py HOST PORT OUT [--seed N] [--count N]
+    generate_json_vectors.py HOST PORT OUT [--seed N] [--count N] [--ops]
 
 Run it against a fresh Redis 8.0 (`docker run --rm -p 6391:6379
 redis:8.0.6`), whose RedisJSON is the reference. The server's keys are
@@ -243,6 +250,83 @@ class Gen:
         return a
 
 
+class OpsGen(Gen):
+    """The part 2 commands (task 49): every JSON command but DEBUG MEMORY,
+    whose byte counts are the module's own, and JSON.MSET."""
+
+    def __init__(self, seed, version):
+        super().__init__(seed)
+        self.version = version
+
+    def number(self):
+        return self.r.choice([str(self.r.randint(-3, 5)), "0.5", "-1.5", "1e308", "2", "x",
+                              '"s"', "1.0", "-0", "9223372036854775807",
+                              "18446744073709551615", "1e", "[1]"])
+
+    def integer(self):
+        r = self.r
+        return r.choice([str(r.randint(-6, 6)), str(r.randint(-6, 6)), "x", "+1", "-0", "1.5",
+                         "99", "-99", ""])
+
+    def some_value(self):
+        return self.value() if self.r.random() < 0.95 else self.bad_value()
+
+    def call(self):
+        r = self.r
+        c = r.random()
+        k = r.choice(KEYS)
+        if c < 0.02:
+            return ["SET", "s1", "str"]
+        if c < 0.03:
+            return ["DEL", k]
+        if c < 0.12:
+            p = r.choice(["$", "."]) if r.random() < 0.3 else self.path()
+            return ["JSON.SET", k, p, self.some_value()]
+        p = self.path() if r.random() < 0.9 else r.choice(["$", "."])
+        op = r.choice(["NUMINCRBY", "NUMMULTBY", "STRAPPEND", "STRLEN", "ARRAPPEND", "ARRINDEX",
+                       "ARRINSERT", "ARRLEN", "ARRPOP", "ARRTRIM", "OBJKEYS", "OBJLEN", "CLEAR",
+                       "TOGGLE", "MERGE", "RESP", "GET"])
+        if op in ("NUMINCRBY", "NUMMULTBY"):
+            a = [p, self.number()]
+        elif op == "STRAPPEND":
+            value = r.choice(['"y"', '"ab"', '""', "1", '"', '{"a":1}'])
+            a = [p, value] if r.random() < 0.8 else [value]
+        elif op == "ARRAPPEND":
+            a = [p] + [self.some_value() for _ in range(r.randint(1, 3))]
+        elif op == "ARRINSERT":
+            a = [p, self.integer()] + [self.some_value() for _ in range(r.randint(1, 2))]
+        elif op == "ARRINDEX":
+            a = [p, self.some_value()] + [self.integer() for _ in range(r.choice([0, 0, 1, 2]))]
+        elif op == "ARRTRIM":
+            a = [p, self.integer(), self.integer()]
+        elif op == "ARRPOP":
+            a = r.choice([[], [p], [p, self.integer()]])
+        elif op == "MERGE":
+            a = [p, self.some_value()]
+        elif op == "TOGGLE":
+            a = [p]
+        elif op == "GET":
+            if self.version != 3:
+                return ["JSON.GET", k, p]
+            return (["JSON.GET", k, "FORMAT", r.choice(["EXPAND", "EXPAND1", "STRING"])] +
+                    [self.path() for _ in range(r.choice([0, 1, 1, 2]))])
+        else:
+            a = [p] if r.random() < 0.8 else []
+        if r.random() < 0.03:
+            a = a[:max(0, len(a) - 1)]
+        return ["JSON." + op, k] + a
+
+
+READS = ("JSON.GET", "JSON.STRLEN", "JSON.ARRLEN", "JSON.OBJKEYS", "JSON.OBJLEN", "JSON.RESP",
+         "JSON.ARRINDEX", "JSON.TYPE", "JSON.MGET")
+
+
+def unordered(a):
+    """Whether Redis answers `a` with object members in hash order: a
+    JSON.GET of several paths, or one with FORMAT EXPAND (RESP3 maps)."""
+    return several_paths(a) or (a[0] == "JSON.GET" and "EXPAND" in a)
+
+
 def several_paths(a):
     """Whether a JSON.GET names more than one path (options skipped)."""
     if a[0] != "JSON.GET":
@@ -275,18 +359,18 @@ def hexw(w):
     return w.hex() if w else "-"
 
 
-def stream(host, port, version, seed, count, out):
+def stream(host, port, version, seed, count, out, ops=False):
     conn = connect(host, port)
     if version == 3:
         conn.call([b"HELLO", b"3"])
     conn.call([b"FLUSHALL"])
-    gen = Gen(seed)
+    gen = OpsGen(seed, version) if ops else Gen(seed)
     out.write("V %d\n" % version)
     calls = 0
     for _ in range(count):
         a = gen.call()
         batch = [a]
-        if a[0] in ("JSON.SET", "JSON.DEL", "JSON.FORGET", "JSON.MSET"):
+        if a[0] not in READS:
             batch += [["JSON.GET", k] for k in KEYS[:3]]
         for call in batch:
             words = [w.encode() for w in call]
@@ -295,7 +379,7 @@ def stream(host, port, version, seed, count, out):
             except ConnectionError:
                 # The module aborted the server: stop this stream.
                 return calls
-            if several_paths(call):
+            if unordered(call):
                 out.write("U\n")
             out.write("C " + " ".join(hexw(w) for w in words) + "\n")
             out.write("R " + reply.hex() + "\n")
@@ -310,12 +394,16 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--seed", type=int, default=49)
     ap.add_argument("--count", type=int, default=1500)
+    ap.add_argument("--ops", action="store_true",
+                    help="the part 2 commands (json_ops_vectors.txt) instead")
     args = ap.parse_args()
     with open(args.out, "w") as out:
-        out.write("# JSON command answers of Redis 8 (tools/generate_json_vectors.py)\n")
+        out.write("# JSON command answers of Redis 8 (tools/generate_json_vectors.py%s)\n"
+                  % (" --ops" if args.ops else ""))
         total = 0
         for i, version in enumerate([2, 3, 2, 3]):
-            total += stream(args.host, args.port, version, args.seed + i, args.count, out)
+            total += stream(args.host, args.port, version, args.seed + i, args.count, out,
+                            args.ops)
     print("recorded %d calls" % total)
 
 

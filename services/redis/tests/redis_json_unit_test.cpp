@@ -21,6 +21,7 @@
 #include <kythira/redis/redis_json_exec.hpp>
 #include <kythira/redis/redis_kv_state_machine.hpp>
 #include <kythira/redis/redis_multi_key_exec.hpp>
+#include <kythira/redis/redis_notify.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -83,7 +84,9 @@ struct fixture {
             if (auto* refusal = std::get_if<redis_reply>(&built)) {
                 return *refusal;
             }
-            return exec(id, std::get<std::vector<std::string>>(std::move(built)));
+            auto args = std::get<std::vector<std::string>>(std::move(built));
+            number_path_for(id, args, version);
+            return shaped(id, exec(id, std::move(args)), version);
         }
         if (auto refusal = read_precheck(id, argv, version)) {
             return *refusal;
@@ -95,6 +98,11 @@ struct fixture {
                 out.push_back(sm.evaluate_read(id, std::string(key), path, 1000));
             }
             return redis_reply::array(std::move(out));
+        }
+        if (id == redis_command_id::json_debug) {
+            // MEMORY (the front end answers HELP).
+            const std::vector<std::string> args(argv.begin() + 3, argv.end());
+            return sm.evaluate_read(id, argv[2], args, 1000);
         }
         const std::vector<std::string> args(argv.begin() + 2, argv.end());
         return shaped(id, sm.evaluate_read(id, argv[1], args, 1000), version);
@@ -173,8 +181,11 @@ auto same_members(const std::string& got, const std::string& want) -> bool {
 
 }  // namespace
 
-BOOST_AUTO_TEST_CASE(answers_match_redis_8) {
-    std::ifstream in(std::string(KYTHIRA_REDIS_GOLDEN_DIR) + "/json_vectors.txt");
+namespace {
+
+/// Replays a golden file of Redis 8's answers (tools/generate_json_vectors.py).
+auto replay(const std::string& name, std::size_t at_least) -> void {
+    std::ifstream in(std::string(KYTHIRA_REDIS_GOLDEN_DIR) + "/" + name);
     BOOST_REQUIRE(in);
     std::optional<fixture> f;
     int version = 2;
@@ -218,7 +229,18 @@ BOOST_AUTO_TEST_CASE(answers_match_redis_8) {
     }
     BOOST_CHECK_EQUAL(mismatches, 0U);
     BOOST_CHECK_EQUAL(streams, 4U);
-    BOOST_CHECK_GT(cases, 8000U);
+    BOOST_CHECK_GT(cases, at_least);
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(answers_match_redis_8) {
+    replay("json_vectors.txt", 8000);
+}
+
+/// The part 2 commands: NUMINCRBY through RESP, and FORMAT EXPAND.
+BOOST_AUTO_TEST_CASE(the_other_commands_answer_as_redis_8) {
+    replay("json_ops_vectors.txt", 8000);
 }
 
 BOOST_FIXTURE_TEST_CASE(writes_keep_the_deadline_and_an_empty_root_deletes, fixture) {
@@ -360,7 +382,8 @@ BOOST_AUTO_TEST_CASE(json_records_wait_for_level_16) {
 BOOST_AUTO_TEST_CASE(json_commands_need_read_and_write_access) {
     const auto both = redis_key_access::read | redis_key_access::write;
     for (const auto* name : {"JSON.GET", "JSON.TYPE", "JSON.MGET", "JSON.SET", "JSON.MSET",
-                             "JSON.DEL", "JSON.FORGET"}) {
+                             "JSON.DEL", "JSON.FORGET", "JSON.NUMINCRBY", "JSON.ARRPOP",
+                             "JSON.MERGE", "JSON.RESP", "JSON.DEBUG", "JSON.OBJKEYS"}) {
         BOOST_CHECK_EQUAL(redis_command_key_access(name), both);
     }
     const auto* info = find_redis_command("JSON.GET");
@@ -376,4 +399,55 @@ BOOST_AUTO_TEST_CASE(json_mset_names_every_third_word_a_key) {
     BOOST_CHECK(redis_json_detail::get_without_format(
                     {"JSON.GET", "k", "FORMAT", "STRING", "INDENT", "FORMAT", "$"}) ==
                 (std::vector<std::string>{"JSON.GET", "k", "INDENT", "FORMAT", "$"}));
+}
+
+// A write that fails part of the way keeps what it changed before the
+// failure, as the module does; a write that would grow a document past the
+// limit changes nothing, and one that shrinks it is let through.
+BOOST_FIXTURE_TEST_CASE(partial_writes_stay_and_the_limit_holds, fixture) {
+    BOOST_CHECK(run({"JSON.SET", "k", "$", R"({"b":2,"a":1e308,"l":[1,2,3]})"}) ==
+                redis_reply::simple("OK"));
+    BOOST_CHECK(run({"JSON.NUMMULTBY", "k", "$.*", "10"}) ==
+                redis_reply::error("result is not a number"));
+    BOOST_CHECK_EQUAL(text("k"), R"({"b":20,"a":1e308,"l":[1,2,3]})");
+    const auto small = redis_json::bytes_of(*sm.lookup("k")->_json);
+    BOOST_CHECK(run({"JSON.ARRAPPEND", "k", "$.l", "4"}, 2, small).is_error());
+    BOOST_CHECK_EQUAL(text("k"), R"({"b":20,"a":1e308,"l":[1,2,3]})");
+    BOOST_CHECK(run({"JSON.ARRPOP", "k", "$.l"}, 2, small / 2) ==
+                redis_reply::array({redis_reply::bulk("3")}));
+    // RESP3 answers a legacy path's number as the JSONPath's array.
+    BOOST_CHECK(run({"JSON.NUMINCRBY", "k", ".b", "0.5"}, 3) ==
+                redis_reply::array({redis_reply::double_value("20.5")}));
+    BOOST_CHECK(run({"JSON.NUMINCRBY", "k", ".b", "1"}, 2) == redis_reply::bulk("21.5"));
+    BOOST_CHECK(run({"JSON.DEBUG", "MEMORY", "k", "$.l"})._kind == redis_reply_kind::array);
+}
+
+// Each JSON write that changed something raises `json.<command>` in the
+// module class (d); JSON.FORGET raises json.del.
+BOOST_AUTO_TEST_CASE(json_writes_raise_module_events) {
+    const auto names = [](redis_command_id id, std::vector<std::string> args,
+                          const redis_reply& reply) {
+        std::vector<std::string> out;
+        for (const auto& e : redis_notify::events_of(id, args, 0, reply)) {
+            BOOST_CHECK_EQUAL(e._class, redis_notify::module);
+            out.push_back(e._name + " " + e._key);
+        }
+        return out;
+    };
+    using v = std::vector<std::string>;
+    BOOST_CHECK(names(redis_command_id::json_numincrby, {"k", "9", "$.a", "1"},
+                      redis_reply::bulk("[null,3]")) == v{"json.numincrby k"});
+    BOOST_CHECK(
+        names(redis_command_id::json_numincrby, {"k", "9", "$.a", "1"}, redis_reply::bulk("[null]"))
+            .empty());
+    BOOST_CHECK(names(redis_command_id::json_forget, {"k"}, redis_reply::integer(1)) ==
+                v{"json.del k"});
+    BOOST_CHECK(names(redis_command_id::json_mset, {"9", "a", "$", "1", "b", "$", "2"},
+                      redis_reply::simple("OK")) == (v{"json.mset a", "json.mset b"}));
+    BOOST_CHECK(names(redis_command_id::json_arrpop, {"k", "9", "$.a"},
+                      redis_reply::array({redis_reply::null()}))
+                    .empty());
+    BOOST_CHECK(names(redis_command_id::json_toggle, {"k", "9", ".b"}, redis_reply::bulk("true")) ==
+                v{"json.toggle k"});
+    BOOST_CHECK(names(redis_command_id::json_clear, {"k", "9"}, redis_reply::integer(0)).empty());
 }

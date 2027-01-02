@@ -896,7 +896,7 @@ destination first), which cluster clients ask before
 | stream | ‡ `XADD` `XRANGE` `XREVRANGE` `XLEN` `XDEL` `XTRIM` `XSETID` `XREAD` `XINFO` (at format level 9), and the consumer groups' `XGROUP` `XREADGROUP` `XACK` `XPENDING` `XCLAIM` `XAUTOCLAIM` (at 10) |
 | bitmap | ‡ `SETBIT` `GETBIT` `BITCOUNT` `BITPOS` `BITOP` `BITFIELD` `BITFIELD_RO` (at format level 11) |
 | hyperloglog | ‡ `PFADD` `PFCOUNT` `PFMERGE` (at format level 11) |
-| json | ‡ `JSON.SET` `JSON.GET` `JSON.MGET` `JSON.MSET` `JSON.DEL` `JSON.FORGET` `JSON.TYPE` (at format level 16, with `CONFIG_REDIS_GATEWAY_JSON`; *JSON*) |
+| json | ‡ `JSON.SET` `JSON.GET` `JSON.MGET` `JSON.MSET` `JSON.DEL` `JSON.FORGET` `JSON.TYPE` `JSON.NUMINCRBY` `JSON.NUMMULTBY` `JSON.STRAPPEND` `JSON.STRLEN` `JSON.ARRAPPEND` `JSON.ARRINDEX` `JSON.ARRINSERT` `JSON.ARRLEN` `JSON.ARRPOP` `JSON.ARRTRIM` `JSON.OBJKEYS` `JSON.OBJLEN` `JSON.CLEAR` `JSON.TOGGLE` `JSON.MERGE` `JSON.RESP` `JSON.DEBUG` (at format level 16, with `CONFIG_REDIS_GATEWAY_JSON`; *JSON*) |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `CONFIG` `DBSIZE` `INFO` `TIME` `LOLWUT` `WAITAOF` `MEMORY` (`USAGE`, `STATS`, `DOCTOR`, `MALLOC-STATS`, `PURGE`), and † `FLUSHDB` `FLUSHALL` `SLOWLOG` `LATENCY` |
@@ -1623,11 +1623,20 @@ they answer `unknown command`.
 | Command | Notes |
 |---|---|
 | `JSON.SET key path value [NX\|XX]` | a log record carrying the value's text, read in `apply()` by the same reader everywhere |
-| `JSON.GET key [INDENT s] [NEWLINE s] [SPACE s] [NOESCAPE] [FORMAT STRING] [path ...]` | `FORMAT` only in RESP3 |
+| `JSON.GET key [INDENT s] [NEWLINE s] [SPACE s] [NOESCAPE] [FORMAT STRING\|EXPAND\|EXPAND1] [path ...]` | `FORMAT` only in RESP3; `EXPAND` answers RESP3's own types |
 | `JSON.MGET key [key ...] path` | each key read where it lives |
 | `JSON.MSET key path value [key path value ...]` | one record, or a transaction across groups |
 | `JSON.DEL key [path]`, `JSON.FORGET key [path]` | deleting the last member of the root deletes the key |
 | `JSON.TYPE key [path]` | one array more in RESP3, as Redis |
+| `JSON.NUMINCRBY key path n`, `JSON.NUMMULTBY key path n` | integers stay integers (wrapping), anything else becomes a double; RESP3 answers numbers, and a legacy path as its JSONPath |
+| `JSON.STRAPPEND key [path] value`, `JSON.STRLEN key [path]` | lengths in bytes |
+| `JSON.ARRAPPEND`, `JSON.ARRINSERT`, `JSON.ARRPOP`, `JSON.ARRTRIM`, `JSON.ARRINDEX`, `JSON.ARRLEN` | `ARRINDEX` tells 1 from 1.0; `ARRPOP`'s index falls back to -1 when it does not parse |
+| `JSON.OBJKEYS key [path]`, `JSON.OBJLEN key [path]` | |
+| `JSON.CLEAR key [path]` | empties containers and sets numbers to 0, counting what changed |
+| `JSON.TOGGLE key path` | |
+| `JSON.MERGE key path value` | RFC 7396 at every selected location |
+| `JSON.RESP key [path]` | the document as RESP (`[` and `{` markers) |
+| `JSON.DEBUG MEMORY key [path]`, `JSON.DEBUG HELP` | the bytes Kythira holds for each value, not the module's count |
 
 The reader, the writer and the path engine follow RedisJSON's own
 (serde_json and its JSONPath): the same parse errors with line and column,
@@ -1639,7 +1648,18 @@ write to several locations following one of them. `services/redis/tests/
 golden/redis/json_vectors.txt` holds Redis 8.0.6's answers to 8,360
 seeded calls in RESP2 and RESP3, with each document read after every
 write, which the unit tests replay (`services/redis/tools/
-generate_json_vectors.py` records them again).
+generate_json_vectors.py` records them again), and `json_ops_vectors.txt`
+its answers to 8,200 calls of the other commands (`--ops`).
+
+The commands other than `JSON.SET`, `DEL`, `FORGET` and `MSET` find every
+selected value first and then change each at its location, in selection
+order, in what the earlier changes left, as the module does. So a
+location an earlier change moved answers `ERR Path does not exist`
+(`JSON.ARRINSERT k '$..a' 0 1` over an array nested in another), and an
+error part of the way (`result is not a number`, `ERR index out of
+bounds`) keeps the changes made before it, as in Redis. Each write that
+changed something raises `json.<command>` in the module class (`d`;
+`JSON.FORGET` raises `json.del`), as the module does.
 
 - The documents live in memory as an immutable tree; a write copies the
   path it changes and shares the rest, and `MEMORY USAGE` and the
@@ -1657,9 +1677,14 @@ generate_json_vectors.py` records them again).
 - RedisJSON 2.8 aborts the server on a `JSON.DEL` or `JSON.FORGET`
   through a filter over an object (`JSON.FORGET k '$[?(true)]'` on an
   object); Kythira answers, deleting nothing there.
-- Not yet served (later parts of task 49): the other `JSON.*` commands,
-  `FORMAT EXPAND`, `DUMP`/`RESTORE` and RDB files of documents (`DUMP`
-  refuses them), `MULTI` and scripts, and keyspace notifications.
+- `FORMAT EXPAND` answers maps whose members come in the document's
+  order; RedisJSON's come in hash order. `JSON.RESP` and `FORMAT EXPAND`
+  of a key on another node fetch the whole document from it and answer
+  here, since the hop between nodes speaks RESP2.
+- `JSON.DEBUG MEMORY` counts Kythira's own tree, so its numbers differ
+  from the module's.
+- Not yet served (later parts of task 49): `DUMP`/`RESTORE` and RDB
+  files of documents (`DUMP` refuses them), `MULTI` and scripts.
 
 ## Serialization and key migration
 

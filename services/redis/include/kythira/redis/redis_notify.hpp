@@ -753,6 +753,60 @@ namespace detail {
             }
             break;
         }
+
+        // ---- JSON (d, the module's class; task 49): `json.<command>`
+        // when something changed, `JSON.FORGET` raising `json.del`.
+        case c::json_set:
+        case c::json_merge:
+            if (reply._kind == redis_reply_kind::simple) {
+                add(module, id == c::json_set ? "json.set" : "json.merge", key);
+            }
+            break;
+        case c::json_mset:
+            // `max-bytes key path value ...`: one event per triple.
+            for (std::size_t i = 1; i < args.size(); i += 3) {
+                add(module, "json.mset", args[i]);
+            }
+            break;
+        case c::json_del:
+        case c::json_forget:
+        case c::json_clear:
+            if (detail::positive(reply)) {
+                add(module, id == c::json_clear ? "json.clear" : "json.del", key);
+            }
+            break;
+        case c::json_numincrby:
+        case c::json_nummultby:
+            // RESP2's JSON text: a number, or an array of them and nulls.
+            if (reply._kind == redis_reply_kind::bulk &&
+                std::ranges::any_of(reply._text, [](char ch) { return ch >= '0' && ch <= '9'; })) {
+                add(module, id == c::json_numincrby ? "json.numincrby" : "json.nummultby", key);
+            }
+            break;
+        case c::json_strappend:
+        case c::json_arrappend:
+        case c::json_arrinsert:
+        case c::json_arrpop:
+        case c::json_arrtrim:
+        case c::json_toggle: {
+            const bool changed =
+                reply._kind == redis_reply_kind::array
+                    ? std::ranges::any_of(
+                          reply._elements,
+                          [](const redis_reply& r) { return r._kind != redis_reply_kind::null; })
+                    : reply._kind != redis_reply_kind::null;
+            if (changed) {
+                add(module,
+                    id == c::json_strappend   ? "json.strappend"
+                    : id == c::json_arrappend ? "json.arrappend"
+                    : id == c::json_arrinsert ? "json.arrinsert"
+                    : id == c::json_arrpop    ? "json.arrpop"
+                    : id == c::json_arrtrim   ? "json.arrtrim"
+                                              : "json.toggle",
+                    key);
+            }
+            break;
+        }
         default:
             break;
     }

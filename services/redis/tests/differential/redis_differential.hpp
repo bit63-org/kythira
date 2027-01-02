@@ -855,6 +855,23 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"JSON.DEL", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
         {"JSON.FORGET", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
         {"JSON.TYPE", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.NUMINCRBY", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.NUMMULTBY", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.STRAPPEND", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.STRLEN", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.ARRAPPEND", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.ARRINDEX", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.ARRINSERT", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.ARRLEN", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.ARRPOP", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.ARRTRIM", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.OBJKEYS", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.OBJLEN", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.CLEAR", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.TOGGLE", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.MERGE", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.RESP", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.DEBUG", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
     };
     return table;
 }

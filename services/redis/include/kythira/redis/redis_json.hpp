@@ -202,10 +202,15 @@ class reader {
 public:
     explicit reader(std::string_view text) : _s(text) {}
 
-    auto parse() -> parse_result {
+    /// `strict`: serde_json's `from_str`, which refuses anything but
+    /// whitespace after the value.
+    auto parse(bool strict = false) -> parse_result {
         parse_result out;
         try {
             out._value = parse_value();
+            if (strict && whitespace()) {
+                peek_error("trailing characters");
+            }
         } catch (const failure& f) {
             out._error = f._error;
         }
@@ -786,14 +791,15 @@ private:
 }  // namespace detail
 
 /// Reads `text` as RedisJSON does: it must be UTF-8, then one JSON value
-/// (anything after it is ignored).
-[[nodiscard]] inline auto parse(std::string_view text) -> parse_result {
+/// (anything after it is ignored, unless `strict`: the arguments some
+/// commands read with serde_json's own `from_str`).
+[[nodiscard]] inline auto parse(std::string_view text, bool strict = false) -> parse_result {
     if (!detail::valid_utf8(text)) {
         parse_result out;
         out._error = parse_error{._message = "Couldn't parse as UTF-8 string"};
         return out;
     }
-    return detail::reader(text).parse();
+    return detail::reader(text).parse(strict);
 }
 
 // ---- writing ------------------------------------------------------------------

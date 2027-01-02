@@ -3956,6 +3956,49 @@ BOOST_AUTO_TEST_CASE(json_commands, *boost::unit_test::timeout(180)) {
                       bulk("[true]"));
     BOOST_CHECK_EQUAL(v3.call({"JSON.MGET", "a/none", "$"}), "*1\r\n_\r\n");
 
+    // Part 2: the other commands, here and on the other group's node.
+    for (const std::string key : {"sccache/p", "a/p"}) {
+        BOOST_CHECK_EQUAL(call({"JSON.SET", key, "$",
+                                R"({"n":1,"f":2.5,"s":"ab","l":[1,2,3],)"
+                                R"("b":true,"o":{"x":1}})"}),
+                          "+OK\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.NUMINCRBY", key, "$.*", "2"}),
+                          bulk("[3,4.5,null,null,null,null]"));
+        BOOST_CHECK_EQUAL(call({"JSON.NUMMULTBY", key, ".n", "2"}), bulk("6"));
+        BOOST_CHECK_EQUAL(v3.call({"JSON.NUMINCRBY", key, ".f", "1"}), "*1\r\n,5.5\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.STRAPPEND", key, "$.s", R"("cd")"}), "*1\r\n:4\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.STRLEN", key, ".s"}), ":4\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.ARRAPPEND", key, "$.l", "4", "5"}), "*1\r\n:5\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.ARRINSERT", key, ".l", "-1", R"("x")"}), ":6\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.ARRINDEX", key, "$.l", R"("x")"}), "*1\r\n:4\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.ARRPOP", key, ".l", "0"}), bulk("1"));
+        BOOST_CHECK_EQUAL(call({"JSON.ARRTRIM", key, "$.l", "0", "1"}), "*1\r\n:2\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.ARRLEN", key, ".l"}), ":2\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.TOGGLE", key, ".b"}), bulk("false"));
+        BOOST_CHECK_EQUAL(call({"JSON.OBJKEYS", key, ".o"}), "*1\r\n$1\r\nx\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.OBJLEN", key}), ":6\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.MERGE", key, "$.o", R"({"x":null,"y":[1]})"}), "+OK\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.CLEAR", key, "$.o"}), ":1\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.GET", key}),
+                          bulk(R"({"n":6,"f":5.5,"s":"abcd","l":[2,3],"b":false,"o":{}})"));
+        // RESP and FORMAT EXPAND carry RESP3's own types.
+        BOOST_CHECK_EQUAL(v3.call({"JSON.RESP", key, ".f"}), ",5.5\r\n");
+        BOOST_CHECK_EQUAL(call({"JSON.RESP", key, "$.l"}), "*1\r\n*3\r\n+[\r\n:2\r\n:3\r\n");
+        BOOST_CHECK_EQUAL(v3.call({"JSON.GET", key, "FORMAT", "EXPAND", "$.b", "$.l"}),
+                          "*2\r\n*1\r\n#f\r\n*1\r\n*2\r\n:2\r\n:3\r\n");
+        BOOST_CHECK(call({"JSON.DEBUG", "MEMORY", key}).starts_with(':'));
+        BOOST_CHECK_EQUAL(call({"JSON.NUMINCRBY", key, "$.zz", "1"}), bulk("[]"));
+        BOOST_CHECK_EQUAL(call({"JSON.ARRTRIM", key, "$.l", "x", "1"}),
+                          "-Couldn't parse as integer\r\n");
+    }
+    BOOST_CHECK_EQUAL(call({"JSON.DEBUG", "HELP"}),
+                      "*2\r\n" + bulk("MEMORY <key> [path] - reports memory usage") +
+                          bulk("HELP                - this message"));
+    BOOST_CHECK_EQUAL(call({"JSON.DEBUG", "FOO"}),
+                      "-ERR unknown subcommand - try `JSON.DEBUG HELP`\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.TOGGLE", "sccache/none", "$"}),
+                      "-ERR could not perform this operation on a key that doesn't exist\r\n");
+
     // The module's command metadata.
     BOOST_CHECK_EQUAL(
         call({"COMMAND", "INFO", "json.get"}),

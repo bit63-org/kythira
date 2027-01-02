@@ -9544,6 +9544,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_json(session& s, const redis
             return render_redis_reply(*refusal, version);
         }
         auto args = std::get<std::vector<std::string>>(std::move(built));
+        number_path_for(id, args, version);
         std::vector<std::string_view> keys;
         for (const auto pos : redis_exec_key_positions(id, args)) {
             keys.emplace_back(args[pos]);
@@ -9557,9 +9558,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_json(session& s, const redis
             }
         }
         const std::string first(keys.front());
-        const bool may_grow =
-            id != redis_command_id::json_del && id != redis_command_id::json_forget;
-        return relayed(propose_exec(s, cmd, first, id, std::move(args), may_grow));
+        return relayed(propose_exec(s, cmd, first, id, std::move(args), json_may_grow(id)));
     }
 
     if (auto refusal = read_precheck(id, a, version)) {
@@ -9569,24 +9568,47 @@ auto redis_front_end<Host, Logger, Metrics>::handle_json(session& s, const redis
     if (auto e = authorize(s, upper, keys)) {
         return *e;
     }
+    if (id == redis_command_id::json_debug && keys.empty()) {
+        // HELP.
+        return render_redis_reply(
+            redis_reply::array({redis_reply::bulk(std::string(redis_json_cmd::k_debug_help_memory)),
+                                redis_reply::bulk(std::string(redis_json_cmd::k_debug_help_help))}),
+            version);
+    }
     if constexpr (requires(const entry_type& e) {
                       e._value;
                       e._expire_at_ms;
                   }) {
-        // One key's answer, here or where it lives, as RESP2's tree.
-        const auto one =
-            [&](const std::string& key, const std::vector<std::string>& hop_argv,
-                std::span<const std::string> local_args) -> std::variant<redis_reply, std::string> {
+        // One key's answer, here or where it lives, as RESP2's tree. With
+        // `whole`, the node where the key lives sends the whole document
+        // (`JSON.GET key .`) and the answer is worked out here: RESP2 has
+        // no room for the RESP3 types `JSON.RESP` and `FORMAT EXPAND` give.
+        const auto one = [&](const std::string& key, const std::vector<std::string>& hop_argv,
+                             std::span<const std::string> local_args,
+                             bool whole = false) -> std::variant<redis_reply, std::string> {
             if (auto refused = format_refusal(s, key, k_redis_json_level)) {
                 return *refused;
             }
             auto r = read_local(s, key);
             if (!r._error.empty()) {
                 if (r._forward_to) {
-                    if (auto reply = forward_argv(hop_argv, *r._forward_to, info.name)) {
+                    const std::vector<std::string> whole_argv{"JSON.GET", key, "."};
+                    if (auto reply =
+                            forward_argv(whole ? whole_argv : hop_argv, *r._forward_to,
+                                         whole ? std::string_view("JSON.GET") : info.name)) {
                         auto tree = parse_resp2_reply(*reply);
                         if (!tree) {
                             return *reply;
+                        }
+                        if (whole && !tree->is_error()) {
+                            if (tree->_kind != redis_reply_kind::bulk) {
+                                return evaluate_redis_json_read(nullptr, false, id, local_args);
+                            }
+                            auto parsed = redis_json::parse(tree->_text);
+                            if (parsed._error) {
+                                return redis_reply::error("ERR internal error");
+                            }
+                            return evaluate_redis_json_read(&parsed._value, false, id, local_args);
                         }
                         // A hop's JSON.MGET answers an array of one.
                         if (id == redis_command_id::json_mget &&
@@ -9625,9 +9647,16 @@ auto redis_front_end<Host, Logger, Metrics>::handle_json(session& s, const redis
             }
             return render_redis_reply(redis_reply::array(std::move(out)), version);
         }
-        const std::vector<std::string> args(a.begin() + 2, a.end());
+        const bool debug = id == redis_command_id::json_debug;
+        const std::vector<std::string> args(a.begin() + (debug ? 3 : 2), a.end());
         const auto hop = id == redis_command_id::json_get ? get_without_format(a) : a;
-        auto got = one(a[1], hop, args);
+        bool whole = id == redis_command_id::json_resp;
+        if (id == redis_command_id::json_get) {
+            const auto request = redis_json_cmd::parse_get(args, version);
+            const auto* r = std::get_if<redis_json_cmd::get_request>(&request);
+            whole = r != nullptr && r->_expand != redis_json_cmd::expand::none;
+        }
+        auto got = one(debug ? a[2] : a[1], hop, args, whole);
         if (auto* text = std::get_if<std::string>(&got)) {
             return *text;
         }

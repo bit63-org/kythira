@@ -552,8 +552,16 @@ namespace detail {
 }  // namespace detail
 
 /// `JSON.GET`'s arguments after the key: its format and its paths.
+/// `JSON.GET`'s `FORMAT`: JSON text, or RESP3's own types.
+enum class expand : std::uint8_t {
+    none,  ///< `STRING`, the default
+    all,   ///< `EXPAND`
+    once,  ///< `EXPAND1`
+};
+
 struct get_request {
     redis_json::format _format;
+    expand _expand = expand::none;
     std::vector<std::string> _paths;
 };
 
@@ -581,7 +589,13 @@ struct get_request {
             if (version < 3) {
                 return redis_reply::error("ERR FORMAT argument is not supported on RESP2");
             }
-            if (detail::upper(args[++i]) != "STRING") {
+            // The module reads these words as written.
+            const auto& how = args[++i];
+            if (how == "EXPAND") {
+                out._expand = expand::all;
+            } else if (how == "EXPAND1") {
+                out._expand = expand::once;
+            } else if (how != "STRING") {
                 return redis_reply::error("ERR wrong reply format");
             }
         } else {

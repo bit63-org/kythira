@@ -3099,7 +3099,7 @@ commands:
     acl: [write, json]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.NUMMULTBY
     id: 348
@@ -3110,7 +3110,7 @@ commands:
     acl: [write, json]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.STRAPPEND
     id: 349
@@ -3121,7 +3121,7 @@ commands:
     acl: [write, json]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.STRLEN
     id: 350
@@ -3132,7 +3132,7 @@ commands:
     acl: [read, json]
     keys: [1, 1, 1]
     path: R
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.ARRAPPEND
     id: 351
@@ -3143,7 +3143,7 @@ commands:
     acl: [write, json]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.ARRINDEX
     id: 352
@@ -3154,7 +3154,7 @@ commands:
     acl: [read, json]
     keys: [1, 1, 1]
     path: R
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.ARRINSERT
     id: 353
@@ -3165,7 +3165,7 @@ commands:
     acl: [write, json]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.ARRLEN
     id: 354
@@ -3176,7 +3176,7 @@ commands:
     acl: [read, json]
     keys: [1, 1, 1]
     path: R
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.ARRPOP
     id: 355
@@ -3187,7 +3187,7 @@ commands:
     acl: [write, json]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.ARRTRIM
     id: 356
@@ -3198,7 +3198,7 @@ commands:
     acl: [write, json]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.OBJKEYS
     id: 357
@@ -3209,7 +3209,7 @@ commands:
     acl: [read, json]
     keys: [1, 1, 1]
     path: R
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.OBJLEN
     id: 358
@@ -3220,7 +3220,7 @@ commands:
     acl: [read, json]
     keys: [1, 1, 1]
     path: R
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.CLEAR
     id: 359
@@ -3231,7 +3231,7 @@ commands:
     acl: [write, json]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.TOGGLE
     id: 360
@@ -3242,7 +3242,7 @@ commands:
     acl: [write, json]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.MERGE
     id: 361
@@ -3253,7 +3253,7 @@ commands:
     acl: [write, json]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.RESP
     id: 362
@@ -3264,7 +3264,7 @@ commands:
     acl: [read, json]
     keys: [1, 1, 1]
     path: R
-    status: planned
+    status: shipped
     task: 49
   - name: JSON.DEBUG
     id: 363
@@ -3275,6 +3275,6 @@ commands:
     acl: [read, json]
     keys: [2, 2, 1]
     path: R
-    status: planned
+    status: shipped
     task: 49
 retired: []
