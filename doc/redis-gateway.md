@@ -2974,9 +2974,21 @@ databases` answers `1`.
   notifications name it (`__keyspace@3__:key`), `INFO keyspace` has a
   `dbN` line for each database that holds keys (and `db0` always), and
   `FLUSHALL` empties every database while `FLUSHDB` empties one.
-- **Not yet in another database** (task 44's later parts): `MOVE`,
-  `COPY … DB`, `SWAPDB`, `SELECT` inside `MULTI` or a script, front ends
-  without data, engine nodes and the disk-backed cache. A shard channel
+- **`MOVE` and `COPY … DB` move keys between databases** in one
+  transaction across the two key spaces, so they need transactions
+  (`KYTHIRA_REDIS_TRANSACTIONS=on`); without them they answer why. The
+  whole value arrives, its type and deadline included, and `MOVE` deletes
+  the source in the same commit. `MOVE` is refused inside `MULTI` for now,
+  as is a `COPY … DB` into another database.
+- **`SWAPDB a b`** founds both databases' key spaces if need be, then
+  swaps the two catalog entries that map them to key spaces in one
+  conditional write. It answers once the swap is committed and this
+  gateway serves it; another gateway serves it from its next catalog
+  refresh (within its catalog age), so a client that moves between
+  gateways can briefly see the old numbering there.
+- **Not yet in another database** (task 44's later parts): `SELECT`
+  inside `MULTI` or a script, front ends without data, engine nodes and
+  the disk-backed cache. A shard channel
   subscription (`SSUBSCRIBE`) to another database's keyspace channel
   hears nothing, and reads a follower serves in another database do not
   feed the leader's eviction statistics.

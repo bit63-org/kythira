@@ -1335,9 +1335,12 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         return execute(s, inner);
     }
     // A client's command in the database it selected (task 44). A scope
-    // already set (KYTHIRA.INDB, a nested run) stands.
+    // already set (KYTHIRA.INDB, a nested run) stands. A peer's command
+    // names key spaces absolutely: without KYTHIRA.INDB it is key space 0's,
+    // whatever database this node maps to it after a SWAPDB, since the
+    // peer may not have seen that swap yet.
     std::optional<redis_gateway_detail::database_scope> in_db;
-    if (redis_gateway_detail::t_database._owner != self &&
+    if (redis_gateway_detail::t_database._owner != self && !s._internal &&
         (s._db != 0 || this->database_space(0) != 0)) {
         const auto space = this->database_space(s._db);
         if (space != 0) {

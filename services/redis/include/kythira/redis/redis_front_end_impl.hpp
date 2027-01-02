@@ -1547,6 +1547,32 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         s._db = parsed._db;
         return s._writer.simple_string("OK");
     }
+    if (upper == "SWAPDB") {
+        if (auto e = arity(3, 3)) {
+            return *e;
+        }
+        if (auto e = authorize(s, upper, {})) {
+            return *e;
+        }
+        return handle_swapdb(s, cmd);
+    }
+    if (upper == "MOVE") {
+        if (auto e = arity(3, 3)) {
+            return *e;
+        }
+        if (auto e = authorize(s, upper, {std::string_view(cmd._argv[1])})) {
+            return *e;
+        }
+        // The databases this node serves: only 0 without databases.
+        const auto parsed = redis_databases::parse_index(cmd._argv[2], databases_served());
+        if (parsed._error == redis_databases::index_error::not_an_integer) {
+            return s._writer.error("ERR value is not an integer or out of range");
+        }
+        if (parsed._error) {
+            return s._writer.error("ERR DB index is out of range");
+        }
+        return copy_between_databases(s, cmd._argv[1], cmd._argv[1], parsed._db, false, true);
+    }
     if (upper == "GET") {
         if (auto e = arity(2, 2)) {
             return *e;
@@ -3081,6 +3107,13 @@ auto redis_front_end<Host, Logger, Metrics>::txn_client::refresh(std::exception_
                 std::ignore = d->learn_routes(e.current_descriptors());
             }
         }
+        // And each database's key space (task 44), whose group ids are
+        // disjoint from the others'.
+        for (std::uint32_t k = 0; k < redis_databases::k_max_databases; ++k) {
+            if (auto* d = _front_end.data_of(redis_space_keyspace(k))) {
+                std::ignore = d->learn_routes(e.current_descriptors());
+            }
+        }
         return true;
     } catch (const redis_gateway_detail::txn_moved_error&) {
         // The peer's host knows the new tiling and this one will learn it
@@ -3380,6 +3413,17 @@ auto redis_front_end<Host, Logger, Metrics>::attach_keyspace(Host& host, redis_k
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::data_of(redis_keyspace ks) noexcept
     -> redis_data_access<Host>* {
+    // A database key space's tag (task 44) names it whatever the scope.
+    if (const auto k = redis_keyspace_space(ks)) {
+        if (*k != 0) {
+            return space_data(*k);
+        }
+        if (_data.keyspace() == redis_keyspace::ordered) {
+            return &_data;
+        }
+        return _other_data && _other_data->keyspace() == redis_keyspace::ordered ? _other_data.get()
+                                                                                 : nullptr;
+    }
     // A command in another database (task 44): that database's key space
     // stands for the ordered keyspace.
     if (const auto& db = redis_gateway_detail::t_database;
@@ -3581,8 +3625,9 @@ auto redis_front_end<Host, Logger, Metrics>::txn_send(redis_keyspace frame,
     }
     // With two hosts a peer is told which one, since its serving host may
     // not be this one's during a migration's switch.
-    const auto named = _other_data ? std::optional(ks) : std::nullopt;
-    if (ks == frame) {
+    // A database's key space (task 44) is always named.
+    const auto named = _other_data || redis_keyspace_space(ks) ? std::optional(ks) : std::nullopt;
+    if (tk::same_host(ks, frame)) {
         return txn_send_to(*d, named, keys, envelope, timeout);
     }
     std::vector<std::string> bare;
@@ -3705,7 +3750,7 @@ auto redis_front_end<Host, Logger, Metrics>::txn_read_local(redis_keyspace frame
         return std::nullopt;
     }
     auto out = txn_read_local_on(*d, bare);
-    if (out && ks != frame && out->_read._intent) {
+    if (out && !redis_txn_keyspace::same_host(ks, frame) && out->_read._intent) {
         out->_read._intent->_primary =
             redis_txn_keyspace::relative(out->_read._intent->_primary, ks, frame);
     }
@@ -3765,7 +3810,7 @@ auto redis_front_end<Host, Logger, Metrics>::txn_read(redis_keyspace frame, cons
     // With two hosts the peer is told which one, in that host's own frame,
     // and the intent's primary is named back in this one.
     const auto [ks, bare] = redis_txn_keyspace::owner(key, frame);
-    const bool named = _other_data != nullptr;
+    const bool named = _other_data != nullptr || redis_keyspace_space(ks).has_value();
     for (;;) {
         if (auto local = txn_read_local(frame, key)) {
             return std::move(*local);
@@ -4380,9 +4425,12 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
         (upper == "PING" || upper == "ECHO" || upper == "MONITOR" || upper == "INFO" ||
          upper == "TIME" || upper == "COMMAND" || upper == "LOLWUT" || upper == "LASTSAVE" ||
          upper == "BGSAVE" || upper == "BGREWRITEAOF" || config_get);
+    // MOVE runs a transaction of its own across two databases' key
+    // spaces (task 44), which a transaction's view does not reach yet.
     const bool queueable =
         script || keyless ||
-        (keyed_group && serves(info) && (info->flags & redis_command_flag::no_multi) == 0 &&
+        (keyed_group && upper != "MOVE" && serves(info) &&
+         (info->flags & redis_command_flag::no_multi) == 0 &&
          // A blocking command runs without blocking at EXEC (task 24,
          // Requirement 27.5), where the build accepts it at all.
          // XREAD blocks only with BLOCK, which EXEC ignores.
@@ -5506,12 +5554,30 @@ auto redis_front_end<Host, Logger, Metrics>::database_sync(bool force) -> void {
                 // The host's resolver reaches a primary it does not lead
                 // in its own key space, as the first host's does; its
                 // thread has no scope, so the forwarder sets one.
-                d->host().set_txn_forwarder([this, d, space](const std::vector<std::string>& keys,
-                                                             const std::vector<std::byte>& envelope,
-                                                             std::chrono::milliseconds timeout) {
+                // Its frame is its tag, so a key of another database
+                // (MOVE, COPY … DB) travels named.
+                const auto send = [this, d, space](const std::vector<std::string>& keys,
+                                                   const std::vector<std::byte>& envelope,
+                                                   std::chrono::milliseconds timeout) {
                     const redis_gateway_detail::database_scope in_space(this, d, space);
-                    return txn_send(d->keyspace(), keys, envelope, timeout);
-                });
+                    return txn_send(redis_space_keyspace(space), keys, envelope, timeout);
+                };
+                d->host().set_txn_forwarder(send);
+                d->host().set_foreign_txn(
+                    [](const std::string& key) { return redis_txn_keyspace::is_foreign(key); },
+                    send);
+                // Key space 0's host checks a primary of another database
+                // the same way, once any exists (attach_keyspace set it
+                // already on a node with both keyspaces).
+                if (!_other_data) {
+                    _data.host().set_foreign_txn(
+                        [](const std::string& key) { return redis_txn_keyspace::is_foreign(key); },
+                        [this, frame = _data.keyspace()](const std::vector<std::string>& keys,
+                                                         const std::vector<std::byte>& envelope,
+                                                         std::chrono::milliseconds timeout) {
+                            return txn_send(frame, keys, envelope, timeout);
+                        });
+                }
                 if constexpr (k_snapshot) {
                     // The oracle group is the first host's.
                     d->host().set_timestamp_forwarder(
@@ -5708,6 +5774,157 @@ auto redis_front_end<Host, Logger, Metrics>::found_database(session& s, std::uin
         std::this_thread::sleep_for(std::chrono::milliseconds{50});
     }
     return s._writer.error("TRYAGAIN the database's group has no leader yet, retry");
+}
+
+/// `SWAPDB` (task 44): every key space either database names is founded
+/// first, then one catalog batch, conditional on the version read, swaps
+/// the two databases' entries. Each gateway serves the new mapping from
+/// its next catalog refresh; this one's from the reply.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_swapdb(session& s, const resp_command& cmd)
+    -> std::string {
+    namespace kd = redis_databases;
+    const auto served = databases_served();
+    const auto first = kd::parse_index(cmd._argv[1], served);
+    if (first._error) {
+        return s._writer.error(first._error == kd::index_error::not_an_integer
+                                   ? "ERR invalid first DB index"
+                                   : "ERR DB index is out of range");
+    }
+    const auto second = kd::parse_index(cmd._argv[2], served);
+    if (second._error) {
+        return s._writer.error(second._error == kd::index_error::not_an_integer
+                                   ? "ERR invalid second DB index"
+                                   : "ERR DB index is out of range");
+    }
+    if (_serving.load(std::memory_order_acquire)->keyspace() == redis_keyspace::slot) {
+        return s._writer.error("ERR SWAPDB is not allowed in cluster mode");
+    }
+    if (first._db == second._db) {
+        return s._writer.simple_string("OK");
+    }
+    // The same checks as SELECT's, and each database's key space founded.
+    for (const auto db : {first._db, second._db}) {
+        if (auto e = select_database(s, db)) {
+            return *e;
+        }
+    }
+    constexpr auto sec = redis_catalog::section::keyspace;
+    auto& cat = catalog();
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        const auto st = cat.read(std::chrono::milliseconds{0});
+        if (!st) {
+            return s._writer.error("TRYAGAIN the catalog is not readable here yet, retry");
+        }
+        const auto layout =
+            kd::read_layout([&st](const std::string& name) { return st->get(sec, name); });
+        redis_catalog::batch b;
+        b._expect = cat.version();
+        b._ops.emplace_back(redis_catalog::put_op{sec, kd::db_entry(first._db),
+                                                  std::to_string(layout._space.at(second._db))});
+        b._ops.emplace_back(redis_catalog::put_op{sec, kd::db_entry(second._db),
+                                                  std::to_string(layout._space.at(first._db))});
+        const auto e = keyspace_write(b);
+        if (!e) {
+            database_sync(true);
+            return s._writer.simple_string("OK");
+        }
+        if (attempt == 4) {
+            return s._writer.error("TRYAGAIN swapping the databases: " + *e);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10 * (attempt + 1)});
+    }
+    return s._writer.error("TRYAGAIN swapping the databases, retry");
+}
+
+/// `MOVE key db` and `COPY src dst DB db` (task 44): one transaction reads
+/// the source in this database's key space and the destination in the
+/// other's, and writes the destination (and for MOVE deletes the source)
+/// there. The destination's value is the source's whole entry, its
+/// deadline included, as Redis's.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::copy_between_databases(session& s,
+                                                                    const std::string& src,
+                                                                    const std::string& dst,
+                                                                    std::uint32_t db, bool replace,
+                                                                    bool move) -> std::string {
+    if (move && database_space(db) == database_space(s._db)) {
+        return s._writer.error("ERR source and destination objects are the same");
+    }
+    if constexpr (!k_transactional || k_string_only_store) {
+        (void)src;
+        (void)dst;
+        (void)replace;
+        return s._writer.error(
+            "ERR moving keys between databases needs transactions "
+            "(KYTHIRA_REDIS_TRANSACTIONS=on)");
+    } else {
+        if (!_config._transactions) {
+            return s._writer.error(
+                "ERR moving keys between databases needs transactions "
+                "(KYTHIRA_REDIS_TRANSACTIONS=on)");
+        }
+        // The destination database's key space, founded and served here.
+        {
+            const redis_gateway_detail::database_scope node_wide(nullptr, nullptr, 0);
+            if (auto e = select_database(s, db)) {
+                return *e;
+            }
+        }
+        const auto to_space = database_space(db);
+        const auto to = redis_txn_keyspace::foreign(redis_space_keyspace(to_space), dst);
+        try {
+            txn_client client(*this);
+            coordinator_type coordinator(client);
+            coordinator.begin(make_options(s));
+            auto value = coordinator.get(src);
+            if (!value) {
+                coordinator.rollback();
+                return s._writer.integer(0);
+            }
+            if (!replace && coordinator.get(to)) {
+                coordinator.rollback();
+                return s._writer.integer(0);
+            }
+            auto entry = client.entry_of(src);
+            if (!entry) {
+                auto e = std::make_shared<redis_kv_value_entry>();
+                e->_value = std::move(*value);
+                entry = std::move(e);
+            }
+            if (redis_entry_type(*entry) != redis_value_type::string) {
+                if (auto refused = format_refusal(s, src, k_redis_typed_values_level)) {
+                    coordinator.rollback();
+                    return *refused;
+                }
+            }
+            const auto now = now_ms();
+            coordinator.put(to, redis_txn_write_record(dst, entry, now));
+            if (move) {
+                coordinator.put(src, redis_txn_write_record(src, nullptr, now));
+            }
+            auto outcome = coordinator.commit();
+            if (auto e = outcome_error(s, outcome); !e.empty()) {
+                return e;
+            }
+            ++_stats._writes;
+            if (move) {
+                notify_publish({{redis_notify::generic, "move_from", src}});
+            } else {
+                notify_publish({{redis_notify::generic, "copy_to", dst}});
+            }
+            if (move) {
+                // The destination's event in its own database.
+                auto* d = to_space == 0 ? nullptr : space_data(to_space);
+                const redis_gateway_detail::database_scope there(to_space == 0 ? nullptr : this, d,
+                                                                 to_space);
+                notify_publish({{redis_notify::generic, "move_to", dst}});
+            }
+            return s._writer.integer(1);
+        } catch (const std::exception& e) {
+            return s._writer.error(std::string("ERR transaction failed: ") + e.what() + ", retry");
+        }
+    }
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -7950,22 +8167,36 @@ auto redis_front_end<Host, Logger, Metrics>::handle_multi_key_write(session& s,
         args = {a[1], a[2]};
         may_grow = true;
         bool replace = false;
+        std::optional<std::uint32_t> to_db;
         for (std::size_t i = 3; i < a.size(); ++i) {
             const auto opt = resp_to_upper(a[i]);
             if (opt == "REPLACE") {
                 replace = true;
             } else if (opt == "DB" && i + 1 < a.size()) {
-                // One database (D-numbered limitation of the spec).
-                const auto db = redis_string_detail::parse_int64(a[++i]);
-                if (!db) {
+                const auto parsed = redis_databases::parse_index(a[++i], databases_served());
+                if (parsed._error == redis_databases::index_error::not_an_integer) {
                     return s._writer.error("ERR value is not an integer or out of range");
                 }
-                if (*db != 0) {
+                if (parsed._error) {
                     return s._writer.error("ERR DB index is out of range");
                 }
+                to_db = parsed._db;
             } else {
                 return s._writer.error("ERR syntax error");
             }
+        }
+        // Into another database (task 44): one transaction across the two
+        // key spaces.
+        if (to_db && database_space(*to_db) != database_space(s._db)) {
+            if (auto e = authorize(s, upper, {std::string_view(a[1]), std::string_view(a[2])})) {
+                return *e;
+            }
+            if (s._txn_view != nullptr) {
+                return s._writer.error(
+                    "ERR COPY into another database is not supported inside "
+                    "MULTI on this gateway");
+            }
+            return copy_between_databases(s, a[1], a[2], *to_db, replace, false);
         }
         if (replace) {
             args.emplace_back("REPLACE");

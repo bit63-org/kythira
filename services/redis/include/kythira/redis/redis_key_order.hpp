@@ -88,8 +88,36 @@ enum class redis_keyspace : std::uint8_t {
     slot = 1,
 };
 
-/// The keyspace's name in settings and messages: `ordered` or `slot`.
+/// A database's key space (task 44) as a transaction frame names it:
+/// `k_redis_space_tag + k` is key space `k` of the ordered keyspace's
+/// databases, 0 to 15, whichever scope the naming gateway runs in. A
+/// key space is not a keyspace of its own for routing: each is ordered.
+inline constexpr std::uint8_t k_redis_space_tag = 0x10;
+inline constexpr std::uint32_t k_redis_space_tags = 16;
+
+[[nodiscard]] constexpr auto redis_space_keyspace(std::uint32_t space) noexcept -> redis_keyspace {
+    return static_cast<redis_keyspace>(k_redis_space_tag + space);
+}
+
+/// The database key space `ks` tags, if it is such a tag.
+[[nodiscard]] constexpr auto redis_keyspace_space(redis_keyspace ks) noexcept
+    -> std::optional<std::uint32_t> {
+    const auto v = static_cast<std::uint8_t>(ks);
+    if (v >= k_redis_space_tag && v < k_redis_space_tag + k_redis_space_tags) {
+        return v - k_redis_space_tag;
+    }
+    return std::nullopt;
+}
+
+/// The keyspace's name in settings and messages: `ordered` or `slot`, or
+/// `space<k>` for a database key space's tag.
 [[nodiscard]] constexpr auto redis_keyspace_name(redis_keyspace ks) noexcept -> std::string_view {
+    constexpr std::array<std::string_view, k_redis_space_tags> spaces{
+        "space0", "space1", "space2",  "space3",  "space4",  "space5",  "space6",  "space7",
+        "space8", "space9", "space10", "space11", "space12", "space13", "space14", "space15"};
+    if (const auto k = redis_keyspace_space(ks)) {
+        return spaces.at(*k);
+    }
     return ks == redis_keyspace::slot ? "slot" : "ordered";
 }
 
@@ -101,6 +129,11 @@ enum class redis_keyspace : std::uint8_t {
     }
     if (name == "slot") {
         return redis_keyspace::slot;
+    }
+    for (std::uint32_t k = 0; k < k_redis_space_tags; ++k) {
+        if (name == redis_keyspace_name(redis_space_keyspace(k))) {
+            return redis_space_keyspace(k);
+        }
     }
     return std::nullopt;
 }

@@ -2991,4 +2991,26 @@ commands:
     path: L
     status: shipped
     task: 48
+  - name: SWAPDB
+    id: 330
+    group: server
+    since: 4.0.0
+    arity: 3
+    flags: [write, fast]
+    acl: [keyspace, write, fast, dangerous]
+    keys: [0, 0, 0]
+    path: L
+    status: shipped
+    task: 44
+  - name: MOVE
+    id: 331
+    group: generic
+    since: 1.0.0
+    arity: 3
+    flags: [write, fast]
+    acl: [keyspace, write, fast]
+    keys: [1, 1, 1]
+    path: M
+    status: shipped
+    task: 44
 retired: []

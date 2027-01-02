@@ -838,6 +838,29 @@ transactional.
 - `KYTHIRA.KEYSPACE MIGRATE TO slot` is refused once any `space.<k>`
   entry exists (Requirement 43.3).
 
+As built (task 44, third part):
+
+- A transaction names a key of another database's key space with the
+  foreign-key prefix of task 33 and a tag byte `0x10 + k` for key space
+  `k` (`redis_space_keyspace`). A transaction begun in database `d` runs
+  in the frame of its key space's tag, so its own keys stay bare; a peer
+  is always told the key space (`KYTHIRA.TXN SENDTO space<k>`), which
+  names a host whatever database the peer's thread is in. Key space 0
+  has two names, `ordered` (its host's own frame) and the tag of space 0;
+  `redis_txn_keyspace::same_host` treats them as one, and in a tag's
+  frame a key prefixed `ordered` means key space 0, never the thread's.
+- Every database's host checks a primary of another key space through
+  the gateway (`set_foreign_txn`), and key space 0's host too once any
+  other database exists.
+- `MOVE` and `COPY … DB` read the source and the destination in one
+  transaction and write the source's whole entry (`redis_txn_write_record`)
+  under the destination's tag, deleting the source for `MOVE`.
+  `move_from`/`move_to`/`copy_to` notify in each key's database.
+- `SWAPDB` founds both key spaces, then swaps `db.<a>` and `db.<b>` in one
+  catalog batch conditional on the version it read. A command runs in the
+  key space its database mapped to when it started, so one in flight
+  across a swap completes in the database it began in.
+
 ### Component 19: RDB value codec
 
 `redis_rdb.hpp` reads and writes the RDB value encodings of RDB versions

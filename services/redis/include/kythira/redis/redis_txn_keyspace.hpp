@@ -58,27 +58,48 @@ inline constexpr std::string_view k_foreign_prefix =
 }
 
 [[nodiscard]] inline auto is_foreign(std::string_view key) -> bool {
-    return key.size() > k_foreign_prefix.size() && key.starts_with(k_foreign_prefix) &&
-           static_cast<std::uint8_t>(key[k_foreign_prefix.size()]) <=
-               static_cast<std::uint8_t>(redis_keyspace::slot);
+    if (key.size() <= k_foreign_prefix.size() || !key.starts_with(k_foreign_prefix)) {
+        return false;
+    }
+    // The ordered and slot keyspaces (task 33), or a database's key space
+    // (task 44).
+    const auto tag = static_cast<redis_keyspace>(key[k_foreign_prefix.size()]);
+    return static_cast<std::uint8_t>(tag) <= static_cast<std::uint8_t>(redis_keyspace::slot) ||
+           redis_keyspace_space(tag).has_value();
 }
 
 /// The host `key` belongs to, seen from a frame whose bare keys are
 /// `frame`'s, and the key itself.
+/// Database 0's key space has two names (task 44): `ordered`, the frame
+/// its own host and a gateway in database 0 name keys in, and the tag of
+/// key space 0, which a gateway in another database names it by. Both are
+/// one host.
+[[nodiscard]] constexpr auto same_host(redis_keyspace a, redis_keyspace b) noexcept -> bool {
+    const auto zero = [](redis_keyspace ks) {
+        return ks == redis_keyspace::ordered || ks == redis_space_keyspace(0);
+    };
+    return a == b || (zero(a) && zero(b));
+}
+
 [[nodiscard]] inline auto owner(std::string_view key, redis_keyspace frame)
     -> std::pair<redis_keyspace, std::string> {
     if (!is_foreign(key)) {
         return {frame, std::string(key)};
     }
-    return {static_cast<redis_keyspace>(static_cast<std::uint8_t>(key[k_foreign_prefix.size()])),
-            std::string(key.substr(k_foreign_prefix.size() + 1))};
+    auto ks = static_cast<redis_keyspace>(static_cast<std::uint8_t>(key[k_foreign_prefix.size()]));
+    // In a database's frame `ordered` is database 0's key space, not the
+    // frame's own (which the thread's database scope would make it).
+    if (ks == redis_keyspace::ordered && redis_keyspace_space(frame)) {
+        ks = redis_space_keyspace(0);
+    }
+    return {ks, std::string(key.substr(k_foreign_prefix.size() + 1))};
 }
 
 /// `key`, named in frame `from`, named in frame `to`.
 [[nodiscard]] inline auto relative(std::string_view key, redis_keyspace from, redis_keyspace to)
     -> std::string {
     auto [ks, bare] = owner(key, from);
-    return ks == to ? std::move(bare) : foreign(ks, bare);
+    return same_host(ks, to) ? std::move(bare) : foreign(ks, bare);
 }
 
 /// Every key `env` carries (writes, read keys, primaries, cleanup items),

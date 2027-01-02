@@ -843,6 +843,8 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"SAVE", "snapshots the groups (D21); a reference server writes a file"},
         {"BGSAVE", "snapshots the groups (D21); a reference server writes a file"},
         {"LASTSAVE", "a time; nondeterministic"},
+        {"SWAPDB", "databases other than 0 need format level 15 (task 44)"},
+        {"MOVE", "databases other than 0 need format level 15 (task 44)"},
         {"BGREWRITEAOF", "compacts the groups (D21); a reference server writes a file"},
     };
     return table;

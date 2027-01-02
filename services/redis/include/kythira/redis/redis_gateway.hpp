@@ -950,6 +950,16 @@ public:
     /// The database the command on this thread runs in (task 44): the one
     /// mapped to the scope's key space, 0 outside any.
     [[nodiscard]] auto current_database() const noexcept -> std::uint32_t;
+    /// The frame a transaction begun on this thread names keys in: the
+    /// serving keyspace, or in another database (task 44) its key space's
+    /// tag, so keys of other databases can be named against it.
+    [[nodiscard]] auto txn_frame() const noexcept -> redis_keyspace {
+        if (const auto& db = redis_gateway_detail::t_database;
+            db._owner == static_cast<const void*>(this) && db._space != 0) {
+            return redis_space_keyspace(db._space);
+        }
+        return data().keyspace();
+    }
     /// Key space `space`'s data layer here, or null when it has none yet.
     [[nodiscard]] auto space_data(std::uint32_t space) noexcept -> redis_data_access<Host>*;
     /// The key space database `db` is in, as last read from the catalog.
@@ -1214,7 +1224,7 @@ protected:
         /// The transaction names keys relative to the keyspace serving when
         /// it begins, for its whole life (task 33).
         explicit txn_client(redis_front_end& front_end)
-            : _front_end(front_end), _frame(front_end.data().keyspace()) {}
+            : _front_end(front_end), _frame(front_end.txn_frame()) {}
 
         [[nodiscard]] auto resolve(const std::string& key) -> std::optional<group_id_type>;
         [[nodiscard]] auto send(const std::vector<std::string>& keys,
@@ -2015,6 +2025,11 @@ protected:
     /// none when `s` may switch to it.
     auto select_database(session& s, std::uint32_t db) -> std::optional<std::string>;
     /// Founds key space `space`'s groups and gates them at `level`.
+    /// `SWAPDB` (task 44).
+    auto handle_swapdb(session& s, const resp_command& cmd) -> std::string;
+    /// `MOVE` and `COPY … DB` into another database (task 44).
+    auto copy_between_databases(session& s, const std::string& src, const std::string& dst,
+                                std::uint32_t db, bool replace, bool move) -> std::string;
     auto found_database(session& s, std::uint32_t space, std::uint16_t level)
         -> std::optional<std::string>;
     /// The refusal for a data-layer call that names no keyspace (from a

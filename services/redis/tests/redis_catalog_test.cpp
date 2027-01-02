@@ -1954,6 +1954,56 @@ BOOST_AUTO_TEST_CASE(select_serves_each_database_apart, *boost::unit_test::timeo
     BOOST_TEST(one->call({"GET", "n1"}) == "$-1\r\n");
 }
 
+// SWAPDB (task 44) swaps two databases' key spaces in one catalog write:
+// every gateway serves each database's keys under the other's number from
+// its next catalog refresh, database 0 included.
+BOOST_AUTO_TEST_CASE(swapdb_swaps_databases_on_every_gateway, *boost::unit_test::timeout(240)) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_database_level) {
+        return;
+    }
+    data_cluster c;
+    BOOST_REQUIRE(c.await([&] { return !c.voters_of(1).empty() && !c.voters_of(2).empty(); }, 20s));
+    auto one = admin(c, 1);
+    BOOST_REQUIRE_EQUAL(
+        one->call({"KYTHIRA.FORMAT", "UPGRADE", std::to_string(kythira::k_redis_database_level)}),
+        "+OK\r\n");
+    BOOST_TEST(one->call({"SWAPDB", "x", "1"}) == "-ERR invalid first DB index\r\n");
+    BOOST_TEST(one->call({"SWAPDB", "1", "x"}) == "-ERR invalid second DB index\r\n");
+    BOOST_TEST(one->call({"SWAPDB", "1", "16"}) == "-ERR DB index is out of range\r\n");
+    BOOST_TEST(one->call({"SWAPDB", "3", "3"}) == "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SET", "k", "zero"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SELECT", "1"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SET", "k", "one"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SET", "only1", "x"}), "+OK\r\n");
+    // A database never used swaps too: database 2 is empty.
+    BOOST_TEST(one->call({"SWAPDB", "1", "2"}) == "+OK\r\n");
+    BOOST_TEST(one->call({"GET", "k"}) == "$-1\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SELECT", "2"}), "+OK\r\n");
+    BOOST_TEST(one->call({"GET", "k"}) == "$3\r\none\r\n");
+    // Database 0 with database 2 (which holds database 1's old keys).
+    BOOST_TEST(one->call({"SWAPDB", "0", "2"}) == "+OK\r\n");
+    BOOST_TEST(one->call({"GET", "k"}) == "$4\r\nzero\r\n");
+    BOOST_TEST(one->call({"DBSIZE"}) == ":1\r\n");
+    for (node_id_t id = 1; id <= 3; ++id) {
+        auto g = admin(c, id);
+        BOOST_TEST(c.await(
+                       [&] {
+                           (void)c.gateway(id).run_maintenance();
+                           return g->call({"GET", "only1"}) == "$1\r\nx\r\n";
+                       },
+                       10s),
+                   id);
+        BOOST_TEST(g->call({"GET", "k"}) == "$3\r\none\r\n", id);
+        BOOST_REQUIRE_EQUAL(g->call({"SELECT", "2"}), "+OK\r\n");
+        BOOST_TEST(g->call({"GET", "k"}) == "$4\r\nzero\r\n", id);
+        BOOST_REQUIRE_EQUAL(g->call({"SELECT", "1"}), "+OK\r\n");
+        BOOST_TEST(g->call({"DBSIZE"}) == ":0\r\n", id);
+        BOOST_TEST(g->call({"CLIENT", "INFO"}).find(" db=1 ") != std::string::npos, id);
+    }
+    // INFO keyspace names each database by its new number.
+    BOOST_TEST(one->call({"INFO", "keyspace"}).find("db0:keys=2") != std::string::npos);
+}
+
 /// Databases (task 44, second part): the leader's expiry sweep runs in
 /// each database's key space, keyspace notifications name the database,
 /// INFO keyspace counts each database, and FLUSHALL empties them all while

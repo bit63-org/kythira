@@ -864,3 +864,53 @@ BOOST_AUTO_TEST_CASE(transactions_run_in_each_database, *boost::unit_test::timeo
     BOOST_TEST(has(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "slot"}),
                    "the slot keyspace has database 0 only"));
 }
+
+// MOVE and COPY … DB (task 44) move a key between two databases' key
+// spaces in one transaction: the value, its type and its deadline arrive,
+// and the source goes only with MOVE.
+BOOST_AUTO_TEST_CASE(move_and_copy_cross_databases, *boost::unit_test::timeout(300)) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_database_level) {
+        return;
+    }
+    cluster c;
+    auto ops = c.client(1, "ops");
+    BOOST_REQUIRE_EQUAL(
+        ops->call({"KYTHIRA.FORMAT", "UPGRADE", std::to_string(kythira::k_redis_database_level)}),
+        "+OK\r\n");
+    auto farm = c.client(2);
+    BOOST_REQUIRE_EQUAL(farm->call({"SET", "k", "v", "PX", "600000"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"HSET", "h", "f", "1"}), ":1\r\n");
+    BOOST_TEST(farm->call({"MOVE", "k", "0"}) ==
+               "-ERR source and destination objects are the same\r\n");
+    BOOST_TEST(farm->call({"MOVE", "k", "16"}) == "-ERR DB index is out of range\r\n");
+    BOOST_TEST(farm->call({"MOVE", "k", "x"}) ==
+               "-ERR value is not an integer or out of range\r\n");
+    BOOST_TEST(farm->call({"MOVE", "absent", "2"}) == ":0\r\n");
+    BOOST_TEST(farm->call({"MOVE", "k", "2"}) == ":1\r\n");
+    BOOST_TEST(farm->call({"EXISTS", "k"}) == ":0\r\n");
+    BOOST_TEST(farm->call({"COPY", "h", "h2", "DB", "2"}) == ":1\r\n");
+    BOOST_TEST(farm->call({"HGET", "h", "f"}) == "$1\r\n1\r\n");
+    // Database 2 holds both, on another gateway too; k kept its deadline.
+    auto other = c.client(3);
+    BOOST_REQUIRE_EQUAL(other->call({"SELECT", "2"}), "+OK\r\n");
+    BOOST_TEST(other->call({"GET", "k"}) == "$1\r\nv\r\n");
+    const auto ttl = other->call({"PTTL", "k"});
+    BOOST_TEST((ttl.starts_with(":5") || ttl.starts_with(":6")));
+    BOOST_TEST(other->call({"HGET", "h2", "f"}) == "$1\r\n1\r\n");
+    // An existing destination: no move, unless COPY says REPLACE.
+    BOOST_REQUIRE_EQUAL(farm->call({"SET", "k", "w"}), "+OK\r\n");
+    BOOST_TEST(farm->call({"MOVE", "k", "2"}) == ":0\r\n");
+    BOOST_TEST(farm->call({"GET", "k"}) == "$1\r\nw\r\n");
+    BOOST_TEST(farm->call({"COPY", "k", "k", "DB", "2"}) == ":0\r\n");
+    BOOST_TEST(farm->call({"COPY", "k", "k", "DB", "2", "REPLACE"}) == ":1\r\n");
+    BOOST_TEST(other->call({"GET", "k"}) == "$1\r\nw\r\n");
+    BOOST_TEST(other->call({"PTTL", "k"}) == ":-1\r\n");
+    // From database 2 back to database 0.
+    BOOST_TEST(other->call({"MOVE", "h2", "0"}) == ":1\r\n");
+    BOOST_TEST(farm->call({"HGET", "h2", "f"}) == "$1\r\n1\r\n");
+    BOOST_TEST(other->call({"EXISTS", "h2"}) == ":0\r\n");
+    // Inside MULTI MOVE is refused when queued.
+    BOOST_REQUIRE_EQUAL(farm->call({"MULTI"}), "+OK\r\n");
+    BOOST_TEST(has(farm->call({"MOVE", "k", "3"}), "not supported inside MULTI"));
+    BOOST_TEST(has(farm->call({"EXEC"}), "EXECABORT"));
+}
