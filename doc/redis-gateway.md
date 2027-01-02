@@ -2967,13 +2967,21 @@ databases` answers `1`.
   `RANDOMKEY` see that database only, and `FLUSHDB` empties it alone.
   `CLIENT LIST` and `CLIENT INFO`
   show the `db` field, and `RESET` selects database 0.
-- **Not yet in another database** (task 44's later parts): transactions
-  (nodes started with `KYTHIRA_REDIS_TRANSACTIONS=on` take database 0
-  only), `FLUSHALL` across every database, `INFO keyspace` lines for
-  databases 1-15, keyspace notifications naming the database, the
-  leader's expiry sweep and eviction (keys past their deadline still read
-  as gone), `MOVE`, `COPY … DB`, `SWAPDB`, `SELECT` inside `MULTI` or a
-  script, front ends without data, engine nodes and the disk-backed cache.
+- **Each database is maintained apart.** The leader's expiry sweep,
+  eviction and the `noeviction` budget run on every database's groups
+  (`maxmemory` is the node's, shared by all of them), transactions and
+  `MULTI`/`EXEC` run in the connection's database, keyspace
+  notifications name it (`__keyspace@3__:key`), `INFO keyspace` has a
+  `dbN` line for each database that holds keys (and `db0` always), and
+  `FLUSHALL` empties every database while `FLUSHDB` empties one.
+- **Not yet in another database** (task 44's later parts): `MOVE`,
+  `COPY … DB`, `SWAPDB`, `SELECT` inside `MULTI` or a script, front ends
+  without data, engine nodes and the disk-backed cache. A shard channel
+  subscription (`SSUBSCRIBE`) to another database's keyspace channel
+  hears nothing, and reads a follower serves in another database do not
+  feed the leader's eviction statistics.
+- Once a database other than 0 has been selected, `KYTHIRA.KEYSPACE
+  MIGRATE TO slot` is refused: the slot keyspace has database 0 only.
 - In the slot keyspace only database 0 exists: `SELECT` of another
   answers `ERR SELECT is not allowed in cluster mode`, as a Redis Cluster
   does.

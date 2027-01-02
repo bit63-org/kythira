@@ -37,6 +37,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -241,6 +243,11 @@ public:
             cfg._transactions = true;
             cfg._keyspace = ks::ordered;
             cfg._catalog = _catalogs[id - 1];
+            // Databases 1-15 (task 44): each key space's hosts on a fabric
+            // of their own.
+            cfg._database_host = [this, id](std::uint32_t space) -> void* {
+                return database_host(id, space);
+            };
             cfg._catalog_peers = [this, id] {
                 std::vector<std::string> out;
                 for (node_id_t other = 1; other <= k_nodes; ++other) {
@@ -266,11 +273,19 @@ public:
         _running = true;
         for (std::size_t i = 0; i < k_nodes; ++i) {
             _drivers.emplace_back(
-                [this, o = _ordered[i].get(), s = _slot[i].get(), c = _catalogs[i].get()] {
+                [this, i, o = _ordered[i].get(), s = _slot[i].get(), c = _catalogs[i].get()] {
                     while (_running.load()) {
                         o->tick();
                         s->tick();
                         c->tick();
+                        {
+                            const std::lock_guard lock(_database_mu);
+                            for (auto& [key, dh] : _database_hosts) {
+                                if (key.first == i + 1) {
+                                    dh->tick();
+                                }
+                            }
+                        }
                         std::this_thread::sleep_for(5ms);
                     }
                 });
@@ -303,10 +318,29 @@ public:
         for (auto& c : _catalogs) {
             c->stop();
         }
+        for (auto& [key, dh] : _database_hosts) {
+            dh->stop();
+        }
         for (std::size_t i = 0; i < _ordered.size(); ++i) {
             _ordered[i]->stop();
             _slot[i]->stop();
         }
+    }
+
+    /// Node `id`'s host of key space `space`, made and started on first
+    /// need (the gateway's `_database_host`).
+    auto database_host(node_id_t id, std::uint32_t space) -> host_type* {
+        const std::lock_guard lock(_database_mu);
+        auto& h = _database_hosts[{id, space}];
+        if (!h) {
+            auto& f = _database_fabrics[space];
+            if (!f) {
+                f = std::make_unique<message_fabric>(8);
+            }
+            h = std::make_unique<host_type>(make_config(id, ks::ordered, *f));
+            h->start();
+        }
+        return h.get();
     }
 
     /// Node 4: a front end without data, in the ordered keyspace.
@@ -441,7 +475,9 @@ private:
     }
 
     auto make_config(node_id_t id, ks k) -> config_type {
-        auto& fabric = k == ks::ordered ? _ordered_fabric : _slot_fabric;
+        return make_config(id, k, k == ks::ordered ? _ordered_fabric : _slot_fabric);
+    }
+    auto make_config(node_id_t id, ks k, message_fabric& fabric) -> config_type {
         config_type cfg{
             .node_id = id,
             .network_client = fabric_client{fabric, id},
@@ -475,6 +511,9 @@ private:
     message_fabric _ordered_fabric{8};
     message_fabric _slot_fabric{8};
     message_fabric _catalog_fabric{4};
+    std::mutex _database_mu;
+    std::map<std::uint32_t, std::unique_ptr<message_fabric>> _database_fabrics;
+    std::map<std::pair<node_id_t, std::uint32_t>, std::unique_ptr<host_type>> _database_hosts;
     std::vector<std::shared_ptr<catalog_type>> _catalogs;
     std::vector<std::unique_ptr<kythira::redis_acl>> _acls;
     kythira::console_logger _logger{kythira::log_level::warning};
@@ -790,4 +829,38 @@ BOOST_AUTO_TEST_CASE(a_front_end_without_data_serves_through_a_migration,
                           want == 0 ? std::string("$-1\r\n") : bulk(std::to_string(want)));
     }
     BOOST_CHECK_GT(total, 20);
+}
+
+// Databases (task 44, second part): with transactions on, MULTI/EXEC
+// runs in the connection's database, and a cluster whose other
+// databases hold key spaces does not migrate to the slot keyspace, which
+// has database 0 only.
+BOOST_AUTO_TEST_CASE(transactions_run_in_each_database, *boost::unit_test::timeout(300)) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_database_level) {
+        return;
+    }
+    cluster c;
+    auto ops = c.client(1, "ops");
+    BOOST_REQUIRE_EQUAL(
+        ops->call({"KYTHIRA.FORMAT", "UPGRADE", std::to_string(kythira::k_redis_database_level)}),
+        "+OK\r\n");
+    auto farm = c.client(2);
+    BOOST_REQUIRE_EQUAL(farm->call({"SET", "n", "0"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"SELECT", "1"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"MULTI"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"SET", "a", "1"}), "+QUEUED\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"INCR", "n"}), "+QUEUED\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"SET", "z", "2"}), "+QUEUED\r\n");
+    BOOST_TEST(farm->call({"EXEC"}) == "*3\r\n+OK\r\n:1\r\n+OK\r\n");
+    BOOST_TEST(farm->call({"MGET", "a", "n", "z"}) == "*3\r\n$1\r\n1\r\n$1\r\n1\r\n$1\r\n2\r\n");
+    // Another gateway sees database 1's keys.
+    auto other = c.client(3);
+    BOOST_REQUIRE_EQUAL(other->call({"SELECT", "1"}), "+OK\r\n");
+    BOOST_TEST(other->call({"GET", "a"}) == "$1\r\n1\r\n");
+    // Database 0 kept its own n.
+    BOOST_REQUIRE_EQUAL(other->call({"SELECT", "0"}), "+OK\r\n");
+    BOOST_TEST(other->call({"GET", "n"}) == "$1\r\n0\r\n");
+    BOOST_TEST(other->call({"GET", "a"}) == "$-1\r\n");
+    BOOST_TEST(has(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "slot"}),
+                   "the slot keyspace has database 0 only"));
 }

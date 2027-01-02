@@ -95,9 +95,10 @@ constexpr std::uint32_t k_kdf_iters = 1000;
 constexpr node_id_t k_nodes = 4;
 
 auto acl_text() -> std::string {
-    return "user ops " + kythira::redis_acl::hash_secret("ops-secret", k_kdf_iters) + " admin *\n" +
-           "user farm " + kythira::redis_acl::hash_secret("farm-secret", k_kdf_iters) +
-           " read_write *\n" + "user kythira-internal " +
+    return "user ops " + kythira::redis_acl::hash_secret("ops-secret", k_kdf_iters) +
+           " admin * allchannels\n" + "user farm " +
+           kythira::redis_acl::hash_secret("farm-secret", k_kdf_iters) + " read_write *\n" +
+           "user kythira-internal " +
            kythira::redis_acl::hash_secret("internal-secret", k_kdf_iters) + " read_write *\n";
 }
 
@@ -112,6 +113,10 @@ public:
             out += "$" + std::to_string(a.size()) + "\r\n" + a + "\r\n";
         }
         boost::asio::write(_socket, boost::asio::buffer(out));
+        return read();
+    }
+    /// The next reply or push, with nothing sent.
+    auto read() -> std::string {
         std::size_t len = 0;
         while ((len = kythira::resp_reply_length(_buffer)) == 0) {
             std::array<char, 65536> chunk{};
@@ -147,7 +152,9 @@ public:
     /// `bus_base`: each gateway gets two cluster bus ports from
     /// `bus_base + 2 * (id - 1)` (redis-migration-tooling task 13); 0, none.
     /// `any_replica`: gateways read from whichever replica they hold.
-    explicit data_cluster(std::uint16_t bus_base = 0, bool any_replica = false) {
+    /// `pubsub_and_flush`: gateways serve pub/sub and FLUSHALL/FLUSHDB.
+    explicit data_cluster(std::uint16_t bus_base = 0, bool any_replica = false,
+                          bool pubsub_and_flush = false) {
         _acl.reload(acl_text());
         for (node_id_t id = 1; id <= k_nodes; ++id) {
             _hosts.push_back(std::make_unique<host_type>(make_config(id)));
@@ -201,6 +208,8 @@ public:
             cfg._evacuate = [this, id](const std::vector<std::string>& args, bool internal) {
                 return _controllers.at(id - 1)->handle(args, internal);
             };
+            cfg._pubsub = pubsub_and_flush;
+            cfg._allow_flush = pubsub_and_flush;
             cfg._catalog = _catalogs[id - 1];
             // Databases 1-15 (task 44): each key space's hosts on a fabric
             // of their own, as a node's take a mux view each.
@@ -1943,6 +1952,79 @@ BOOST_AUTO_TEST_CASE(select_serves_each_database_apart, *boost::unit_test::timeo
     BOOST_REQUIRE_EQUAL(one->call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
     BOOST_TEST(one->call({"DBSIZE"}) == ":1\r\n");
     BOOST_TEST(one->call({"GET", "n1"}) == "$-1\r\n");
+}
+
+/// Databases (task 44, second part): the leader's expiry sweep runs in
+/// each database's key space, keyspace notifications name the database,
+/// INFO keyspace counts each database, and FLUSHALL empties them all while
+/// FLUSHDB empties one.
+BOOST_AUTO_TEST_CASE(each_database_sweeps_notifies_and_flushes, *boost::unit_test::timeout(240)) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_database_level) {
+        return;
+    }
+    data_cluster c(0, false, true);
+    BOOST_REQUIRE(c.await([&] { return !c.voters_of(1).empty() && !c.voters_of(2).empty(); }, 20s));
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE", "4"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE",
+                                           std::to_string(kythira::k_redis_database_level)}),
+                        "+OK\r\n");
+    auto one = admin(c, 1);
+    BOOST_REQUIRE_EQUAL(one->call({"SET", "z", "0"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SELECT", "1"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SET", "a", "1"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SET", "b", "1", "PX", "200"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SELECT", "2"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SET", "c", "2"}), "+OK\r\n");
+    const auto info = one->call({"INFO", "keyspace"});
+    BOOST_TEST(info.find("db0:keys=1,expires=0") != std::string::npos, info);
+    BOOST_TEST(info.find("db1:keys=2,expires=1") != std::string::npos, info);
+    BOOST_TEST(info.find("db2:keys=1,expires=0") != std::string::npos, info);
+    BOOST_TEST(info.find("db3:") == std::string::npos, info);
+
+    // The sweep: DBSIZE counts a key past its deadline until it is swept.
+    BOOST_REQUIRE_EQUAL(one->call({"SELECT", "1"}), "+OK\r\n");
+    std::this_thread::sleep_for(300ms);
+    BOOST_REQUIRE(c.await(
+        [&] {
+            for (node_id_t id = 1; id <= 3; ++id) {
+                (void)c.gateway(id).run_maintenance();
+            }
+            return one->call({"DBSIZE"}) == ":1\r\n";
+        },
+        20s));
+
+    // Notifications name the database the write was in.
+    BOOST_REQUIRE_EQUAL(one->call({"CONFIG", "SET", "notify-keyspace-events", "KA"}), "+OK\r\n");
+    std::vector<std::unique_ptr<resp_client>> subs;
+    for (node_id_t id = 1; id <= 3; ++id) {
+        subs.push_back(admin(c, id));
+        const auto r = subs.back()->call({"PSUBSCRIBE", "__keyspace@*"});
+        BOOST_REQUIRE_MESSAGE(r.find("psubscribe") != std::string::npos, r);
+    }
+    BOOST_REQUIRE_EQUAL(one->call({"SET", "d", "1"}), "+OK\r\n");
+    // The leader's gateway publishes before the write answers, so on it
+    // the message comes before the pong of a PING sent afterwards.
+    bool heard = false;
+    for (auto& sub : subs) {
+        for (auto reply = sub->call({"PING"}); reply.find("pong") == std::string::npos;
+             reply = sub->read()) {
+            heard = heard || reply.find("__keyspace@1__:d") != std::string::npos;
+            BOOST_TEST(reply.find("__keyspace@0__") == std::string::npos, reply);
+        }
+    }
+    BOOST_TEST(heard);
+
+    // FLUSHDB empties this database alone; FLUSHALL every one.
+    BOOST_REQUIRE_EQUAL(one->call({"SELECT", "2"}), "+OK\r\n");
+    BOOST_TEST(one->call({"FLUSHDB"}) == "+OK\r\n");
+    BOOST_TEST(one->call({"DBSIZE"}) == ":0\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SELECT", "1"}), "+OK\r\n");
+    BOOST_TEST(one->call({"DBSIZE"}) == ":2\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SELECT", "0"}), "+OK\r\n");
+    BOOST_TEST(one->call({"FLUSHALL"}) == "+OK\r\n");
+    BOOST_TEST(one->call({"DBSIZE"}) == ":0\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SELECT", "1"}), "+OK\r\n");
+    BOOST_TEST(one->call({"DBSIZE"}) == ":0\r\n");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

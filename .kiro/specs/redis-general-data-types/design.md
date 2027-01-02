@@ -812,11 +812,31 @@ the in-memory store's data nodes.
   gateway is wrapped in `KYTHIRA.INDB <space> …`, which sets the same
   scope there; naming the key space rather than the database keeps a
   forward exact across a later `SWAPDB`.
-- **Left for the later parts:** transactional hosts (their forwarders
-  name only the ordered and slot keyspaces), `FLUSHALL`, `INFO keyspace`,
-  notifications, the expiry sweep and eviction per key space, `MOVE`,
-  `COPY … DB`, `SWAPDB`, `SELECT` in `MULTI` and scripts, front ends
-  without data and the engine store (one database directory per node).
+- **Left for the later parts:** `MOVE`, `COPY … DB`, `SWAPDB`, `SELECT`
+  in `MULTI` and scripts, front ends without data and the engine store
+  (one database directory per node).
+
+As built (task 44, second part): every database maintained and
+transactional.
+
+- **Transactions.** A key space's host gets a transaction forwarder that
+  sets the key space's scope before `txn_send`, since its resolver
+  thread has none; the coordinator runs on the command's thread, so its
+  reads, routes and sends already honour the scope. The timestamp
+  oracle stays key space 0's: `txn_allocate_timestamps` clears the scope,
+  and snapshot-isolation hosts forward to it.
+- **Maintenance.** `run_maintenance` runs the per-group work
+  (`maintain_groups`: sweeps, eviction, the `noeviction` budget) once per
+  key space under its scope, with the led bytes summed over all of them
+  first, since `maxmemory` is the node's. Follower touch advisories stay
+  key space 0's.
+- **`FLUSHALL`** deletes the connection's key space, then each other one
+  this node has a host of (every founded key space has one on every data
+  node). **`INFO`** runs outside any scope and walks each database's key
+  space for its `dbN` line. **Notifications** publish on the channel of
+  the database mapped to the scope's key space (`current_database`).
+- `KYTHIRA.KEYSPACE MIGRATE TO slot` is refused once any `space.<k>`
+  entry exists (Requirement 43.3).
 
 ### Component 19: RDB value codec
 

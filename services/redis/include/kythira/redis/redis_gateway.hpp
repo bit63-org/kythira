@@ -937,9 +937,19 @@ public:
     /// this node's replicas of each founded key space's groups, on that
     /// key space's host (made here on first need).
     auto database_sync(bool force) -> void;
+    /// Key space 0's data layer (the serving one) and each other key space
+    /// this node has a host of, with its number.
+    auto local_spaces() -> std::vector<std::pair<std::uint32_t, redis_data_access<Host>*>>;
+    /// `run_maintenance`'s work on `data()`'s groups: the expiry and field
+    /// sweeps, eviction and the noeviction budget, `led_bytes` being what
+    /// every group this node leads holds.
+    auto maintain_groups(std::uint64_t now, std::uint64_t led_bytes) -> std::size_t;
     /// How many databases a client may select here: `databases` (at most
     /// 16) on a data node of a cluster at `k_redis_database_level`, else 1.
     [[nodiscard]] auto databases_served() -> std::uint32_t;
+    /// The database the command on this thread runs in (task 44): the one
+    /// mapped to the scope's key space, 0 outside any.
+    [[nodiscard]] auto current_database() const noexcept -> std::uint32_t;
     /// Key space `space`'s data layer here, or null when it has none yet.
     [[nodiscard]] auto space_data(std::uint32_t space) noexcept -> redis_data_access<Host>*;
     /// The key space database `db` is in, as last read from the catalog.

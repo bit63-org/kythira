@@ -2439,6 +2439,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_dbsize(session& s) -> std::s
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_command& cmd)
     -> std::string {
+    // INFO is the node's, whichever database the connection is in (task
+    // 44); `Keyspace` reads each database's key space itself.
+    const redis_gateway_detail::database_scope node_wide(nullptr, nullptr, 0);
     std::size_t keys = 0;
     std::size_t expiring = 0;
     std::size_t bytes = 0;
@@ -2760,8 +2763,52 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
             all_expiring = expiring;
         }
         section("Keyspace");
-        out << "db0:keys=" << all_keys << ",expires=" << all_expiring << ",avg_ttl=0\r\n"
-            << "kythira_keyspace_scope:" << (whole ? "cluster" : "local") << "\r\n"
+        // Database 0's line always, as before; each other database's
+        // (task 44) when it holds keys, as Redis prints them.
+        std::vector<std::pair<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>> others;
+        for (std::uint32_t db = 0; db < redis_databases::k_max_databases; ++db) {
+            const auto space = database_space(db);
+            auto* d = space == 0 ? nullptr : space_data(space);
+            if (d == nullptr) {
+                continue;
+            }
+            const redis_gateway_detail::database_scope in_space(this, d, space);
+            std::uint64_t k = 0;
+            std::uint64_t e = 0;
+            std::string from;
+            for (;;) {
+                std::string error;
+                auto page =
+                    fetch_page(s, from, std::nullopt, 0, 0, none, error, redis_keyspace::ordered);
+                if (!page) {
+                    break;
+                }
+                k += page->_approximate_keys;
+                e += page->_expiring_keys;
+                if (!page->_range_end || *page->_range_end <= from) {
+                    break;
+                }
+                from = *page->_range_end;
+            }
+            others.emplace_back(db, std::pair{k, e});
+        }
+        std::uint32_t db0 = 0;
+        for (std::uint32_t db = 0; db < redis_databases::k_max_databases; ++db) {
+            if (database_space(db) == 0) {
+                db0 = db;
+                break;
+            }
+        }
+        others.emplace_back(db0, std::pair{all_keys, all_expiring});
+        std::sort(others.begin(), others.end());
+        for (const auto& [db, counts] : others) {
+            if (counts.first == 0 && db != 0 && db != db0) {
+                continue;
+            }
+            out << "db" << db << ":keys=" << counts.first << ",expires=" << counts.second
+                << ",avg_ttl=0\r\n";
+        }
+        out << "kythira_keyspace_scope:" << (whole ? "cluster" : "local") << "\r\n"
             << "local_shards:" << shards << "\r\n"
             << "local_shards_led:" << led << "\r\n"
             << "local_keys:" << keys << "\r\n"
@@ -3116,6 +3163,9 @@ auto redis_front_end<Host, Logger, Metrics>::txn_allocate_timestamps(
                             deadline - std::chrono::steady_clock::now()),
                         std::chrono::milliseconds{1});
     };
+    // The oracle group is key space 0's (task 44), whichever database the
+    // caller is in.
+    const redis_gateway_detail::database_scope oracle(nullptr, nullptr, 0);
     std::string last = "no reachable timestamp oracle";
     for (;;) {
         std::optional<node_id_type> hint;
@@ -5452,6 +5502,24 @@ auto redis_front_end<Host, Logger, Metrics>::database_sync(bool force) -> void {
             std::lock_guard spaces(_spaces_mu);
             _spaces.push_back(std::make_unique<redis_data_access<Host>>(*host, _data.keyspace()));
             d = _spaces.back().get();
+            if constexpr (k_transactional) {
+                // The host's resolver reaches a primary it does not lead
+                // in its own key space, as the first host's does; its
+                // thread has no scope, so the forwarder sets one.
+                d->host().set_txn_forwarder([this, d, space](const std::vector<std::string>& keys,
+                                                             const std::vector<std::byte>& envelope,
+                                                             std::chrono::milliseconds timeout) {
+                    const redis_gateway_detail::database_scope in_space(this, d, space);
+                    return txn_send(d->keyspace(), keys, envelope, timeout);
+                });
+                if constexpr (k_snapshot) {
+                    // The oracle group is the first host's.
+                    d->host().set_timestamp_forwarder(
+                        [this](std::size_t n, std::chrono::milliseconds timeout) {
+                            return txn_allocate_timestamps(n, timeout);
+                        });
+                }
+            }
             _space_ptr.at(space).store(d, std::memory_order_release);
         }
         for (const auto& g : *groups) {
@@ -5495,15 +5563,22 @@ auto redis_front_end<Host, Logger, Metrics>::database_sync(bool force) -> void {
 }
 
 template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::current_database() const noexcept -> std::uint32_t {
+    const auto& scope = redis_gateway_detail::t_database;
+    const std::uint32_t space = scope._owner == static_cast<const void*>(this) ? scope._space : 0;
+    for (std::uint32_t db = 0; db < redis_databases::k_max_databases; ++db) {
+        if (_db_space.at(db).load(std::memory_order_acquire) == space) {
+            return db;
+        }
+    }
+    return 0;
+}
+
+template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::databases_served() -> std::uint32_t {
     if (!_config._database_host || !_config._catalog ||
         _serving.load(std::memory_order_acquire)->keyspace() == redis_keyspace::slot) {
         return 1;
-    }
-    if constexpr (k_transactional) {
-        if (_config._transactions) {
-            return 1;
-        }
     }
     const auto st = catalog().read(_config._catalog_max_age);
     if (!st) {
@@ -5535,12 +5610,6 @@ auto redis_front_end<Host, Logger, Metrics>::select_database(session& s, std::ui
         // A front end without data, a disk-backed cache or an engine
         // node: database 0 only.
         return s._writer.error("ERR DB index is out of range");
-    }
-    if constexpr (k_transactional) {
-        if (_config._transactions) {
-            return s._writer.error(
-                "ERR databases other than 0 are not served with transactions on yet");
-        }
     }
     auto& cat = catalog();
     auto st = cat.read(_config._catalog_max_age);
@@ -5831,6 +5900,16 @@ auto redis_front_end<Host, Logger, Metrics>::handle_keyspace(session& s, const r
                                    std::string(redis_keyspace_name(*plan._target)) +
                                    " keyspace is running; ABORT it, or let it finish");
         }
+        // The slot keyspace has database 0 only (Requirement 43.3).
+        if (*target == redis_keyspace::slot) {
+            for (std::uint32_t k = 1; k < redis_databases::k_max_databases; ++k) {
+                if (st->get(redis_catalog::section::keyspace, redis_databases::space_entry(k))) {
+                    return s._writer.error(
+                        "ERR databases other than 0 hold keys of their own; the slot keyspace "
+                        "has database 0 only");
+                }
+            }
+        }
         if (!plan._target && plan._active == *target) {
             return s._writer.error(std::string("ERR the cluster already serves the ") +
                                    std::string(redis_keyspace_name(*target)) + " keyspace");
@@ -5973,27 +6052,65 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
     std::size_t proposals = run_copier();
     const auto now = now_ms();
     // maxmemory (task 47): the node's budget is split among the groups it
-    // leads in proportion to their size, so their total is needed first.
+    // leads in proportion to their size, so their total is needed first:
+    // every key space's (task 44), as the budget is the node's.
+    const auto maxmemory = _live._maxmemory.load();
+    std::uint64_t led_bytes = 0;
+    const auto spaces = local_spaces();
+    if (maxmemory > 0) {
+        for (const auto& [space, d] : spaces) {
+            const redis_gateway_detail::database_scope in_space(this, d, space);
+            for (const auto& group : data().local_groups()) {
+                auto* node = data().local_replica(group);
+                if (node != nullptr && node->is_leader()) {
+                    led_bytes += node->with_state_machine([](auto& sm) -> std::uint64_t {
+                        const auto& kv = redis_gateway_detail::kv_of(sm);
+                        if constexpr (requires { kv.live_size_bytes(); }) {
+                            return kv.live_size_bytes();
+                        } else {
+                            return kv.approximate_size_bytes();
+                        }
+                    });
+                }
+            }
+        }
+    }
+    proposals += maintain_groups(now, led_bytes);
+    // Each other database's key space (task 44): the same sweep, eviction
+    // and budget, on its own host.
+    for (const auto& [space, d] : spaces) {
+        if (space == 0) {
+            continue;
+        }
+        const redis_gateway_detail::database_scope in_space(this, d, space);
+        proposals += maintain_groups(now, led_bytes);
+    }
+    send_advisories();
+    return proposals;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::local_spaces()
+    -> std::vector<std::pair<std::uint32_t, redis_data_access<Host>*>> {
+    std::vector<std::pair<std::uint32_t, redis_data_access<Host>*>> out;
+    out.emplace_back(0, _serving.load(std::memory_order_acquire));
+    for (std::uint32_t k = 1; k < redis_databases::k_max_databases; ++k) {
+        if (auto* d = _space_ptr.at(k).load(std::memory_order_acquire)) {
+            out.emplace_back(k, d);
+        }
+    }
+    return out;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::maintain_groups(std::uint64_t now,
+                                                             std::uint64_t led_bytes)
+    -> std::size_t {
+    std::size_t proposals = 0;
     const auto maxmemory = _live._maxmemory.load();
     const auto policy = _live._maxmemory_policy.load();
     const bool policed = maxmemory > 0 && policy != redis_memory::policy::noeviction;
     const bool refusing = maxmemory > 0 && policy == redis_memory::policy::noeviction;
-    std::uint64_t led_bytes = 0;
-    if (maxmemory > 0) {
-        for (const auto& group : data().local_groups()) {
-            auto* node = data().local_replica(group);
-            if (node != nullptr && node->is_leader()) {
-                led_bytes += node->with_state_machine([](auto& sm) -> std::uint64_t {
-                    const auto& kv = redis_gateway_detail::kv_of(sm);
-                    if constexpr (requires { kv.live_size_bytes(); }) {
-                        return kv.live_size_bytes();
-                    } else {
-                        return kv.approximate_size_bytes();
-                    }
-                });
-            }
-        }
-    }
     for (const auto& group : data().local_groups()) {
         auto* node = data().local_replica(group);
         if (node == nullptr || !node->is_leader()) {
@@ -6311,7 +6428,6 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
                         {{"error", e.what()}});
         }
     }
-    send_advisories();
     return proposals;
 }
 
@@ -11335,7 +11451,22 @@ auto redis_front_end<Host, Logger, Metrics>::handle_flush(session& s, std::strin
     }
     std::uint64_t deleted = 0;
     std::string error;
-    const bool ok = range_delete(s, std::string{}, std::nullopt, deleted, error);
+    bool ok = range_delete(s, std::string{}, std::nullopt, deleted, error);
+    // FLUSHALL empties every database (task 44): each other key space this
+    // node has a host of, the connection's own done above.
+    if (ok && upper == "FLUSHALL") {
+        const auto& scope = redis_gateway_detail::t_database;
+        const std::uint32_t own = scope._owner == static_cast<const void*>(this) ? scope._space : 0;
+        for (const auto& [space, d] : local_spaces()) {
+            if (space == own || !ok) {
+                continue;
+            }
+            // Key space 0 is `data()` outside any scope.
+            const redis_gateway_detail::database_scope in_space(space == 0 ? nullptr : this, d,
+                                                                space);
+            ok = range_delete(s, std::string{}, std::nullopt, deleted, error);
+        }
+    }
     audit(s, upper, "range=all deleted=" + std::to_string(deleted) + (ok ? "" : " failed"));
     if (!ok) {
         return error;
@@ -15572,18 +15703,19 @@ template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::notify_publish(
     const std::vector<redis_notify::event>& events) -> void {
     const auto flags = _notify_flags.load(std::memory_order_relaxed);
+    const auto db = current_database();
     for (const auto& e : events) {
         if ((flags & e._class) == 0) {
             continue;
         }
         if ((flags & redis_notify::keyspace) != 0) {
-            const auto channel = redis_notify::keyspace_channel(e._key);
+            const auto channel = redis_notify::keyspace_channel(e._key, db);
             (void)_pubsub.publish(channel, e._name);
             (void)_pubsub_outbox->put(channel, e._name);
             (void)shard_fan_out(channel, e._name);
         }
         if ((flags & redis_notify::keyevent) != 0) {
-            const auto channel = redis_notify::keyevent_channel(e._name);
+            const auto channel = redis_notify::keyevent_channel(e._name, db);
             (void)_pubsub.publish(channel, e._key);
             (void)_pubsub_outbox->put(channel, e._key);
         }

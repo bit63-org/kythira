@@ -155,13 +155,15 @@ inline constexpr std::string_view k_setting = "notify-keyspace-events";
     return (flags & (keyspace | keyevent)) != 0 && (flags & ~(keyspace | keyevent)) != 0;
 }
 
-/// Kythira has one database, so every event names db 0.
-[[nodiscard]] inline auto keyspace_channel(std::string_view key) -> std::string {
-    return "__keyspace@0__:" + std::string(key);
+/// The channels an event of database `db` is published on (task 44).
+[[nodiscard]] inline auto keyspace_channel(std::string_view key, std::uint32_t db = 0)
+    -> std::string {
+    return "__keyspace@" + std::to_string(db) + "__:" + std::string(key);
 }
 
-[[nodiscard]] inline auto keyevent_channel(std::string_view event) -> std::string {
-    return "__keyevent@0__:" + std::string(event);
+[[nodiscard]] inline auto keyevent_channel(std::string_view event, std::uint32_t db = 0)
+    -> std::string {
+    return "__keyevent@" + std::to_string(db) + "__:" + std::string(event);
 }
 
 /// The key a shard channel routes by. `__keyspace@<db>__:<key>` routes by
