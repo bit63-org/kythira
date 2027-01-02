@@ -1273,6 +1273,73 @@ BOOST_AUTO_TEST_CASE(the_external_lookup_is_rate_limited, *boost::unit_test::tim
     host.stop();
 }
 
+#ifdef KYTHIRA_PERSISTENT_STATE_MACHINE
+BOOST_AUTO_TEST_CASE(a_persistent_host_never_lazily_creates_a_replica_over_a_range_it_still_covers,
+                     *boost::unit_test::timeout(180)) {
+    // Every group of a persistent host lives in one engine, each on its own
+    // range. A node back from a restart whose parent has not applied a split
+    // yet must not get the split's child from an inbound message: the child's
+    // snapshot would put later state into keys the parent still writes, and
+    // the parent's replayed entries would then run against it. The parent
+    // creates the child itself when it applies the split.
+    message_fabric fabric{2};
+    const auto range = [](std::optional<key_type> start, std::optional<key_type> end) {
+        return kythira::shard_range<key_type>{._start = std::move(start), ._end = std::move(end)};
+    };
+    const auto row = [](group_id_type id, kythira::shard_range<key_type> r) {
+        return descriptor_type{._group_id = id,
+                               ._range = std::move(r),
+                               ._epoch = shard_epoch{._version = 2, ._conf_version = 0},
+                               ._voters = {1, 2, 3},
+                               ._learners = {},
+                               ._leader_hint = std::nullopt};
+    };
+    const std::vector<descriptor_type> rows{
+        row(11, range("k", "p")),           // inside the local group's range
+        row(12, range(std::nullopt, "b")),  // straddles its start
+        row(13, range("m", std::nullopt)),  // starts exactly at its end
+        row(14, range(std::nullopt, "a")),  // ends exactly at its start
+    };
+
+    config_type cfg{
+        .node_id = 1,
+        .network_client = fabric_client{fabric, 1},
+        .network_server = fabric_server{fabric, 1},
+        .store_factory = [](const group_id_type&) { return host_types::persistence_engine_type{}; },
+    };
+    cfg.hibernation = hibernation_mode::off;
+    KYTHIRA_TEST_STATE_ENGINE(cfg);
+    cfg.executor_stripes = 1;
+    cfg.batching = kythira::testing::fabric_batching_config();
+    cfg.lookup_descriptor = [&rows](const group_id_type& id) -> std::optional<descriptor_type> {
+        for (const auto& r : rows) {
+            if (r._group_id == id) {
+                return r;
+            }
+        }
+        return std::nullopt;
+    };
+
+    host_type host{std::move(cfg)};
+    host.start();
+    host.create_group(row(10, range("a", "m")));
+
+    BOOST_CHECK(host.handle_unknown_group(11) == kythira::unknown_group_action::drop);
+    BOOST_CHECK(host.handle_unknown_group(12) == kythira::unknown_group_action::drop);
+    BOOST_CHECK(host.group_node(11) == nullptr);
+    BOOST_CHECK(host.group_node(12) == nullptr);
+    BOOST_CHECK_EQUAL(host.lazily_created_replica_count(), 0u);
+
+    // Ranges are half-open: touching at a bound shares no key.
+    BOOST_CHECK(host.handle_unknown_group(13) == kythira::unknown_group_action::created);
+    BOOST_CHECK(host.handle_unknown_group(14) == kythira::unknown_group_action::created);
+    BOOST_CHECK(host.group_node(13) != nullptr);
+    BOOST_CHECK(host.group_node(14) != nullptr);
+    BOOST_CHECK_EQUAL(host.lazily_created_replica_count(), 2u);
+    host.stop();
+}
+#endif  // KYTHIRA_PERSISTENT_STATE_MACHINE
+
 BOOST_AUTO_TEST_CASE(lazy_creation_can_be_turned_off_entirely, *boost::unit_test::timeout(180)) {
     message_fabric fabric{2};
     config_type cfg{

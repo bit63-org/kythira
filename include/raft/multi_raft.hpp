@@ -1819,6 +1819,12 @@ public:
     /// @}
 
 private:
+    /// @brief A live local group, other than `desc`'s own, whose range shares
+    /// a key with `desc`'s; `nullopt` when none does. The oracle group owns
+    /// no shard range and is never an answer.
+    [[nodiscard]] auto local_group_overlapping(const descriptor_type& desc) const
+        -> std::optional<GroupId>;
+
     /// @brief Everything the host owns about one group.
     ///
     /// Held by `shared_ptr` so that a tick phase already holding a reference is
@@ -2491,6 +2497,9 @@ private:
     /// cannot turn a message flood into a control-plane flood.
     mutable std::mutex _lookup_mutex;
     std::unordered_map<GroupId, std::chrono::steady_clock::time_point> _last_lookup;
+    /// When each group's "not creating a replica over a local range" warning
+    /// was last logged; guarded by `_lookup_mutex`.
+    std::unordered_map<GroupId, std::chrono::steady_clock::time_point> _last_overlap_warning;
 };
 
 }  // namespace kythira
