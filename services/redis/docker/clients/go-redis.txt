@@ -21,11 +21,14 @@ Commands server should Echo
 Commands server should Ping
 Commands server should Ping with Do method
 Commands server should DBSize
+Commands server should Select
+Commands server should SwapDB
 Commands server should Info
 Commands server should Info Modules
 Commands server should Command
 Commands server should Command Tips
 Commands keys should Del
+Commands keys should Move
 Commands keys should Unlink
 Commands keys should Exists
 Commands keys should Expire
@@ -316,7 +319,6 @@ Tx UNWATCH elision records no UNWATCH server-side after a committed EXEC (comman
 Tx UNWATCH elision records no UNWATCH server-side after an aborted EXEC (commandstats)
 
 # Left out:
-# Commands server should Select: Kythira has only database 0
 # Tx should Watch: opens 100 connections at once; Kythira caps concurrent AUTH key derivations (half the worker pool) and answers the rest "too many concurrent authentication attempts"
 # Commands sorted sets should support COUNT aggregate for ZUnion and ZInter: needs Redis 8.8 (the spec skips itself below it)
 # Commands streams group ... (the other specs): need Redis 8.2 or later (they skip themselves below it)

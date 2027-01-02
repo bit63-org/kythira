@@ -567,7 +567,7 @@ is extended as the rest land.
     expirations are refused until task 42
   - _Requirements: 44.1-44.3_
 
-- [ ] 44. Multiple databases
+- [x] 44. Multiple databases
   - Key spaces for dbs 1-15, catalog mapping, `SELECT`, `MOVE`, `COPY …
     DB`, `SWAPDB` as one catalog entry, per-db `FLUSHDB`, ACL and `INFO`
   - _Requirements: 43.1-43.4_

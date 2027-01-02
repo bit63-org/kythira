@@ -2978,17 +2978,25 @@ databases` answers `1`.
   transaction across the two key spaces, so they need transactions
   (`KYTHIRA_REDIS_TRANSACTIONS=on`); without them they answer why. The
   whole value arrives, its type and deadline included, and `MOVE` deletes
-  the source in the same commit. `MOVE` is refused inside `MULTI` for now,
-  as is a `COPY … DB` into another database.
+  the source in the same commit.
+- **Inside `MULTI`**, `SELECT` moves the commands queued after it to that
+  database, and `MOVE` and `COPY … DB` queue like any write: `EXEC` runs
+  them all as one transaction across every database they touch, and the
+  connection is in the last database selected once it commits (a wrong
+  index is that element's error, as in Redis). A transaction that
+  aborts, or is discarded, leaves the connection where it was.
 - **`SWAPDB a b`** founds both databases' key spaces if need be, then
   swaps the two catalog entries that map them to key spaces in one
   conditional write. It answers once the swap is committed and this
   gateway serves it; another gateway serves it from its next catalog
   refresh (within its catalog age), so a client that moves between
   gateways can briefly see the old numbering there.
-- **Not yet in another database** (task 44's later parts): `SELECT`
-  inside `MULTI` or a script, front ends without data, engine nodes and
-  the disk-backed cache. A shard channel
+- **Database 0 only** on front ends without data, engine nodes and the
+  disk-backed cache, which answer `SELECT` of another database with `ERR
+  DB index is out of range` (and `CONFIG GET databases` with `1`). A
+  script cannot `SELECT`: it runs on one group of the key space its keys
+  pick, so it cannot reach another database's keys (Redis 7 lets a
+  script select a database for its own calls). A shard channel
   subscription (`SSUBSCRIBE`) to another database's keyspace channel
   hears nothing, and reads a follower serves in another database do not
   feed the leader's eviction statistics.

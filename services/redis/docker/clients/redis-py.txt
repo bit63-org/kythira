@@ -44,6 +44,7 @@ tests/test_commands.py::TestRedisCommands::test_command_docs
 tests/test_commands.py::TestRedisCommands::test_command_on_invalid_key_type
 tests/test_commands.py::TestRedisCommands::test_copy
 tests/test_commands.py::TestRedisCommands::test_copy_and_replace
+tests/test_commands.py::TestRedisCommands::test_copy_to_another_database
 tests/test_commands.py::TestRedisCommands::test_dbsize
 tests/test_commands.py::TestRedisCommands::test_decr
 tests/test_commands.py::TestRedisCommands::test_decrby
@@ -175,6 +176,7 @@ tests/test_commands.py::TestRedisCommands::test_scan_type
 tests/test_commands.py::TestRedisCommands::test_scard
 tests/test_commands.py::TestRedisCommands::test_sdiff
 tests/test_commands.py::TestRedisCommands::test_sdiffstore
+tests/test_commands.py::TestRedisCommands::test_select
 tests/test_commands.py::TestRedisCommands::test_set_empty_condition_is_mutually_exclusive
 tests/test_commands.py::TestRedisCommands::test_set_ex
 tests/test_commands.py::TestRedisCommands::test_set_ex_str
@@ -423,8 +425,6 @@ tests/test_monitor.py::TestMonitor::test_command_with_escaped_data
 # tests/test_commands.py::TestRedisCommands::test_client_kill_filter_by_user: creates a user with ACL SETUSER, which needs KYTHIRA_REDIS_ACL_MODE=catalog; this run reads an ACL file
 # tests/test_commands.py::TestRedisCommands::test_command_getkeysandflags: expects Redis's per-key flags (access, delete, insert); Kythira's key flags follow the command's read or write access
 # tests/test_commands.py::TestRedisCommands::test_command_list: expects more than 300 commands; Kythira lists only what it ships
-# tests/test_commands.py::TestRedisCommands::test_copy_to_another_database: Kythira has only database 0
 # tests/test_commands.py::TestRedisCommands::test_mset_on_cluster_multiple_slots: checks a cluster client refusal; this run is a standalone client
-# tests/test_commands.py::TestRedisCommands::test_select: Kythira has only database 0
 # tests/test_hash.py (HEXPIRE to HSETEX): redis-py skips them below Redis 7.3.240, and Kythira announces 7.0.0; with 8.0.0 announced all pass locally but the three that read TIME (test_hgetex_expiration_configs, test_hsetex_expiration_pxat_and_fnx, test_hsetex_expiration_exat_and_fxx)
 # tests/test_monitor.py::TestMonitor::test_lua_script: the script reads a key it does not declare, which a Kythira script cannot (its keys pick the group it runs on)

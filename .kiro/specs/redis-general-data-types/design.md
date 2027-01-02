@@ -861,6 +861,25 @@ As built (task 44, third part):
   key space its database mapped to when it started, so one in flight
   across a swap completes in the database it began in.
 
+As built (task 44, fourth part):
+
+- `EXEC` keeps one transaction view per key space it touches, all over
+  one coordinator: the view of the database `EXEC` began in names keys
+  bare, the others name them under their tag. A queued `SELECT` moves
+  the later commands to another view and database scope; `MOVE` and
+  `COPY … DB` put the source's entry in the other view. The connection's
+  database changes only once the transaction commits.
+- A peer's command (internal session) is never mapped through this
+  node's database numbering: without `KYTHIRA.INDB` it is key space 0's,
+  since after `SWAPDB` the two nodes may map numbers differently for a
+  catalog refresh.
+- Catalog syncs and founding run under a cleared database scope: under a
+  database's scope `ordered` names that database's host, which a node
+  with both keyspaces would otherwise have made its serving host.
+- Scripts stay in database 0's numbering of their own key space (no
+  `SELECT`), and front ends without data, engine nodes and the
+  disk-backed cache serve database 0 only.
+
 ### Component 19: RDB value codec
 
 `redis_rdb.hpp` reads and writes the RDB value encodings of RDB versions

@@ -909,8 +909,36 @@ BOOST_AUTO_TEST_CASE(move_and_copy_cross_databases, *boost::unit_test::timeout(3
     BOOST_TEST(other->call({"MOVE", "h2", "0"}) == ":1\r\n");
     BOOST_TEST(farm->call({"HGET", "h2", "f"}) == "$1\r\n1\r\n");
     BOOST_TEST(other->call({"EXISTS", "h2"}) == ":0\r\n");
-    // Inside MULTI MOVE is refused when queued.
+    // Inside MULTI: SELECT moves the later commands, MOVE and COPY … DB
+    // commit with the rest, and the connection stays in the last database
+    // selected.
     BOOST_REQUIRE_EQUAL(farm->call({"MULTI"}), "+OK\r\n");
-    BOOST_TEST(has(farm->call({"MOVE", "k", "3"}), "not supported inside MULTI"));
-    BOOST_TEST(has(farm->call({"EXEC"}), "EXECABORT"));
+    BOOST_REQUIRE_EQUAL(farm->call({"SET", "m", "zero"}), "+QUEUED\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"MOVE", "k", "3"}), "+QUEUED\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"SELECT", "3"}), "+QUEUED\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"GET", "k"}), "+QUEUED\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"SET", "m", "three"}), "+QUEUED\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"COPY", "m", "m3", "DB", "0"}), "+QUEUED\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"SELECT", "99"}), "+QUEUED\r\n");
+    BOOST_TEST(farm->call({"EXEC"}) ==
+               "*7\r\n+OK\r\n:1\r\n+OK\r\n$1\r\nw\r\n+OK\r\n:1\r\n"
+               "-ERR DB index is out of range\r\n");
+    BOOST_TEST(farm->call({"CLIENT", "INFO"}).find(" db=3 ") != std::string::npos);
+    BOOST_TEST(farm->call({"MGET", "k", "m", "m3"}) == "*3\r\n$1\r\nw\r\n$5\r\nthree\r\n$-1\r\n");
+    BOOST_REQUIRE_EQUAL(other->call({"SELECT", "0"}), "+OK\r\n");
+    BOOST_TEST(other->call({"MGET", "k", "m", "m3"}) ==
+               "*3\r\n$-1\r\n$4\r\nzero\r\n$5\r\nthree\r\n");
+    // A transaction that fails changes no database.
+    BOOST_REQUIRE_EQUAL(farm->call({"MULTI"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"SELECT", "4"}), "+QUEUED\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"DISCARD"}), "+OK\r\n");
+    BOOST_TEST(farm->call({"CLIENT", "INFO"}).find(" db=3 ") != std::string::npos);
+    // Founding a database from another one leaves database 0's host
+    // serving: the catalog sync runs on the node's own hosts, not the
+    // calling command's database (a node with both keyspaces switched
+    // database 0 to database 3's host here).
+    BOOST_REQUIRE_EQUAL(farm->call({"SELECT", "6"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(farm->call({"SELECT", "0"}), "+OK\r\n");
+    BOOST_TEST(farm->call({"GET", "m"}) == "$4\r\nzero\r\n");
+    BOOST_TEST(farm->call({"GET", "m3"}) == "$5\r\nthree\r\n");
 }

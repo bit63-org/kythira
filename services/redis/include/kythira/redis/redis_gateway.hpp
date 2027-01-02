@@ -1092,6 +1092,10 @@ protected:
         /// a transaction (task 11): the transaction's view. Reads come from
         /// it and `exec` records apply to it, nothing is proposed.
         redis_txn_view* _txn_view = nullptr;
+        /// While `EXEC` runs: the same transaction's view of another
+        /// database's key space (task 44), for `SELECT`, `MOVE` and
+        /// `COPY … DB` inside `MULTI`. Null outside `EXEC`.
+        std::function<redis_txn_view*(std::uint32_t space)> _txn_space_view;
         /// A client connection, which the gateway can park (task 24); a
         /// `KYTHIRA.CALL`'s session or a test's cannot.
         bool _can_block = false;
@@ -1775,8 +1779,12 @@ protected:
     auto make_txn_view(coordinator_type& coordinator, txn_client& client) -> redis_txn_view;
     /// Puts each write the view holds into `coordinator`, as its record.
     /// The refusal reply when a collection's group lacks the gate.
-    auto stage_txn_writes(session& s, coordinator_type& coordinator, const redis_txn_view& view)
+    auto stage_txn_writes(session& s, coordinator_type& coordinator, const redis_txn_view& view,
+                          std::optional<redis_keyspace> foreign_space = std::nullopt)
         -> std::optional<std::string>;
+    /// `MOVE` and `COPY … DB` against the views of `EXEC` (task 44).
+    auto txn_view_copy_between(session& s, const std::string& src, const std::string& dst,
+                               std::uint32_t db, bool replace, bool move) -> std::string;
     auto handle_isolation(session& s, const resp_command& cmd) -> std::string;
     auto handle_watch(session& s, const resp_command& cmd) -> std::string;
     auto handle_internal_txn(session& s, const resp_command& cmd) -> std::string;
