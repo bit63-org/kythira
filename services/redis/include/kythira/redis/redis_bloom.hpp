@@ -141,10 +141,10 @@ public:
         bitmap b;
         b._bytes = bytes;
         // One all-zero page, shared by every page but a shorter last one.
-        const auto zero = std::make_shared<const std::string>(k_page, '\0');
+        const auto zero = std::make_shared<std::string>(k_page, '\0');
         for (std::uint64_t at = 0; at < bytes; at += k_page) {
             const auto n = std::min<std::uint64_t>(k_page, bytes - at);
-            b._pages.push_back(n == k_page ? zero : std::make_shared<const std::string>(n, '\0'));
+            b._pages.push_back(n == k_page ? zero : std::make_shared<std::string>(n, '\0'));
         }
         return b;
     }
@@ -153,7 +153,7 @@ public:
         bitmap b;
         b._bytes = bytes.size();
         for (std::size_t at = 0; at < bytes.size(); at += k_page) {
-            b._pages.push_back(std::make_shared<const std::string>(
+            b._pages.push_back(std::make_shared<std::string>(
                 bytes.substr(at, std::min(k_page, bytes.size() - at))));
         }
         return b;
@@ -173,12 +173,21 @@ public:
             return false;
         }
         const auto byte = bit >> 3U;
-        auto& page = _pages[byte / k_page];
-        auto copy = std::string(*page);
-        copy[byte % k_page] =
-            static_cast<char>(static_cast<unsigned char>(copy[byte % k_page]) | (1U << (bit & 7U)));
-        page = std::make_shared<const std::string>(std::move(copy));
+        auto& c = own(byte / k_page)[byte % k_page];
+        c = static_cast<char>(static_cast<unsigned char>(c) | (1U << (bit & 7U)));
         return true;
+    }
+
+    /// Byte `at`.
+    [[nodiscard]] auto get(std::uint64_t at) const noexcept -> std::uint8_t {
+        return static_cast<std::uint8_t>((*_pages[at / k_page])[at % k_page]);
+    }
+
+    /// Sets byte `at` to `v`, copying its page first if shared.
+    auto put(std::uint64_t at, std::uint8_t v) -> void {
+        if (get(at) != v) {
+            own(at / k_page)[at % k_page] = static_cast<char>(v);
+        }
     }
 
     [[nodiscard]] auto read(std::uint64_t at, std::uint64_t n) const -> std::string {
@@ -200,9 +209,7 @@ public:
             auto& page = _pages[at / k_page];
             const auto off = at % k_page;
             const auto take = std::min<std::uint64_t>(data.size(), page->size() - off);
-            auto copy = std::string(*page);
-            std::memcpy(copy.data() + off, data.data(), take);
-            page = std::make_shared<const std::string>(std::move(copy));
+            std::memcpy(own(at / k_page).data() + off, data.data(), take);
             at += take;
             data.remove_prefix(take);
         }
@@ -226,8 +233,19 @@ public:
     }
 
 private:
+    /// Page `i`, copied first unless this bitmap is its only holder. A
+    /// published version is never written: a write works on a copy of
+    /// the value, whose pages all have a second holder until copied here.
+    auto own(std::size_t i) -> std::string& {
+        auto& page = _pages[i];
+        if (page.use_count() > 1) {
+            page = std::make_shared<std::string>(*page);
+        }
+        return *page;
+    }
+
     std::uint64_t _bytes = 0;
-    std::vector<std::shared_ptr<const std::string>> _pages;
+    std::vector<std::shared_ptr<std::string>> _pages;
 };
 
 /// One filter of a chain (the module's `SBLink` and its `struct bloom`).

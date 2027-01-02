@@ -456,7 +456,8 @@ auto apply_redis_v3_common(SM& sm, const redis_kv_v3_command& record)
     if (const auto* exec = std::get_if<redis_kv_exec_command>(&record);
         exec != nullptr && sm.format_level() < k_redis_probabilistic_level &&
         (redis_command_needs_probabilistic_level(exec->_command_id) ||
-         redis_exec_installs_type(exec->_command_id, exec->_args, "bloom"))) {
+         redis_exec_installs_type(exec->_command_id, exec->_args, "bloom") ||
+         redis_exec_installs_type(exec->_command_id, exec->_args, "cuckoo"))) {
         return redis_v3_apply_status::refused_before_gate;
     }
     if (const auto* exec = std::get_if<redis_kv_exec_command>(&record);

@@ -898,6 +898,7 @@ destination first), which cluster clients ask before
 | hyperloglog | ‡ `PFADD` `PFCOUNT` `PFMERGE` (at format level 11) |
 | json | ‡ `JSON.SET` `JSON.GET` `JSON.MGET` `JSON.MSET` `JSON.DEL` `JSON.FORGET` `JSON.TYPE` `JSON.NUMINCRBY` `JSON.NUMMULTBY` `JSON.STRAPPEND` `JSON.STRLEN` `JSON.ARRAPPEND` `JSON.ARRINDEX` `JSON.ARRINSERT` `JSON.ARRLEN` `JSON.ARRPOP` `JSON.ARRTRIM` `JSON.OBJKEYS` `JSON.OBJLEN` `JSON.CLEAR` `JSON.TOGGLE` `JSON.MERGE` `JSON.RESP` `JSON.DEBUG` (at format level 16, with `CONFIG_REDIS_GATEWAY_JSON`; *JSON*) |
 | bloom | ‡ `BF.RESERVE` `BF.ADD` `BF.MADD` `BF.INSERT` `BF.EXISTS` `BF.MEXISTS` `BF.INFO` `BF.CARD` `BF.DEBUG` `BF.SCANDUMP` `BF.LOADCHUNK` (at format level 17, with `CONFIG_REDIS_GATEWAY_PROBABILISTIC`; *Probabilistic types*) |
+| cuckoo | ‡ `CF.RESERVE` `CF.ADD` `CF.ADDNX` `CF.INSERT` `CF.INSERTNX` `CF.EXISTS` `CF.MEXISTS` `CF.COUNT` `CF.DEL` `CF.COMPACT` `CF.INFO` `CF.DEBUG` `CF.SCANDUMP` `CF.LOADCHUNK` (likewise) |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `CONFIG` `DBSIZE` `INFO` `TIME` `LOLWUT` `WAITAOF` `MEMORY` (`USAGE`, `STATS`, `DOCTOR`, `MALLOC-STATS`, `PURGE`), and † `FLUSHDB` `FLUSHALL` `SLOWLOG` `LATENCY` |
@@ -1760,6 +1761,47 @@ records them again).
 - `TYPE` answers `MBbloom--` and `OBJECT ENCODING` `raw`; `COPY`,
   `RENAME`, migrations and snapshots carry filters. `DUMP`, `MULTI` and
   scripts follow in task 50's last part.
+
+### Cuckoo filters
+
+| Command | Notes |
+|---|---|
+| `CF.RESERVE key capacity [BUCKETSIZE n] [MAXITERATIONS n] [EXPANSION n]` | capacity from 2 × bucket size to 2^30; expansion rounded up to a power of two, 0 for a filter that does not grow |
+| `CF.ADD key item`, `CF.ADDNX key item` | a new key gets capacity 1024, bucket size 2, 20 iterations, expansion 1 |
+| `CF.INSERT key [CAPACITY n] [NOCREATE] ITEMS item ...`, `CF.INSERTNX ...` | -1 (RESP3: false) for an item a full filter refuses |
+| `CF.EXISTS key item`, `CF.MEXISTS key item ...`, `CF.COUNT key item` | 0 for a missing key or one of another type, as the module |
+| `CF.DEL key item`, `CF.COMPACT key` | a delete compacts newer filters into older ones once more than a tenth of the items are deleted |
+| `CF.INFO key`, `CF.DEBUG key` | `Size` is the module's count: 40 + 16 a filter + the slots |
+| `CF.SCANDUMP key cursor`, `CF.LOADCHUNK key cursor data` | the module's header and chunks, so a filter copies between Kythira and Redis 8 either way |
+
+A filter is laid out, hashed and kicked as in RedisBloom: MurmurHash64A of
+the item with seed 0 gives the one-byte fingerprint (`h % 255 + 1`) and
+the two buckets; when neither bucket of any filter has a free slot the
+item kicks fingerprints through the newest filter up to `MAXITERATIONS`
+times, putting every one back if that fails, and then a filter of
+`expansion ^ n` times the first's buckets is added, up to 32 filters. So
+the same items land in the same slots and `SCANDUMP` answers the same
+bytes. The module's quirks are kept: `CF.RESERVE` finds its options
+anywhere among its words (the first of each wins) and ignores pairs it
+does not know; `CF.INSERT` knows an option by its first letter alone (the
+last of each wins); a filter of 32 filters refuses every add, even of an
+item it holds, with `Maximum expansions reached`; `CF.DEL` answers `Not
+found` for a key of another type; `CF.SCANDUMP` of a filter with no items
+answers the end at once, and a filter of at most 16 MiB is one chunk from
+its start whatever the cursor inside it. Most errors have no `ERR` prefix.
+`services/redis/tests/golden/redis/cuckoo_vectors.txt` holds Redis
+8.0.6's answers to 12,247 seeded calls in RESP2 and RESP3, each write
+followed by the key's `CF.DEBUG` and slots, with filters kicked, grown,
+compacted, filled to the last filter and copied between keys, which the
+unit tests replay (`services/redis/tools/generate_cuckoo_vectors.py`).
+
+- Slots are held in shared 4 KiB pages as a Bloom filter's bits are, and
+  the collection byte limit is checked before a filter is made, grown or
+  loaded. Redis 8 takes a `LOADCHUNK` header naming any size without
+  allocating it; Kythira refuses one past the limit, and one that does not
+  grow yet names several filters.
+- `TYPE` answers `MBbloomCF` and `OBJECT ENCODING` `raw`; writes keep the
+  deadline and obey the immutable-value rule, as for Bloom filters.
 
 ## Serialization and key migration
 

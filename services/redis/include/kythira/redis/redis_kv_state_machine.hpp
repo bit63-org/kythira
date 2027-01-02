@@ -31,6 +31,7 @@
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_hash_exec.hpp>
 #include <kythira/redis/redis_bloom.hpp>
+#include <kythira/redis/redis_cuckoo.hpp>
 #include <kythira/redis/redis_json.hpp>
 #include <kythira/redis/redis_exec_appliers.hpp>
 #include <kythira/redis/redis_script_exec.hpp>
@@ -102,6 +103,9 @@ struct redis_kv_value_entry {
     /// The filter chain when `_type` is `bloom` (task 50): its bit pages
     /// shared between versions but for those a write touched.
     std::shared_ptr<const redis_bloom::chain> _bloom;
+    /// The filter when `_type` is `cuckoo` (task 50), its slot pages
+    /// shared likewise.
+    std::shared_ptr<const redis_cuckoo::filter> _cuckoo;
 };
 
 /// The bytes an entry counts for size accounting (key excluded).
@@ -121,6 +125,8 @@ struct redis_kv_value_entry {
             return e._json ? redis_json::bytes_of(*e._json) : 0;
         case redis_value_type::bloom:
             return e._bloom ? e._bloom->bytes() : 0;
+        case redis_value_type::cuckoo:
+            return e._cuckoo ? e._cuckoo->bytes() : 0;
         default:
             return e._value.size();
     }
@@ -229,6 +235,12 @@ template<typename Chunk, typename Bytes>
             }
             return older._bloom->unshared_bytes(same_type && newer->_bloom ? newer->_bloom.get()
                                                                            : nullptr);
+        case redis_value_type::cuckoo:
+            if (!older._cuckoo) {
+                return 0;
+            }
+            return older._cuckoo->unshared_bytes(same_type && newer->_cuckoo ? newer->_cuckoo.get()
+                                                                             : nullptr);
         default:
             return older._value.size();
     }
@@ -407,6 +419,16 @@ inline auto put_collection_body(std::vector<std::byte>& out, const redis_kv_valu
             put_text(bytes);
             break;
         }
+        case redis_value_type::cuckoo: {
+            // The filter's binary form (redis_cuckoo::filter::encode): its
+            // SCANDUMP header, then every filter's slots.
+            const auto bytes = e._cuckoo->encode();
+            if (bytes.size() > 0xFFFFFFFFULL) {
+                throw redis_kv_codec_error("a cuckoo filter too large for a state blob");
+            }
+            put_text(bytes);
+            break;
+        }
         default:
             throw redis_kv_codec_error("a value type this build cannot store");
     }
@@ -528,6 +550,15 @@ inline auto read_collection_body(reader& in, std::uint8_t tag, redis_kv_value_en
             }
             e._type = redis_value_type::bloom;
             e._bloom = std::make_shared<const redis_bloom::chain>(std::move(*c));
+            return;
+        }
+        case redis_value_type::cuckoo: {
+            auto f = redis_cuckoo::filter::decode(in.string(in.u32()));
+            if (!f) {
+                throw redis_kv_codec_error("a malformed cuckoo filter in a state blob");
+            }
+            e._type = redis_value_type::cuckoo;
+            e._cuckoo = std::make_shared<const redis_cuckoo::filter>(std::move(*f));
             return;
         }
         default:

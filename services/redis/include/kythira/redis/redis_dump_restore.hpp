@@ -387,6 +387,9 @@ template<typename Entry>
             // part; until then DUMP and the RDB writers refuse it.
             throw rdb_error(rdb_error_kind::unsupported_type, 0,
                             "Bloom filters have no RDB encoding in this build yet");
+        case redis_value_type::cuckoo:
+            throw rdb_error(rdb_error_kind::unsupported_type, 0,
+                            "cuckoo filters have no RDB encoding in this build yet");
     }
     return rdb_value::make_string(std::string(string_bytes));
 }

@@ -127,7 +127,7 @@ auto redis_load_write_at_level(std::optional<std::uint16_t> level,
         if (it._type == "json" && *level < k_redis_json_level) {
             return k_redis_load_json_level_error;
         }
-        if (it._type == "bloom" && *level < k_redis_probabilistic_level) {
+        if ((it._type == "bloom" || it._type == "cuckoo") && *level < k_redis_probabilistic_level) {
             return k_redis_load_probabilistic_level_error;
         }
         if (it._type == "stream" && *level < k_redis_stream_group_level &&

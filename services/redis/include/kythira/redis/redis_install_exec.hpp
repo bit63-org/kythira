@@ -47,6 +47,7 @@
 #include <kythira/redis/redis_kv_commands.hpp>
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_bloom.hpp>
+#include <kythira/redis/redis_cuckoo.hpp>
 #include <kythira/redis/redis_json.hpp>
 #include <kythira/redis/redis_stream_exec.hpp>
 #include <kythira/redis/redis_string_exec.hpp>
@@ -172,6 +173,13 @@ template<typename Entry>
             if constexpr (requires { e._bloom; }) {
                 out[1] = "bloom";
                 out.push_back(e._bloom->encode());
+            }
+            break;
+        case redis_value_type::cuckoo:
+            // Likewise the filter's, under the type word `cuckoo`.
+            if constexpr (requires { e._cuckoo; }) {
+                out[1] = "cuckoo";
+                out.push_back(e._cuckoo->encode());
             }
             break;
     }
@@ -408,6 +416,20 @@ template<typename Entry, typename It>
             }
             e->_type = redis_value_type::bloom;
             e->_bloom = std::make_shared<const redis_bloom::chain>(std::move(*c));
+        } else {
+            return nullptr;
+        }
+    } else if (type == "cuckoo") {
+        if constexpr (requires { e->_cuckoo; }) {
+            if (n != 1) {
+                return nullptr;
+            }
+            auto f = redis_cuckoo::filter::decode(*first);
+            if (!f) {
+                return nullptr;
+            }
+            e->_type = redis_value_type::cuckoo;
+            e->_cuckoo = std::make_shared<const redis_cuckoo::filter>(std::move(*f));
         } else {
             return nullptr;
         }

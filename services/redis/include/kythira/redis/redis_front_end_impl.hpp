@@ -19,6 +19,7 @@
 #include <kythira/redis/redis_info_fields.hpp>
 #include <kythira/redis/redis_cluster.hpp>
 #include <kythira/redis/redis_bloom_exec.hpp>
+#include <kythira/redis/redis_probabilistic.hpp>
 #include <kythira/redis/redis_json_exec.hpp>
 #include <kythira/redis/redis_keyspace_move.hpp>
 #include <kythira/redis/redis_keyspace_plan.hpp>
@@ -9708,13 +9709,13 @@ auto redis_front_end<Host, Logger, Metrics>::handle_probabilistic(session& s,
             return reply;
         }
         if (auto tree = parse_resp2_reply(reply)) {
-            return render_redis_reply(redis_bloom_cmd::from_resp2(id, a, std::move(*tree)),
+            return render_redis_reply(redis_probabilistic::from_resp2(id, a, std::move(*tree)),
                                       version);
         }
         return reply;
     };
     // The module checks its words before the key is looked at.
-    if (auto refusal = redis_bloom_cmd::precheck(id, a)) {
+    if (auto refusal = redis_probabilistic::precheck(id, a)) {
         return render_redis_reply(*refusal, version);
     }
     const auto& key = a[1];
@@ -9724,14 +9725,15 @@ auto redis_front_end<Host, Logger, Metrics>::handle_probabilistic(session& s,
     if (auto refused = format_refusal(s, key, k_redis_probabilistic_level)) {
         return *refused;
     }
-    if (redis_bloom_detail::is_bloom_write(id)) {
-        auto built = redis_bloom_detail::write_args(id, a, _config._max_collection_bytes);
+    if (redis_probabilistic::is_write(id)) {
+        auto built = redis_probabilistic::write_args(id, a, _config._max_collection_bytes);
         if (auto* refusal = std::get_if<redis_reply>(&built)) {
             return render_redis_reply(*refusal, version);
         }
-        return relayed(propose_exec(s, cmd, key, id,
-                                    std::get<std::vector<std::string>>(std::move(built)),
-                                    id != redis_command_id::bf_loadchunk));
+        return relayed(propose_exec(
+            s, cmd, key, id, std::get<std::vector<std::string>>(std::move(built)),
+            id != redis_command_id::bf_loadchunk && id != redis_command_id::cf_loadchunk &&
+                id != redis_command_id::cf_del && id != redis_command_id::cf_compact));
     }
     auto r = read_local(s, key);
     if (!r._error.empty()) {
@@ -9753,7 +9755,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_probabilistic(session& s,
         if (!reply) {
             return s._writer.error("ERR unknown command id " + std::to_string(info.id));
         }
-        return render_redis_reply(redis_bloom_cmd::shaped(id, a, std::move(*reply), version),
+        return render_redis_reply(redis_probabilistic::shaped(id, a, std::move(*reply), version),
                                   version);
     } else {
         return s._writer.error(std::string(k_redis_string_only_store_error));

@@ -605,6 +605,11 @@ auto describe(const kythira::redis_kv_value_entry& e) -> std::string {
             out += std::to_string(std::hash<std::string>{}(e._bloom->encode())) + "#" +
                    std::to_string(e._bloom->bytes());
             break;
+        case kythira::redis_value_type::cuckoo:
+            // Likewise the cuckoo filter's header and every slot.
+            out += std::to_string(std::hash<std::string>{}(e._cuckoo->encode())) + "#" +
+                   std::to_string(e._cuckoo->bytes());
+            break;
     }
     return out;
 }
@@ -1127,7 +1132,41 @@ auto random_bloom_args(std::mt19937_64& rng, const std::vector<std::string>& key
     }
 }
 
-BOOST_AUTO_TEST_CASE(bloom_workloads_match_the_in_memory_machine) {
+/// A random cuckoo filter write (task 50), laid out likewise.
+auto random_cuckoo_args(std::mt19937_64& rng, const std::vector<std::string>& keys)
+    -> std::pair<kythira::redis_command_id, std::vector<std::string>> {
+    using kythira::redis_command_id;
+    const auto key = keys[rng() % keys.size()];
+    const auto item = [&] { return "i" + std::to_string(rng() % 40); };
+    switch (rng() % 9) {
+        case 0:
+            return {redis_command_id::cf_reserve,
+                    {key, "100000", std::to_string(2 + rng() % 6), "BUCKETSIZE",
+                     std::to_string(1 + rng() % 3), "EXPANSION", std::to_string(rng() % 3)}};
+        case 1:
+        case 2:
+            return {redis_command_id::cf_add, {key, "100000", item()}};
+        case 3:
+            return {redis_command_id::cf_insertnx,
+                    {key, "100000", "CAPACITY", "4", "ITEMS", item(), item(), item()}};
+        case 4:
+        case 5:
+            return {redis_command_id::cf_del, {key, "100000", item()}};
+        case 6:
+            return {redis_command_id::cf_compact, {key, "100000"}};
+        case 7:
+            // Under the limit's hundred bytes only small filters fit.
+            return {redis_command_id::cf_insert, {key, "100", "ITEMS", item()}};
+        default:
+            return {redis_command_id::del, {key}};
+    }
+}
+
+/// Seeded workloads of `random_args` on the disk store and the in-memory
+/// machine answer alike and leave the same values, `type` among them,
+/// across restarts.
+template<typename RandomArgs>
+auto check_probabilistic_workloads(RandomArgs random_args, kythira::redis_value_type type) -> void {
     if constexpr (kythira::k_redis_format_level < kythira::k_redis_probabilistic_level) {
         return;
     }
@@ -1149,7 +1188,7 @@ BOOST_AUTO_TEST_CASE(bloom_workloads_match_the_in_memory_machine) {
         std::uint64_t now = 1000;
         for (int step = 0; step < 600; ++step) {
             now += rng() % 3;
-            auto [id, args] = random_bloom_args(rng, keys);
+            auto [id, args] = random_args(rng, keys);
             const auto cmd =
                 id == kythira::redis_command_id::del ? del(args[0]) : exec_record(id, args, now);
             ++index;
@@ -1159,10 +1198,7 @@ BOOST_AUTO_TEST_CASE(bloom_workloads_match_the_in_memory_machine) {
             if (step % 50 == 49) {
                 for (const auto& k : keys) {
                     const auto e = o.lookup(k);
-                    filters += e != nullptr && kythira::redis_entry_type(*e) ==
-                                                   kythira::redis_value_type::bloom
-                                   ? 1U
-                                   : 0U;
+                    filters += e != nullptr && kythira::redis_entry_type(*e) == type ? 1U : 0U;
                 }
                 check_same_typed(*p, o, keys, now);
                 // A restart reads every filter back from its row.
@@ -1174,6 +1210,14 @@ BOOST_AUTO_TEST_CASE(bloom_workloads_match_the_in_memory_machine) {
     }
     // The workload holds filters, not only refusals.
     BOOST_TEST(filters > 100U);
+}
+
+BOOST_AUTO_TEST_CASE(bloom_workloads_match_the_in_memory_machine) {
+    check_probabilistic_workloads(random_bloom_args, kythira::redis_value_type::bloom);
+}
+
+BOOST_AUTO_TEST_CASE(cuckoo_workloads_match_the_in_memory_machine) {
+    check_probabilistic_workloads(random_cuckoo_args, kythira::redis_value_type::cuckoo);
 }
 
 /// A random hash write with field deadlines (task 42).

@@ -3407,7 +3407,7 @@ commands:
     acl: [write, cuckoo]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 50
   - name: CF.ADDNX
     id: 382
@@ -3418,7 +3418,7 @@ commands:
     acl: [write, cuckoo]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 50
   - name: CF.COMPACT
     id: 383
@@ -3429,7 +3429,7 @@ commands:
     acl: [read, cuckoo]
     keys: [1, 1, 1]
     path: R
-    status: planned
+    status: shipped
     task: 50
   - name: CF.COUNT
     id: 384
@@ -3440,7 +3440,7 @@ commands:
     acl: [read, cuckoo]
     keys: [1, 1, 1]
     path: R
-    status: planned
+    status: shipped
     task: 50
   - name: CF.DEBUG
     id: 385
@@ -3451,7 +3451,7 @@ commands:
     acl: [read, cuckoo]
     keys: [1, 1, 1]
     path: R
-    status: planned
+    status: shipped
     task: 50
   - name: CF.DEL
     id: 386
@@ -3462,7 +3462,7 @@ commands:
     acl: [write, cuckoo]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 50
   - name: CF.EXISTS
     id: 387
@@ -3473,7 +3473,7 @@ commands:
     acl: [read, cuckoo]
     keys: [1, 1, 1]
     path: R
-    status: planned
+    status: shipped
     task: 50
   - name: CF.INFO
     id: 388
@@ -3484,7 +3484,7 @@ commands:
     acl: [read, fast, cuckoo]
     keys: [1, 1, 1]
     path: R
-    status: planned
+    status: shipped
     task: 50
   - name: CF.INSERT
     id: 389
@@ -3495,7 +3495,7 @@ commands:
     acl: [write, cuckoo]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 50
   - name: CF.INSERTNX
     id: 390
@@ -3506,7 +3506,7 @@ commands:
     acl: [write, cuckoo]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 50
   - name: CF.LOADCHUNK
     id: 391
@@ -3517,7 +3517,7 @@ commands:
     acl: [write, cuckoo]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 50
   - name: CF.MEXISTS
     id: 392
@@ -3528,7 +3528,7 @@ commands:
     acl: [read, cuckoo]
     keys: [1, 1, 1]
     path: R
-    status: planned
+    status: shipped
     task: 50
   - name: CF.RESERVE
     id: 393
@@ -3539,7 +3539,7 @@ commands:
     acl: [write, fast, cuckoo]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 50
   - name: CF.SCANDUMP
     id: 394
@@ -3550,7 +3550,7 @@ commands:
     acl: [read, cuckoo]
     keys: [1, 1, 1]
     path: R
-    status: planned
+    status: shipped
     task: 50
   - name: CMS.INCRBY
     id: 395

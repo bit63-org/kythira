@@ -14,6 +14,7 @@
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_hash_exec.hpp>
 #include <kythira/redis/redis_bloom_exec.hpp>
+#include <kythira/redis/redis_cuckoo_exec.hpp>
 #include <kythira/redis/redis_json_exec.hpp>
 #include <kythira/redis/redis_list_exec.hpp>
 #include <kythira/redis/redis_reply.hpp>
@@ -56,6 +57,9 @@ namespace redis_typed_read_detail {
     if (redis_bloom_detail::is_bloom_read(id)) {
         return redis_value_type::bloom;
     }
+    if (redis_cuckoo_detail::is_cuckoo_read(id)) {
+        return redis_value_type::cuckoo;
+    }
     return std::nullopt;
 }
 
@@ -78,6 +82,8 @@ namespace redis_typed_read_detail {
             return evaluate_redis_json_read(nullptr, false, id, args);
         case redis_value_type::bloom:
             return evaluate_redis_bloom_read(nullptr, false, id, args);
+        case redis_value_type::cuckoo:
+            return evaluate_redis_cuckoo_read(nullptr, false, id, args);
         default:
             return std::nullopt;
     }
@@ -113,6 +119,9 @@ auto evaluate_redis_read(const Entry* entry, redis_command_id id, std::span<cons
         }
         if (collection_of(id) == redis_value_type::bloom) {
             return evaluate_redis_bloom_read(nullptr, true, id, args);
+        }
+        if (collection_of(id) == redis_value_type::cuckoo) {
+            return evaluate_redis_cuckoo_read(nullptr, true, id, args);
         }
         if (collection_of(id)) {
             return wrongtype();
@@ -205,12 +214,25 @@ auto evaluate_redis_read(const Entry* entry, redis_command_id id, std::span<cons
             }
         }
     }
+    if constexpr (requires { entry->_cuckoo; }) {
+        if (type == redis_value_type::cuckoo) {
+            if (id == redis_command_id::object) {
+                return redis_reply::bulk("raw");
+            }
+            if (collection_of(id) == redis_value_type::cuckoo) {
+                return evaluate_redis_cuckoo_read(entry->_cuckoo.get(), false, id, args);
+            }
+        }
+    }
     // The module's own answer for another type's key.
     if (collection_of(id) == redis_value_type::json) {
         return evaluate_redis_json_read(nullptr, true, id, args);
     }
     if (collection_of(id) == redis_value_type::bloom) {
         return evaluate_redis_bloom_read(nullptr, true, id, args);
+    }
+    if (collection_of(id) == redis_value_type::cuckoo) {
+        return evaluate_redis_cuckoo_read(nullptr, true, id, args);
     }
     // A bit read checks its arguments before the key's type (task 41).
     if (redis_bitmap_detail::is_bit_read(id)) {

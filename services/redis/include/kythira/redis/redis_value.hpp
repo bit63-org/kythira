@@ -50,6 +50,8 @@ enum class redis_value_type : std::uint8_t {
     json = 6,
     /// A Bloom filter (task 50, Requirement 48.2; redis_bloom.hpp).
     bloom = 7,
+    /// A cuckoo filter (task 50, Requirement 48.2; redis_cuckoo.hpp).
+    cuckoo = 8,
 };
 
 [[nodiscard]] inline auto redis_value_type_name(redis_value_type t) -> std::string_view {
@@ -72,6 +74,9 @@ enum class redis_value_type : std::uint8_t {
         case redis_value_type::bloom:
             // RedisBloom's name for its Bloom filter type.
             return "MBbloom--";
+        case redis_value_type::cuckoo:
+            // RedisBloom's name for its cuckoo filter type.
+            return "MBbloomCF";
     }
     return "none";
 }

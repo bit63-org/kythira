@@ -296,7 +296,7 @@ struct collection_header {
         }
         const auto type = static_cast<std::uint8_t>(in[8]);
         if (type < static_cast<std::uint8_t>(redis_value_type::hash) ||
-            type > static_cast<std::uint8_t>(redis_value_type::bloom)) {
+            type > static_cast<std::uint8_t>(redis_value_type::cuckoo)) {
             throw persistent_storage_error(
                 "persistent_kv_state_machine: collection header names an unknown type " +
                 std::to_string(type));
@@ -448,6 +448,20 @@ public:
                 _bloom = std::make_shared<const redis_bloom::chain>(std::move(*c));
                 break;
             }
+            case redis_value_type::cuckoo: {
+                // One row, the filter's binary form (task 50).
+                if (suffix != k_member_suffix || _cuckoo) {
+                    throw persistent_storage_error(
+                        "persistent_kv_state_machine: malformed cuckoo filter row");
+                }
+                auto f = redis_cuckoo::filter::decode(value);
+                if (!f) {
+                    throw persistent_storage_error(
+                        "persistent_kv_state_machine: a malformed cuckoo filter");
+                }
+                _cuckoo = std::make_shared<const redis_cuckoo::filter>(std::move(*f));
+                break;
+            }
             case redis_value_type::zset: {
                 if (value.size() != 8) {
                     throw persistent_storage_error(
@@ -531,6 +545,10 @@ public:
                 n = _bloom ? 1 : 0;
                 e->_bloom = _bloom;
                 break;
+            case redis_value_type::cuckoo:
+                n = _cuckoo ? 1 : 0;
+                e->_cuckoo = _cuckoo;
+                break;
             case redis_value_type::string:
                 break;
         }
@@ -599,6 +617,7 @@ private:
     collection_header _h;
     redis_json::node _json;
     std::shared_ptr<const redis_bloom::chain> _bloom;
+    std::shared_ptr<const redis_cuckoo::filter> _cuckoo;
     std::optional<redis_stream_meta> _stream_meta;
     redis_stream_groups _stream_groups;
     std::vector<redis_stream_entry> _entries;
@@ -1550,6 +1569,12 @@ private:
                             rk + std::string(persistent_kv_detail::k_member_suffix),
                             next->_bloom->encode());
                 break;
+            case redis_value_type::cuckoo:
+                // Likewise the whole filter (task 50).
+                _batch->put(column_family::data,
+                            rk + std::string(persistent_kv_detail::k_member_suffix),
+                            next->_cuckoo->encode());
+                break;
         }
         if (next_type != redis_value_type::string) {
             persistent_kv_detail::collection_header h{next->_expire_at_ms, next_type,
@@ -1607,6 +1632,8 @@ private:
                 return e._json ? 1 : 0;
             case redis_value_type::bloom:
                 return e._bloom ? 1 : 0;
+            case redis_value_type::cuckoo:
+                return e._cuckoo ? 1 : 0;
             case redis_value_type::string:
                 break;
         }

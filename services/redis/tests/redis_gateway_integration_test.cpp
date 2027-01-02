@@ -4137,7 +4137,121 @@ BOOST_AUTO_TEST_CASE(bloom_commands, *boost::unit_test::timeout(180)) {
                       "*2\r\n$6\r\nbf.add\r\n*4\r\n$5\r\ngroup\r\n$6\r\nmodule\r\n$6\r\nmodule\r\n"
                       "$2\r\nbf\r\n");
     // The planned types answer as unknown until their parts ship.
-    BOOST_CHECK(call({"CF.ADD", "a/c", "x"}).starts_with("-ERR unknown command"));
+    BOOST_CHECK(call({"CMS.INITBYDIM", "a/c", "2", "2"}).starts_with("-ERR unknown command"));
+}
+
+// Task 50b: the cuckoo filter commands from a follower, on both groups,
+// with RedisBloom 8.0's bytes: kicks and a second filter, deletes, the
+// module's errors, SCANDUMP/LOADCHUNK copying a filter between groups,
+// RESP3's booleans (CF.INSERT's full -1 too) and maps, and the value
+// type's TYPE.
+BOOST_AUTO_TEST_CASE(cuckoo_commands, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_probabilistic_level) {
+        return;
+    }
+    redis_gateway_config cfg;
+    cfg._probabilistic = true;
+    auto c = typed_cluster(cfg);
+    raise_both_groups(*c);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+    const std::string wrongtype =
+        "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    for (const std::string key : {"sccache/c", "a/c"}) {
+        BOOST_TEST_CONTEXT(key) {
+            BOOST_CHECK_EQUAL(call({"CF.RESERVE", key, "4", "BUCKETSIZE", "1", "EXPANSION", "2"}),
+                              "+OK\r\n");
+            BOOST_CHECK_EQUAL(call({"CF.RESERVE", key, "4"}), "-ERR item exists\r\n");
+            BOOST_CHECK_EQUAL(call({"CF.ADD", key, "a"}), ":1\r\n");
+            BOOST_CHECK_EQUAL(call({"CF.ADDNX", key, "a"}), ":0\r\n");
+            BOOST_CHECK_EQUAL(call({"CF.INSERT", key, "ITEMS", "b", "c", "d", "e", "f"}),
+                              "*5\r\n:1\r\n:1\r\n:1\r\n:1\r\n:1\r\n");
+            BOOST_CHECK_EQUAL(call({"CF.INSERTNX", key, "ITEMS", "a", "g"}), "*2\r\n:0\r\n:1\r\n");
+            BOOST_CHECK_EQUAL(call({"CF.EXISTS", key, "c"}), ":1\r\n");
+            BOOST_CHECK_EQUAL(call({"CF.MEXISTS", key, "a", "zz"}), "*2\r\n:1\r\n:0\r\n");
+            BOOST_CHECK_EQUAL(call({"CF.COUNT", key, "a"}), ":2\r\n");
+            BOOST_CHECK_EQUAL(call({"CF.DEL", key, "a"}), ":1\r\n");
+            BOOST_CHECK_EQUAL(call({"CF.INFO", key}),
+                              "*16\r\n+Size\r\n:84\r\n+Number of buckets\r\n:4\r\n"
+                              "+Number of filters\r\n:2\r\n+Number of items inserted\r\n:6\r\n"
+                              "+Number of items deleted\r\n:0\r\n+Bucket size\r\n:1\r\n"
+                              "+Expansion rate\r\n:2\r\n+Max iterations\r\n:20\r\n");
+            BOOST_CHECK_EQUAL(call({"CF.COMPACT", key}), "+OK\r\n");
+            BOOST_CHECK_EQUAL(call({"CF.DEBUG", key}),
+                              "$77\r\nbktsize:1 buckets:4 items:6 deletes:0 filters:2 "
+                              "max_iterations:20 expansion:2\r\n");
+            BOOST_CHECK_EQUAL(call({"TYPE", key}), "+MBbloomCF\r\n");
+            BOOST_CHECK_EQUAL(call({"OBJECT", "ENCODING", key}), "$3\r\nraw\r\n");
+        }
+    }
+    BOOST_CHECK_EQUAL(call({"CF.INSERT", "a/n", "NOCREATE", "ITEMS", "x"}), "-ERR not found\r\n");
+    BOOST_CHECK_EQUAL(call({"CF.RESERVE", "a/n", "2", "BUCKETSIZE", "1", "EXPANSION", "0"}),
+                      "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"CF.INSERT", "a/n", "ITEMS", "x", "y", "z", "w"}),
+                      "*4\r\n:1\r\n:1\r\n:-1\r\n:-1\r\n");
+    BOOST_CHECK_EQUAL(call({"CF.ADD", "a/n", "q"}), "-Filter is full\r\n");
+    BOOST_CHECK_EQUAL(call({"CF.INSERT", "a/n", "BOGUS", "ITEMS", "x"}),
+                      "-Unknown argument received\r\n");
+    BOOST_CHECK_EQUAL(call({"cf.add", "a/n"}),
+                      "-ERR wrong number of arguments for 'cf.add' command\r\n");
+    BOOST_CHECK_EQUAL(call({"CF.EXISTS", "a/none", "x"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"CF.INFO", "a/none"}), "-ERR not found\r\n");
+    BOOST_CHECK_EQUAL(call({"CF.DEL", "a/none", "x"}), "-Not found\r\n");
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/s", "v"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"CF.EXISTS", "sccache/s", "x"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"CF.ADD", "sccache/s", "x"}), wrongtype);
+    BOOST_CHECK_EQUAL(call({"CF.COMPACT", "sccache/s"}), "-Cuckoo filter was not found\r\n");
+    BOOST_CHECK_EQUAL(call({"GET", "sccache/c"}), wrongtype);
+
+    // SCANDUMP here, LOADCHUNK on the other group: a client's copy.
+    std::vector<std::pair<std::string, std::string>> chunks;
+    for (std::string cursor = "0";;) {
+        const auto tree = kythira::parse_resp2_reply(call({"CF.SCANDUMP", "sccache/c", cursor}));
+        BOOST_REQUIRE(tree && tree->_elements.size() == 2);
+        cursor = std::to_string(tree->_elements[0]._integer);
+        if (cursor == "0") {
+            break;
+        }
+        chunks.emplace_back(cursor, tree->_elements[1]._text);
+    }
+    // The header, then each filter's slots.
+    BOOST_REQUIRE_EQUAL(chunks.size(), 3U);
+    BOOST_CHECK_EQUAL(chunks[1].first, "5");
+    BOOST_CHECK_EQUAL(chunks[2].first, "13");
+    for (const auto& [cursor, data] : chunks) {
+        BOOST_CHECK_EQUAL(call({"CF.LOADCHUNK", "a/copy", cursor, data}), "+OK\r\n");
+    }
+    BOOST_CHECK_EQUAL(call({"CF.MEXISTS", "a/copy", "b", "c", "d", "e", "f", "g"}),
+                      "*6\r\n:1\r\n:1\r\n:1\r\n:1\r\n:1\r\n:1\r\n");
+    BOOST_CHECK_EQUAL(call({"CF.DEBUG", "a/copy"}), call({"CF.DEBUG", "sccache/c"}));
+
+    // RESP3: booleans, CF.INSERT's too, and CF.INFO's map, here and from
+    // the other node.
+    resp_client v3(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE(v3.call({"HELLO", "3", "AUTH", "ops", "ops-secret"}).starts_with('%'));
+    for (const std::string key : {"sccache/c", "a/c"}) {
+        BOOST_TEST_CONTEXT(key) {
+            BOOST_CHECK_EQUAL(v3.call({"CF.ADD", key, "a"}), "#t\r\n");
+            BOOST_CHECK_EQUAL(v3.call({"CF.ADDNX", key, "a"}), "#f\r\n");
+            BOOST_CHECK_EQUAL(v3.call({"CF.INSERT", key, "ITEMS", "q"}), "*1\r\n#t\r\n");
+            BOOST_CHECK_EQUAL(v3.call({"CF.INSERTNX", key, "ITEMS", "q", "r2"}),
+                              "*2\r\n:0\r\n:1\r\n");
+            BOOST_CHECK_EQUAL(v3.call({"CF.EXISTS", key, "q"}), "#t\r\n");
+            BOOST_CHECK_EQUAL(v3.call({"CF.MEXISTS", key, "q", "zz"}), "*2\r\n#t\r\n#f\r\n");
+            BOOST_CHECK_EQUAL(v3.call({"CF.DEL", key, "q"}), "#t\r\n");
+            BOOST_CHECK(v3.call({"CF.INFO", key})
+                            .starts_with(
+                                "%8\r\n+Size\r\n:84\r\n+Number of buckets\r\n:4\r\n"
+                                "+Number of filters\r\n:2\r\n+Number of items inserted\r\n:8\r\n"));
+        }
+    }
+    BOOST_CHECK_EQUAL(v3.call({"CF.INSERT", "a/n", "ITEMS", "x", "r"}), "*2\r\n#f\r\n#f\r\n");
+
+    BOOST_CHECK_EQUAL(call({"COMMAND", "DOCS", "cf.add"}),
+                      "*2\r\n$6\r\ncf.add\r\n*4\r\n$5\r\ngroup\r\n$6\r\nmodule\r\n$6\r\nmodule\r\n"
+                      "$2\r\nbf\r\n");
 }
 
 // Task 39c: DUMP writes a stream as Redis does and RESTORE takes back a

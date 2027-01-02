@@ -599,10 +599,11 @@ public:
                     }
                     // A hash with field deadlines (task 42) goes whole, as
                     // version kind 2: the chunks do not carry deadlines. So
-                    // does a JSON document (task 49) or a Bloom filter (task
-                    // 50), which have no chunks.
+                    // does a JSON document (task 49) or a Bloom or cuckoo
+                    // filter (task 50), which have no chunks.
                     const bool shared = share && v._entry->_type != redis_value_type::json &&
                                         v._entry->_type != redis_value_type::bloom &&
+                                        v._entry->_type != redis_value_type::cuckoo &&
                                         !(v._entry->_type == redis_value_type::hash &&
                                           v._entry->_hash->deadlines() != nullptr);
                     out.push_back(shared ? std::byte{3} : std::byte{2});
