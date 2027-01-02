@@ -146,6 +146,11 @@ kythira_ec2_test(ec2_network_group_test ec2_network_group_test.cpp)
 # changes. Needs no antikythera types.
 kythira_ec2_test(ec2_security_groups_test ec2_security_groups_test.cpp)
 
+# Task 17b, Requirements 20.1-20.6: the security group operations through
+# the front end (creates, describes, rules, interfaces joining groups and
+# the account quotas). Needs no antikythera types.
+kythira_ec2_test(ec2_security_group_service_test ec2_security_group_service_test.cpp)
+
 # The tests below use antikythera's link codecs, which need std::expected:
 # only where the top level set KYTHIRA_EC2_FLEET (GCC 13+, Clang 19+).
 if(KYTHIRA_EC2_FLEET)

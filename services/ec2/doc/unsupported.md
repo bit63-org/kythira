@@ -83,8 +83,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `AttachVolume` | task 13 | Needs instances; the volume master's attach and detach are built, task 13 drives them. | `UnsupportedOperation`, HTTP 400 |
 | `AttachVpnGateway` | none (out of scope) | Site-to-site VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `AuthorizeClientVpnIngress` | none (out of scope) | Client VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `AuthorizeSecurityGroupEgress` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
-| `AuthorizeSecurityGroupIngress` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `BatchModifyIpamRoutingPolicyRegistrations` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `BundleInstance` | none (out of scope) | Instance bundling is a Windows instance-store feature with no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CancelBundleTask` | none (out of scope) | Instance bundling is a Windows instance-store feature with no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -165,7 +163,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `CreateRouteServerPeer` | none (out of scope) | VPC Route Server has no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `CreateSecondaryNetwork` | none (out of scope) | Secondary networks have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `CreateSecondarySubnet` | none (out of scope) | Secondary networks have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
-| `CreateSecurityGroup` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `CreateSnapshot` | task 13 | Built (`ec2_snapshots.hpp` over the volume backend; khold's only); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `CreateSnapshots` | task 13 | Planned: an instance's volumes at one cut, so it needs instances (moved from task 12). | `UnsupportedOperation`, HTTP 400 |
 | `CreateSpotDatafeedSubscription` | task 13 (refusal) | Spot capacity has no Kythira counterpart (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
@@ -258,7 +255,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DeleteRouteServerPeer` | none (out of scope) | VPC Route Server has no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteSecondaryNetwork` | none (out of scope) | Secondary networks have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteSecondarySubnet` | none (out of scope) | Secondary networks have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
-| `DeleteSecurityGroup` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `DeleteSnapshot` | task 13 | Built (`ec2_snapshots.hpp` over the volume backend; khold's only); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteSpotDatafeedSubscription` | task 13 (refusal) | Spot capacity has no Kythira counterpart (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `DeleteSubnetCidrReservation` | none (out of scope) | Subnet CIDR reservations are not in the spec. | `UnsupportedOperation`, HTTP 400 |
@@ -432,9 +428,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeSecondaryNetworks` | none (out of scope) | Secondary networks have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeSecondarySubnets` | none (out of scope) | Secondary networks have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeSecurityGroupReferences` | task 13 (empty list) | Security groups have no antikythera backing yet (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeSecurityGroupRules` | task 13 (empty list) | Security groups have no antikythera backing yet (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeSecurityGroupVpcAssociations` | task 13 (empty list) | Security groups have no antikythera backing yet (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
-| `DescribeSecurityGroups` | task 13 (empty list) | Security groups have no antikythera backing yet (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeServiceLinkVirtualInterfaces` | none (out of scope) | Outposts have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeSnapshotAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeSnapshotTierStatus` | none (out of scope) | Snapshot archive tiers have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -693,12 +687,10 @@ The `Planned` column says which task of the spec takes the operation:
 | `ModifyLocalGatewayRoute` | none (out of scope) | Outposts local gateways have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyManagedPrefixList` | none (out of scope) | Managed prefix lists have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyManagedResourceVisibility` | none (out of scope) | Managed resources have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `ModifyNetworkInterfaceAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyPrivateDnsNameOptions` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyPublicIpDnsNameOptions` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyReservedInstances` | none (out of scope) | Reserved Instances are a billing feature with no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyRouteServer` | none (out of scope) | VPC Route Server has no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
-| `ModifySecurityGroupRules` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `ModifySnapshotAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `ModifySnapshotTier` | none (out of scope) | Snapshot archive tiers have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ModifySpotFleetRequest` | task 13 (refusal) | Spot capacity has no Kythira counterpart (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
@@ -787,8 +779,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `RestoreSnapshotTier` | none (out of scope) | Snapshot archive tiers have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `RestoreVolumeFromRecycleBin` | none (out of scope) | The Recycle Bin has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `RevokeClientVpnIngress` | none (out of scope) | Client VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `RevokeSecurityGroupEgress` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
-| `RevokeSecurityGroupIngress` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `RunInstances` | task 13 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `RunScheduledInstances` | none (out of scope) | Scheduled Instances have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `SearchLocalGatewayRoutes` | none (out of scope) | Outposts local gateways have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -811,7 +801,5 @@ The `Planned` column says which task of the spec takes the operation:
 | `UpdateCapacityManagerMonitoredTagKeys` | none (out of scope) | Capacity Manager has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `UpdateCapacityManagerOrganizationsAccess` | none (out of scope) | Capacity Manager has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `UpdateInterruptibleCapacityReservationAllocation` | none (out of scope) | Capacity reservations have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `UpdateSecurityGroupRuleDescriptionsEgress` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
-| `UpdateSecurityGroupRuleDescriptionsIngress` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `ValidateSecurityGroupQuotasForInterface` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `WithdrawByoipCidr` | none (out of scope) | Bring-your-own IP ranges have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |

@@ -314,7 +314,7 @@ BOOST_FIXTURE_TEST_CASE(interfaces_get_addresses, fixture) {
     BOOST_TEST(code("Action=CreateNetworkInterface&SubnetId=" + a +
                     "&SecondaryPrivateIpAddressCount=8") == "InsufficientFreeAddressesInSubnet");
     BOOST_TEST(code("Action=CreateNetworkInterface&SubnetId=" + a +
-                    "&SecurityGroupId.1=sg-0123456789abcdef0") == "UnsupportedOperation");
+                    "&SecurityGroupId.1=sg-0123456789abcdef0") == "InvalidGroup.NotFound");
     BOOST_TEST(element(ok("Action=DescribeSubnets&SubnetId.1=" + a), "availableIpAddressCount") ==
                "7");
     const auto listed =
