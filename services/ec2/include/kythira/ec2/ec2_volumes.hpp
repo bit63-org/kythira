@@ -934,9 +934,21 @@ struct volume_limits {
 
 inline constexpr std::uint32_t k_ebs_block_size = 512;
 
+/// One instance's attachment of a volume, as DescribeVolumes shows it
+/// (task 13: the instance records hold them).
+struct volume_attachment_view {
+    std::string _instance{};  ///< `i-...`
+    std::string _device{};
+    std::string _status{};  ///< attaching, attached, detaching
+    std::int64_t _attached_ms = 0;
+    bool _delete_on_termination = false;
+};
+
 class volume_service {
 public:
     using default_key_fn = std::function<std::string(const call_context&)>;
+    using attachments_fn =
+        std::function<std::vector<volume_attachment_view>(std::string_view account, std::uint64_t)>;
 
     volume_service(catalog_store& catalog, volume_record_store& records, volume_backend& backend,
                    lineage_keys& keys, region_config region,
@@ -950,6 +962,10 @@ public:
           _sealer(std::move(sealer)),
           _default_key(std::move(default_key)),
           _limits(limits) {}
+
+    /// Where DescribeVolumes finds each volume's attachments (the instance
+    /// service's records); without it every `attachmentSet` is empty.
+    auto set_attachments(attachments_fn f) -> void { _attachments = std::move(f); }
 
     template<class FrontEnd> void register_with(FrontEnd& fe) {
         const auto bind = [this](auto prep, auto exec) -> operation_handler {
@@ -1027,6 +1043,7 @@ private:
     std::shared_ptr<const aws_query::marker_sealer> _sealer;
     default_key_fn _default_key;
     volume_limits _limits;
+    attachments_fn _attachments{};
 
     using result_xml = aws_ec2::result<std::string>;
     using plan_result = aws_ec2::result<authz_plan>;
@@ -1487,6 +1504,14 @@ private:
 
     // ---- execute ----------------------------------------------------------------
 
+    [[nodiscard]] auto attachments(const volume_record& v) const
+        -> std::vector<volume_attachment_view> {
+        if (!_attachments || v._deleted_ms != 0) {
+            return {};
+        }
+        return _attachments(v._account, v._id);
+    }
+
     auto render_volume(aws_query::xml_writer& w, const volume_record& v,
                        const std::optional<volume_condition>& c) const -> void {
         const auto id = render_id(id_kind::volume, v._id);
@@ -1497,7 +1522,19 @@ private:
             .element("status", state_of(v, c))
             .element("createTime", aws_ec2::timestamp(std::chrono::system_clock::time_point(
                                        std::chrono::milliseconds(v._created_ms))))
-            .raw("<attachmentSet/>")
+            .open("attachmentSet");
+        for (const auto& a : attachments(v)) {
+            w.open("item")
+                .element("attachTime", aws_ec2::timestamp(std::chrono::system_clock::time_point(
+                                           std::chrono::milliseconds(a._attached_ms))))
+                .element("device", a._device)
+                .element("instanceId", a._instance)
+                .element("status", a._status)
+                .element("volumeId", id)
+                .boolean("deleteOnTermination", a._delete_on_termination)
+                .close();
+        }
+        w.close()
             .element("volumeType", volume_type_name(v._type))
             .element("iops", std::to_string(v._iops));
         if (v._type == volume_type::gp3) {
@@ -2077,7 +2114,25 @@ private:
                 return v._snapshot == 0 ? std::vector<std::string>{}
                                         : std::vector{render_id(id_kind::snapshot, v._snapshot)};
             }
-            return {};  // attachment.*: none yet
+            if (n.starts_with("attachment.")) {
+                std::vector<std::string> out;
+                for (const auto& a : attachments(v)) {
+                    if (n == "attachment.attach-time") {
+                        out.push_back(aws_ec2::timestamp(std::chrono::system_clock::time_point(
+                            std::chrono::milliseconds(a._attached_ms))));
+                    } else if (n == "attachment.delete-on-termination") {
+                        out.emplace_back(a._delete_on_termination ? "true" : "false");
+                    } else if (n == "attachment.device") {
+                        out.push_back(a._device);
+                    } else if (n == "attachment.instance-id") {
+                        out.push_back(a._instance);
+                    } else if (n == "attachment.status") {
+                        out.push_back(a._status);
+                    }
+                }
+                return out;
+            }
+            return {};
         };
         return describe(ctx, p, "VolumeId", "volumeSet",
                         {"attachment.attach-time", "attachment.delete-on-termination",

@@ -82,7 +82,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `AttachInternetGateway` | task 13 (refusal) | Internet gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `AttachNetworkInterface` | task 13 | Needs instances; task 10 built the network group's attach and detach, which task 13 drives with the frame workflow. | `UnsupportedOperation`, HTTP 400 |
 | `AttachVerifiedAccessTrustProvider` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `AttachVolume` | task 13 | Needs instances; the volume master's attach and detach are built, task 13 drives them. | `UnsupportedOperation`, HTTP 400 |
+| `AttachVolume` | task 13 | Built (`ec2_instance_lifecycle.hpp`) with the instance calls; `ec2_node` serves them once task 13 wires instances in. | `UnsupportedOperation`, HTTP 400 |
 | `AttachVpnGateway` | none (out of scope) | Site-to-site VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `AuthorizeClientVpnIngress` | none (out of scope) | Client VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `AuthorizeSecurityGroupEgress` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
@@ -475,7 +475,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `DetachInternetGateway` | task 13 (refusal) | Internet gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `DetachNetworkInterface` | task 13 | Needs instances; task 10 built the network group's attach and detach, which task 13 drives with the frame workflow. | `UnsupportedOperation`, HTTP 400 |
 | `DetachVerifiedAccessTrustProvider` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DetachVolume` | task 13 | Needs instances; the volume master's attach and detach are built, task 13 drives them. | `UnsupportedOperation`, HTTP 400 |
+| `DetachVolume` | task 13 | Built (`ec2_instance_lifecycle.hpp`) with the instance calls; `ec2_node` serves them once task 13 wires instances in. | `UnsupportedOperation`, HTTP 400 |
 | `DetachVpnGateway` | none (out of scope) | Site-to-site VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DisableAddressTransfer` | task 13 (refusal) | Elastic IP addresses have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `DisableAllowedImagesSettings` | none (out of scope) | Allowed-images settings are not in the spec. | `UnsupportedOperation`, HTTP 400 |

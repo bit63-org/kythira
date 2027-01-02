@@ -643,6 +643,24 @@ is one PR unless noted.
     security group and gateway describes are left to tasks 17a and 17b.
     Tested by `ec2_instance_lifecycle_test` and
     `ec2_empty_describes_test`.
+  - Part done (January 2, 2027): network volumes on running instances.
+    The volume backends take attachments (`block_volume_backend::attach`
+    answers the generation, `detach` retires it; hold, khold, the router
+    and the leader forwarding all carry them). `AttachVolume` and
+    `DetachVolume` (`ec2_instance_lifecycle.hpp`) run as workflows: the
+    record shows the device `attaching`, the backend makes the
+    attachment, the server group claims a free storage function for the
+    volume in the instance's reservation (`claim_blk_command`, server
+    group snapshot v7), hull plugs it in, then `attached`; a refusal
+    undoes each step. A detach unplugs (forced), retires the attachment,
+    frees the function and drops the device. A stop or termination
+    retires every attachment after the VM is gone, a termination deletes
+    the volumes marked `DeleteOnTermination`, and a start attaches them
+    again with a new generation. DescribeVolumes lists the attachments
+    and their `attachment.*` filters from the instance records. Only a
+    running instance takes an attach (EC2 also attaches to stopped
+    ones); the attachment's ID is the instance's. Tested by
+    `ec2_instance_lifecycle_test` and `ec2_volumes_test`.
 
 - [ ] 13a. Hydration and local ↔ network conversion
   - Per-replica `total_bytes` / `hydrated_bytes` from `replica_status`

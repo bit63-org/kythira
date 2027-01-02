@@ -510,6 +510,28 @@ private:
             _hull._devices.erase(it);
             return p::CommandStatus::ok;
         }
+        if (const auto* c = std::get_if<mb::AttachVolume>(&body)) {
+            // A volume plugs into a storage function of a running VM (a
+            // local volume it made, or a network volume the backend has
+            // attached to this server).
+            if (!_hull._vms.contains(c->vm_id)) {
+                return p::CommandStatus::unknown_vm;
+            }
+            const auto key = (std::uint32_t{c->device.slot} << 16U) | c->device.function;
+            if (!_hull._devices.try_emplace(key, c->vm_id).second) {
+                return p::CommandStatus::conflict;
+            }
+            return p::CommandStatus::ok;
+        }
+        if (const auto* c = std::get_if<mb::DetachVolume>(&body)) {
+            const auto key = (std::uint32_t{c->device.slot} << 16U) | c->device.function;
+            const auto it = _hull._devices.find(key);
+            if (it == _hull._devices.end() || it->second != c->vm_id) {
+                return p::CommandStatus::unknown_device;
+            }
+            _hull._devices.erase(it);
+            return p::CommandStatus::ok;
+        }
         if (const auto* c = std::get_if<mb::CreateNetwork>(&body)) {
             _hull._networks.try_emplace(c->vni, 0);
             return p::CommandStatus::ok;

@@ -151,6 +151,13 @@ enum class device_backing : std::uint8_t {
     local = 2,
 };
 
+/// A network volume's attachment as EC2 shows it (`attachmentSet`).
+enum class device_state : std::uint8_t {
+    attached = 0,
+    attaching = 1,
+    detaching = 2,
+};
+
 struct instance_device {
     std::string _name{};  ///< `/dev/xvda`, `/dev/sdb`
     device_backing _backing = device_backing::ebs;
@@ -158,6 +165,10 @@ struct instance_device {
     std::uint32_t _size_gib = 0;
     bool _delete_on_termination = true;
     std::int64_t _attached_ms = 0;
+    /// Network volumes: the attachment's ID in the volume backend (the
+    /// key and generation follow it) and where the attach stands.
+    std::uint64_t _attachment_id = 0;
+    device_state _state = device_state::attached;
     friend auto operator==(const instance_device&, const instance_device&) -> bool = default;
 };
 
@@ -273,9 +284,20 @@ struct modify_instance_command {
 struct purge_instances_command {
     std::int64_t _now_ms = 0;
 };
+/// Adds or replaces (by name) one of a live instance's devices, or
+/// removes it (AttachVolume, DetachVolume and their workflows). Another
+/// volume already under the name is `conflict`; removing a name the
+/// instance does not have is ok (a retried step).
+struct set_device_command {
+    std::string _account{};
+    std::uint64_t _id = 0;
+    instance_device _device{};
+    bool _remove = false;
+};
 
-using instance_command = std::variant<put_instances_command, transition_instance_command,
-                                      modify_instance_command, purge_instances_command>;
+using instance_command =
+    std::variant<put_instances_command, transition_instance_command, modify_instance_command,
+                 purge_instances_command, set_device_command>;
 
 enum class instance_status : std::uint8_t {
     ok = 0,
@@ -295,6 +317,33 @@ inline constexpr std::uint8_t k_max_instance_status = 5;
 namespace instance_codec {
 
 inline constexpr std::uint8_t k_record_version = 1;
+
+inline auto put_device(codec::writer& w, const instance_device& d) -> void {
+    w.str(d._name)
+        .u8(static_cast<std::uint8_t>(d._backing))
+        .u64(d._volume_id)
+        .u32(d._size_gib)
+        .boolean(d._delete_on_termination)
+        .i64(d._attached_ms)
+        .u64(d._attachment_id)
+        .u8(static_cast<std::uint8_t>(d._state));
+}
+
+inline auto get_device(codec::reader& r) -> instance_device {
+    instance_device d;
+    d._name = r.str();
+    d._backing = r.enumeration<device_backing>(2);
+    if (d._backing != device_backing::ebs && d._backing != device_backing::local) {
+        throw ec2_codec_error("ec2 codec: unknown device backing");
+    }
+    d._volume_id = r.u64();
+    d._size_gib = r.u32();
+    d._delete_on_termination = r.boolean();
+    d._attached_ms = r.i64();
+    d._attachment_id = r.u64();
+    d._state = r.enumeration<device_state>(static_cast<std::uint8_t>(device_state::detaching));
+    return d;
+}
 
 inline auto put(codec::writer& w, const instance_record& v) -> void {
     w.u8(k_record_version)
@@ -324,12 +373,7 @@ inline auto put(codec::writer& w, const instance_record& v) -> void {
     }
     w.u32(static_cast<std::uint32_t>(v._devices.size()));
     for (const auto& d : v._devices) {
-        w.str(d._name)
-            .u8(static_cast<std::uint8_t>(d._backing))
-            .u64(d._volume_id)
-            .u32(d._size_gib)
-            .boolean(d._delete_on_termination)
-            .i64(d._attached_ms);
+        put_device(w, d);
     }
     w.str(v._root_device)
         .u8(static_cast<std::uint8_t>(v._phase))
@@ -384,18 +428,8 @@ inline auto get_record(codec::reader& r) -> instance_record {
         nic._delete_on_termination = r.boolean();
         v._nics.push_back(nic);
     }
-    for (auto n = r.count(26); n > 0; --n) {
-        instance_device d;
-        d._name = r.str();
-        d._backing = r.enumeration<device_backing>(2);
-        if (d._backing != device_backing::ebs && d._backing != device_backing::local) {
-            throw ec2_codec_error("ec2 codec: unknown device backing");
-        }
-        d._volume_id = r.u64();
-        d._size_gib = r.u32();
-        d._delete_on_termination = r.boolean();
-        d._attached_ms = r.i64();
-        v._devices.push_back(std::move(d));
+    for (auto n = r.count(35); n > 0; --n) {
+        v._devices.push_back(get_device(r));
     }
     v._root_device = r.str();
     v._phase = phase(r);
@@ -449,6 +483,9 @@ inline constexpr std::uint8_t k_instance_command_version = 1;
                     .u32(v._memory_mib)
                     .u32(v._pages_1g)
                     .u8(static_cast<std::uint8_t>(v._shutdown));
+            } else if constexpr (std::is_same_v<T, set_device_command>) {
+                w.str(v._account).u64(v._id).boolean(v._remove);
+                instance_codec::put_device(w, v._device);
             } else {
                 w.i64(v._now_ms);
             }
@@ -510,6 +547,15 @@ inline constexpr std::uint8_t k_instance_command_version = 1;
         case 3:
             out = purge_instances_command{r.i64()};
             break;
+        case 4: {
+            set_device_command c;
+            c._account = r.str();
+            c._id = r.u64();
+            c._remove = r.boolean();
+            c._device = instance_codec::get_device(r);
+            out = std::move(c);
+            break;
+        }
         default:
             throw ec2_codec_error("ec2 codec: unknown instance command");
     }
@@ -672,6 +718,44 @@ private:
         if (c._to == instance_phase::terminated) {
             v._terminated_ms = c._now_ms;
         }
+        return instance_status::ok;
+    }
+
+    auto apply_one(const set_device_command& c) -> instance_status {
+        const auto it = _instances.find(c._id);
+        if (it == _instances.end() || it->second._account != c._account) {
+            return instance_status::not_found;
+        }
+        auto& v = it->second;
+        auto& ds = v._devices;
+        const auto at = std::ranges::find(ds, c._device._name, &instance_device::_name);
+        if (c._remove) {
+            if (at != ds.end() && at->_volume_id == c._device._volume_id) {
+                ds.erase(at);
+            }
+            return instance_status::ok;
+        }
+        if (v._phase == instance_phase::terminated || c._device._name.empty() ||
+            c._device._volume_id == 0) {
+            return v._phase == instance_phase::terminated ? instance_status::wrong_phase
+                                                          : instance_status::invalid;
+        }
+        if (at != ds.end()) {
+            if (at->_volume_id != c._device._volume_id) {
+                return instance_status::conflict;
+            }
+            *at = c._device;
+            return instance_status::ok;
+        }
+        if (std::ranges::any_of(ds, [&](const instance_device& d) {
+                return d._volume_id == c._device._volume_id;
+            })) {
+            return instance_status::conflict;  // one volume, one device name
+        }
+        if (ds.size() >= k_max_instance_devices) {
+            return instance_status::invalid;
+        }
+        ds.push_back(c._device);
         return instance_status::ok;
     }
 

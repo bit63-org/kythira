@@ -300,6 +300,22 @@ private:
             .close();
     }
 
+    [[nodiscard]] static auto device_status(const instance_record& i, const instance_device& d)
+        -> std::string_view {
+        if (i._phase == instance_phase::terminated) {
+            return "detached";
+        }
+        switch (d._state) {
+            case device_state::attaching:
+                return "attaching";
+            case device_state::detaching:
+                return "detaching";
+            case device_state::attached:
+                break;
+        }
+        return "attached";
+    }
+
     auto write_devices(aws_query::xml_writer& w, const instance_record& i) const -> void {
         w.open("blockDeviceMapping");
         for (const auto& d : i._devices) {
@@ -310,7 +326,7 @@ private:
                 .element("deviceName", d._name)
                 .open("ebs")
                 .element("volumeId", render_id(id_kind::volume, d._volume_id))
-                .element("status", i._phase == instance_phase::terminated ? "detached" : "attached")
+                .element("status", device_status(i, d))
                 .element("attachTime", instance_detail::time_text(d._attached_ms))
                 .boolean("deleteOnTermination", d._delete_on_termination)
                 .close()

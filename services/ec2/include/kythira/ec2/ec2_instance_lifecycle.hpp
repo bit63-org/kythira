@@ -155,6 +155,35 @@ public:
     [[nodiscard]] virtual auto vtep(std::uint64_t /*server*/) const -> ipv6_address { return {}; }
 };
 
+/// What AttachVolume reads of a network volume.
+struct attachable_volume {
+    std::string _zone{};
+    std::uint32_t _size_gib = 0;
+    bool _multi_attach = false;
+};
+
+/// The volumes an instance may attach (the volume service's records).
+class volume_lookup {
+public:
+    volume_lookup() = default;
+    volume_lookup(const volume_lookup&) = delete;
+    volume_lookup(volume_lookup&&) = delete;
+    auto operator=(const volume_lookup&) -> volume_lookup& = delete;
+    auto operator=(volume_lookup&&) -> volume_lookup& = delete;
+    virtual ~volume_lookup() = default;
+
+    /// Volume `id` of `account`, if it exists, is not deleted and did not
+    /// fail.
+    [[nodiscard]] virtual auto find(std::string_view account, std::uint64_t id) const
+        -> std::optional<attachable_volume> = 0;
+};
+
+/// One instance's attachment of a volume, for DescribeVolumes.
+struct instance_volume_attachment {
+    std::uint64_t _instance = 0;
+    instance_device _device{};
+};
+
 struct lifecycle_config {
     std::string _default_type = "k1.small";
     std::int64_t _token_retention_ms = 24LL * 60 * 60 * 1000;
@@ -227,6 +256,34 @@ public:
               bind(&instance_lifecycle_service::prepare_many, &instance_lifecycle_service::stop));
         fe.on("TerminateInstances", bind(&instance_lifecycle_service::prepare_many,
                                          &instance_lifecycle_service::terminate));
+        fe.on("AttachVolume", bind(&instance_lifecycle_service::prepare_volume,
+                                   &instance_lifecycle_service::attach_volume));
+        fe.on("DetachVolume", bind(&instance_lifecycle_service::prepare_volume,
+                                   &instance_lifecycle_service::detach_volume));
+    }
+
+    /// The network volumes AttachVolume may use; without them it is
+    /// refused as unsupported.
+    auto set_volumes(const volume_lookup* volumes) -> void { _volumes = volumes; }
+
+    /// Every live instance's attachment of volume `volume` (DescribeVolumes'
+    /// `attachmentSet`); a terminated instance holds none.
+    [[nodiscard]] auto attachments_of(std::string_view account, std::uint64_t volume) const
+        -> std::vector<instance_volume_attachment> {
+        std::vector<instance_volume_attachment> out;
+        _instances.read([&](const instance_state_machine& sm) {
+            for (const auto& [id, v] : sm.instances()) {
+                if (v._account != account || v._phase == instance_phase::terminated) {
+                    continue;
+                }
+                for (const auto& d : v._devices) {
+                    if (d._backing == device_backing::ebs && d._volume_id == volume) {
+                        out.push_back({v._id, d});
+                    }
+                }
+            }
+        });
+        return out;
     }
 
     /// The leader's sweep. Starts every workflow a record names that the
@@ -322,6 +379,13 @@ public:
             }
             p._terminate = term;
             p._reason = v._state_reason.empty() ? "Client.UserInitiatedShutdown" : v._state_reason;
+            // Every network volume, whatever its attach's state: retiring
+            // an attachment the backend never made is done at once.
+            for (const auto& d : v._devices) {
+                if (d._backing == device_backing::ebs) {
+                    p._ebs.push_back({d._volume_id, d._attachment_id, d._delete_on_termination});
+                }
+            }
             return start_workflow_command{
                 ._id = id,
                 ._kind = std::string(term ? k_terminate_kind : k_stop_kind),
@@ -341,6 +405,7 @@ private:
     instance_type_catalog _types;
     region_config _region;
     lifecycle_config _config;
+    const volume_lookup* _volumes = nullptr;
 
     using result_xml = aws_ec2::result<std::string>;
     using plan_result = aws_ec2::result<authz_plan>;
@@ -388,6 +453,16 @@ private:
                 }
             }
             p._locals.push_back(l);
+        }
+        if (start) {
+            // A start attaches again every network volume whose attach had
+            // finished; one still attaching when the instance stopped had
+            // its workflow undone.
+            for (const auto& d : v._devices) {
+                if (d._backing == device_backing::ebs && d._state == device_state::attached) {
+                    p._ebs.push_back({d._volume_id, d._attachment_id, d._delete_on_termination});
+                }
+            }
         }
         return p;
     }
@@ -1215,6 +1290,262 @@ private:
                                   instance_phase::stopping, instance_phase::stopped),
                            instance_phase::shutting_down, "terminate/" + std::to_string(v._id))};
         });
+    }
+
+    // ---- AttachVolume and DetachVolume --------------------------------------------
+
+    auto prepare_volume(call_context& ctx, const aws_ec2::params& p) -> plan_result {
+        const auto volume = vpc_detail::required_id(p, "VolumeId", id_kind::volume);
+        if (!volume) {
+            return volume.err();
+        }
+        authz_plan plan;
+        if (p.get("InstanceId") || ctx._operation == "AttachVolume") {
+            const auto instance = vpc_detail::required_id(p, "InstanceId", id_kind::instance);
+            if (!instance) {
+                return instance.err();
+            }
+            _instances.read([&](const instance_state_machine& sm) {
+                auto& c = plan.on("instance", render_id(id_kind::instance, *instance));
+                if (const auto* v = sm.find(ctx._principal.account, *instance)) {
+                    c._resource_tags = to_pairs(v->_tags);
+                    c._keys.emplace_back("ec2:InstanceType", std::vector<std::string>{v->_type});
+                }
+            });
+        }
+        (void)plan.on("volume", render_id(id_kind::volume, *volume));
+        return plan;
+    }
+
+    [[nodiscard]] static auto attachment_xml(std::uint64_t instance, const instance_device& d,
+                                             std::string_view status) -> std::string {
+        aws_query::xml_writer w;
+        w.element("attachTime", instance_detail::time_text(d._attached_ms))
+            .element("device", d._name)
+            .element("instanceId", render_id(id_kind::instance, instance))
+            .element("status", status)
+            .element("volumeId", render_id(id_kind::volume, d._volume_id))
+            .boolean("deleteOnTermination", d._delete_on_termination);
+        return w.str();
+    }
+
+    /// `base`, or `base.<n>` for the first `n` no workflow has: two
+    /// calls in one millisecond must not share one.
+    [[nodiscard]] auto fresh_workflow_id(const std::string& base) const -> std::string {
+        auto id = base;
+        for (int n = 1; workflow_exists(id); ++n) {
+            id = base + "." + std::to_string(n);
+        }
+        return id;
+    }
+
+    /// The state of an attach or detach of `volume` still under way, if
+    /// one is: the calls answer from it until its workflow ends (its first
+    /// step, which shows it in the records, may not have run yet).
+    [[nodiscard]] auto volume_busy(std::uint64_t volume) const -> std::optional<std::string_view> {
+        const auto a = std::string(k_attach_kind) + "/" + std::to_string(volume) + "/";
+        const auto d = std::string(k_detach_kind) + "/" + std::to_string(volume) + "/";
+        std::optional<std::string_view> out;
+        _instances.read_workflows([&](const workflow_state_machine& sm) {
+            for (const auto& [id, wf] : sm.workflows()) {
+                if (wf.finished()) {
+                    continue;
+                }
+                if (id.starts_with(a)) {
+                    out = "attaching";
+                } else if (id.starts_with(d)) {
+                    out = "detaching";
+                }
+            }
+        });
+        return out;
+    }
+
+    [[nodiscard]] static auto valid_device_name(std::string_view n) -> bool {
+        return n.size() > 5 && n.size() <= 32 && n.starts_with("/dev/") &&
+               std::ranges::all_of(n.substr(5), [](char c) {
+                   return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+               });
+    }
+
+    [[nodiscard]] static auto incorrect_state(std::uint64_t volume, std::string_view state)
+        -> aws_ec2::error {
+        return aws_ec2::make_error(
+            "IncorrectState", "Volume '" + render_id(id_kind::volume, volume) + "' is in the '" +
+                                  std::string(state) + "' state.");
+    }
+
+    /// AttachVolume (Requirement 7.5): the device joins the record as
+    /// `attaching`, and a workflow makes the backend's attachment, claims
+    /// a storage function and has hull plug it in. Only a running instance
+    /// that no workflow is moving takes one (EC2 also attaches to stopped
+    /// instances; here a stopped instance has no server reservation to
+    /// claim a function from, so that waits for network-volume starts).
+    auto attach_volume(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        if (_volumes == nullptr) {
+            return lifecycle_detail::unsupported("Network volumes are not served here.");
+        }
+        const auto volume = *vpc_detail::required_id(p, "VolumeId", id_kind::volume);
+        const auto instance = *vpc_detail::required_id(p, "InstanceId", id_kind::instance);
+        const auto device = vpc_detail::required(p, "Device");
+        if (!device) {
+            return device.err();
+        }
+        if (!valid_device_name(*device)) {
+            return lifecycle_detail::invalid("Value (" + *device +
+                                             ") for parameter device is invalid. " + *device +
+                                             " is not a valid EBS device name.");
+        }
+        const auto vol = _volumes->find(ctx._principal.account, volume);
+        if (!vol) {
+            return aws_ec2::make_error(
+                "InvalidVolume.NotFound",
+                "The volume '" + render_id(id_kind::volume, volume) + "' does not exist.");
+        }
+        auto recs = records(ctx, {instance});
+        if (!recs) {
+            return recs.err();
+        }
+        const auto v = recs->front();
+        const auto iid = render_id(id_kind::instance, instance);
+        if (v._zone != vol->_zone) {
+            return aws_ec2::make_error("InvalidVolume.ZoneMismatch",
+                                       "The volume '" + render_id(id_kind::volume, volume) +
+                                           "' is not in the same availability zone as instance '" +
+                                           iid + "'");
+        }
+        if (v._phase != instance_phase::running || moving(v)) {
+            return aws_ec2::make_error("IncorrectInstanceState",
+                                       "The instance '" + iid + "' is not 'running'.");
+        }
+        for (const auto& d : v._devices) {
+            if (d._name == *device) {
+                return lifecycle_detail::invalid("Attachment point " + *device +
+                                                 " is already in use");
+            }
+        }
+        if (const auto busy = volume_busy(volume)) {
+            return incorrect_state(volume, *busy);
+        }
+        const auto others = attachments_of(ctx._principal.account, volume);
+        const bool here = std::ranges::any_of(
+            others, [&](const instance_volume_attachment& a) { return a._instance == instance; });
+        if (here || (!others.empty() && !vol->_multi_attach)) {
+            return aws_ec2::make_error("VolumeInUse", render_id(id_kind::volume, volume) +
+                                                          " is already attached to an instance");
+        }
+        volume_attach_params a;
+        a._account = v._account;
+        a._instance = v._id;
+        a._server = v._server;
+        a._reservation = placement_workflow_id(v._id, v._generation);
+        a._device = instance_device{._name = *device,
+                                    ._backing = device_backing::ebs,
+                                    ._volume_id = volume,
+                                    ._size_gib = vol->_size_gib,
+                                    ._delete_on_termination = false,
+                                    ._attached_ms = lifecycle_detail::now_ms(),
+                                    // One attachment per instance and volume,
+                                    // so the instance's ID names it (a stop
+                                    // retires it, a start makes it again).
+                                    ._attachment_id = v._id,
+                                    ._state = device_state::attaching};
+        const auto id =
+            fresh_workflow_id(std::string(k_attach_kind) + "/" + std::to_string(volume) + "/" +
+                              std::to_string(v._id) + "/" + std::to_string(a._device._attached_ms));
+        const auto r = _instances.propose_workflow(
+            encode_command(start_workflow_command{._id = id,
+                                                  ._kind = std::string(k_attach_kind),
+                                                  ._params = encode_volume_attach_params(a),
+                                                  ._steps = attach_steps()}));
+        if (!r) {
+            return lifecycle_detail::unavailable();
+        }
+        return attachment_xml(v._id, a._device, "attaching");
+    }
+
+    /// DetachVolume: the device goes `detaching`, and a workflow has hull
+    /// unplug it, retires the attachment and gives the function back. A
+    /// detach always forces hull's (the guest is not asked first), so
+    /// `Force` changes nothing.
+    auto detach_volume(call_context& ctx, const aws_ec2::params& p) -> result_xml {
+        if (_volumes == nullptr) {
+            return lifecycle_detail::unsupported("Network volumes are not served here.");
+        }
+        const auto volume = *vpc_detail::required_id(p, "VolumeId", id_kind::volume);
+        if (!_volumes->find(ctx._principal.account, volume)) {
+            return aws_ec2::make_error(
+                "InvalidVolume.NotFound",
+                "The volume '" + render_id(id_kind::volume, volume) + "' does not exist.");
+        }
+        if (const auto busy = volume_busy(volume)) {
+            return incorrect_state(volume, *busy);
+        }
+        auto all = attachments_of(ctx._principal.account, volume);
+        if (const auto want = p.get("InstanceId")) {
+            const auto instance = parse_id(id_kind::instance, *want);
+            std::erase_if(
+                all, [&](const instance_volume_attachment& a) { return a._instance != instance; });
+            if (all.empty()) {
+                return aws_ec2::make_error("InvalidAttachment.NotFound",
+                                           "Volume '" + render_id(id_kind::volume, volume) +
+                                               "' is not attached to instance '" +
+                                               std::string(*want) + "'");
+            }
+        }
+        if (const auto dev = p.get("Device")) {
+            std::erase_if(
+                all, [&](const instance_volume_attachment& a) { return a._device._name != *dev; });
+        }
+        if (all.empty()) {
+            return incorrect_state(volume, "available");
+        }
+        if (all.size() > 1) {
+            return lifecycle_detail::invalid(
+                "The volume is attached to more than one instance: name the instance.");
+        }
+        const auto& at = all.front();
+        auto recs = records(ctx, {at._instance});
+        if (!recs) {
+            return recs.err();
+        }
+        const auto v = recs->front();
+        if (moving(v)) {
+            return aws_ec2::make_error("IncorrectInstanceState",
+                                       "The instance '" + render_id(id_kind::instance, v._id) +
+                                           "' is changing state; try again once it has.");
+        }
+        if (at._device._name == v._root_device) {
+            return aws_ec2::make_error(
+                "OperationNotPermitted",
+                "Unable to detach root volume '" + render_id(id_kind::volume, volume) +
+                    "' from instance '" + render_id(id_kind::instance, v._id) + "'");
+        }
+        if (at._device._state != device_state::attached) {
+            return incorrect_state(
+                volume, at._device._state == device_state::attaching ? "attaching" : "detaching");
+        }
+        volume_attach_params a;
+        a._account = v._account;
+        a._instance = v._id;
+        a._server = v._server;
+        a._reservation = placement_workflow_id(v._id, v._generation);
+        a._device = at._device;
+        // A stopped instance has no VM, no reservation and (after its stop)
+        // no attachment: the workflow's hull and function steps find
+        // nothing and the device just leaves the record.
+        const auto id = fresh_workflow_id(std::string(k_detach_kind) + "/" +
+                                          std::to_string(volume) + "/" + std::to_string(v._id) +
+                                          "/" + std::to_string(lifecycle_detail::now_ms()));
+        const auto r = _instances.propose_workflow(
+            encode_command(start_workflow_command{._id = id,
+                                                  ._kind = std::string(k_detach_kind),
+                                                  ._params = encode_volume_attach_params(a),
+                                                  ._steps = detach_steps()}));
+        if (!r) {
+            return lifecycle_detail::unavailable();
+        }
+        return attachment_xml(v._id, a._device, "detaching");
     }
 };
 

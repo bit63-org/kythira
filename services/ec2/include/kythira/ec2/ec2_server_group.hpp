@@ -299,6 +299,9 @@ struct reservation {
     /// Storage (blk_fn) functions on the server's block slot, one per
     /// volume the instance attaches (EC2 task 13).
     std::vector<std::uint16_t> _blk_functions{};
+    /// Storage functions claimed later, one per network volume attached
+    /// to the running instance (AttachVolume, a start's re-attach).
+    std::map<std::uint64_t, std::uint16_t> _volume_functions{};
     friend auto operator==(const reservation&, const reservation&) -> bool = default;
 };
 
@@ -562,6 +565,21 @@ struct release_command {
     std::uint64_t _server_id = 0;
     std::string _id{};
 };
+/// Claims one free storage function in reservation `_id` for volume
+/// `_volume` (EC2 task 13, a network volume's attachment); a claim already
+/// held answers ok. `insufficient` when none is free.
+struct claim_blk_command {
+    std::uint64_t _server_id = 0;
+    std::string _id{};
+    std::uint64_t _volume = 0;
+};
+/// Gives back the function `_volume` holds in reservation `_id`; one not
+/// held answers ok.
+struct free_blk_command {
+    std::uint64_t _server_id = 0;
+    std::string _id{};
+    std::uint64_t _volume = 0;
+};
 /// Sets the storage policy (both settings at once) and audits the change.
 /// Setting what is already set changes nothing and records nothing.
 struct set_storage_policy_command {
@@ -577,7 +595,8 @@ using server_command =
                  submit_reports_command, declare_lost_command, reinstate_command,
                  record_certificate_command, set_expected_command, record_command_command,
                  store_envelope_command, store_frame_command, reserve_command, release_command,
-                 drop_frames_command, set_storage_policy_command>;
+                 drop_frames_command, set_storage_policy_command, claim_blk_command,
+                 free_blk_command>;
 
 enum class server_group_status : std::uint8_t {
     ok,
@@ -637,7 +656,7 @@ struct server_group_result {
 }
 
 inline constexpr std::uint8_t k_server_command_version = 1;
-inline constexpr std::uint8_t k_server_snapshot_version = 6;
+inline constexpr std::uint8_t k_server_snapshot_version = 7;
 /// The oldest snapshot `restore_from_snapshot` still reads: version 3 has
 /// no identity or service VM reports (task 16b), which restore empty;
 /// version 4 has no storage acceptance, which restores as no policy set
@@ -768,6 +787,9 @@ inline auto read_policy(codec::reader& r) -> storage_policy {
                 }
             } else if constexpr (std::is_same_v<T, release_command>) {
                 w.u64(v._server_id).str(v._id);
+            } else if constexpr (std::is_same_v<T, claim_blk_command> ||
+                                 std::is_same_v<T, free_blk_command>) {
+                w.u64(v._server_id).str(v._id).u64(v._volume);
             } else if constexpr (std::is_same_v<T, drop_frames_command>) {
                 w.u64(v._server_id).str(v._prefix);
             } else if constexpr (std::is_same_v<T, set_storage_policy_command>) {
@@ -931,6 +953,18 @@ inline auto read_policy(codec::reader& r) -> storage_policy {
             out = std::move(c);
             break;
         }
+        case 15:
+        case 16: {
+            const auto server = r.u64();
+            auto id = r.str();
+            const auto volume = r.u64();
+            if (kind == 15) {
+                out = claim_blk_command{server, std::move(id), volume};
+            } else {
+                out = free_blk_command{server, std::move(id), volume};
+            }
+            break;
+        }
         default:
             throw ec2_codec_error("ec2 codec: unknown server command");
     }
@@ -1027,7 +1061,7 @@ inline auto read_policy(codec::reader& r) -> storage_policy {
     std::size_t blks = 0;
     for (const auto& [id, r] : s._reservations) {
         nics += r._nic_functions.size();
-        blks += r._blk_functions.size();
+        blks += r._blk_functions.size() + r._volume_functions.size();
         if (!running.contains(r._vm_id)) {
             cores -= r._vcpus;
             pages -= r._pages_1g;
@@ -1138,6 +1172,13 @@ public:
                 w.u32(static_cast<std::uint32_t>(res._blk_functions.size()));
                 for (const auto f : res._blk_functions) {
                     w.u16(f);
+                }
+            }
+            // Version 7: each reservation's claimed volume functions.
+            for (const auto& [rid, res] : s._reservations) {
+                w.u32(static_cast<std::uint32_t>(res._volume_functions.size()));
+                for (const auto& [volume, f] : res._volume_functions) {
+                    w.u64(volume).u16(f);
                 }
             }
         }
@@ -1279,6 +1320,14 @@ public:
                 for (auto& [rid, res] : s._reservations) {
                     for (auto f = r.count(2); f > 0; --f) {
                         res._blk_functions.push_back(r.u16());
+                    }
+                }
+            }
+            if (version >= 7) {
+                for (auto& [rid, res] : s._reservations) {
+                    for (auto f = r.count(10); f > 0; --f) {
+                        const auto volume = r.u64();
+                        res._volume_functions[volume] = r.u16();
                     }
                 }
             }
@@ -1808,6 +1857,9 @@ private:
         for (const auto& [id, r] : s->_reservations) {
             held.insert(r._nic_functions.begin(), r._nic_functions.end());
             held_blk.insert(r._blk_functions.begin(), r._blk_functions.end());
+            for (const auto& [v, f] : r._volume_functions) {
+                held_blk.insert(f);
+            }
         }
         reservation r{._account = c._account,
                       ._vm_id = c._vm_id,
@@ -1839,6 +1891,48 @@ private:
             return {._status = server_group_status::invalid};
         }
         std::erase_if(s->_frames, [&](const auto& kv) { return kv.first.starts_with(c._prefix); });
+        return {};
+    }
+
+    auto apply_one(const claim_blk_command& c) -> server_group_result {
+        auto* s = find(c._server_id);
+        if (s == nullptr) {
+            return {._status = server_group_status::unknown_server};
+        }
+        const auto it = s->_reservations.find(c._id);
+        if (it == s->_reservations.end() || c._volume == 0) {
+            return {._status = server_group_status::invalid};
+        }
+        if (it->second._volume_functions.contains(c._volume)) {
+            return {};  // a retried step
+        }
+        if (s->_status == server_status::lost) {
+            return {._status = server_group_status::lost};
+        }
+        std::set<std::uint16_t> held;
+        for (const auto& [id, r] : s->_reservations) {
+            held.insert(r._blk_functions.begin(), r._blk_functions.end());
+            for (const auto& [v, f] : r._volume_functions) {
+                held.insert(f);
+            }
+        }
+        for (std::uint16_t f = 0; f < s->_blk_functions; ++f) {
+            if (!held.contains(f)) {
+                it->second._volume_functions[c._volume] = f;
+                return {};
+            }
+        }
+        return {._status = server_group_status::insufficient};
+    }
+
+    auto apply_one(const free_blk_command& c) -> server_group_result {
+        auto* s = find(c._server_id);
+        if (s == nullptr) {
+            return {._status = server_group_status::unknown_server};
+        }
+        if (const auto it = s->_reservations.find(c._id); it != s->_reservations.end()) {
+            it->second._volume_functions.erase(c._volume);
+        }
         return {};
     }
 

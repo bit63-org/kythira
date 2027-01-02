@@ -669,3 +669,36 @@ BOOST_AUTO_TEST_CASE(record_group_round_trips) {
     BOOST_TEST(st(ec2::purge_volumes_command{1000 + ec2::k_deleted_shown_ms + 1}, 15) == 0);
     BOOST_TEST(sm.volumes().empty());
 }
+
+BOOST_FIXTURE_TEST_CASE(attachments_come_from_the_instance_records, fixture) {
+    const auto id = make();
+    const auto other = make();
+    BOOST_TEST(element(ok("Action=DescribeVolumes&VolumeId.1=" + id), "attachmentSet").empty());
+    svc.set_attachments([&](std::string_view account, std::uint64_t v) {
+        std::vector<ec2::volume_attachment_view> out;
+        if (account == "111122223333" && v == id_of(id)) {
+            out.push_back({._instance = "i-0000000000000000a",
+                           ._device = "/dev/sdf",
+                           ._status = "attached",
+                           ._attached_ms = 1000,
+                           ._delete_on_termination = false});
+        }
+        return out;
+    });
+    const auto d = ok("Action=DescribeVolumes&VolumeId.1=" + id);
+    const auto set = element(d, "attachmentSet");
+    BOOST_TEST(element(set, "instanceId") == "i-0000000000000000a");
+    BOOST_TEST(element(set, "device") == "/dev/sdf");
+    BOOST_TEST(element(set, "status") == "attached");
+    BOOST_TEST(element(set, "volumeId") == id);
+    BOOST_TEST(element(set, "deleteOnTermination") == "false");
+    const auto f =
+        ok("Action=DescribeVolumes&Filter.1.Name=attachment.instance-id"
+           "&Filter.1.Value.1=i-0000000000000000a");
+    BOOST_TEST(f.find(id) != std::string::npos);
+    BOOST_TEST(f.find(other) == std::string::npos);
+    const auto g =
+        ok("Action=DescribeVolumes&Filter.1.Name=attachment.status"
+           "&Filter.1.Value.1=attached");
+    BOOST_TEST(g.find(other) == std::string::npos);
+}
