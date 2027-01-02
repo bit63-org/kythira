@@ -296,7 +296,7 @@ struct collection_header {
         }
         const auto type = static_cast<std::uint8_t>(in[8]);
         if (type < static_cast<std::uint8_t>(redis_value_type::hash) ||
-            type > static_cast<std::uint8_t>(redis_value_type::json)) {
+            type > static_cast<std::uint8_t>(redis_value_type::bloom)) {
             throw persistent_storage_error(
                 "persistent_kv_state_machine: collection header names an unknown type " +
                 std::to_string(type));
@@ -434,6 +434,20 @@ public:
                         "persistent_kv_state_machine: a malformed JSON document");
                 }
                 break;
+            case redis_value_type::bloom: {
+                // One row, the chain's binary form (task 50).
+                if (suffix != k_member_suffix || _bloom) {
+                    throw persistent_storage_error(
+                        "persistent_kv_state_machine: malformed Bloom filter row");
+                }
+                auto c = redis_bloom::chain::decode(value);
+                if (!c) {
+                    throw persistent_storage_error(
+                        "persistent_kv_state_machine: a malformed Bloom filter");
+                }
+                _bloom = std::make_shared<const redis_bloom::chain>(std::move(*c));
+                break;
+            }
             case redis_value_type::zset: {
                 if (value.size() != 8) {
                     throw persistent_storage_error(
@@ -513,6 +527,10 @@ public:
                 n = _json ? 1 : 0;
                 e->_json = _json;
                 break;
+            case redis_value_type::bloom:
+                n = _bloom ? 1 : 0;
+                e->_bloom = _bloom;
+                break;
             case redis_value_type::string:
                 break;
         }
@@ -580,6 +598,7 @@ private:
 
     collection_header _h;
     redis_json::node _json;
+    std::shared_ptr<const redis_bloom::chain> _bloom;
     std::optional<redis_stream_meta> _stream_meta;
     redis_stream_groups _stream_groups;
     std::vector<redis_stream_entry> _entries;
@@ -1524,6 +1543,13 @@ private:
                             rk + std::string(persistent_kv_detail::k_member_suffix),
                             redis_json::encode(*next->_json));
                 break;
+            case redis_value_type::bloom:
+                // The whole chain in one row (task 50), rewritten by each
+                // change: the collection byte limit bounds it.
+                _batch->put(column_family::data,
+                            rk + std::string(persistent_kv_detail::k_member_suffix),
+                            next->_bloom->encode());
+                break;
         }
         if (next_type != redis_value_type::string) {
             persistent_kv_detail::collection_header h{next->_expire_at_ms, next_type,
@@ -1579,6 +1605,8 @@ private:
                 return e._stream ? e._stream->size() : 0;
             case redis_value_type::json:
                 return e._json ? 1 : 0;
+            case redis_value_type::bloom:
+                return e._bloom ? 1 : 0;
             case redis_value_type::string:
                 break;
         }

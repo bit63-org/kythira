@@ -138,7 +138,7 @@ BOOST_AUTO_TEST_CASE(genpass_cat_and_the_log, *boost::unit_test::timeout(30)) {
     BOOST_CHECK_NE(admin::genpass(), admin::genpass());
     BOOST_CHECK_EQUAL(admin::category_name(0xFFFFFFFFU), "all");
     BOOST_CHECK_EQUAL(admin::category_name(*parse_redis_acl_category("pubsub")), "pubsub");
-    BOOST_CHECK_EQUAL(admin::category_names().size(), 22U);
+    BOOST_CHECK_EQUAL(admin::category_names().size(), 27U);
 
     admin::log_ring log(2);
     log.record("command", "flushall", "bob", "addr=a", 1000);

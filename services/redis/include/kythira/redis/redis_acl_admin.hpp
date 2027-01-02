@@ -76,7 +76,8 @@ namespace kythira::redis_acl_admin {
     for (const char* name :
          {"keyspace", "read",      "write", "set",      "list",      "hash",        "string",
           "admin",    "fast",      "slow",  "blocking", "dangerous", "connection",  "transaction",
-          "pubsub",   "sortedset", "geo",   "stream",   "bitmap",    "hyperloglog", "json"}) {
+          "pubsub",   "sortedset", "geo",   "stream",   "bitmap",    "hyperloglog", "json",
+          "bloom",    "cuckoo",    "cms",   "topk",     "tdigest"}) {
         if (parse_redis_acl_category(name) == bits) {
             return name;
         }
@@ -89,7 +90,8 @@ namespace kythira::redis_acl_admin {
     return {"keyspace",   "read",        "write",     "set",         "sortedset", "list",
             "hash",       "string",      "bitmap",    "hyperloglog", "geo",       "stream",
             "pubsub",     "admin",       "fast",      "slow",        "blocking",  "dangerous",
-            "connection", "transaction", "scripting", "json"};
+            "connection", "transaction", "scripting", "bloom",       "cuckoo",    "cms",
+            "topk",       "tdigest",     "json"};
 }
 
 namespace detail {

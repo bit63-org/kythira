@@ -120,7 +120,11 @@ BOOST_AUTO_TEST_CASE(metadata_is_consistent) {
             if (has_flag(flag::readonly)) {
                 BOOST_CHECK(in_category(cat::read));
             }
-            BOOST_CHECK_EQUAL(has_flag(flag::fast), in_category(cat::fast));
+            // RedisBloom flags BF.EXISTS and its kin `fast` but leaves
+            // them out of @fast, so a module command may differ.
+            if (!has_flag(flag::module)) {
+                BOOST_CHECK_EQUAL(has_flag(flag::fast), in_category(cat::fast));
+            }
             BOOST_CHECK(!(in_category(cat::fast) && in_category(cat::slow)));
             BOOST_CHECK(c.arity != 0);
             if (c.first_key > 0) {

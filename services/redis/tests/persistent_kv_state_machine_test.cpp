@@ -14,6 +14,7 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <random>
 #include <utility>
@@ -599,6 +600,11 @@ auto describe(const kythira::redis_kv_value_entry& e) -> std::string {
             out += kythira::redis_json::to_text(*e._json) + "#" +
                    std::to_string(kythira::redis_json::bytes_of(*e._json));
             break;
+        case kythira::redis_value_type::bloom:
+            // The chain's binary form: its header and every bit.
+            out += std::to_string(std::hash<std::string>{}(e._bloom->encode())) + "#" +
+                   std::to_string(e._bloom->bytes());
+            break;
     }
     return out;
 }
@@ -1090,6 +1096,84 @@ BOOST_AUTO_TEST_CASE(json_workloads_match_the_in_memory_machine) {
     }
     // The workload holds documents, not only refusals.
     BOOST_TEST(documents > 100U);
+}
+
+/// A random Bloom filter write (task 50) as the front end logs it: `key
+/// max-bytes` and the client's words after the key.
+auto random_bloom_args(std::mt19937_64& rng, const std::vector<std::string>& keys)
+    -> std::pair<kythira::redis_command_id, std::vector<std::string>> {
+    using kythira::redis_command_id;
+    const auto key = keys[rng() % keys.size()];
+    const auto item = [&] { return "i" + std::to_string(rng() % 40); };
+    switch (rng() % 8) {
+        case 0:
+            return {redis_command_id::bf_reserve,
+                    {key, "100000", "0.1", std::to_string(1 + rng() % 4), "EXPANSION",
+                     std::to_string(rng() % 3)}};
+        case 1:
+        case 2:
+            return {redis_command_id::bf_add, {key, "100000", item()}};
+        case 3:
+        case 4:
+            return {redis_command_id::bf_madd, {key, "100000", item(), item(), item()}};
+        case 5:
+            return {redis_command_id::bf_insert,
+                    {key, "100000", "CAPACITY", "2", "NONSCALING", "ITEMS", item(), item()}};
+        case 6:
+            // Under the limit's hundred bytes only small filters fit.
+            return {redis_command_id::bf_reserve, {key, "300", "0.001", "50"}};
+        default:
+            return {redis_command_id::del, {key}};
+    }
+}
+
+BOOST_AUTO_TEST_CASE(bloom_workloads_match_the_in_memory_machine) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_probabilistic_level) {
+        return;
+    }
+    const auto keys = typed_universe();
+    std::size_t filters = 0;
+    for (std::uint64_t seed = 1; seed <= 10; ++seed) {
+        std::mt19937_64 rng(seed);
+        memory_kv_engine engine;
+        auto p = std::make_unique<psm>("ns/");
+        p->open(engine, k_everything);
+        oracle o;
+        std::uint64_t index = 0;
+        for (const std::uint16_t level : {std::uint16_t{3}, kythira::k_redis_format_level}) {
+            const auto g =
+                kythira::encode_redis_kv_command(kythira::redis_kv_format_gate_command{"", level});
+            ++index;
+            BOOST_REQUIRE(p->apply(g, index) == o.apply(g, index));
+        }
+        std::uint64_t now = 1000;
+        for (int step = 0; step < 600; ++step) {
+            now += rng() % 3;
+            auto [id, args] = random_bloom_args(rng, keys);
+            const auto cmd =
+                id == kythira::redis_command_id::del ? del(args[0]) : exec_record(id, args, now);
+            ++index;
+            const auto rp = p->apply(cmd, index);
+            const auto ro = o.apply(cmd, index);
+            BOOST_REQUIRE_MESSAGE(rp == ro, "reply differs at seed " << seed << " step " << step);
+            if (step % 50 == 49) {
+                for (const auto& k : keys) {
+                    const auto e = o.lookup(k);
+                    filters += e != nullptr && kythira::redis_entry_type(*e) ==
+                                                   kythira::redis_value_type::bloom
+                                   ? 1U
+                                   : 0U;
+                }
+                check_same_typed(*p, o, keys, now);
+                // A restart reads every filter back from its row.
+                p = std::make_unique<psm>("ns/");
+                p->open(engine, k_everything);
+                check_same_typed(*p, o, keys, now);
+            }
+        }
+    }
+    // The workload holds filters, not only refusals.
+    BOOST_TEST(filters > 100U);
 }
 
 /// A random hash write with field deadlines (task 42).

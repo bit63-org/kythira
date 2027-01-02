@@ -13,6 +13,7 @@
 
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_hash_exec.hpp>
+#include <kythira/redis/redis_bloom_exec.hpp>
 #include <kythira/redis/redis_json_exec.hpp>
 #include <kythira/redis/redis_list_exec.hpp>
 #include <kythira/redis/redis_reply.hpp>
@@ -52,6 +53,9 @@ namespace redis_typed_read_detail {
     if (redis_json_detail::is_json_read(id)) {
         return redis_value_type::json;
     }
+    if (redis_bloom_detail::is_bloom_read(id)) {
+        return redis_value_type::bloom;
+    }
     return std::nullopt;
 }
 
@@ -72,6 +76,8 @@ namespace redis_typed_read_detail {
             return evaluate_redis_stream_read(nullptr, id, args);
         case redis_value_type::json:
             return evaluate_redis_json_read(nullptr, false, id, args);
+        case redis_value_type::bloom:
+            return evaluate_redis_bloom_read(nullptr, false, id, args);
         default:
             return std::nullopt;
     }
@@ -104,6 +110,9 @@ auto evaluate_redis_read(const Entry* entry, redis_command_id id, std::span<cons
     if (type == redis_value_type::string) {
         if (collection_of(id) == redis_value_type::json) {
             return evaluate_redis_json_read(nullptr, true, id, args);
+        }
+        if (collection_of(id) == redis_value_type::bloom) {
+            return evaluate_redis_bloom_read(nullptr, true, id, args);
         }
         if (collection_of(id)) {
             return wrongtype();
@@ -185,9 +194,23 @@ auto evaluate_redis_read(const Entry* entry, redis_command_id id, std::span<cons
             }
         }
     }
+    if constexpr (requires { entry->_bloom; }) {
+        if (type == redis_value_type::bloom) {
+            if (id == redis_command_id::object) {
+                // What Redis answers for a module value.
+                return redis_reply::bulk("raw");
+            }
+            if (collection_of(id) == redis_value_type::bloom) {
+                return evaluate_redis_bloom_read(entry->_bloom.get(), false, id, args);
+            }
+        }
+    }
     // The module's own answer for another type's key.
     if (collection_of(id) == redis_value_type::json) {
         return evaluate_redis_json_read(nullptr, true, id, args);
+    }
+    if (collection_of(id) == redis_value_type::bloom) {
+        return evaluate_redis_bloom_read(nullptr, true, id, args);
     }
     // A bit read checks its arguments before the key's type (task 41).
     if (redis_bitmap_detail::is_bit_read(id)) {

@@ -48,6 +48,8 @@ enum class redis_value_type : std::uint8_t {
     stream = 5,
     /// A JSON document (task 49, Requirement 48.1; redis_json.hpp).
     json = 6,
+    /// A Bloom filter (task 50, Requirement 48.2; redis_bloom.hpp).
+    bloom = 7,
 };
 
 [[nodiscard]] inline auto redis_value_type_name(redis_value_type t) -> std::string_view {
@@ -67,6 +69,9 @@ enum class redis_value_type : std::uint8_t {
         case redis_value_type::json:
             // Redis 8's name for the JSON module's type.
             return "ReJSON-RL";
+        case redis_value_type::bloom:
+            // RedisBloom's name for its Bloom filter type.
+            return "MBbloom--";
     }
     return "none";
 }

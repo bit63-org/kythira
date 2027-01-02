@@ -199,6 +199,19 @@ config REDIS_GATEWAY_JSON
 	  unknown. See .kiro/specs/redis-general-data-types/ task 49 and
 	  doc/redis-gateway.md.
 
+config REDIS_GATEWAY_PROBABILISTIC
+	bool "Probabilistic types in redis_gateway_node (BF.*, CF.*, CMS.*, TOPK.*, TDIGEST.*)"
+	default y
+	depends on REDIS_GATEWAY
+	help
+	  Accepts the commands of Redis 8's bundled RedisBloom module:
+	  Bloom and cuckoo filters, count-min sketches, top-k and
+	  t-digests. Each is a value type of its own (TYPE answers the
+	  module's names, such as "MBbloom--"), applied in apply() and
+	  needing format level 17 (KYTHIRA.FORMAT UPGRADE 17). Off, the
+	  commands answer as unknown. See .kiro/specs/
+	  redis-general-data-types/ task 50 and doc/redis-gateway.md.
+
 config REDIS_MIGRATION
 	bool "Migration tooling in redis_gateway_node and kythira-redis-migrate"
 	default n

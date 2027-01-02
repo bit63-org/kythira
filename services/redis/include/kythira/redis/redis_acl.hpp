@@ -481,7 +481,7 @@ enum class acl_decision : std::uint8_t {
         std::string_view name;
         std::uint32_t bits;
     };
-    static constexpr std::array<entry, 23> k_names{{
+    static constexpr std::array<entry, 28> k_names{{
         {"keyspace", c::keyspace},
         {"read", c::read},
         {"write", c::write},
@@ -505,6 +505,11 @@ enum class acl_decision : std::uint8_t {
         {"pubsub", c::pubsub},
         {"scripting", 0},
         {"json", c::json},
+        {"bloom", c::bloom},
+        {"cuckoo", c::cuckoo},
+        {"cms", c::cms},
+        {"topk", c::topk},
+        {"tdigest", c::tdigest},
     }};
     for (const auto& e : k_names) {
         if (e.name == name) {

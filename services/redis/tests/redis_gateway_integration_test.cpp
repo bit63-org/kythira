@@ -1192,12 +1192,13 @@ BOOST_AUTO_TEST_CASE(authentication_and_authorization, *boost::unit_test::timeou
         BOOST_CHECK_EQUAL(ops.call({"DBSIZE"}), ":1\r\n");
         // COMMAND answers from the registry: its shipped commands, less the
         // transaction commands this cluster (transactions off) refuses and
-        // the JSON commands it is not configured for.
+        // the JSON and probabilistic commands it is not configured for.
         const auto shipped = std::ranges::count_if(kythira::k_redis_commands, [](const auto& cmd) {
             return cmd.status == kythira::redis_command_status::shipped && cmd.group != "json" &&
-                   cmd.name != "MULTI" && cmd.name != "EXEC" && cmd.name != "DISCARD" &&
-                   cmd.name != "WATCH" && cmd.name != "UNWATCH" &&
-                   cmd.name != "KYTHIRA.ISOLATION" && cmd.name != "KYTHIRA.TXN";
+                   !kythira::redis_probabilistic_group(cmd.group) && cmd.name != "MULTI" &&
+                   cmd.name != "EXEC" && cmd.name != "DISCARD" && cmd.name != "WATCH" &&
+                   cmd.name != "UNWATCH" && cmd.name != "KYTHIRA.ISOLATION" &&
+                   cmd.name != "KYTHIRA.TXN";
         });
         BOOST_CHECK_EQUAL(ops.call({"COMMAND", "COUNT"}), ":" + std::to_string(shipped) + "\r\n");
         // COMMAND LIST FILTERBY, parsed as Redis parses it.
@@ -4031,6 +4032,112 @@ BOOST_AUTO_TEST_CASE(json_commands, *boost::unit_test::timeout(180)) {
     BOOST_CHECK_EQUAL(call({"COMMAND", "DOCS", "json.get"}),
                       "*2\r\n$8\r\njson.get\r\n*4\r\n$5\r\ngroup\r\n$6\r\nmodule\r\n$6\r\nmodule"
                       "\r\n$6\r\nReJSON\r\n");
+}
+
+// Task 50a: the Bloom filter commands from a follower, on both groups,
+// with RedisBloom 8.0's bytes: writes as exec records, reads on the entry
+// or at the key's node, RESP3's booleans and maps, SCANDUMP/LOADCHUNK
+// copying a filter between groups, the value type's TYPE and OBJECT
+// ENCODING, and COMMAND INFO and DOCS in the module's form.
+BOOST_AUTO_TEST_CASE(bloom_commands, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_probabilistic_level) {
+        return;
+    }
+    redis_gateway_config cfg;
+    cfg._probabilistic = true;
+    auto c = typed_cluster(cfg);
+    raise_both_groups(*c);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+
+    for (const std::string key : {"sccache/b", "a/b"}) {
+        BOOST_TEST_CONTEXT(key) {
+            BOOST_CHECK_EQUAL(call({"BF.RESERVE", key, "0.01", "2", "EXPANSION", "3"}), "+OK\r\n");
+            BOOST_CHECK_EQUAL(call({"BF.RESERVE", key, "0.01", "2"}), "-ERR item exists\r\n");
+            BOOST_CHECK_EQUAL(call({"BF.ADD", key, "a"}), ":1\r\n");
+            BOOST_CHECK_EQUAL(call({"BF.ADD", key, "a"}), ":0\r\n");
+            BOOST_CHECK_EQUAL(call({"BF.MADD", key, "b", "c", "d"}), "*3\r\n:1\r\n:1\r\n:1\r\n");
+            BOOST_CHECK_EQUAL(call({"BF.EXISTS", key, "c"}), ":1\r\n");
+            BOOST_CHECK_EQUAL(call({"BF.MEXISTS", key, "a", "zz"}), "*2\r\n:1\r\n:0\r\n");
+            BOOST_CHECK_EQUAL(call({"BF.CARD", key}), ":4\r\n");
+            // Two filters: capacity 2, then 6.
+            BOOST_CHECK_EQUAL(call({"BF.INFO", key}),
+                              "*10\r\n+Capacity\r\n:8\r\n+Size\r\n:184\r\n+Number of filters\r\n"
+                              ":2\r\n+Number of items inserted\r\n:4\r\n+Expansion rate\r\n:3\r\n");
+            BOOST_CHECK_EQUAL(call({"BF.INFO", key, "FILTERS"}), "*1\r\n:2\r\n");
+            BOOST_CHECK_EQUAL(call({"BF.INFO", key, "NOPE"}), "-Invalid information value\r\n");
+            BOOST_CHECK_EQUAL(call({"TYPE", key}), "+MBbloom--\r\n");
+            BOOST_CHECK_EQUAL(call({"OBJECT", "ENCODING", key}), "$3\r\nraw\r\n");
+        }
+    }
+    BOOST_CHECK_EQUAL(call({"BF.INSERT", "a/n", "NOCREATE", "ITEMS", "x"}), "-ERR not found\r\n");
+    BOOST_CHECK_EQUAL(call({"BF.INSERT", "a/n", "CAPACITY", "1", "NONSCALING", "ITEMS", "x", "y"}),
+                      "*2\r\n:1\r\n-ERR non scaling filter is full\r\n");
+    BOOST_CHECK_EQUAL(call({"BF.INSERT", "a/n", "BOGUS", "ITEMS", "x"}),
+                      "-Unknown argument received\r\n");
+    BOOST_CHECK_EQUAL(call({"bf.add", "a/n"}),
+                      "-ERR wrong number of arguments for 'bf.add' command\r\n");
+    BOOST_CHECK_EQUAL(call({"BF.EXISTS", "a/none", "x"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"BF.INFO", "a/none"}), "-ERR not found\r\n");
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/s", "v"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"BF.EXISTS", "sccache/s", "x"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"BF.ADD", "sccache/s", "x"}),
+                      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+    BOOST_CHECK_EQUAL(call({"GET", "sccache/b"}),
+                      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+
+    // SCANDUMP here, LOADCHUNK on the other group: a client's copy.
+    std::vector<std::pair<std::string, std::string>> chunks;
+    for (std::string cursor = "0";;) {
+        const auto reply = call({"BF.SCANDUMP", "sccache/b", cursor});
+        const auto tree = kythira::parse_resp2_reply(reply);
+        BOOST_REQUIRE(tree && tree->_elements.size() == 2);
+        cursor = std::to_string(tree->_elements[0]._integer);
+        if (cursor == "0") {
+            break;
+        }
+        chunks.emplace_back(cursor, tree->_elements[1]._text);
+    }
+    BOOST_REQUIRE_EQUAL(chunks.size(), 3U);
+    for (const auto& [cursor, data] : chunks) {
+        BOOST_CHECK_EQUAL(call({"BF.LOADCHUNK", "a/copy", cursor, data}), "+OK\r\n");
+    }
+    BOOST_CHECK_EQUAL(call({"BF.MEXISTS", "a/copy", "a", "b", "c", "d"}),
+                      "*4\r\n:1\r\n:1\r\n:1\r\n:1\r\n");
+    BOOST_CHECK_EQUAL(call({"BF.DEBUG", "a/copy"}), call({"BF.DEBUG", "sccache/b"}));
+    // A filter is a key like any other.
+    BOOST_CHECK_EQUAL(call({"COPY", "sccache/b", "sccache/b2"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"BF.EXISTS", "sccache/b2", "d"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"PEXPIRE", "sccache/b2", "100000"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"BF.ADD", "sccache/b2", "e"}), ":1\r\n");
+    BOOST_CHECK(call({"PTTL", "sccache/b2"}) != ":-1\r\n");
+
+    // RESP3: booleans, and BF.INFO's map, here and from the other node.
+    resp_client v3(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE(v3.call({"HELLO", "3", "AUTH", "ops", "ops-secret"}).starts_with('%'));
+    for (const std::string key : {"sccache/b", "a/b"}) {
+        BOOST_CHECK_EQUAL(v3.call({"BF.ADD", key, "a"}), "#f\r\n");
+        BOOST_CHECK_EQUAL(v3.call({"BF.MADD", key, "a", "q"}), "*2\r\n#f\r\n#t\r\n");
+        BOOST_CHECK_EQUAL(v3.call({"BF.EXISTS", key, "q"}), "#t\r\n");
+        BOOST_CHECK_EQUAL(v3.call({"BF.INFO", key, "ITEMS"}),
+                          "%1\r\n+Number of items inserted\r\n:5\r\n");
+        BOOST_CHECK(v3.call({"BF.INFO", key}).starts_with("%5\r\n+Capacity\r\n:8\r\n"));
+    }
+
+    // The module's command metadata (RedisBloom 8.0's bytes).
+    BOOST_CHECK_EQUAL(
+        call({"COMMAND", "INFO", "bf.exists"}),
+        "*1\r\n*10\r\n$9\r\nbf.exists\r\n:-1\r\n*3\r\n+readonly\r\n+module\r\n+fast\r\n:1\r\n:1\r\n"
+        ":1\r\n*2\r\n+@read\r\n+@bloom\r\n*0\r\n*1\r\n*6\r\n$5\r\nflags\r\n*3\r\n+RW\r\n+access\r\n"
+        "+update\r\n$12\r\nbegin_search\r\n*4\r\n$4\r\ntype\r\n$5\r\nindex\r\n$4\r\nspec\r\n*2\r\n"
+        "$5\r\nindex\r\n:1\r\n$9\r\nfind_keys\r\n*4\r\n$4\r\ntype\r\n$5\r\nrange\r\n$4\r\nspec\r\n"
+        "*6\r\n$7\r\nlastkey\r\n:0\r\n$7\r\nkeystep\r\n:1\r\n$5\r\nlimit\r\n:0\r\n*0\r\n");
+    BOOST_CHECK_EQUAL(call({"COMMAND", "DOCS", "bf.add"}),
+                      "*2\r\n$6\r\nbf.add\r\n*4\r\n$5\r\ngroup\r\n$6\r\nmodule\r\n$6\r\nmodule\r\n"
+                      "$2\r\nbf\r\n");
+    // The planned types answer as unknown until their parts ship.
+    BOOST_CHECK(call({"CF.ADD", "a/c", "x"}).starts_with("-ERR unknown command"));
 }
 
 // Task 39c: DUMP writes a stream as Redis does and RESTORE takes back a

@@ -475,6 +475,15 @@ auto describe(const sm_type::entry_handle& h) -> std::string {
         case redis_value_type::json:
             out += redis_json::to_text(*h->_json);
             break;
+        case redis_value_type::bloom: {
+            // The chain's binary form, in hex: its header and every bit.
+            static constexpr char k_hex[] = "0123456789abcdef";
+            for (const char c : h->_bloom->encode()) {
+                out.push_back(k_hex[(static_cast<unsigned char>(c) >> 4U) & 15U]);
+                out.push_back(k_hex[static_cast<unsigned char>(c) & 15U]);
+            }
+            break;
+        }
     }
     return out;
 }
@@ -742,6 +751,64 @@ BOOST_AUTO_TEST_CASE(json_versions_match_the_single_version_store, *boost::unit_
         for (const auto& [ts, at] : seen) {
             for (const auto& [key, v] : at) {
                 BOOST_REQUIRE_EQUAL(describe(restored.read_at(key, ts)), v);
+            }
+        }
+    }
+}
+
+// Bloom filters (task 50) at every timestamp, through a snapshot: each
+// version is written whole, and versions share the pages an add left.
+BOOST_AUTO_TEST_CASE(bloom_versions_match_the_single_version_store,
+                     *boost::unit_test::timeout(60)) {
+    if constexpr (k_redis_format_level < k_redis_probabilistic_level) {
+        BOOST_TEST_MESSAGE("this build stops below level 17");
+        return;
+    }
+    const auto level_gate =
+        encode_redis_kv_command(redis_kv_format_gate_command{"", k_redis_format_level});
+    const std::vector<std::string> keys{"a", "b"};
+    for (std::uint64_t seed = 1; seed <= 10; ++seed) {
+        std::mt19937_64 rng(seed);
+        sm_type sm;
+        mem_type mem;
+        (void)sm.apply_at(gate_cmd(), 1, 1);
+        (void)mem.apply(gate_cmd(), 1);
+        (void)sm.apply_at(level_gate, 2, 2);
+        (void)mem.apply(level_gate, 2);
+        std::map<std::uint64_t, std::map<std::string, std::string>> seen;
+        std::uint64_t now = 1000;
+        for (std::uint64_t i = 3; i < 300; ++i) {
+            now += rng() % 3;
+            const auto& key = keys[rng() % keys.size()];
+            const auto item = "i" + std::to_string(rng() % 60);
+            std::vector<std::byte> cmd;
+            switch (rng() % 6) {
+                case 0:
+                    cmd = exec_cmd(redis_command_id::bf_reserve,
+                                   {key, "100000", "0.05", std::to_string(1 + rng() % 5)}, now);
+                    break;
+                case 5:
+                    cmd = exec_cmd(redis_command_id::del, {key}, now);
+                    break;
+                default:
+                    cmd =
+                        exec_cmd(redis_command_id::bf_madd, {key, "100000", item, item + "x"}, now);
+                    break;
+            }
+            const std::uint64_t ts = i * 10;
+            BOOST_REQUIRE_MESSAGE(sm.apply_at(cmd, ts, i) == mem.apply(cmd, i),
+                                  "reply differs at seed " << seed << " step " << i);
+            for (const auto& k : keys) {
+                seen[ts][k] = describe(mem.lookup(k));
+                BOOST_REQUIRE_EQUAL(describe(sm.lookup(k)), seen[ts][k]);
+            }
+        }
+        sm_type restored;
+        restored.restore_from_snapshot(sm.get_state(), 300);
+        BOOST_REQUIRE(restored.get_state() == sm.get_state());
+        for (const auto& [ts, at] : seen) {
+            for (const auto& [k, v] : at) {
+                BOOST_REQUIRE_EQUAL(describe(restored.read_at(k, ts)), v);
             }
         }
     }

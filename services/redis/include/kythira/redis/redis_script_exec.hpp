@@ -1296,6 +1296,7 @@ private:
                 : redis_command_needs_bits_level(info.id)          ? k_redis_bits_level
                 : redis_command_needs_stream_group_level(info.id)  ? k_redis_stream_group_level
                 : info.group == "json"                             ? k_redis_json_level
+                : redis_command_needs_probabilistic_level(info.id) ? k_redis_probabilistic_level
                 : info.group == "stream"                           ? k_redis_stream_level
                 : info.group == "sortedset" || info.group == "geo" ? k_redis_zset_level
                                                                    : std::uint16_t{0};

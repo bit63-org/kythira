@@ -92,6 +92,10 @@ inline constexpr std::string_view k_redis_load_hash_ttl_level_error =
 /// The same for a JSON document (task 49), below `k_redis_json_level`.
 inline constexpr std::string_view k_redis_load_json_level_error =
     "ERR JSON documents need format level 16 (KYTHIRA.FORMAT UPGRADE 16)";
+/// The same for a probabilistic type's value (task 50), below
+/// `k_redis_probabilistic_level`.
+inline constexpr std::string_view k_redis_load_probabilistic_level_error =
+    "ERR probabilistic types need format level 17 (KYTHIRA.FORMAT UPGRADE 17)";
 
 /// Sends `items` as one `KYTHIRA.LOAD` batch through `send`, unless the
 /// target group's format `level` is known and too low for some of them:
@@ -122,6 +126,9 @@ auto redis_load_write_at_level(std::optional<std::uint16_t> level,
         }
         if (it._type == "json" && *level < k_redis_json_level) {
             return k_redis_load_json_level_error;
+        }
+        if (it._type == "bloom" && *level < k_redis_probabilistic_level) {
+            return k_redis_load_probabilistic_level_error;
         }
         if (it._type == "stream" && *level < k_redis_stream_group_level &&
             it._elements.size() > 5 && it._elements[5] != "0") {

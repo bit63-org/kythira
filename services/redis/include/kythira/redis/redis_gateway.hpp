@@ -535,6 +535,10 @@ struct redis_gateway_config {
     /// `CONFIG_REDIS_GATEWAY_JSON`): the `JSON.*` commands. Off, they
     /// answer as unknown.
     bool _json = false;
+    /// The probabilistic types (task 50, `CONFIG_REDIS_GATEWAY_PROBABILISTIC`):
+    /// the `BF.*`, `CF.*`, `CMS.*`, `TOPK.*` and `TDIGEST.*` commands. Off,
+    /// they answer as unknown.
+    bool _probabilistic = false;
     /// Bytes of messages waiting to go to the other gateways; past it a
     /// message reaches only this gateway's subscribers (at most once).
     std::size_t _pubsub_outbox_bytes = 64U * 1024U * 1024U;
@@ -1435,6 +1439,11 @@ protected:
     /// one key at a time where each lives.
     auto handle_json(session& s, const redis_command_info& info, const resp_command& cmd)
         -> std::string;
+    /// The probabilistic types' commands (task 50, Requirement 48.2):
+    /// writes as `exec` records (redis_bloom_exec.hpp), reads on the entry
+    /// handle or where the key lives.
+    auto handle_probabilistic(session& s, const redis_command_info& info, const resp_command& cmd)
+        -> std::string;
     /// `XREAD` (task 39): each stream read where it lives, and with
     /// `BLOCK` parked as the blocking pops are, its `$` resolved first.
     auto handle_xread(session& s, const resp_command& cmd) -> std::string;
@@ -2017,7 +2026,8 @@ protected:
         // so a build without them neither lists nor serves them.
         return info != nullptr && info->status == redis_command_status::shipped &&
                (_config._data_types || info->task <= k_redis_format_gate_task) &&
-               (_config._json || info->group != "json");
+               (_config._json || info->group != "json") &&
+               (_config._probabilistic || !redis_probabilistic_group(info->group));
     }
     /// Sends `argv` to `node`'s gateway on the internal link and returns the
     /// raw reply, or `nullopt` when there is no link or no answer in time.

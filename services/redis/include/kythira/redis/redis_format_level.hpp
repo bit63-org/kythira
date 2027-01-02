@@ -136,6 +136,13 @@ inline constexpr std::uint16_t k_redis_database_level = 15;
 /// 340-369). A replica below it could not hold a document.
 inline constexpr std::uint16_t k_redis_json_level = 16;
 
+/// The level the probabilistic types need (task 50): Bloom and cuckoo
+/// filters, count-min sketches, top-k and t-digests as values in
+/// snapshots, engine rows and `KYTHIRA.INSTALL`, and their `exec`
+/// records (registry ids 370-421). One level for all five, as one
+/// module (RedisBloom) brings them to Redis.
+inline constexpr std::uint16_t k_redis_probabilistic_level = 17;
+
 /// The newest Redis format level this binary reads and writes. Level 4
 /// (redis-general-data-types task 23) adds the catalog group; it changes no
 /// data group's records. Level 5 (task 26) adds the `script` record, so a
@@ -145,12 +152,12 @@ inline constexpr std::uint16_t k_redis_json_level = 16;
 /// sorted sets, level 9 streams, level 10 their consumer groups, level
 /// 11 the bit commands, level 12 `SORT … STORE`, level 13 hash field
 /// deadlines, level 14 the `noeviction` budget, level 15 databases
-/// 1-15 and level 16 JSON. Levels
+/// 1-15, level 16 JSON and level 17 the probabilistic types. Levels
 /// are one line, so a build without Lua stops at 4 for them too: its
 /// inbound replication goes unfenced, its snapshots write every version
 /// whole, and it has no sorted sets or streams.
 inline constexpr std::uint16_t k_redis_format_level =
-    k_redis_has_scripting ? k_redis_json_level : 4;
+    k_redis_has_scripting ? k_redis_probabilistic_level : 4;
 
 /// The newest version byte of a data group's log record this build decodes.
 /// A record's version byte is the level it needs. Levels 4 (the catalog
@@ -252,6 +259,14 @@ inline auto require_redis_record_level(std::span<const std::byte> record) -> voi
 /// redis_commands.yaml).
 [[nodiscard]] constexpr auto redis_command_needs_json_level(std::uint16_t id) noexcept -> bool {
     return id >= 340 && id <= 369;
+}
+
+/// Whether an `exec` record of command `id` is a probabilistic type's, so
+/// needs `k_redis_probabilistic_level` (registry ids 370-421: the bloom,
+/// cuckoo, cms, topk and tdigest groups of redis_commands.yaml).
+[[nodiscard]] constexpr auto redis_command_needs_probabilistic_level(std::uint16_t id) noexcept
+    -> bool {
+    return id >= 370 && id <= 421;
 }
 
 /// Whether an `exec` record of command `id` can make or change a stream,
@@ -436,6 +451,12 @@ auto apply_redis_v3_common(SM& sm, const redis_kv_v3_command& record)
         exec != nullptr && sm.format_level() < k_redis_json_level &&
         (redis_command_needs_json_level(exec->_command_id) ||
          redis_exec_installs_type(exec->_command_id, exec->_args, "json"))) {
+        return redis_v3_apply_status::refused_before_gate;
+    }
+    if (const auto* exec = std::get_if<redis_kv_exec_command>(&record);
+        exec != nullptr && sm.format_level() < k_redis_probabilistic_level &&
+        (redis_command_needs_probabilistic_level(exec->_command_id) ||
+         redis_exec_installs_type(exec->_command_id, exec->_args, "bloom"))) {
         return redis_v3_apply_status::refused_before_gate;
     }
     if (const auto* exec = std::get_if<redis_kv_exec_command>(&record);

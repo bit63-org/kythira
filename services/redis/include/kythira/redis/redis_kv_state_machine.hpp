@@ -30,6 +30,7 @@
 #include <kythira/redis/redis_expiry_exec.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_hash_exec.hpp>
+#include <kythira/redis/redis_bloom.hpp>
 #include <kythira/redis/redis_json.hpp>
 #include <kythira/redis/redis_exec_appliers.hpp>
 #include <kythira/redis/redis_script_exec.hpp>
@@ -98,6 +99,9 @@ struct redis_kv_value_entry {
     /// The document when `_type` is `json` (task 49): immutable nodes,
     /// shared between versions but for the path a write copied.
     redis_json::node _json;
+    /// The filter chain when `_type` is `bloom` (task 50): its bit pages
+    /// shared between versions but for those a write touched.
+    std::shared_ptr<const redis_bloom::chain> _bloom;
 };
 
 /// The bytes an entry counts for size accounting (key excluded).
@@ -115,6 +119,8 @@ struct redis_kv_value_entry {
             return e._stream ? e._stream->bytes() : 0;
         case redis_value_type::json:
             return e._json ? redis_json::bytes_of(*e._json) : 0;
+        case redis_value_type::bloom:
+            return e._bloom ? e._bloom->bytes() : 0;
         default:
             return e._value.size();
     }
@@ -217,6 +223,12 @@ template<typename Chunk, typename Bytes>
             }
             return redis_json::unshared_bytes(*older._json,
                                               same_type ? newer->_json.get() : nullptr);
+        case redis_value_type::bloom:
+            if (!older._bloom) {
+                return 0;
+            }
+            return older._bloom->unshared_bytes(same_type && newer->_bloom ? newer->_bloom.get()
+                                                                           : nullptr);
         default:
             return older._value.size();
     }
@@ -385,6 +397,16 @@ inline auto put_collection_body(std::vector<std::byte>& out, const redis_kv_valu
             put_text(bytes);
             break;
         }
+        case redis_value_type::bloom: {
+            // The chain's binary form (redis_bloom::chain::encode): its
+            // SCANDUMP header, then every filter's bits.
+            const auto bytes = e._bloom->encode();
+            if (bytes.size() > 0xFFFFFFFFULL) {
+                throw redis_kv_codec_error("a Bloom filter too large for a state blob");
+            }
+            put_text(bytes);
+            break;
+        }
         default:
             throw redis_kv_codec_error("a value type this build cannot store");
     }
@@ -497,6 +519,15 @@ inline auto read_collection_body(reader& in, std::uint8_t tag, redis_kv_value_en
             }
             e._type = redis_value_type::json;
             e._json = std::move(doc);
+            return;
+        }
+        case redis_value_type::bloom: {
+            auto c = redis_bloom::chain::decode(in.string(in.u32()));
+            if (!c) {
+                throw redis_kv_codec_error("a malformed Bloom filter in a state blob");
+            }
+            e._type = redis_value_type::bloom;
+            e._bloom = std::make_shared<const redis_bloom::chain>(std::move(*c));
             return;
         }
         default:

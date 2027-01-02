@@ -897,6 +897,7 @@ destination first), which cluster clients ask before
 | bitmap | ‡ `SETBIT` `GETBIT` `BITCOUNT` `BITPOS` `BITOP` `BITFIELD` `BITFIELD_RO` (at format level 11) |
 | hyperloglog | ‡ `PFADD` `PFCOUNT` `PFMERGE` (at format level 11) |
 | json | ‡ `JSON.SET` `JSON.GET` `JSON.MGET` `JSON.MSET` `JSON.DEL` `JSON.FORGET` `JSON.TYPE` `JSON.NUMINCRBY` `JSON.NUMMULTBY` `JSON.STRAPPEND` `JSON.STRLEN` `JSON.ARRAPPEND` `JSON.ARRINDEX` `JSON.ARRINSERT` `JSON.ARRLEN` `JSON.ARRPOP` `JSON.ARRTRIM` `JSON.OBJKEYS` `JSON.OBJLEN` `JSON.CLEAR` `JSON.TOGGLE` `JSON.MERGE` `JSON.RESP` `JSON.DEBUG` (at format level 16, with `CONFIG_REDIS_GATEWAY_JSON`; *JSON*) |
+| bloom | ‡ `BF.RESERVE` `BF.ADD` `BF.MADD` `BF.INSERT` `BF.EXISTS` `BF.MEXISTS` `BF.INFO` `BF.CARD` `BF.DEBUG` `BF.SCANDUMP` `BF.LOADCHUNK` (at format level 17, with `CONFIG_REDIS_GATEWAY_PROBABILISTIC`; *Probabilistic types*) |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `CONFIG` `DBSIZE` `INFO` `TIME` `LOLWUT` `WAITAOF` `MEMORY` (`USAGE`, `STATS`, `DOCTOR`, `MALLOC-STATS`, `PURGE`), and † `FLUSHDB` `FLUSHALL` `SLOWLOG` `LATENCY` |
@@ -1703,6 +1704,60 @@ them too and hear RESP2, as a module command answers a script that has
 not asked for RESP3; a script's JSON call is gated by the group's format
 level alone, so a build with JSON off still runs one that a build with
 it on sent.
+
+## Probabilistic types
+
+A build with `CONFIG_REDIS_GATEWAY_PROBABILISTIC=y` (the default) serves
+the types of Redis 8's bundled RedisBloom module (Requirement 48.2 of
+`.kiro/specs/redis-general-data-types/`, task 50), answering as RedisBloom
+8.0 does. Each is a value type of its own, needing format level 17
+(`KYTHIRA.FORMAT UPGRADE 17`, one level for all five); below it the
+commands answer the format refusal, and a replica below it refuses the
+records. Off in the build, they answer `unknown command`. The commands
+carry the module's `COMMAND INFO` (flag `module`, key spec `RW ACCESS
+UPDATE`, so each needs read and write access to its key) and `COMMAND
+DOCS` (module `bf`), and the ACL categories `@bloom`, `@cuckoo`, `@cms`,
+`@topk` and `@tdigest`.
+
+### Bloom filters
+
+| Command | Notes |
+|---|---|
+| `BF.RESERVE key error capacity [EXPANSION n] [NONSCALING]` | `EXPANSION 0` makes a filter that does not scale |
+| `BF.ADD key item`, `BF.MADD key item ...` | a new key gets error 0.01, capacity 100, expansion 2 |
+| `BF.INSERT key [CAPACITY n] [ERROR e] [EXPANSION n] [NOCREATE] [NONSCALING] ITEMS item ...` | creation options are ignored for a key that exists |
+| `BF.EXISTS key item`, `BF.MEXISTS key item ...` | 0 for a key of another type, as the module |
+| `BF.INFO key [CAPACITY\|SIZE\|FILTERS\|ITEMS\|EXPANSION]`, `BF.CARD key`, `BF.DEBUG key` | `Size` is the module's count: 32 + 64 a filter + the bits |
+| `BF.SCANDUMP key cursor`, `BF.LOADCHUNK key cursor data` | the module's header and chunks, so a filter copies between Kythira and Redis 8 either way |
+
+A filter is a chain, as in RedisBloom: the same MurmurHash64A double
+hashing, the same bits for every item, and a new filter of `expansion`
+times the capacity at half the error rate when the newest is full. The
+module's quirks are kept: `BF.RESERVE` finds `EXPANSION` and `NONSCALING`
+anywhere among its words (a key named `nonscaling` makes a filter that
+does not scale) and ignores words it does not know; an error rate above
+0.25 is taken as 0.25; `BF.MADD` and `BF.INSERT` stop at the first item a
+full, non-scaling filter refuses; `BF.INSERT`'s option errors and
+`BF.SCANDUMP`'s cursor error have no `ERR` prefix. RESP3 answers booleans
+and `BF.INFO` a map. `services/redis/tests/golden/redis/bloom_vectors.txt`
+holds Redis 8.0.6's answers to 9,613 seeded calls in RESP2 and RESP3,
+each write followed by the key's `BF.DEBUG` and first chunk of bits, and
+filters copied between keys through `SCANDUMP` and `LOADCHUNK`, which the
+unit tests replay (`services/redis/tools/generate_bloom_vectors.py`
+records them again).
+
+- A filter's bits are held in 4 KiB pages shared between versions: an
+  add copies the few pages its bits fall in, so the MVCC store and
+  snapshots keep one copy of the rest. The collection byte limit counts
+  the module's `Size` and is checked before a filter is made, grown or
+  loaded, so a refused size allocates nothing (`ERR collection exceeds
+  the configured maximum of N bytes`). The disk store rewrites a filter's
+  one row on each change.
+- Writes keep the key's deadline. Outside the user's mutable prefixes a
+  write may create a filter but not change one.
+- `TYPE` answers `MBbloom--` and `OBJECT ENCODING` `raw`; `COPY`,
+  `RENAME`, migrations and snapshots carry filters. `DUMP`, `MULTI` and
+  scripts follow in task 50's last part.
 
 ## Serialization and key migration
 

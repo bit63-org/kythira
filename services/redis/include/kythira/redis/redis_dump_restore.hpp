@@ -382,6 +382,11 @@ template<typename Entry>
                 return rdb_value::make_json(redis_json::to_text(*e._json));
             }
             break;
+        case redis_value_type::bloom:
+            // RedisBloom's MBbloom-- encoding comes with task 50's fifth
+            // part; until then DUMP and the RDB writers refuse it.
+            throw rdb_error(rdb_error_kind::unsupported_type, 0,
+                            "Bloom filters have no RDB encoding in this build yet");
     }
     return rdb_value::make_string(std::string(string_bytes));
 }

@@ -107,6 +107,11 @@ if(TARGET kythira_redis_lua)
     kythira_redis_test(redis_json_unit_test redis_json_unit_test.cpp)
     target_compile_definitions(redis_json_unit_test PRIVATE
         KYTHIRA_REDIS_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden/redis")
+    # Task 50: Bloom filters, at format level 17, against Redis 8's answers
+    # (tools/generate_bloom_vectors.py).
+    kythira_redis_test(redis_bloom_unit_test redis_bloom_unit_test.cpp)
+    target_compile_definitions(redis_bloom_unit_test PRIVATE
+        KYTHIRA_REDIS_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden/redis")
 endif()
 # Task 42: LCS, answer for answer with Redis 7.4 (tools/generate_lcs_vectors.py).
 kythira_redis_test(redis_lcs_unit_test redis_lcs_unit_test.cpp)

@@ -69,6 +69,12 @@ inline constexpr std::uint32_t stream = 1U << 17U;
 inline constexpr std::uint32_t bitmap = 1U << 18U;
 inline constexpr std::uint32_t hyperloglog = 1U << 19U;
 inline constexpr std::uint32_t json = 1U << 20U;
+// The RedisBloom types' categories (task 50).
+inline constexpr std::uint32_t bloom = 1U << 21U;
+inline constexpr std::uint32_t cuckoo = 1U << 22U;
+inline constexpr std::uint32_t cms = 1U << 23U;
+inline constexpr std::uint32_t topk = 1U << 24U;
+inline constexpr std::uint32_t tdigest = 1U << 25U;
 }  // namespace redis_acl_category
 
 /// How a command reaches data (the design's command tables).
@@ -115,6 +121,13 @@ struct redis_command_info {
     /// (`request_policy:multi_shard response_policy:agg_sum`); empty for none.
     std::string_view tips;
 };
+
+/// Whether `group` is one of the probabilistic types RedisBloom brings
+/// (task 50): `bloom`, `cuckoo`, `cms`, `topk` or `tdigest`.
+[[nodiscard]] constexpr auto redis_probabilistic_group(std::string_view group) noexcept -> bool {
+    return group == "bloom" || group == "cuckoo" || group == "cms" || group == "topk" ||
+           group == "tdigest";
+}
 
 /// A command removed after its id was issued. Its id stays taken, so an old
 /// log record naming it is recognised and refused rather than applied as

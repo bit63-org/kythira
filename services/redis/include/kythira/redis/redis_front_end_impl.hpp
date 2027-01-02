@@ -18,6 +18,7 @@
 #include <kythira/redis/redis_geo.hpp>
 #include <kythira/redis/redis_info_fields.hpp>
 #include <kythira/redis/redis_cluster.hpp>
+#include <kythira/redis/redis_bloom_exec.hpp>
 #include <kythira/redis/redis_json_exec.hpp>
 #include <kythira/redis/redis_keyspace_move.hpp>
 #include <kythira/redis/redis_keyspace_plan.hpp>
@@ -1934,6 +1935,11 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         return handle_json(s, *info, cmd);
     }
     if (const auto* info = find_redis_command(upper);
+        info != nullptr && redis_probabilistic_group(info->group) && _config._probabilistic &&
+        info->status == redis_command_status::shipped) {
+        return handle_probabilistic(s, *info, cmd);
+    }
+    if (const auto* info = find_redis_command(upper);
         info != nullptr && info->group == "stream" &&
         info->status == redis_command_status::shipped) {
         const auto argc = static_cast<std::ptrdiff_t>(cmd._argv.size());
@@ -2896,10 +2902,11 @@ auto redis_front_end<Host, Logger, Metrics>::handle_command(session& s, const re
             "movablekeys", "allow_busy", "no_multi",     "blocking"};
         // Redis lists a command's categories in its own category order
         // (the order of ACL CAT), not this registry's bit order.
-        static constexpr std::array<std::string_view, 21> category_names = {
+        static constexpr std::array<std::string_view, 26> category_names = {
             "keyspace", "read",   "write",       "set",       "sortedset",  "list",        "hash",
             "string",   "bitmap", "hyperloglog", "geo",       "stream",     "pubsub",      "admin",
-            "fast",     "slow",   "blocking",    "dangerous", "connection", "transaction", "json"};
+            "fast",     "slow",   "blocking",    "dangerous", "connection", "transaction", "bloom",
+            "cuckoo",   "cms",    "topk",        "tdigest",   "json"};
         std::vector<std::string> flags;
         for (std::size_t i = 0; i < flag_names.size(); ++i) {
             if ((c.flags & (1U << i)) != 0U) {
@@ -2956,9 +2963,10 @@ auto redis_front_end<Host, Logger, Metrics>::handle_command(session& s, const re
     };
     const auto docs = [&](const redis_command_info& c) {
         // A module command's documentation is its module's (RedisJSON's
-        // is `ReJSON`).
+        // is `ReJSON`, RedisBloom's five types' `bf`).
         if ((c.flags & redis_command_flag::module) != 0U) {
-            return w.map({{"group", w.bulk("module")}, {"module", w.bulk("ReJSON")}});
+            return w.map({{"group", w.bulk("module")},
+                          {"module", w.bulk(c.group == "json" ? "ReJSON" : "bf")}});
         }
         return w.map({{"since", w.bulk(c.since)}, {"group", w.bulk(c.group)}});
     };
@@ -4431,7 +4439,8 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
         (info->group == "string" || info->group == "generic" || info->group == "hash" ||
          info->group == "set" || info->group == "list" || info->group == "sortedset" ||
          info->group == "geo" || info->group == "stream" || info->group == "bitmap" ||
-         info->group == "hyperloglog" || info->group == "json");
+         info->group == "hyperloglog" || info->group == "json" ||
+         redis_probabilistic_group(info->group));
     // A script runs against the transaction's view at EXEC (task 26).
     const bool script = info != nullptr && _config._scripting && k_redis_has_scripting &&
                         !k_string_only_store &&
@@ -9678,6 +9687,73 @@ auto redis_front_end<Host, Logger, Metrics>::handle_json(session& s, const redis
             return *text;
         }
         return render_redis_reply(shaped(id, std::get<redis_reply>(std::move(got)), version),
+                                  version);
+    } else {
+        return s._writer.error(std::string(k_redis_string_only_store_error));
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_probabilistic(session& s,
+                                                                  const redis_command_info& info,
+                                                                  const resp_command& cmd)
+    -> std::string {
+    const auto id = static_cast<redis_command_id>(info.id);
+    const auto& a = cmd._argv;
+    const auto version = s._writer.version();
+    const std::string upper(info.name);
+    // A reply from another node (RESP2) in the client's protocol.
+    const auto relayed = [&](std::string reply) -> std::string {
+        if (version < 3 || reply.starts_with('-')) {
+            return reply;
+        }
+        if (auto tree = parse_resp2_reply(reply)) {
+            return render_redis_reply(redis_bloom_cmd::from_resp2(id, a, std::move(*tree)),
+                                      version);
+        }
+        return reply;
+    };
+    // The module checks its words before the key is looked at.
+    if (auto refusal = redis_bloom_cmd::precheck(id, a)) {
+        return render_redis_reply(*refusal, version);
+    }
+    const auto& key = a[1];
+    if (auto e = authorize(s, upper, {key})) {
+        return *e;
+    }
+    if (auto refused = format_refusal(s, key, k_redis_probabilistic_level)) {
+        return *refused;
+    }
+    if (redis_bloom_detail::is_bloom_write(id)) {
+        auto built = redis_bloom_detail::write_args(id, a, _config._max_collection_bytes);
+        if (auto* refusal = std::get_if<redis_reply>(&built)) {
+            return render_redis_reply(*refusal, version);
+        }
+        return relayed(propose_exec(s, cmd, key, id,
+                                    std::get<std::vector<std::string>>(std::move(built)),
+                                    id != redis_command_id::bf_loadchunk));
+    }
+    auto r = read_local(s, key);
+    if (!r._error.empty()) {
+        if (r._forward_to) {
+            if (auto reply = forward(s, cmd, *r._forward_to, true)) {
+                return relayed(std::move(*reply));
+            }
+        }
+        return r._error;
+    }
+    if constexpr (requires(const entry_type& e) {
+                      e._value;
+                      e._expire_at_ms;
+                  }) {
+        // The handle keeps the entry and its immutable filter alive: the
+        // reply is built after the lock (Requirement 10.2).
+        const std::vector<std::string> args(a.begin() + 2, a.end());
+        auto reply = evaluate_redis_read(r._entry.get(), id, args, now_ms());
+        if (!reply) {
+            return s._writer.error("ERR unknown command id " + std::to_string(info.id));
+        }
+        return render_redis_reply(redis_bloom_cmd::shaped(id, a, std::move(*reply), version),
                                   version);
     } else {
         return s._writer.error(std::string(k_redis_string_only_store_error));

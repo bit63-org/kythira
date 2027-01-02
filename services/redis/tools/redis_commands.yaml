@@ -3277,4 +3277,576 @@ commands:
     path: R
     status: shipped
     task: 49
+  - name: BF.ADD
+    id: 370
+    group: bloom
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, bloom]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 50
+  - name: BF.CARD
+    id: 371
+    group: bloom
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module, fast]
+    acl: [read, fast, bloom]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 50
+  - name: BF.DEBUG
+    id: 372
+    group: bloom
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module, fast]
+    acl: [read, bloom]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 50
+  - name: BF.EXISTS
+    id: 373
+    group: bloom
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module, fast]
+    acl: [read, bloom]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 50
+  - name: BF.INFO
+    id: 374
+    group: bloom
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module, fast]
+    acl: [read, fast, bloom]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 50
+  - name: BF.INSERT
+    id: 375
+    group: bloom
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, bloom]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 50
+  - name: BF.LOADCHUNK
+    id: 376
+    group: bloom
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, bloom]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 50
+  - name: BF.MADD
+    id: 377
+    group: bloom
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, bloom]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 50
+  - name: BF.MEXISTS
+    id: 378
+    group: bloom
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module, fast]
+    acl: [read, bloom]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 50
+  - name: BF.RESERVE
+    id: 379
+    group: bloom
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, fast, bloom]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 50
+  - name: BF.SCANDUMP
+    id: 380
+    group: bloom
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module, fast]
+    acl: [read, bloom]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 50
+  - name: CF.ADD
+    id: 381
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, cuckoo]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: CF.ADDNX
+    id: 382
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, cuckoo]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: CF.COMPACT
+    id: 383
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module, fast]
+    acl: [read, cuckoo]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: CF.COUNT
+    id: 384
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module, fast]
+    acl: [read, cuckoo]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: CF.DEBUG
+    id: 385
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module, fast]
+    acl: [read, cuckoo]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: CF.DEL
+    id: 386
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [write, module, fast]
+    acl: [write, cuckoo]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: CF.EXISTS
+    id: 387
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module, fast]
+    acl: [read, cuckoo]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: CF.INFO
+    id: 388
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module, fast]
+    acl: [read, fast, cuckoo]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: CF.INSERT
+    id: 389
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, cuckoo]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: CF.INSERTNX
+    id: 390
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, cuckoo]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: CF.LOADCHUNK
+    id: 391
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, cuckoo]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: CF.MEXISTS
+    id: 392
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module, fast]
+    acl: [read, cuckoo]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: CF.RESERVE
+    id: 393
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, fast, cuckoo]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: CF.SCANDUMP
+    id: 394
+    group: cuckoo
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module, fast]
+    acl: [read, cuckoo]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: CMS.INCRBY
+    id: 395
+    group: cms
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, cms]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: CMS.INFO
+    id: 396
+    group: cms
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, fast, cms]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: CMS.INITBYDIM
+    id: 397
+    group: cms
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, fast, cms]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: CMS.INITBYPROB
+    id: 398
+    group: cms
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, fast, cms]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: CMS.MERGE
+    id: 399
+    group: cms
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, cms]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: CMS.QUERY
+    id: 400
+    group: cms
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, cms]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TOPK.ADD
+    id: 401
+    group: topk
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, topk]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: TOPK.COUNT
+    id: 402
+    group: topk
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, topk]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TOPK.INCRBY
+    id: 403
+    group: topk
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, topk]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: TOPK.INFO
+    id: 404
+    group: topk
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, fast, topk]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TOPK.LIST
+    id: 405
+    group: topk
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, topk]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TOPK.QUERY
+    id: 406
+    group: topk
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, topk]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TOPK.RESERVE
+    id: 407
+    group: topk
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, fast, topk]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: TDIGEST.ADD
+    id: 408
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, tdigest]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: TDIGEST.BYRANK
+    id: 409
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, fast, tdigest]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TDIGEST.BYREVRANK
+    id: 410
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, fast, tdigest]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TDIGEST.CDF
+    id: 411
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, fast, tdigest]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TDIGEST.CREATE
+    id: 412
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, fast, tdigest]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: TDIGEST.INFO
+    id: 413
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, fast, tdigest]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TDIGEST.MAX
+    id: 414
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, fast, tdigest]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TDIGEST.MERGE
+    id: 415
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, tdigest]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: TDIGEST.MIN
+    id: 416
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, fast, tdigest]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TDIGEST.QUANTILE
+    id: 417
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, fast, tdigest]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TDIGEST.RANK
+    id: 418
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, fast, tdigest]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TDIGEST.RESET
+    id: 419
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, fast, tdigest]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 50
+  - name: TDIGEST.REVRANK
+    id: 420
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, fast, tdigest]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
+  - name: TDIGEST.TRIMMED_MEAN
+    id: 421
+    group: tdigest
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, tdigest]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 50
 retired: []

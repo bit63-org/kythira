@@ -46,6 +46,7 @@
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
 #include <kythira/redis/redis_reply.hpp>
+#include <kythira/redis/redis_bloom.hpp>
 #include <kythira/redis/redis_json.hpp>
 #include <kythira/redis/redis_stream_exec.hpp>
 #include <kythira/redis/redis_string_exec.hpp>
@@ -163,6 +164,14 @@ template<typename Entry>
             if constexpr (requires { e._json; }) {
                 out[1] = "json";
                 out.push_back(redis_json::encode(*e._json));
+            }
+            break;
+        case redis_value_type::bloom:
+            // One element, the chain's binary form (task 50), under the
+            // type word `bloom` (TYPE's `MBbloom--` is RedisBloom's).
+            if constexpr (requires { e._bloom; }) {
+                out[1] = "bloom";
+                out.push_back(e._bloom->encode());
             }
             break;
     }
@@ -385,6 +394,20 @@ template<typename Entry, typename It>
             }
             e->_type = redis_value_type::json;
             e->_json = std::move(doc);
+        } else {
+            return nullptr;
+        }
+    } else if (type == "bloom") {
+        if constexpr (requires { e->_bloom; }) {
+            if (n != 1) {
+                return nullptr;
+            }
+            auto c = redis_bloom::chain::decode(*first);
+            if (!c) {
+                return nullptr;
+            }
+            e->_type = redis_value_type::bloom;
+            e->_bloom = std::make_shared<const redis_bloom::chain>(std::move(*c));
         } else {
             return nullptr;
         }
