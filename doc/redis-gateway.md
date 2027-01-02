@@ -2923,6 +2923,27 @@ policy and `OBJECT IDLETIME` is refused there, as in Redis.
   can pass `maxmemory` for a moment. Writes inside `MULTI`/`EXEC` across
   groups are not refused.
 
+### Persistence commands
+
+Durability is the Raft log (D21), so the persistence commands act on the
+groups rather than on a file: no `dump.rdb` or AOF file is written.
+
+- `SAVE` snapshots every replica of every group, on every node, and
+  compacts each log behind its snapshot, then answers `+OK` (`-ERR` if a
+  replica or a node failed to). `BGSAVE` does the same in the background
+  and answers `Background saving started`; `BGSAVE SCHEDULE` is
+  accepted, and queues a save behind a running `BGREWRITEAOF`.
+- `BGREWRITEAOF` is the same snapshot and compaction in the background,
+  reported under the AOF fields (`Background append only file rewriting
+  started`).
+- `LASTSAVE` answers the oldest of every replica's last snapshot time,
+  automatic snapshots included; a replica that has made none counts from
+  when its node started, as Redis counts from its start.
+- `INFO persistence` reports this node's replicas: `rdb_last_save_time`,
+  `rdb_bgsave_in_progress`, `rdb_saves`, `rdb_last_bgsave_status` and the
+  matching `aof_rewrite_*` fields. `SAVE` may not run inside `MULTI`;
+  `BGSAVE`, `BGREWRITEAOF` and `LASTSAVE` queue there.
+
 ### Client-side caching
 
 `CLIENT TRACKING on|off` with `REDIRECT`, `BCAST`, `PREFIX`, `OPTIN`,

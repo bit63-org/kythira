@@ -2265,6 +2265,29 @@ protected:
     /// Whether followers queue their reads for the leaders: cache hooks
     /// are set, or an eviction policy ranks keys (task 47).
     [[nodiscard]] auto sends_advisories() const -> bool;
+
+    // ── persistence commands (task 48, D21) ──
+    /// `SAVE`, `BGSAVE [SCHEDULE]`, `LASTSAVE`, `BGREWRITEAOF`: snapshots
+    /// and compaction of every group, on every node; no file is written.
+    auto handle_persistence(session& s, std::string_view upper, const resp_command& cmd)
+        -> std::string;
+    /// A snapshot (and compaction) of each replica this node holds; false
+    /// when one failed.
+    auto snapshot_local_groups() -> bool;
+    /// The oldest last-snapshot time of this node's replicas, ms since the
+    /// epoch; none when it holds no replica.
+    auto local_last_snapshot_ms() -> std::optional<std::int64_t>;
+    auto snapshot_everywhere() -> bool;
+    auto last_save_everywhere() -> std::int64_t;
+    enum class persist_job : std::uint8_t {
+        none,
+        save,
+        rdb,
+        aof
+    };
+    auto start_persist_job(persist_job kind) -> void;
+    /// Waits for a running BGSAVE or BGREWRITEAOF; none starts after.
+    auto stop_persistence() -> void;
     /// The write refusal for the shard owning `key`, if any.
     auto space_refusal(const std::string& key) -> std::optional<std::string>;
 
@@ -2500,6 +2523,18 @@ protected:
 
     /// Keys this node served as a follower, per shard, for its leader.
     std::map<group_id_type, std::set<std::string>> _remote_touches;
+
+    /// The persistence commands' state (task 48), under `_persist_mu`.
+    std::mutex _persist_mu;
+    persist_job _persist_running = persist_job::none;
+    bool _rdb_scheduled = false;
+    bool _aof_scheduled = false;
+    bool _rdb_last_ok = true;
+    bool _aof_last_ok = true;
+    bool _persist_stopping = false;
+    std::uint64_t _rdb_saves = 0;
+    std::uint64_t _aof_rewrites = 0;
+    std::thread _persist_thread;
 
     cache_hooks _cache_hooks;
 

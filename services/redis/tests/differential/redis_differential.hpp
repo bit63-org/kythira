@@ -840,6 +840,10 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"SHUTDOWN", "stops the server"},
         {"FAILOVER", "moves leaders; a reference server has no replicas"},
         {"DEBUG", "off on reference servers (enable-debug-command)"},
+        {"SAVE", "snapshots the groups (D21); a reference server writes a file"},
+        {"BGSAVE", "snapshots the groups (D21); a reference server writes a file"},
+        {"LASTSAVE", "a time; nondeterministic"},
+        {"BGREWRITEAOF", "compacts the groups (D21); a reference server writes a file"},
     };
     return table;
 }

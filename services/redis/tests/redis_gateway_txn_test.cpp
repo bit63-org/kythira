@@ -1642,4 +1642,12 @@ BOOST_AUTO_TEST_CASE(server_reads_queue_in_multi, *boost::unit_test::timeout(180
     BOOST_CHECK(r.call({"CONFIG", "SET", "maxmemory", "1"})
                     .starts_with("-ERR CONFIG is not supported inside MULTI"));
     BOOST_CHECK(r.call({"EXEC"}).starts_with("-EXECABORT"));
+    // Task 48: LASTSAVE and BGSAVE queue; SAVE may not (no_multi).
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"LASTSAVE"}), "+QUEUED\r\n");
+    BOOST_CHECK(r.call({"SAVE"}).starts_with("-ERR"));
+    BOOST_CHECK(r.call({"EXEC"}).starts_with("-EXECABORT"));
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"LASTSAVE"}), "+QUEUED\r\n");
+    BOOST_CHECK(r.call({"EXEC"}).starts_with("*1\r\n:"));
 }

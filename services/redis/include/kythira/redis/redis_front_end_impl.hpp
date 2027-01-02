@@ -1728,6 +1728,15 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         }
         return handle_latency(s, cmd);
     }
+    if (upper == "SAVE" || upper == "BGSAVE" || upper == "LASTSAVE" || upper == "BGREWRITEAOF") {
+        if (auto e = upper == "BGSAVE" ? arity(1, 2) : arity(1, 1)) {
+            return *e;
+        }
+        if (auto e = authorize(s, upper, {})) {
+            return *e;
+        }
+        return handle_persistence(s, upper, cmd);
+    }
     if (upper == "WAITAOF") {
         if (auto e = arity(4, 4)) {
             return *e;
@@ -2550,15 +2559,28 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
             << "used_memory_scripts_eval:" << _scripts_bytes << "\r\n";
     }
     if (wanted("persistence", true)) {
-        // Durability is the Raft log (D21): no save or rewrite ever runs
-        // in the background, so the fields keep their idle values.
+        // Durability is the Raft log (D21): a save is a snapshot of the
+        // groups, a rewrite their compaction (task 48), and the times are
+        // this node's replicas'.
         section("Persistence");
+        std::lock_guard lock(_persist_mu);
+        const auto local = local_last_snapshot_ms();
+        const auto last = local ? *local / 1000
+                                : std::chrono::duration_cast<std::chrono::seconds>(
+                                      _started_at_wall.time_since_epoch())
+                                      .count();
+        const auto ok = [](bool b) { return b ? "ok" : "err"; };
         out << "loading:0\r\n"
-            << "rdb_last_save_time:"
-            << std::chrono::duration_cast<std::chrono::seconds>(_started_at_wall.time_since_epoch())
-                   .count()
+            << "rdb_bgsave_in_progress:" << (_persist_running == persist_job::rdb ? 1 : 0) << "\r\n"
+            << "rdb_last_save_time:" << last << "\r\n"
+            << "rdb_last_bgsave_status:" << ok(_rdb_last_ok) << "\r\n"
+            << "rdb_saves:" << _rdb_saves << "\r\n"
+            << "aof_enabled:0\r\n"
+            << "aof_rewrite_in_progress:" << (_persist_running == persist_job::aof ? 1 : 0)
             << "\r\n"
-            << "aof_enabled:0\r\n";
+            << "aof_rewrite_scheduled:" << (_aof_scheduled ? 1 : 0) << "\r\n"
+            << "aof_last_bgrewrite_status:" << ok(_aof_last_ok) << "\r\n"
+            << "aof_rewrites:" << _aof_rewrites << "\r\n";
     }
     if (wanted("stats", true)) {
         section("Stats");
@@ -4277,7 +4299,8 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
     const bool keyless =
         info != nullptr && !k_string_only_store &&
         (upper == "PING" || upper == "ECHO" || upper == "MONITOR" || upper == "INFO" ||
-         upper == "TIME" || upper == "COMMAND" || upper == "LOLWUT" || config_get);
+         upper == "TIME" || upper == "COMMAND" || upper == "LOLWUT" || upper == "LASTSAVE" ||
+         upper == "BGSAVE" || upper == "BGREWRITEAOF" || config_get);
     const bool queueable =
         script || keyless ||
         (keyed_group && serves(info) && (info->flags & redis_command_flag::no_multi) == 0 &&
@@ -6026,6 +6049,203 @@ auto redis_front_end<Host, Logger, Metrics>::space_refusal(const std::string& ke
         return std::nullopt;
     }
     return _cache_hooks._write_refusal(desc->group_id(), desc->voters());
+}
+
+// ── persistence commands (redis-general-data-types task 48, D21) ─────────
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::snapshot_local_groups() -> bool {
+    if (!data().running()) {
+        return true;  // nothing held here
+    }
+    bool ok = true;
+    for (const auto& group : data().local_groups()) {
+        auto* node = data().local_replica(group);
+        if (node == nullptr) {
+            continue;
+        }
+        try {
+            node->create_snapshot();
+        } catch (const std::exception& e) {
+            ok = false;
+            _logger.log(log_level::warning, "redis gateway: snapshot for SAVE failed",
+                        {{"group", std::to_string(group)}, {"error", e.what()}});
+        }
+    }
+    return ok;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::local_last_snapshot_ms()
+    -> std::optional<std::int64_t> {
+    if (!data().running()) {
+        return std::nullopt;
+    }
+    std::optional<std::int64_t> oldest;
+    for (const auto& group : data().local_groups()) {
+        auto* node = data().local_replica(group);
+        if (node == nullptr) {
+            continue;
+        }
+        const auto t = node->last_snapshot_unix_ms();
+        oldest = oldest ? std::min(*oldest, t) : t;
+    }
+    return oldest;
+}
+
+/// A snapshot of every group's replicas: this node's, then every peer's
+/// (`KYTHIRA.CLIENTS SNAPSHOT`). A peer that does not answer fails the
+/// save, as a replica left unsaved would.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::snapshot_everywhere() -> bool {
+    bool ok = snapshot_local_groups();
+    if (!can_call_peers()) {
+        return ok;
+    }
+    for (const auto& peer : pubsub_peers()) {
+        const auto r = exchange({"KYTHIRA.CLIENTS", "SNAPSHOT"}, peer, std::chrono::seconds{60});
+        if (r._kind != exchange_result::kind::answered || r._reply.rfind("+OK", 0) != 0) {
+            ok = false;
+            _logger.log(log_level::warning, "redis gateway: a peer's snapshot for SAVE failed",
+                        {{"peer", peer}});
+        }
+    }
+    return ok;
+}
+
+/// `LASTSAVE`: the oldest of every replica's last snapshot, in seconds.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::last_save_everywhere() -> std::int64_t {
+    auto oldest = local_last_snapshot_ms();
+    if (can_call_peers()) {
+        for (const auto& peer : pubsub_peers()) {
+            const auto r =
+                exchange({"KYTHIRA.CLIENTS", "LASTSAVE"}, peer, std::chrono::milliseconds{500});
+            if (r._kind != exchange_result::kind::answered) {
+                continue;
+            }
+            auto tree = parse_resp2_reply(r._reply);
+            if (tree && tree->_kind == redis_reply_kind::integer && tree->_integer >= 0) {
+                oldest = oldest ? std::min(*oldest, tree->_integer) : tree->_integer;
+            }
+        }
+    }
+    if (!oldest) {
+        return std::chrono::duration_cast<std::chrono::seconds>(_started_at_wall.time_since_epoch())
+            .count();
+    }
+    return *oldest / 1000;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_persistence(session& s, std::string_view upper,
+                                                                const resp_command& cmd)
+    -> std::string {
+    if (upper == "LASTSAVE") {
+        return s._writer.integer(last_save_everywhere());
+    }
+    std::unique_lock lock(_persist_mu);
+    if (upper == "SAVE") {
+        if (_persist_running != persist_job::none) {
+            return s._writer.error("ERR Background save already in progress");
+        }
+        // Held through the save, so a BGSAVE meanwhile waits for it, as
+        // Redis's main thread would not take one.
+        _persist_running = persist_job::save;
+        lock.unlock();
+        const bool ok = snapshot_everywhere();
+        lock.lock();
+        _persist_running = persist_job::none;
+        _rdb_last_ok = ok;
+        if (ok) {
+            ++_rdb_saves;
+        }
+        return ok ? s._writer.simple_string("OK") : s._writer.error("ERR");
+    }
+    if (upper == "BGSAVE") {
+        const bool schedule = cmd._argv.size() == 2;
+        if (schedule && resp_to_upper(cmd._argv[1]) != "SCHEDULE") {
+            return s._writer.error("ERR syntax error");
+        }
+        if (_persist_running == persist_job::rdb || _persist_running == persist_job::save) {
+            return s._writer.error("ERR Background save already in progress");
+        }
+        if (_persist_running == persist_job::aof) {
+            if (!schedule) {
+                return s._writer.error(
+                    "ERR Another child process is active (AOF?): can't BGSAVE right now. Use "
+                    "BGSAVE SCHEDULE in order to schedule a BGSAVE whenever possible.");
+            }
+            _rdb_scheduled = true;
+            return s._writer.simple_string("Background saving scheduled");
+        }
+        start_persist_job(persist_job::rdb);
+        return s._writer.simple_string("Background saving started");
+    }
+    // BGREWRITEAOF: compaction is what a snapshot does, so it is the same
+    // job under the AOF fields.
+    if (_persist_running == persist_job::aof) {
+        return s._writer.error("ERR Background append only file rewriting already in progress");
+    }
+    if (_persist_running != persist_job::none) {
+        _aof_scheduled = true;
+        return s._writer.simple_string("Background append only file rewriting scheduled");
+    }
+    start_persist_job(persist_job::aof);
+    return s._writer.simple_string("Background append only file rewriting started");
+}
+
+/// Runs `kind` on the persistence thread, then whatever was scheduled
+/// meanwhile. `_persist_mu` is held.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::start_persist_job(persist_job kind) -> void {
+    if (_persist_stopping) {
+        return;
+    }
+    if (_persist_thread.joinable()) {
+        _persist_thread.join();  // finished: nothing runs
+    }
+    _persist_running = kind;
+    _persist_thread = std::thread([this] {
+        std::unique_lock lock(_persist_mu);
+        while (_persist_running != persist_job::none) {
+            const auto kind = _persist_running;
+            lock.unlock();
+            const bool ok = snapshot_everywhere();
+            lock.lock();
+            if (kind == persist_job::rdb) {
+                _rdb_last_ok = ok;
+                _rdb_saves += ok ? 1 : 0;
+            } else {
+                _aof_last_ok = ok;
+                _aof_rewrites += ok ? 1 : 0;
+            }
+            _persist_running = persist_job::none;
+            if (_persist_stopping) {
+                break;
+            }
+            if (_rdb_scheduled) {
+                _rdb_scheduled = false;
+                _persist_running = persist_job::rdb;
+            } else if (_aof_scheduled) {
+                _aof_scheduled = false;
+                _persist_running = persist_job::aof;
+            }
+        }
+    });
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::stop_persistence() -> void {
+    std::thread t;
+    {
+        std::lock_guard lock(_persist_mu);
+        _persist_stopping = true;
+        t = std::move(_persist_thread);
+    }
+    if (t.joinable()) {
+        t.join();
+    }
 }
 
 template<typename Host, typename Logger, typename Metrics>

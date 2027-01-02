@@ -288,6 +288,8 @@ Commands server should ClientTracking ON/OFF
 Commands server should ClientTracking with BCAST and NOLOOP
 Commands server should reject invalid ClientTracking option combinations
 Commands keys should Object
+Commands server should LastSave
+Commands server should Save
 Commands server should ClientSetInfo
 Commands server should ConfigGet
 Commands server should ConfigResetStat

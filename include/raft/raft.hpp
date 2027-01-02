@@ -698,6 +698,13 @@ public:
     /// `shard_stats` reports it too.
     [[nodiscard]] auto last_applied_index() const -> log_index_type;
 
+    /// @brief When this node last made a snapshot (or compacted, for a
+    /// persistent state machine), in ms since the Unix epoch; its
+    /// construction time before any. Redis's `LASTSAVE` reports it.
+    [[nodiscard]] auto last_snapshot_unix_ms() const noexcept -> std::int64_t {
+        return _last_snapshot_unix_ms.load(std::memory_order_relaxed);
+    }
+
     /// @brief Where this replica's log, commit and apply stand, read under
     ///        one lock so the figures agree with each other.
     ///
@@ -1085,6 +1092,20 @@ private:
     // entries can be compacted: entries still waiting to commit would push
     // the count over the threshold with nothing a snapshot could remove.
     std::size_t _bytes_applied_since_snapshot{0};
+
+    // Wall-clock time (ms since the Unix epoch) of the last snapshot or
+    // compaction this node made, or of its construction before any: what
+    // Redis's LASTSAVE reports, as Redis reports its start before a save.
+    std::atomic<std::int64_t> _last_snapshot_unix_ms{
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count()};
+    auto note_snapshot_time() noexcept -> void {
+        _last_snapshot_unix_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::system_clock::now().time_since_epoch())
+                                         .count(),
+                                     std::memory_order_relaxed);
+    }
 
     // An automatic snapshot captured but not yet saved, for a state machine
     // that defers writes (kythira::deferred_snapshot_state_machine): saved
@@ -11931,6 +11952,7 @@ template<raft_types Types>
 auto node<Types>::create_snapshot_locked() -> void {
     if constexpr (k_persistent_state) {
         create_persistent_snapshot_locked();
+        note_snapshot_time();
         return;
     }
     _logger.info("Creating snapshot from current state machine state",
@@ -12081,6 +12103,7 @@ auto node<Types>::save_snapshot_and_compact(const snapshot_type& snap,
 
     // Trigger log compaction after successful snapshot creation
     compact_log();
+    note_snapshot_time();
 }
 
 template<raft_types Types>

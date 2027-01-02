@@ -2944,4 +2944,51 @@ commands:
     path: W
     status: internal
     task: 47
+  # Task 48 (D21): the persistence commands snapshot and compact the Raft
+  # groups; no dump.rdb or AOF file is written.
+  - name: SAVE
+    id: 326
+    group: server
+    since: 1.0.0
+    arity: 1
+    flags: [admin, noscript, no_multi]
+    acl: [admin, slow, dangerous]
+    keys: [0, 0, 0]
+    path: L
+    status: shipped
+    task: 48
+  - name: BGSAVE
+    id: 327
+    group: server
+    since: 1.0.0
+    arity: -1
+    flags: [admin, noscript]
+    acl: [admin, slow, dangerous]
+    keys: [0, 0, 0]
+    path: L
+    status: shipped
+    task: 48
+  - name: LASTSAVE
+    id: 328
+    group: server
+    since: 1.0.0
+    arity: 1
+    flags: [loading, stale, fast]
+    acl: [admin, fast, dangerous]
+    keys: [0, 0, 0]
+    path: L
+    tips: [nondeterministic_output]
+    status: shipped
+    task: 48
+  - name: BGREWRITEAOF
+    id: 329
+    group: server
+    since: 1.0.0
+    arity: 1
+    flags: [admin, noscript]
+    acl: [admin, slow, dangerous]
+    keys: [0, 0, 0]
+    path: L
+    status: shipped
+    task: 48
 retired: []

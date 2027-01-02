@@ -7011,6 +7011,73 @@ BOOST_AUTO_TEST_CASE(info_sections_and_slowlog, *boost::unit_test::timeout(180))
     BOOST_CHECK_EQUAL(ops.call({"SLOWLOG", "LEN"}), ":1\r\n");
 }
 
+// Task 48 (Requirement 47.1, D21): SAVE, BGSAVE, LASTSAVE and BGREWRITEAOF
+// snapshot and compact every group on every node; no file is written.
+BOOST_AUTO_TEST_CASE(persistence_commands_snapshot_the_groups, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level) {
+        return;
+    }
+    auto c = typed_cluster();
+    resp_client ops(c->port(2));
+    BOOST_REQUIRE_EQUAL(ops.auth("ops", "ops-secret"), "+OK\r\n");
+    resp_client farm(c->port(2));
+    BOOST_REQUIRE_EQUAL(farm.auth("farm", "farm-secret"), "+OK\r\n");
+    for (int i = 0; i < 20; ++i) {
+        BOOST_REQUIRE_EQUAL(ops.call({"SET", "k" + std::to_string(i), "v"}), "+OK\r\n");
+    }
+    const auto secs = [](const std::string& r) {
+        BOOST_REQUIRE_MESSAGE(r.starts_with(":"), r);
+        return std::stoll(r.substr(1));
+    };
+    const auto now = [] {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    };
+    // Before any save, LASTSAVE is the oldest replica's start.
+    const auto first = secs(ops.call({"LASTSAVE"}));
+    BOOST_CHECK_LE(first, now());
+    std::this_thread::sleep_for(std::chrono::milliseconds{1100});
+    const auto before = now();
+    BOOST_CHECK_EQUAL(ops.call({"SAVE"}), "+OK\r\n");
+    // Every replica on every node saved.
+    const auto saved = secs(ops.call({"LASTSAVE"}));
+    BOOST_CHECK_GE(saved, before);
+    BOOST_CHECK_GT(saved, first);
+    const auto info = [&] { return ops.call({"INFO", "persistence"}); };
+    BOOST_CHECK(info().find("rdb_saves:1\r\n") != std::string::npos);
+
+    const auto settled = [&](const std::string& field) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (info().find(field + "_in_progress:0\r\n") != std::string::npos) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+        return false;
+    };
+    BOOST_CHECK_EQUAL(ops.call({"BGSAVE"}), "+Background saving started\r\n");
+    BOOST_REQUIRE(settled("rdb_bgsave"));
+    BOOST_CHECK(info().find("rdb_saves:2\r\n") != std::string::npos);
+    BOOST_CHECK(info().find("rdb_last_bgsave_status:ok\r\n") != std::string::npos);
+    BOOST_CHECK_EQUAL(ops.call({"BGSAVE", "SCHEDULE"}), "+Background saving started\r\n");
+    BOOST_REQUIRE(settled("rdb_bgsave"));
+    BOOST_CHECK_EQUAL(ops.call({"BGSAVE", "NOW"}), "-ERR syntax error\r\n");
+    BOOST_CHECK(
+        ops.call({"BGSAVE", "SCHEDULE", "x"}).starts_with("-ERR wrong number of arguments"));
+    BOOST_CHECK_EQUAL(ops.call({"BGREWRITEAOF"}),
+                      "+Background append only file rewriting started\r\n");
+    BOOST_REQUIRE(settled("aof_rewrite"));
+    BOOST_CHECK(info().find("aof_rewrites:1\r\n") != std::string::npos);
+    BOOST_CHECK(ops.call({"SAVE", "x"}).starts_with("-ERR wrong number of arguments"));
+    // @admin and @dangerous, as in Redis.
+    BOOST_CHECK(farm.call({"SAVE"}).starts_with("-NOPERM"));
+    BOOST_CHECK(farm.call({"LASTSAVE"}).starts_with("-NOPERM"));
+    // The data is still there.
+    BOOST_CHECK_EQUAL(ops.call({"GET", "k7"}), "$1\r\nv\r\n");
+}
+
 // Task 45 (Requirement 45.6): TIME, LOLWUT, LATENCY, WAITAOF, MEMORY's
 // other subcommands and INFO's full sections.
 BOOST_AUTO_TEST_CASE(server_surface_commands, *boost::unit_test::timeout(180)) {

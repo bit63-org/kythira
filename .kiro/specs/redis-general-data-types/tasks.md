@@ -592,7 +592,7 @@ is extended as the rest land.
     documented (D20)
   - _Requirements: 46.1-46.6_
 
-- [ ] 48. Persistence commands
+- [x] 48. Persistence commands
   - `SAVE`, `BGSAVE`, `LASTSAVE`, `BGREWRITEAOF` mapped to snapshots and
     compaction (D21)
   - _Requirements: 47.1_

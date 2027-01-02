@@ -884,6 +884,8 @@ redis_gateway<Host, Logger, Metrics>::redis_gateway(Host& host, redis_acl& acl, 
 template<typename Host, typename Logger, typename Metrics>
 redis_gateway<Host, Logger, Metrics>::~redis_gateway() {
     stop();
+    // A BGSAVE from execute_for_test runs without start().
+    this->stop_persistence();
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -1108,6 +1110,7 @@ auto redis_gateway<Host, Logger, Metrics>::stop() -> void {
         _tracking_thread.join();
     }
     this->stop_tracking_sender();
+    this->stop_persistence();
     this->stop_migration_workers();
     this->stop_feed_streams();
     if constexpr (k_transactional) {
@@ -1985,6 +1988,16 @@ auto redis_gateway<Host, Logger, Metrics>::handle_internal_clients(session& s,
             tracking_deliver(&keys, 0);
         }
         return s._writer.simple_string("OK");
+    }
+    if (sub == "SNAPSHOT" && a.size() == 2) {
+        // Another gateway's SAVE, BGSAVE or BGREWRITEAOF (task 48).
+        return this->snapshot_local_groups() ? s._writer.simple_string("OK")
+                                             : s._writer.error("ERR snapshot failed");
+    }
+    if (sub == "LASTSAVE" && a.size() == 2) {
+        // Another gateway's LASTSAVE: ms, or -1 when this node holds no
+        // replica.
+        return s._writer.integer(this->local_last_snapshot_ms().value_or(-1));
     }
     if (sub == "MONITOR" && a.size() == 3) {
         // The caller's monitors' lines since its last call; the call keeps

@@ -844,6 +844,19 @@ once, so a follower's reads count at most one access per key per tick.
 NO-TOUCH` is a thread-local flag set for the duration of each command of
 such a connection, `TOUCH` excepted, which every statistics update checks.
 
+### Component 21a: Persistence commands
+
+As built (task 48): `SAVE`, `BGSAVE` and `BGREWRITEAOF` call each local
+replica's `create_snapshot()`, which snapshots and compacts the log (or,
+for a persistent store, compacts behind the durable index), on this node
+and, through `KYTHIRA.CLIENTS SNAPSHOT`, on every peer the pub/sub fan-out
+reaches (every gateway and every node holding a replica). The Raft node
+records the wall-clock time of each snapshot (`last_snapshot_unix_ms`,
+its construction time before any), and `LASTSAVE` is the minimum over
+every replica (`KYTHIRA.CLIENTS LASTSAVE`). One background job runs at a
+time per gateway, as Redis forks one child; `BGSAVE SCHEDULE` and a
+`BGREWRITEAOF` during a `BGSAVE` run after it.
+
 ### Component 21: Server surface
 
 `CONFIG` parameters live in a generated table
