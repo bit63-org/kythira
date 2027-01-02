@@ -83,6 +83,20 @@ jobs:
       # library, so there is no setup step.
       - name: Decision logic passes its tests
         run: python3 scripts/tests/test_cancel_stale_runs.py
+      # The rules that decide what to cancel are the default branch's, never
+      # a PR's. A pull_request run checks out the PR merged into its base,
+      # and a stacked PR's base is another PR's branch, so the checkout
+      # above can hold a canceller older than main's. That is how a stacked
+      # PR's run cancelled a started main run on 2027-01-01 with the rules
+      # #1468 had already replaced on main. The tests above still test the
+      # PR's own copy, so a change to the rules is checked before it merges.
+      - name: Checkout the default branch's canceller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: default-branch
+          persist-credentials: false
+          sparse-checkout: scripts
       - name: Cancel
         env:
           GH_TOKEN: ${{ github.token }}
@@ -93,7 +107,7 @@ jobs:
             apply=""
             echo "::notice::dry run; re-dispatch with 'apply' checked to cancel"
           fi
-          python3 scripts/cancel_stale_runs.py \
+          python3 default-branch/scripts/cancel_stale_runs.py \
             --repo "${{ github.repository }}" \
             --default-branch "${{ github.event.repository.default_branch }}" \
             --keep-workflow .github/workflows/cancel-stale-runs.yml \
