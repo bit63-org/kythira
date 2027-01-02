@@ -657,6 +657,9 @@ struct redis_redirect {
                            st._max_deleted_id.text()});
             break;
         }
+        case rdb_value_kind::json:
+            out.push_back({"JSON.SET", name, "$", value._string});
+            break;
     }
     return out;
 }

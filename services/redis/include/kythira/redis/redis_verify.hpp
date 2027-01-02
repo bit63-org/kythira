@@ -40,6 +40,7 @@
 /// reports the keys that changed between the two reads.
 
 #include <kythira/redis/redis_bulk_copy.hpp>
+#include <kythira/redis/redis_json.hpp>
 #include <kythira/redis/redis_rdb.hpp>
 
 #include <openssl/evp.h>
@@ -240,6 +241,13 @@ struct redis_verify_options {
                 }
             }
             break;
+        case rdb_value_kind::json: {
+            // The document as JSON text written anew, so spacing in the
+            // source's text does not count.
+            const auto parsed = redis_json::parse(v._string);
+            item(parsed._error ? v._string : redis_json::to_text(*parsed._value));
+            break;
+        }
     }
     std::array<unsigned char, 32> md{};
     unsigned int len = 0;

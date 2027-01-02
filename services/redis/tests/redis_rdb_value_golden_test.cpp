@@ -137,6 +137,11 @@ auto expected_kind(std::string_view key) -> std::optional<rdb_value_kind> {
     if (key == "st" || key == "st:empty") {
         return rdb_value_kind::stream;
     }
+    // Redis 8's JSON documents (task 49); the other modules' values stay
+    // refused.
+    if (key == "m:json") {
+        return rdb_value_kind::json;
+    }
     if (key.starts_with("m:")) {
         return std::nullopt;
     }
@@ -206,6 +211,9 @@ void check_known_value(const std::string& key, const rdb_value& v) {
     };
     if (const auto it = strings.find(key); it != strings.end()) {
         BOOST_TEST(v._string == it->second);
+    }
+    if (key == "m:json") {
+        BOOST_TEST(v._string == R"({"a":[1,2,{"b":"c"}],"n":null})");
     }
     if (key == "z:small") {
         BOOST_TEST((canonical(v)._scored == std::vector<rdb_zset_member>{
@@ -379,10 +387,11 @@ BOOST_AUTO_TEST_CASE(every_server_dump_decodes_to_the_generated_values) {
                 }
             }
             // 29 keys of the six kinds everywhere, plus hx:* where the server
-            // has field expiry.
+            // has field expiry and m:json where it has JSON (Redis 8).
             const bool field_ttls = name.starts_with("redis-7.4") || name.starts_with("redis-8") ||
                                     name == "valkey-9.0";
-            BOOST_TEST(decoded == (field_ttls ? 32U : 29U));
+            const bool json = name.starts_with("redis-8");
+            BOOST_TEST(decoded == (field_ttls ? 32U : 29U) + (json ? 1U : 0U));
         }
     }
 }

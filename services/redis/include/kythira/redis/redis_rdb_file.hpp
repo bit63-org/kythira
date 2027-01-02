@@ -426,6 +426,9 @@ inline constexpr std::array<rdb_target, 10> rdb_targets{{
     return module_id & 1023U;
 }
 
+/// RedisJSON 2.x's module id: `ReJSON-RL`, encoding version 3.
+inline constexpr std::uint64_t rdb_json_module_id = 0x45e25238df912c03ULL;
+
 // ---------------------------------------------------------------------------
 // Records
 // ---------------------------------------------------------------------------

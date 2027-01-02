@@ -3999,6 +3999,23 @@ BOOST_AUTO_TEST_CASE(json_commands, *boost::unit_test::timeout(180)) {
     BOOST_CHECK_EQUAL(call({"JSON.TOGGLE", "sccache/none", "$"}),
                       "-ERR could not perform this operation on a key that doesn't exist\r\n");
 
+    // DUMP and RESTORE carry a document as Redis 8 does (task 49c): this
+    // is Redis 8.0.6's DUMP of the document, and Kythira's is the same.
+    const std::string redis_dump(
+        "\x07\x81\x45\xe2\x52\x38\xdf\x91\x2c\x03\x05\x19"
+        R"({"n":7,"l":[1,2],"s":"x"})"
+        "\x00\x0c\x00\xc8\x33\x73\xa7\x89\x8a\x4f\x7a",
+        48);
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/jr", "0", redis_dump}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.GET", "sccache/jr", "$.l[1]"}), bulk("[2]"));
+    BOOST_CHECK_EQUAL(call({"TYPE", "sccache/jr"}), "+ReJSON-RL\r\n");
+    BOOST_CHECK_EQUAL(call({"DUMP", "sccache/jr"}), bulk(redis_dump));
+    BOOST_CHECK_EQUAL(call({"RESTORE", "a/jr", "0", redis_dump}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"DUMP", "a/jr"}), bulk(redis_dump));
+    auto broken = redis_dump;
+    broken[12] = '[';
+    BOOST_CHECK(call({"RESTORE", "a/jb", "0", broken}).starts_with("-ERR"));
+
     // The module's command metadata.
     BOOST_CHECK_EQUAL(
         call({"COMMAND", "INFO", "json.get"}),

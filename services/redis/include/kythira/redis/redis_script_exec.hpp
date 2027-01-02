@@ -46,6 +46,7 @@
 #include <kythira/redis/redis_exec_appliers.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_hyperloglog.hpp>
+#include <kythira/redis/redis_json_exec.hpp>
 #include <kythira/redis/redis_lcs.hpp>
 #include <kythira/redis/redis_sort.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
@@ -688,6 +689,11 @@ private:
                 }
                 return redis_reply::error(std::string(k_redis_script_not_allowed));
             case redis_command_path::fan_out:
+                // JSON.MGET reads declared keys, as MGET does.
+                if (info.group == "json") {
+                    break;
+                }
+                return redis_reply::error(std::string(k_redis_script_not_allowed));
             case redis_command_path::admin:
                 return redis_reply::error(std::string(k_redis_script_not_allowed));
             default:
@@ -717,6 +723,9 @@ private:
             return std::move(*r);
         }
         if (auto r = stream(info, a)) {
+            return std::move(*r);
+        }
+        if (auto r = json(info, a)) {
             return std::move(*r);
         }
         if (auto r = zset(info, a)) {
@@ -1354,6 +1363,51 @@ private:
             return read(id, a[1], args);
         }
         return redis_reply::error(std::string(k_redis_script_not_allowed));
+    }
+
+    /// JSON (task 49): the writes as the front end's records, the reads on
+    /// this group's documents, in RESP2's shapes, as a module command
+    /// answers a script that has not asked for RESP3. `nullopt` for a
+    /// command of another group.
+    auto json(const redis_command_info& info, std::span<const std::string> a)
+        -> std::optional<redis_reply> {
+        using namespace redis_json_detail;
+        if (info.group != "json") {
+            return std::nullopt;
+        }
+        const auto id = static_cast<redis_command_id>(info.id);
+        const std::vector<std::string> argv(a.begin(), a.end());
+        if (is_json_write(id)) {
+            auto built = write_args(id, argv, _env._max_collection_bytes);
+            if (auto* refusal = std::get_if<redis_reply>(&built)) {
+                return std::move(*refusal);
+            }
+            return exec(id, std::get<std::vector<std::string>>(std::move(built)));
+        }
+        if (auto refusal = read_precheck(id, argv, 2)) {
+            return refusal;
+        }
+        const auto keys = read_keys(id, argv);
+        if (id == redis_command_id::json_debug && keys.empty()) {
+            return redis_reply::array(
+                {redis_reply::bulk(std::string(redis_json_cmd::k_debug_help_memory)),
+                 redis_reply::bulk(std::string(redis_json_cmd::k_debug_help_help))});
+        }
+        if (id == redis_command_id::json_mget) {
+            const std::vector<std::string> path{argv.back()};
+            std::vector<redis_reply> out;
+            for (const auto key : keys) {
+                auto one = read(id, std::string(key), path);
+                if (one.is_error()) {
+                    return one;
+                }
+                out.push_back(std::move(one));
+            }
+            return redis_reply::array(std::move(out));
+        }
+        const bool debug = id == redis_command_id::json_debug;
+        const std::vector<std::string> args(argv.begin() + (debug ? 3 : 2), argv.end());
+        return read(id, argv[debug ? 2 : 1], args);
     }
 
     /// A consumer-group write's record arguments, or the reply that

@@ -4424,7 +4424,7 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
         (info->group == "string" || info->group == "generic" || info->group == "hash" ||
          info->group == "set" || info->group == "list" || info->group == "sortedset" ||
          info->group == "geo" || info->group == "stream" || info->group == "bitmap" ||
-         info->group == "hyperloglog");
+         info->group == "hyperloglog" || info->group == "json");
     // A script runs against the transaction's view at EXEC (task 26).
     const bool script = info != nullptr && _config._scripting && k_redis_has_scripting &&
                         !k_string_only_store &&
@@ -8702,6 +8702,16 @@ auto redis_front_end<Host, Logger, Metrics>::handle_restore(session& s, const re
             if (auto refused = format_refusal(s, key, k_redis_stream_group_level)) {
                 return *refused;
             }
+        }
+    }
+    // A JSON document at level 16, and only in a build that serves JSON:
+    // without the module Redis cannot read the value either.
+    if (value._type == "json") {
+        if (!_config._json) {
+            return s._writer.error("ERR Bad data format");
+        }
+        if (auto refused = format_refusal(s, key, k_redis_json_level)) {
+            return *refused;
         }
     }
     if (value._type == "string") {

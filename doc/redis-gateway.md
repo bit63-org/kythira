@@ -1683,8 +1683,21 @@ changed something raises `json.<command>` in the module class (`d`;
   here, since the hop between nodes speaks RESP2.
 - `JSON.DEBUG MEMORY` counts Kythira's own tree, so its numbers differ
   from the module's.
-- Not yet served (later parts of task 49): `DUMP`/`RESTORE` and RDB
-  files of documents (`DUMP` refuses them), `MULTI` and scripts.
+
+`DUMP` answers a document as Redis 8 does, byte for byte: RDB 12's
+module type under `ReJSON-RL` encoding version 3, holding the compact
+JSON text, so Redis 8 with its JSON module restores it, and `RESTORE`
+reads Redis 8's own. Imports (`KYTHIRA.LOAD`), key copies and `MIGRATE`
+carry documents the same way; a group below level 16 refuses them (`ERR
+JSON documents need format level 16`), and a build without JSON answers
+`RESTORE` of one with `ERR Bad data format`, as Redis without the module
+does. A payload of another module is refused by name. Inside `MULTI` the
+JSON commands queue and run against the transaction's view like the
+other typed commands, across groups as one transaction. Scripts call
+them too and hear RESP2, as a module command answers a script that has
+not asked for RESP3; a script's JSON call is gated by the group's format
+level alone, so a build with JSON off still runs one that a build with
+it on sent.
 
 ## Serialization and key migration
 

@@ -59,7 +59,9 @@
 /// (Redis's tombstones) are dropped; a type-15 stream gets the metadata
 /// Redis gives it on load (entries-added = length, first ID = first entry).
 ///
-/// A stream with consumer groups (task 40), module values (6, 7) and the
+/// A JSON document is RedisJSON's module value (7, module id `ReJSON-RL`
+/// encoding 3: one string field holding the JSON text); other module
+/// values (6, 7), RedisJSON's older encodings and the
 /// pre-release field-expiry hashes of the Redis 7.4 release candidates (22
 /// and 23 in `REDIS0012`) are refused as `unsupported_type` with the
 /// type's name: Kythira does not hold them yet, and a caller (an import
@@ -153,6 +155,7 @@ enum class rdb_value_kind : std::uint8_t {
     hash,
     zset,
     stream,
+    json,  ///< RedisJSON's `ReJSON-RL` module type (task 49)
 };
 
 [[nodiscard]] constexpr auto to_string(rdb_value_kind k) noexcept -> std::string_view {
@@ -169,6 +172,8 @@ enum class rdb_value_kind : std::uint8_t {
             return "zset";
         case rdb_value_kind::stream:
             return "stream";
+        case rdb_value_kind::json:
+            return "ReJSON-RL";
     }
     return "unknown";
 }
@@ -213,7 +218,8 @@ struct rdb_stream {
 /// string, `_elements` for a list (in order) or a set (in the order the
 /// server wrote, which carries no meaning), `_fields` for a hash (likewise),
 /// `_scored` for a sorted set (in (score, member) order, whatever order the
-/// server wrote), `_stream` for a stream.
+/// server wrote), `_stream` for a stream, `_string` for a JSON document
+/// (its JSON text, as the module saves it).
 struct rdb_value {
     rdb_value_kind _kind = rdb_value_kind::string;
     std::string _string;
@@ -252,6 +258,13 @@ struct rdb_value {
         return v;
     }
 
+    [[nodiscard]] static auto make_json(std::string text) -> rdb_value {
+        rdb_value v;
+        v._kind = rdb_value_kind::json;
+        v._string = std::move(text);
+        return v;
+    }
+
     [[nodiscard]] static auto make_stream(rdb_stream stream) -> rdb_value {
         rdb_value v;
         v._kind = rdb_value_kind::stream;
@@ -281,9 +294,12 @@ inline constexpr rdb_format rdb_dump_default_format{rdb_magic::redis, 11};
 
 /// The format `DUMP` answers for `value`: the default, or RDB 12 (Redis
 /// 7.4) for a hash with field expirations, which no older format holds
-/// (task 42). Valkey 9 holds them too, but under its own types.
+/// (task 42; Valkey 9 holds them too, but under its own types), and for a
+/// JSON document, which only Redis 8 (RDB 12, with its JSON module)
+/// reads, so the bytes are Redis 8's own.
 [[nodiscard]] inline auto rdb_dump_format_for(const rdb_value& value) noexcept -> rdb_format {
-    return value._kind == rdb_value_kind::hash && value.has_field_expiry()
+    return (value._kind == rdb_value_kind::hash && value.has_field_expiry()) ||
+                   value._kind == rdb_value_kind::json
                ? rdb_format{rdb_magic::redis, 12}
                : rdb_dump_default_format;
 }
@@ -1320,9 +1336,27 @@ struct rdb_value_limits {
         }
         read_stream_groups(c, payload.size(), max, type, st);
         v = rdb_value::make_stream(std::move(st));
-    } else if (type == module_2 || type == module_pre_ga ||
-               (!valkey &&
-                (type == redis_hash_metadata_pre_ga || type == redis_hash_listpack_ex_pre_ga))) {
+    } else if (type == module_2) {
+        // RedisJSON saves a document as one string field, its JSON text,
+        // under module id `ReJSON-RL` encoding version 3; every other
+        // module type (and RedisJSON's older encodings) is refused.
+        const auto id = c.length();
+        if (id != rdb_json_module_id) {
+            throw rdb_error(rdb_error_kind::unsupported_type, 0,
+                            "Kythira does not hold " + std::string(rdb_type_name(f, type)) +
+                                " values of module type " + rdb_module_type_name(id) +
+                                " (encoding version " +
+                                std::to_string(rdb_module_encoding_version(id)) + ")");
+        }
+        if (c.length() != rdb_module_opcode::string) {
+            corrupt("a ReJSON-RL value is one string field");
+        }
+        v = rdb_value::make_json(read_string(c, max));
+        if (c.length() != rdb_module_opcode::eof) {
+            corrupt("a ReJSON-RL value is one string field");
+        }
+    } else if (type == module_pre_ga || (!valkey && (type == redis_hash_metadata_pre_ga ||
+                                                     type == redis_hash_listpack_ex_pre_ga))) {
         refuse();
     }
     if (c.offset() != payload.size()) {
@@ -1760,6 +1794,15 @@ namespace rdb_value_detail {
         }
         case rdb_value_kind::stream:
             return encode_stream(value._stream, target, opt);
+        case rdb_value_kind::json:
+            // What RedisJSON's rdb_save writes: the document's JSON text
+            // as one string field.
+            out._type = rdb_type::module_2;
+            rdb_detail::put_length(out._payload, rdb_json_module_id);
+            rdb_detail::put_length(out._payload, rdb_module_opcode::string);
+            put(value._string);
+            rdb_detail::put_length(out._payload, rdb_module_opcode::eof);
+            return out;
     }
     corrupt("unknown value kind");
 }

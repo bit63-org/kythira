@@ -302,6 +302,20 @@ public:
                 item._elements = std::move(installed._elements);
                 break;
             }
+            case rdb_value_kind::json: {
+                // The module's JSON text, read as JSON.SET reads a value.
+                auto doc = redis_json_install_of(value._string);
+                if (auto* why = std::get_if<std::string>(&doc)) {
+                    refuse(db, item._key, redis_refusal::error, *why);
+                    after_refusal();
+                    return;
+                }
+                auto& installed = std::get<redis_restore_value>(doc);
+                item._type = "json";
+                bytes = installed._bytes;
+                item._elements = std::move(installed._elements);
+                break;
+            }
         }
         if (auto why = over_limit(item._type, count, bytes)) {
             refuse(db, item._key, redis_refusal::too_large, *why);
@@ -503,7 +517,8 @@ private:
             } else if (r._text == k_redis_load_zset_level_error ||
                        r._text == k_redis_load_hash_ttl_level_error ||
                        r._text == k_redis_load_stream_level_error ||
-                       r._text == k_redis_load_stream_group_level_error) {
+                       r._text == k_redis_load_stream_group_level_error ||
+                       r._text == k_redis_load_json_level_error) {
                 refuse(db, item._key, redis_refusal::unsupported, r._text);
             } else if (r._text.rfind("ERR value conflict", 0) == 0) {
                 refuse(db, item._key, redis_refusal::immutable, r._text);

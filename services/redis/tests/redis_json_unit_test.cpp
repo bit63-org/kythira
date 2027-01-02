@@ -15,6 +15,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/redis/redis_acl.hpp>
+#include <kythira/redis/redis_dump_restore.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_install_exec.hpp>
 #include <kythira/redis/redis_json.hpp>
@@ -450,4 +451,44 @@ BOOST_AUTO_TEST_CASE(json_writes_raise_module_events) {
     BOOST_CHECK(names(redis_command_id::json_toggle, {"k", "9", ".b"}, redis_reply::bulk("true")) ==
                 v{"json.toggle k"});
     BOOST_CHECK(names(redis_command_id::json_clear, {"k", "9"}, redis_reply::integer(0)).empty());
+}
+
+// Task 49c: DUMP writes a document as Redis 8 does (RDB 12, module type 7
+// under `ReJSON-RL` encoding 3, one string field of JSON text), and
+// RESTORE reads Redis 8's own dumps back. The payloads are Redis 8.0.6's
+// DUMP of each document.
+BOOST_AUTO_TEST_CASE(dump_and_restore_match_redis_8) {
+    const std::vector<std::pair<std::string, std::string>> cases{
+        {"1", "078145e25238df912c0305c001000c00222cd49b19246847"},
+        {R"("ab")", "078145e25238df912c03050422616222000c0097dbe8dea7348cd9"},
+        {R"({"a":[1,2.5,"x",null,true,false],"b":{}})",
+         "078145e25238df912c0305287b2261223a5b312c322e352c2278222c6e756c6c2c747275652c66616c73"
+         "655d2c2262223a7b7d7d000c002dc739ee1df8606f"},
+        {"18446744073709551615",
+         "078145e25238df912c0305143138343436373434303733373039353531363135000c00ebf913ea69393bd"
+         "3"},
+        {"-0.0", "078145e25238df912c0305042d302e30000c00034531c68a772913"},
+    };
+    for (const auto& [text, hex] : cases) {
+        const auto redis = unhex(hex);
+        const auto value = rdb_value::make_json(text);
+        BOOST_CHECK_EQUAL(printable(rdb_dump_value(value, rdb_dump_format_for(value))),
+                          printable(redis));
+        auto restored = redis_restore_payload(redis);
+        BOOST_REQUIRE(std::holds_alternative<redis_restore_value>(restored));
+        const auto& r = std::get<redis_restore_value>(restored);
+        BOOST_CHECK_EQUAL(r._type, "json");
+        BOOST_REQUIRE_EQUAL(r._elements.size(), 1U);
+        const auto doc = redis_json::decode(r._elements.front());
+        BOOST_REQUIRE(doc);
+        BOOST_CHECK_EQUAL(redis_json::to_text(*doc), text);
+    }
+    // Another module's value, and text that is not JSON, are refused.
+    auto other = rdb_dump_value(rdb_value::make_json("1"), {rdb_magic::redis, 12});
+    other[2] = static_cast<char>(other[2] ^ 0x10);
+    BOOST_CHECK(!std::holds_alternative<redis_restore_value>(redis_restore_payload(
+        rdb_dump_wrap(7, other.substr(1, other.size() - 11), {rdb_magic::redis, 12}))));
+    BOOST_CHECK(std::get<std::string>(redis_restore_payload(rdb_dump_value(
+                                          rdb_value::make_json("{"), {rdb_magic::redis, 12})))
+                    .starts_with("ERR Bad data format: EOF while parsing"));
 }

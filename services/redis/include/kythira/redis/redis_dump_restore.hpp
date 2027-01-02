@@ -24,6 +24,7 @@
 /// ignored: access statistics are leader-local and never replicated
 /// (Requirement 44.3), so a restored key starts fresh on its leader.
 
+#include <kythira/redis/redis_json.hpp>
 #include <kythira/redis/redis_rdb.hpp>
 #include <kythira/redis/redis_zset_exec.hpp>
 #include <kythira/redis/redis_value.hpp>
@@ -192,6 +193,22 @@ struct redis_restore_value {
     std::size_t _bytes = 0;  ///< as redis_value.hpp counts a collection's
 };
 
+/// A `ReJSON-RL` value's JSON text as `KYTHIRA.INSTALL` elements: the
+/// document read as `JSON.SET` reads a value, in the install record's
+/// binary form; the reason when it does not read.
+[[nodiscard]] inline auto redis_json_install_of(std::string_view text)
+    -> std::variant<redis_restore_value, std::string> {
+    auto parsed = redis_json::parse(text);
+    if (parsed._error) {
+        return "ERR Bad data format: " + parsed._error->text();
+    }
+    redis_restore_value out;
+    out._type = "json";
+    out._bytes = redis_json::bytes_of(*parsed._value);
+    out._elements.push_back(redis_json::encode(*parsed._value));
+    return out;
+}
+
 [[nodiscard]] inline auto redis_restore_value_of(rdb_value v)
     -> std::variant<redis_restore_value, std::string> {
     redis_restore_value out;
@@ -256,6 +273,8 @@ struct redis_restore_value {
             out._elements = std::move(installed._elements);
             return out;
         }
+        case rdb_value_kind::json:
+            return redis_json_install_of(v._string);
     }
     return std::string("ERR Bad data format");
 }
@@ -358,10 +377,11 @@ template<typename Entry>
             return rdb_value::make_stream(std::move(st));
         }
         case redis_value_type::json:
-            // The ReJSON-RL module type's encoding comes with task 49's
-            // third part; until then DUMP and the RDB writers refuse it.
-            throw rdb_error(rdb_error_kind::unsupported_type, 0,
-                            "JSON documents have no RDB encoding in this build yet");
+            // RedisJSON's own form: the document's compact JSON text.
+            if constexpr (requires { e._json; }) {
+                return rdb_value::make_json(redis_json::to_text(*e._json));
+            }
+            break;
     }
     return rdb_value::make_string(std::string(string_bytes));
 }

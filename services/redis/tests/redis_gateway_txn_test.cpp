@@ -1580,6 +1580,82 @@ BOOST_AUTO_TEST_CASE(hash_field_expiry_in_multi_across_groups, *boost::unit_test
 // MONITOR (task 45): a transaction on another gateway shows as Redis
 // shows it, MULTI, then each command as EXEC runs it, then EXEC; MONITOR
 // inside MULTI is refused by EXEC.
+// JSON (task 49c) in MULTI, across both groups as one transaction, and
+// in scripts, with Redis 8.0.6's replies (a script hears RESP2).
+BOOST_AUTO_TEST_CASE(json_in_multi_across_groups_and_in_scripts, *boost::unit_test::timeout(180)) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_json_level) {
+        return;
+    }
+    redis_gateway_config cfg;
+    cfg._immutable_values = false;
+    cfg._scripting = true;
+    cfg._json = true;
+    cluster c(cfg);
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    resp_client r(c.port(1));
+    BOOST_REQUIRE_EQUAL(r.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(r.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
+    const auto level = std::to_string(kythira::k_redis_format_level);
+    for (const auto& [group, key] : {std::pair<group_id_type, std::string>{1, "a/g"}, {2, "z/g"}}) {
+        resp_client peer(c.port(c.leader_of(group)));
+        BOOST_REQUIRE_EQUAL(peer.call({"AUTH", "kythira-internal", "internal-secret"}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(peer.call({"KYTHIRA.FORMAT", "GATE", level, key}), "+OK\r\n");
+    }
+    // The gate reaches this gateway's replicas when a read stops refusing.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    for (const std::string key : {"a/g", "z/g"}) {
+        while (r.call({"JSON.TYPE", key}) != "$-1\r\n" &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+    }
+
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    for (const std::vector<std::string>& queued :
+         {std::vector<std::string>{"JSON.SET", "a/j", "$", R"({"n":1,"l":[1]})"},
+          {"JSON.SET", "z/j", "$", R"({"n":2})"},
+          {"JSON.NUMINCRBY", "a/j", "$.n", "5"},
+          {"JSON.ARRAPPEND", "a/j", "$.l", "2"},
+          {"JSON.MGET", "a/j", "z/j", "$.n"},
+          {"JSON.TYPE", "z/j"},
+          {"JSON.DEL", "z/j", "$.n"},
+          {"JSON.GET", "z/j"}}) {
+        BOOST_CHECK_EQUAL(r.call(queued), "+QUEUED\r\n");
+    }
+    // The last member's delete leaves an empty object, so the key goes.
+    BOOST_CHECK_EQUAL(
+        r.call({"EXEC"}),
+        "*8\r\n+OK\r\n+OK\r\n$3\r\n[6]\r\n*1\r\n:2\r\n*2\r\n$3\r\n[6]\r\n$3\r\n[2]\r\n$6"
+        "\r\nobject\r\n:1\r\n$-1\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EXISTS", "z/j"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(r.call({"JSON.SET", "z/j", "$", R"({"m":1})"}), "+OK\r\n");
+
+    BOOST_CHECK_EQUAL(r.call({"EVAL",
+                              "redis.call('JSON.SET', KEYS[1], '$.s', '\"x\"') "
+                              "return redis.call('JSON.GET', KEYS[1])",
+                              "1", "a/j"}),
+                      "$25\r\n{\"n\":6,\"l\":[1,2],\"s\":\"x\"}\r\n");
+    BOOST_CHECK_EQUAL(
+        r.call({"EVAL", "return redis.call('JSON.ARRLEN', KEYS[1], '$.l')", "1", "a/j"}),
+        "*1\r\n:2\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EVAL", "return redis.call('JSON.TYPE', KEYS[1])", "1", "a/j"}),
+                      "$6\r\nobject\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EVAL", "return redis.call('JSON.MGET', KEYS[1], KEYS[2], '$.n')",
+                              "2", "a/j", "z/j"}),
+                      "*2\r\n$3\r\n[6]\r\n$2\r\n[]\r\n");
+    BOOST_CHECK_EQUAL(
+        r.call({"EVAL", "return redis.call('JSON.NUMINCRBY', KEYS[1], '.n', 1)", "1", "a/j"}),
+        "$1\r\n7\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EVAL", "return redis.call('JSON.DEBUG', 'HELP')", "0"}),
+                      "*2\r\n$42\r\nMEMORY <key> [path] - reports memory usage\r\n$34\r\nHELP    "
+                      "            - this message\r\n");
+    BOOST_CHECK(r.call({"EVAL", "return redis.call('JSON.SET', KEYS[1], '$', '{')", "1", "a/j"})
+                    .starts_with("-EOF while parsing an object at line 1 column 1"));
+    BOOST_CHECK(r.call({"EVAL_RO", "return redis.call('JSON.SET', KEYS[1], '$', '1')", "1", "a/j"})
+                    .starts_with("-ERR Write commands are not allowed from read-only scripts"));
+    BOOST_CHECK_EQUAL(r.call({"JSON.GET", "a/j"}), "$25\r\n{\"n\":7,\"l\":[1,2],\"s\":\"x\"}\r\n");
+}
+
 BOOST_AUTO_TEST_CASE(monitor_shows_a_transaction_as_exec_runs_it, *boost::unit_test::timeout(180)) {
     redis_gateway_config cfg;
     cfg._immutable_values = false;

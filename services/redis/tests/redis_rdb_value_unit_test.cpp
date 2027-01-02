@@ -438,9 +438,12 @@ BOOST_AUTO_TEST_CASE(duplicates_empties_and_trailing_bytes_are_refused) {
 }
 
 BOOST_AUTO_TEST_CASE(types_kythira_does_not_hold_are_refused_by_name) {
+    // A module value whose module id is not RedisJSON's `ReJSON-RL`.
+    std::string other;
+    rdb_detail::put_length(other, 0x2d0b2d0b0b0b0b0bULL);
     for (const std::uint8_t t : {rdb_type::module_2}) {
         try {
-            (void)rdb_decode_value(redis72, t, "");
+            (void)rdb_decode_value(redis72, t, other);
             BOOST_ERROR("decoded type " << int{t});
         } catch (const rdb_error& e) {
             BOOST_TEST((e.kind() == rdb_error_kind::unsupported_type));
