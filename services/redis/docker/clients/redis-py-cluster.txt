@@ -6,7 +6,8 @@
 # Requirement 36.2; run.sh's redis-py-cluster suite): the AWS interop
 # bundle runs them against the cluster-mode ElastiCache cache and MemoryDB.
 # redis-py turns on its cluster tests when INFO says cluster_enabled. Left
-# out: sorted set, geo and HyperLogLog tests (phase 3), and tests that
+# out: sorted set tests (shipped, but a new selection here is first checked
+# on a paid AWS run), geo and HyperLogLog tests (phase 3), and tests that
 # change topology, server configuration or other clients (CLUSTER
 # ADDSLOTS/FAILOVER/RESET, CONFIG SET, CLIENT KILL, DEBUG), which neither
 # AWS nor a shared cluster allows.

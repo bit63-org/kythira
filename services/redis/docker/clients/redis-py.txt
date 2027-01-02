@@ -9,6 +9,9 @@
 # shipped command but left out are listed at the end with the reason.
 
 tests/test_commands.py::TestRedisCommands::test_append
+tests/test_commands.py::TestRedisCommands::test_bzmpop
+tests/test_commands.py::TestRedisCommands::test_bzpopmax
+tests/test_commands.py::TestRedisCommands::test_bzpopmin
 tests/test_commands.py::TestRedisCommands::test_client_getname
 tests/test_commands.py::TestRedisCommands::test_client_id
 tests/test_commands.py::TestRedisCommands::test_client_kill_filter_by_maxage
@@ -163,8 +166,69 @@ tests/test_commands.py::TestRedisCommands::test_sunion
 tests/test_commands.py::TestRedisCommands::test_sunionstore
 tests/test_commands.py::TestRedisCommands::test_ttl
 tests/test_commands.py::TestRedisCommands::test_ttl_nokey
+tests/test_commands.py::TestRedisCommands::test_type
 tests/test_commands.py::TestRedisCommands::test_unlink
 tests/test_commands.py::TestRedisCommands::test_unlink_with_multiple_keys
+tests/test_commands.py::TestRedisCommands::test_zadd
+tests/test_commands.py::TestRedisCommands::test_zadd_ch
+tests/test_commands.py::TestRedisCommands::test_zadd_gt_lt
+tests/test_commands.py::TestRedisCommands::test_zadd_incr
+tests/test_commands.py::TestRedisCommands::test_zadd_incr_with_xx
+tests/test_commands.py::TestRedisCommands::test_zadd_nx
+tests/test_commands.py::TestRedisCommands::test_zadd_xx
+tests/test_commands.py::TestRedisCommands::test_zcard
+tests/test_commands.py::TestRedisCommands::test_zcount
+tests/test_commands.py::TestRedisCommands::test_zdiff
+tests/test_commands.py::TestRedisCommands::test_zdiffstore
+tests/test_commands.py::TestRedisCommands::test_zincrby
+tests/test_commands.py::TestRedisCommands::test_zinter
+tests/test_commands.py::TestRedisCommands::test_zinter_count
+tests/test_commands.py::TestRedisCommands::test_zintercard
+tests/test_commands.py::TestRedisCommands::test_zinterstore_count
+tests/test_commands.py::TestRedisCommands::test_zinterstore_count_with_weight
+tests/test_commands.py::TestRedisCommands::test_zinterstore_max
+tests/test_commands.py::TestRedisCommands::test_zinterstore_min
+tests/test_commands.py::TestRedisCommands::test_zinterstore_sum
+tests/test_commands.py::TestRedisCommands::test_zinterstore_with_weight
+tests/test_commands.py::TestRedisCommands::test_zlexcount
+tests/test_commands.py::TestRedisCommands::test_zmpop
+tests/test_commands.py::TestRedisCommands::test_zmscore
+tests/test_commands.py::TestRedisCommands::test_zpopmax
+tests/test_commands.py::TestRedisCommands::test_zpopmin
+tests/test_commands.py::TestRedisCommands::test_zrandemember
+tests/test_commands.py::TestRedisCommands::test_zrange
+tests/test_commands.py::TestRedisCommands::test_zrange_errors
+tests/test_commands.py::TestRedisCommands::test_zrange_params
+tests/test_commands.py::TestRedisCommands::test_zrange_score_cast_scientific_notation
+tests/test_commands.py::TestRedisCommands::test_zrangebylex
+tests/test_commands.py::TestRedisCommands::test_zrangebyscore
+tests/test_commands.py::TestRedisCommands::test_zrangebyscore_score_cast_scientific_notation
+tests/test_commands.py::TestRedisCommands::test_zrangestore
+tests/test_commands.py::TestRedisCommands::test_zrank
+tests/test_commands.py::TestRedisCommands::test_zrank_withscore
+tests/test_commands.py::TestRedisCommands::test_zrem
+tests/test_commands.py::TestRedisCommands::test_zrem_multiple_keys
+tests/test_commands.py::TestRedisCommands::test_zremrangebylex
+tests/test_commands.py::TestRedisCommands::test_zremrangebyrank
+tests/test_commands.py::TestRedisCommands::test_zremrangebyscore
+tests/test_commands.py::TestRedisCommands::test_zrevrange
+tests/test_commands.py::TestRedisCommands::test_zrevrangebylex
+tests/test_commands.py::TestRedisCommands::test_zrevrangebyscore
+tests/test_commands.py::TestRedisCommands::test_zrevrank
+tests/test_commands.py::TestRedisCommands::test_zrevrank_score_cast_scientific_notation
+tests/test_commands.py::TestRedisCommands::test_zrevrank_withscore
+tests/test_commands.py::TestRedisCommands::test_zscan
+tests/test_commands.py::TestRedisCommands::test_zscan_iter
+tests/test_commands.py::TestRedisCommands::test_zscan_score_cast_scientific_notation
+tests/test_commands.py::TestRedisCommands::test_zscore
+tests/test_commands.py::TestRedisCommands::test_zunion
+tests/test_commands.py::TestRedisCommands::test_zunion_count
+tests/test_commands.py::TestRedisCommands::test_zunionstore_count
+tests/test_commands.py::TestRedisCommands::test_zunionstore_count_with_weight
+tests/test_commands.py::TestRedisCommands::test_zunionstore_max
+tests/test_commands.py::TestRedisCommands::test_zunionstore_min
+tests/test_commands.py::TestRedisCommands::test_zunionstore_sum
+tests/test_commands.py::TestRedisCommands::test_zunionstore_with_weight
 tests/test_pipeline.py::TestPipeline::test_exec_error_in_no_transaction_pipeline
 tests/test_pipeline.py::TestPipeline::test_exec_error_in_no_transaction_pipeline_unicode_command
 tests/test_pipeline.py::TestPipeline::test_exec_error_in_pipeline_truncated
@@ -224,7 +288,6 @@ tests/test_pipeline.py::TestPipeline::test_watch_succeed
 # tests/test_commands.py::TestRedisCommands::test_select: Kythira has only database 0
 # tests/test_commands.py::TestRedisCommands::test_set_exat_timedelta: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
 # tests/test_commands.py::TestRedisCommands::test_set_pxat_timedelta: needs TIME, which phase 1 does not ship (redis-py reads the server clock)
-# tests/test_commands.py::TestRedisCommands::test_type: needs ZADD; sorted sets are not shipped
 # tests/test_pipeline.py::TestPipeline::test_watch_exec_no_unwatch: needs MONITOR, which Kythira does not offer
 # tests/test_pipeline.py::TestPipeline::test_watch_reset_unwatch: needs MONITOR, which Kythira does not offer
 # tests/test_commands.py::TestRedisCommands::test_slowlog_get: needs CONFIG GET/SET, which Kythira does not offer

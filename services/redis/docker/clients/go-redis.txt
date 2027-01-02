@@ -117,6 +117,67 @@ Commands sets should SRandMember and SRandMemberN
 Commands sets should SRem
 Commands sets should SUnion
 Commands sets should SUnionStore
+Commands sorted sets should BZPopMax
+Commands sorted sets should BZPopMax blocks
+Commands sorted sets should BZPopMax timeout
+Commands sorted sets should BZPopMin
+Commands sorted sets should BZPopMin blocks
+Commands sorted sets should BZPopMin timeout
+Commands sorted sets should ZAdd
+Commands sorted sets should ZAdd bytes
+Commands sorted sets should ZAddArgsGTAndLT
+Commands sorted sets should ZAddArgsLT
+Commands sorted sets should ZAddArgsGT
+Commands sorted sets should ZAddArgsNX
+Commands sorted sets should ZAddArgsXX
+Commands sorted sets should ZAddArgsCh
+Commands sorted sets should ZAddArgsNXCh
+Commands sorted sets should ZAddArgsXXCh
+Commands sorted sets should ZAddArgsIncr
+Commands sorted sets should ZAddArgsIncrNX
+Commands sorted sets should ZAddArgsIncrXX
+Commands sorted sets should ZCard
+Commands sorted sets should ZCount
+Commands sorted sets should ZIncrBy
+Commands sorted sets should ZInterStore
+Commands sorted sets should ZMPop
+Commands sorted sets should BZMPop
+Commands sorted sets should BZMPopBlocks
+Commands sorted sets should BZMPop timeout
+Commands sorted sets should ZMScore
+Commands sorted sets should ZPopMax
+Commands sorted sets should ZPopMin
+Commands sorted sets should ZRange
+Commands sorted sets should ZRangeWithScores
+Commands sorted sets should ZRangeArgs
+Commands sorted sets should ZRangeByScore
+Commands sorted sets should ZRangeByLex
+Commands sorted sets should ZRangeByScoreWithScoresMap
+Commands sorted sets should ZRangeStore
+Commands sorted sets should ZRank
+Commands sorted sets should ZRankWithScore
+Commands sorted sets should ZRem
+Commands sorted sets should ZRemRangeByRank
+Commands sorted sets should ZRemRangeByScore
+Commands sorted sets should ZRemRangeByLex
+Commands sorted sets should ZRevRange
+Commands sorted sets should ZRevRangeWithScoresMap
+Commands sorted sets should ZRevRangeByScore
+Commands sorted sets should ZRevRangeByLex
+Commands sorted sets should ZRevRangeByScoreWithScores
+Commands sorted sets should ZRevRangeByScoreWithScoresMap
+Commands sorted sets should ZRevRank
+Commands sorted sets should ZRevRankWithScore
+Commands sorted sets should ZScore
+Commands sorted sets should ZUnion
+Commands sorted sets should ZUnionStore
+Commands sorted sets should ZRandMember
+Commands sorted sets should ZDiff
+Commands sorted sets should ZDiffWithScores
+Commands sorted sets should ZInter
+Commands sorted sets should ZInterCard
+Commands sorted sets should ZInterWithScores
+Commands sorted sets should ZDiffStore
 Commands json marshaling/unmarshaling should scan custom values using json
 Tx UNWATCH elision does not send UNWATCH after a committed EXEC
 Tx UNWATCH elision does not send UNWATCH when no keys are watched
@@ -165,3 +226,4 @@ pipelining TxPipeline should batchProcess
 # Tx UNWATCH elision records no UNWATCH server-side after a committed EXEC (commandstats): needs CONFIG RESETSTAT, which Kythira does not offer
 # Tx UNWATCH elision records no UNWATCH server-side after an aborted EXEC (commandstats): needs CONFIG RESETSTAT, which Kythira does not offer
 # Tx should Watch: opens 100 connections at once; Kythira caps concurrent AUTH key derivations (half the worker pool) and answers the rest "too many concurrent authentication attempts"
+# Commands sorted sets should support COUNT aggregate for ZUnion and ZInter: needs Redis 8.8 (the spec skips itself below it)
