@@ -597,7 +597,7 @@ is extended as the rest land.
     compaction (D21)
   - _Requirements: 47.1_
 
-- [ ] 49. JSON
+- [x] 49. JSON
   - `JSON.*` with JSONPath and legacy paths; copy-on-write tree; RDB
     value codec for RedisJSON values
   - _Requirements: 48.1, 48.5_

@@ -3999,6 +3999,10 @@ BOOST_AUTO_TEST_CASE(json_commands, *boost::unit_test::timeout(180)) {
     BOOST_CHECK_EQUAL(call({"JSON.TOGGLE", "sccache/none", "$"}),
                       "-ERR could not perform this operation on a key that doesn't exist\r\n");
 
+    // INFO lists RedisJSON among the modules, as Redis 8 does, so a
+    // client that probes for it finds it.
+    BOOST_CHECK(call({"INFO", "modules"}).find("module:name=ReJSON,ver=80001,") !=
+                std::string::npos);
     // DUMP and RESTORE carry a document as Redis 8 does (task 49c): this
     // is Redis 8.0.6's DUMP of the document, and Kythira's is the same.
     const std::string redis_dump(

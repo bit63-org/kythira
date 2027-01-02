@@ -1684,6 +1684,11 @@ changed something raises `json.<command>` in the module class (`d`;
 - `JSON.DEBUG MEMORY` counts Kythira's own tree, so its numbers differ
   from the module's.
 
+`INFO modules` lists `ReJSON` (version 80001, Redis 8.0.6's bundled
+module) in a build that serves JSON, so a client that probes for the
+module finds it; nothing is loaded. redis-py's `tests/test_json.py` and
+go-redis's JSON specs run in the client suites.
+
 `DUMP` answers a document as Redis 8 does, byte for byte: RDB 12's
 module type under `ReJSON-RL` encoding version 3, holding the compact
 JSON text, so Redis 8 with its JSON module restores it, and `RESTORE`

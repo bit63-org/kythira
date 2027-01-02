@@ -4,7 +4,8 @@
 # redis-py's own tests that the client-suite run selects (.kiro/specs/
 # redis-general-data-types Requirement 23.3): every test in
 # tests/test_commands.py and tests/test_pipeline.py named for a command
-# Kythira ships, at the redis-py commit services/redis/docker/clients/
+# Kythira ships, and tests/test_json.py's (run.sh points --redis-mod-url
+# at the same cluster), at the redis-py commit services/redis/docker/clients/
 # Dockerfile pins. One pytest node id per line. The tests named for a
 # shipped command but left out are listed at the end with the reason.
 
@@ -420,6 +421,52 @@ tests/test_monitor.py::TestMonitor::test_command_with_quoted_key
 tests/test_monitor.py::TestMonitor::test_command_with_binary_data
 tests/test_monitor.py::TestMonitor::test_command_with_escaped_data
 
+tests/test_json.py::test_json_setbinarykey
+tests/test_json.py::test_json_setgetdeleteforget
+tests/test_json.py::test_jsonget
+tests/test_json.py::test_json_get_jset
+tests/test_json.py::test_json_set_fpha_invalid_type
+tests/test_json.py::test_json_merge
+tests/test_json.py::test_nonascii_setgetdelete
+tests/test_json.py::test_jsonsetexistentialmodifiersshouldsucceed
+tests/test_json.py::test_mgetshouldsucceed
+tests/test_json.py::test_mset
+tests/test_json.py::test_type
+tests/test_json.py::test_numincrby
+tests/test_json.py::test_nummultby
+tests/test_json.py::test_strappend
+tests/test_json.py::test_strlen
+tests/test_json.py::test_arrappend
+tests/test_json.py::test_arrindex
+tests/test_json.py::test_arrinsert
+tests/test_json.py::test_arrlen
+tests/test_json.py::test_arrpop
+tests/test_json.py::test_arrtrim
+tests/test_json.py::test_resp
+tests/test_json.py::test_objkeys
+tests/test_json.py::test_objlen
+tests/test_json.py::test_json_commands_in_pipeline
+tests/test_json.py::test_json_delete_with_dollar
+tests/test_json.py::test_json_forget_with_dollar
+tests/test_json.py::test_json_mget_dollar
+tests/test_json.py::test_numby_commands_dollar
+tests/test_json.py::test_strappend_dollar
+tests/test_json.py::test_strlen_dollar
+tests/test_json.py::test_arrappend_dollar
+tests/test_json.py::test_arrinsert_dollar
+tests/test_json.py::test_arrlen_dollar
+tests/test_json.py::test_arrpop_dollar
+tests/test_json.py::test_arrtrim_dollar
+tests/test_json.py::test_objkeys_dollar
+tests/test_json.py::test_objlen_dollar
+tests/test_json.py::test_type_dollar
+tests/test_json.py::test_clear_dollar
+tests/test_json.py::test_toggle_dollar
+tests/test_json.py::test_resp_dollar
+tests/test_json.py::test_arrindex_dollar
+tests/test_json.py::test_decoders_and_unstring
+tests/test_json.py::test_set_file
+tests/test_json.py::test_set_path
 # Left out:
 # tests/test_commands.py::TestRedisCommands::test_auth: sets requirepass with CONFIG SET, which Kythira keeps immutable (users come from the ACL)
 # tests/test_commands.py::TestRedisCommands::test_client_kill_filter_by_user: creates a user with ACL SETUSER, which needs KYTHIRA_REDIS_ACL_MODE=catalog; this run reads an ACL file
@@ -428,3 +475,5 @@ tests/test_monitor.py::TestMonitor::test_command_with_escaped_data
 # tests/test_commands.py::TestRedisCommands::test_mset_on_cluster_multiple_slots: checks a cluster client refusal; this run is a standalone client
 # tests/test_hash.py (HEXPIRE to HSETEX): redis-py skips them below Redis 7.3.240, and Kythira announces 7.0.0; with 8.0.0 announced all pass locally but the three that read TIME (test_hgetex_expiration_configs, test_hsetex_expiration_pxat_and_fnx, test_hsetex_expiration_exat_and_fxx)
 # tests/test_monitor.py::TestMonitor::test_lua_script: the script reads a key it does not declare, which a Kythira script cannot (its keys pick the group it runs on)
+# tests/test_json.py::test_custom_decoder: needs the ujson package, which the client image does not install
+# tests/test_json.py (six more): they skip themselves (Redis 8.7's JSON or a module version "99.99.99")

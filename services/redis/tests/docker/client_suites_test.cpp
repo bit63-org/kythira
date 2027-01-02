@@ -248,9 +248,9 @@ BOOST_AUTO_TEST_CASE(client_library_suites_pass, *boost::unit_test::timeout(3600
     // The libraries' sorted-set tests need level 8, their stream tests
     // level 9, their consumer-group tests level 10, their bitmap and
     // HyperLogLog tests level 11 and SORT ... STORE level 12; hash field
-    // expiry is level 13 and databases other than 0 level 15. The run
-    // takes the cluster through every level.
-    run_clients(g_suites, kythira::k_redis_database_level);
+    // expiry is level 13, databases other than 0 level 15 and JSON level
+    // 16. The run takes the cluster through every level.
+    run_clients(g_suites, kythira::k_redis_json_level);
 }
 
 /// Requirement 36: phase2_check.py's answers against the cluster in

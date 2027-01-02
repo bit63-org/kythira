@@ -2744,6 +2744,13 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
     }
     if (wanted("modules", true)) {
         section("Modules");
+        // The built-in types (Requirement 48) answer as Redis 8.0.6 lists
+        // its bundled modules, so a client that probes for one (redis-py's
+        // module tests) finds it. No module is loaded.
+        if (_config._json && !k_string_only_store) {
+            out << "module:name=ReJSON,ver=80001,api=1,filters=0,usedby=[],using=[],"
+                   "options=[handle-io-errors]\r\n";
+        }
     }
     if (wanted("commandstats", false)) {
         section("Commandstats");

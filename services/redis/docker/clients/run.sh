@@ -69,6 +69,7 @@ run_redis_py() {
         /opt/redis-py-venv/bin/python -m pytest -p no:cacheprovider -q \
             --timeout 120 --protocol="$protocol" \
             --redis-url="$scheme://$user:$password@$host:$port/0" \
+            --redis-mod-url="$scheme://$user:$password@$host:$port/0" \
             --junitxml="$out/redis-py-resp$protocol.xml" \
             $ids || status=1
     done

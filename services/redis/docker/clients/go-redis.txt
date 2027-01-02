@@ -5,7 +5,8 @@
 # redis-general-data-types Requirement 23.3): the specs in commands_test.go
 # whose name is "should <Command>" for a command Kythira ships, every geo
 # spec ("Geo add and radius search"), and every spec in pipeline_test.go,
-# tx_test.go and tx_unwatch_test.go, at the go-redis release
+# tx_test.go and tx_unwatch_test.go, the JSON specs of json_test.go, at
+# the go-redis release
 # services/redis/docker/clients/Dockerfile pins. One full
 # spec text per line (containers and It joined by spaces, labels left
 # off); run.sh focuses on exactly these. The ones left out are listed at
@@ -317,6 +318,39 @@ Commands Latency reset latencies by add event name args
 Tx UNWATCH elision records UNWATCH server-side when fn returns before EXEC (commandstats)
 Tx UNWATCH elision records no UNWATCH server-side after a committed EXEC (commandstats)
 Tx UNWATCH elision records no UNWATCH server-side after an aborted EXEC (commandstats)
+JSON Commands arrays should JSONArrAppend
+JSON Commands arrays should JSONArrIndex and JSONArrIndexWithArgs
+JSON Commands arrays should JSONArrIndex and JSONArrIndexWithArgs with $
+JSON Commands arrays should JSONArrInsert
+JSON Commands arrays should JSONArrLen
+JSON Commands arrays should JSONArrPop
+JSON Commands arrays should JSONArrTrim
+JSON Commands get/set should JSONSet
+JSON Commands get/set should JSONGet
+JSON Commands get/set should JSONMerge
+JSON Commands get/set should JSONMSet
+JSON Commands get/set should JSONMGet
+JSON Commands get/set should JSONMget with $
+JSON Commands Misc should JSONClear
+JSON Commands Misc should JSONClear with $
+JSON Commands Misc should JSONDel
+JSON Commands Misc should JSONDel with $
+JSON Commands Misc should JSONForget
+JSON Commands Misc should JSONForget with $
+JSON Commands Misc should JSONNumIncrBy
+JSON Commands Misc should JSONNumIncrBy with $
+JSON Commands Misc should JSONObjKeys
+JSON Commands Misc should JSONObjKeys with $
+JSON Commands Misc should JSONObjLen
+JSON Commands Misc should JSONStrLen
+JSON Commands Misc should JSONStrAppend
+JSON Commands Misc should JSONStrAppend and JSONStrLen with $
+JSON Commands Misc should JSONToggle
+JSON Commands Misc should JSONType
+JSON Commands JSON Nil Handling should return redis.Nil for non-existent key
+JSON Commands JSON Nil Handling should return empty array for non-existent path in existing key
+JSON Commands JSON Nil Handling should distinguish empty array from non-existent path
+JSON Commands JSON Nil Handling should handle multiple paths with mixed results
 
 # Left out:
 # Tx should Watch: opens 100 connections at once; Kythira caps concurrent AUTH key derivations (half the worker pool) and answers the rest "too many concurrent authentication attempts"
@@ -327,3 +361,5 @@ Tx UNWATCH elision records no UNWATCH server-side after an aborted EXEC (command
 # Commands server should WaitAOF: expects no replicas; Kythira counts the Raft followers that hold the write as replicas (D18)
 # Commands server should CommandGetKeysAndFlags: expects Redis's per-key flags (access, delete, insert); Kythira's key flags follow the command's read or write access
 # Monitor command should monitor: runs only with RUN_MONITOR_TEST=true, against a fixed local port without credentials
+# JSON Commands get/set should JSONSetWithArgs with FPHA, with FPHA and NX/XX: JSON.SET's FPHA is Redis 8.4's (the specs skip themselves below it)
+# Go-Redis Advanced JSON and RediSearch Tests, RediSearch Builders ... with JSON: need FT.* (the query engine, Requirement 48.6)
