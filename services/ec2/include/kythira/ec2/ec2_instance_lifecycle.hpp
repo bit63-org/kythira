@@ -38,12 +38,14 @@
 /// and the network group, so the instance moves on as if nothing
 /// happened. A crash in 3 leaves available interfaces no instance names.
 ///
-/// This part launches from images whose root is an image manifest: the
-/// root is a local image volume (`CREATE_VOLUME` with the image's store
-/// and name) under a throwaway overlay, which pins the instance to its
-/// server. Images rooted in an EBS snapshot, `BlockDeviceMapping`
-/// entries and security groups answer UnsupportedOperation until network
-/// volumes and security groups reach instances.
+/// An image whose root is an image manifest launches on a local image
+/// volume (`CREATE_VOLUME` with the image's store and name) under a
+/// throwaway overlay, which pins the instance to its server. An image
+/// rooted in an EBS snapshot launches on a network volume restored from
+/// it, and `BlockDeviceMapping` `Ebs` entries add network volumes: the
+/// call creates them (all or none, through the volume service, before
+/// the interfaces) and the launch workflow attaches them. Security groups
+/// answer UnsupportedOperation until they reach instances.
 ///
 /// ### Stop, start, terminate
 ///
@@ -157,6 +159,7 @@ public:
 
 /// What AttachVolume reads of a network volume.
 struct attachable_volume {
+    std::uint64_t _id = 0;
     std::string _zone{};
     std::uint32_t _size_gib = 0;
     bool _multi_attach = false;
@@ -176,6 +179,13 @@ public:
     /// fail.
     [[nodiscard]] virtual auto find(std::string_view account, std::uint64_t id) const
         -> std::optional<attachable_volume> = 0;
+    /// A volume for a launch, from CreateVolume's parameters in `p`
+    /// (`volume_service::create_for_instance`).
+    virtual auto create(const call_context& ctx, const aws_ec2::params& p)
+        -> aws_ec2::result<attachable_volume> = 0;
+    /// Deletes a volume a launch made or a termination takes with it;
+    /// true once gone (`volume_service::delete_for_instance`).
+    virtual auto remove(std::string_view account, std::uint64_t id) -> bool = 0;
 };
 
 /// One instance's attachment of a volume, for DescribeVolumes.
@@ -264,7 +274,7 @@ public:
 
     /// The network volumes AttachVolume may use; without them it is
     /// refused as unsupported.
-    auto set_volumes(const volume_lookup* volumes) -> void { _volumes = volumes; }
+    auto set_volumes(volume_lookup* volumes) -> void { _volumes = volumes; }
 
     /// Every live instance's attachment of volume `volume` (DescribeVolumes'
     /// `attachmentSet`); a terminated instance holds none.
@@ -315,6 +325,7 @@ public:
         }
         for (const auto& v : ended) {
             release_interfaces(v);
+            release_volumes(v);
         }
     }
 
@@ -405,7 +416,7 @@ private:
     instance_type_catalog _types;
     region_config _region;
     lifecycle_config _config;
-    const volume_lookup* _volumes = nullptr;
+    volume_lookup* _volumes = nullptr;
 
     using result_xml = aws_ec2::result<std::string>;
     using plan_result = aws_ec2::result<authz_plan>;
@@ -454,10 +465,10 @@ private:
             }
             p._locals.push_back(l);
         }
-        if (start) {
-            // A start attaches again every network volume whose attach had
-            // finished; one still attaching when the instance stopped had
-            // its workflow undone.
+        {
+            // A launch attaches its network volumes, and a start attaches
+            // again every one whose attach had finished (one still
+            // attaching when the instance stopped had its workflow undone).
             for (const auto& d : v._devices) {
                 if (d._backing == device_backing::ebs && d._state == device_state::attached) {
                     p._ebs.push_back({d._volume_id, d._attachment_id, d._delete_on_termination});
@@ -504,6 +515,22 @@ private:
             out.push_back(i);
         }
         return out;
+    }
+
+    /// A terminated instance's network volumes marked
+    /// `DeleteOnTermination` (a launch that compensated, or a termination
+    /// whose workflow could not delete them); removal waits while the
+    /// backend still holds the attachment.
+    auto release_volumes(const instance_record& v) -> void {
+        if (_volumes == nullptr) {
+            return;
+        }
+        for (const auto& d : v._devices) {
+            if (d._backing == device_backing::ebs && d._delete_on_termination &&
+                _volumes->find(v._account, d._volume_id)) {
+                (void)_volumes->remove(v._account, d._volume_id);
+            }
+        }
     }
 
     auto release_interfaces(const instance_record& v) -> void {
@@ -645,6 +672,19 @@ private:
         shutdown_behavior _shutdown = shutdown_behavior::stop;
         tag_map _instance_tags{};
         tag_map _interface_tags{};
+        /// Network volumes each instance gets: the root of a snapshot
+        /// image, then the block device mappings' `Ebs` entries, each as
+        /// CreateVolume's parameters (the zone added per launch).
+        struct ebs_mapping {
+            std::string _device{};
+            aws_ec2::params::map_type _create{};
+            bool _delete_on_termination = true;
+        };
+        std::vector<ebs_mapping> _ebs{};
+        tag_map _volume_tags{};
+        [[nodiscard]] auto local_root() const -> bool {
+            return _image._root == launch_image::root_kind::manifest;
+        }
     };
 
     /// Parameters RunInstances refuses: features with no backing yet
@@ -671,7 +711,6 @@ private:
             {"EnclaveOptions", "Nitro Enclaves are not supported."},
             {"IamInstanceProfile", "Instance profiles arrive with instance metadata."},
             {"MetadataOptions", "Metadata options arrive with instance metadata."},
-            {"BlockDeviceMapping", "Block device mappings need network volumes on instances."},
             {"SecurityGroupId", "Security groups on instances are not supported yet."},
             {"SecurityGroup", "Security groups on instances are not supported yet."},
             {"Ipv6Address", "IPv6 addresses on launch are not supported yet."},
@@ -722,12 +761,6 @@ private:
         if (!img || !img->_available) {
             return aws_ec2::make_error("InvalidAMIID.NotFound",
                                        "The image id '[" + *image_text + "]' does not exist");
-        }
-        if (img->_root != launch_image::root_kind::manifest) {
-            return lifecycle_detail::unsupported(
-                "Image " + *image_text +
-                " has an EBS snapshot root; launching from one needs network volumes on "
-                "instances.");
         }
         in._image = *img;
         const auto type_name =
@@ -909,7 +942,183 @@ private:
         if (const auto it = tags->find("network-interface"); it != tags->end()) {
             in._interface_tags = it->second;
         }
+        if (const auto it = tags->find("volume"); it != tags->end()) {
+            in._volume_tags = it->second;
+        }
+        if (auto e = ebs_inputs(p, in)) {
+            return *e;
+        }
         return in;
+    }
+
+    /// The network volumes a launch makes: a snapshot image's root, with
+    /// a mapping of the root device changing its size, type and
+    /// `DeleteOnTermination`, then every other mapping's `Ebs` entry.
+    /// `NoDevice` drops a device the image would add (images list only
+    /// their root here, so it changes nothing but may not name the root);
+    /// instance-store `VirtualName` mappings are refused.
+    auto ebs_inputs(const aws_ec2::params& p, run_input& in) const
+        -> std::optional<aws_ec2::error> {
+        const auto maps = p.structs("BlockDeviceMapping");
+        if (!maps) {
+            return maps.err();
+        }
+        const auto& root = in._image._root_device;
+        std::set<std::string> names;
+        std::optional<aws_ec2::params> root_map;
+        std::vector<run_input::ebs_mapping> extra;
+        for (const auto& m : *maps) {
+            const auto name = m.get("DeviceName");
+            if (!name || name->empty()) {
+                return aws_ec2::make_error(aws_ec2::codes::missing_parameter,
+                                           "The request must contain the parameter "
+                                           "BlockDeviceMapping.DeviceName");
+            }
+            if (!valid_device_name(*name)) {
+                return lifecycle_detail::invalid("Invalid device name " + std::string(*name));
+            }
+            if (!names.insert(std::string(*name)).second) {
+                return lifecycle_detail::invalid("The device '" + std::string(*name) +
+                                                 "' is used in more than one block-device "
+                                                 "mapping");
+            }
+            if (m.get("VirtualName")) {
+                return lifecycle_detail::unsupported(
+                    "Instance-store volumes beyond the root are not supported.");
+            }
+            if (m.has("NoDevice")) {
+                if (*name == root) {
+                    return lifecycle_detail::invalid("The root device " + root +
+                                                     " cannot be suppressed.");
+                }
+                continue;
+            }
+            const auto ebs = m.sub("Ebs");
+            if (ebs.all().empty()) {
+                return lifecycle_detail::invalid("The block device mapping for " +
+                                                 std::string(*name) + " has no Ebs entry.");
+            }
+            if (*name == root) {
+                if (in.local_root()) {
+                    return lifecycle_detail::unsupported(
+                        "The root of image " + render_id(id_kind::image, in._image._id) +
+                        " is a local image volume; its mapping cannot change.");
+                }
+                root_map = ebs;
+                continue;
+            }
+            auto e = ebs_mapping_of(ebs, std::string(*name), 0);
+            if (!e) {
+                return e.err();
+            }
+            extra.push_back(*e);
+        }
+        if (!in.local_root()) {
+            auto r =
+                ebs_mapping_of(root_map.value_or(aws_ec2::params{}), root, in._image._snapshot);
+            if (!r) {
+                return r.err();
+            }
+            auto mapping = *r;
+            if (!mapping._create.contains("Size")) {
+                mapping._create["Size"] = std::to_string(in._image._size_gib);
+            }
+            in._ebs.push_back(std::move(mapping));
+        }
+        for (auto& e : extra) {
+            in._ebs.push_back(std::move(e));
+        }
+        if (!in._ebs.empty() && _volumes == nullptr) {
+            return lifecycle_detail::unsupported("Network volumes are not served here.");
+        }
+        if (in._ebs.size() + 1 > k_max_instance_devices) {
+            return lifecycle_detail::invalid("Too many block device mappings.");
+        }
+        return std::nullopt;
+    }
+
+    /// One mapping's `Ebs` entry as CreateVolume's parameters. `snapshot`
+    /// is the image's root snapshot (0 for other devices), which a
+    /// mapping may repeat but not change.
+    [[nodiscard]] static auto ebs_mapping_of(const aws_ec2::params& ebs, std::string device,
+                                             std::uint64_t snapshot)
+        -> aws_ec2::result<run_input::ebs_mapping> {
+        run_input::ebs_mapping out;
+        out._device = std::move(device);
+        const auto dot = ebs.boolean("DeleteOnTermination");
+        if (!dot) {
+            return dot.err();
+        }
+        out._delete_on_termination = dot->value_or(true);
+        const auto snap = ebs.get("SnapshotId");
+        if (snapshot != 0) {
+            const auto image_snap = render_id(id_kind::snapshot, snapshot);
+            if (snap && *snap != image_snap) {
+                return lifecycle_detail::invalid("The root device's snapshot is the image's (" +
+                                                 image_snap + ").");
+            }
+            out._create["SnapshotId"] = image_snap;
+        } else if (snap) {
+            out._create["SnapshotId"] = std::string(*snap);
+        }
+        for (const auto* k : {"VolumeSize", "VolumeType", "Iops", "Throughput", "KmsKeyId",
+                              "Encrypted", "VolumeInitializationRate"}) {
+            if (const auto v = ebs.get(k)) {
+                out._create[std::string_view(k) == "VolumeSize" ? "Size" : k] = std::string(*v);
+            }
+        }
+        if (!out._create.contains("Size") && !out._create.contains("SnapshotId")) {
+            return aws_ec2::make_error(aws_ec2::codes::missing_parameter,
+                                       "The request must contain the parameter size or "
+                                       "snapshotId for " +
+                                           out._device);
+        }
+        for (const auto& [k, v] : ebs.all()) {
+            if (k != "DeleteOnTermination" && k != "SnapshotId" && k != "VolumeSize" &&
+                k != "VolumeType" && k != "Iops" && k != "Throughput" && k != "KmsKeyId" &&
+                k != "Encrypted" && k != "VolumeInitializationRate") {
+                return lifecycle_detail::unsupported("Ebs." + k + " is not supported.");
+            }
+        }
+        return out;
+    }
+
+    /// Creates `in`'s network volumes for one instance in `zone`, all or
+    /// none: the devices for its record.
+    auto create_ebs(const call_context& ctx, const run_input& in, std::uint64_t instance,
+                    std::int64_t now) -> aws_ec2::result<std::vector<instance_device>> {
+        std::vector<instance_device> out;
+        for (const auto& m : in._ebs) {
+            auto args = m._create;
+            args["AvailabilityZone"] = in._zone;
+            std::size_t t = 1;
+            for (const auto& [k, v] : in._volume_tags) {
+                args["TagSpecification.1.ResourceType"] = "volume";
+                args["TagSpecification.1.Tag." + std::to_string(t) + ".Key"] = k;
+                args["TagSpecification.1.Tag." + std::to_string(t) + ".Value"] = v;
+                ++t;
+            }
+            const auto v = _volumes->create(ctx, aws_ec2::params(std::move(args)));
+            if (!v) {
+                remove_ebs(ctx._principal.account, out);
+                return v.err();
+            }
+            out.push_back(instance_device{._name = m._device,
+                                          ._backing = device_backing::ebs,
+                                          ._volume_id = v->_id,
+                                          ._size_gib = v->_size_gib,
+                                          ._delete_on_termination = m._delete_on_termination,
+                                          ._attached_ms = now,
+                                          ._attachment_id = instance,
+                                          ._state = device_state::attached});
+        }
+        return out;
+    }
+
+    auto remove_ebs(std::string_view account, const std::vector<instance_device>& ds) -> void {
+        for (const auto& d : ds) {
+            (void)_volumes->remove(account, d._volume_id);
+        }
     }
 
     auto prepare_run(call_context& ctx, const aws_ec2::params& p) -> plan_result {
@@ -921,7 +1130,14 @@ private:
         auto& c = plan.on("instance", "*");
         c._keys.emplace_back("ec2:InstanceType", std::vector<std::string>{in->_type._name});
         c._keys.emplace_back("ec2:AvailabilityZone", std::vector<std::string>{in->_zone});
-        c._keys.emplace_back("ec2:RootDeviceType", std::vector<std::string>{"instance-store"});
+        c._keys.emplace_back("ec2:RootDeviceType",
+                             std::vector<std::string>{in->local_root() ? "instance-store" : "ebs"});
+        if (!in->_ebs.empty()) {
+            plan.on("volume", "*");
+        }
+        if (!in->local_root()) {
+            plan.on("snapshot", render_id(id_kind::snapshot, in->_image._snapshot));
+        }
         auto& img = plan.on("image", render_id(id_kind::image, in->_image._id));
         if (in->_image._owner != ctx._principal.account) {
             img._account = in->_image._owner;
@@ -952,15 +1168,16 @@ private:
         -> result_xml {
         const auto& account = ctx._principal.account;
         const auto pages = in._type._memory_gib;
-        const auto choice =
-            choose(placement_request{._account = account,
-                                     ._min_count = in._min,
-                                     ._max_count = in._max,
-                                     ._vcpus = in._type._cores,
-                                     ._pages_1g = pages,
-                                     ._nics = 1,
-                                     ._blks = 1},
-                   _fleet.candidates(in._zone), _fleet.seen(account), _fleet.spread());
+        const auto choice = choose(
+            placement_request{
+                ._account = account,
+                ._min_count = in._min,
+                ._max_count = in._max,
+                ._vcpus = in._type._cores,
+                ._pages_1g = pages,
+                ._nics = 1,
+                ._blks = static_cast<std::uint16_t>((in.local_root() ? 1 : 0) + in._ebs.size())},
+            _fleet.candidates(in._zone), _fleet.seen(account), _fleet.spread());
         if (choice._insufficient || choice._servers.empty()) {
             return aws_ec2::make_error("InsufficientInstanceCapacity",
                                        "We currently do not have sufficient " + in._type._name +
@@ -977,6 +1194,23 @@ private:
                 return e->err();
             }
         }
+        // The network volumes, all or none (the first instance's also
+        // checks the mappings against CreateVolume's rules).
+        const auto now = lifecycle_detail::now_ms();
+        std::vector<std::vector<instance_device>> ebs(n);
+        const auto drop_ebs = [&] {
+            for (const auto& ds : ebs) {
+                remove_ebs(account, ds);
+            }
+        };
+        for (std::size_t i = 0; i < n && !in._ebs.empty(); ++i) {
+            auto ds = create_ebs(ctx, in, (*iids)[i], now);
+            if (!ds) {
+                drop_ebs();
+                return ds.err();
+            }
+            ebs[i] = std::move(*ds);
+        }
         // The interfaces, all or none.
         for (std::size_t i = 0; i < n; ++i) {
             create_interface_command c;
@@ -992,13 +1226,13 @@ private:
                 for (std::size_t k = 0; k < i; ++k) {
                     (void)_network.submit(delete_interface_command{account, (*nids)[k]});
                 }
+                drop_ebs();
                 if (!r) {
                     return lifecycle_detail::unavailable();
                 }
                 return aws_ec2::make_error(r->_code, r->_message);
             }
         }
-        const auto now = lifecycle_detail::now_ms();
         std::vector<instance_record> recs;
         for (std::size_t i = 0; i < n; ++i) {
             instance_record v;
@@ -1024,12 +1258,17 @@ private:
                              ._attachment_id = (*aids)[i],
                              ._device_index = 0,
                              ._delete_on_termination = in._nic_delete_on_termination});
-            v._devices.push_back(instance_device{._name = in._image._root_device,
-                                                 ._backing = device_backing::local,
-                                                 ._volume_id = (*vids)[i],
-                                                 ._size_gib = in._image._size_gib,
-                                                 ._delete_on_termination = true,
-                                                 ._attached_ms = now});
+            if (in.local_root()) {
+                v._devices.push_back(instance_device{._name = in._image._root_device,
+                                                     ._backing = device_backing::local,
+                                                     ._volume_id = (*vids)[i],
+                                                     ._size_gib = in._image._size_gib,
+                                                     ._delete_on_termination = true,
+                                                     ._attached_ms = now});
+            }
+            for (const auto& d : ebs[i]) {
+                v._devices.push_back(d);
+            }
             v._root_device = in._image._root_device;
             v._workflow = placement_workflow_id(v._id, 0);
             v._disable_api_termination = in._disable_api_termination;
@@ -1045,6 +1284,7 @@ private:
             for (const auto id : *nids) {
                 (void)_network.submit(delete_interface_command{account, id});
             }
+            drop_ebs();
             return lifecycle_detail::unavailable();
         }
         for (const auto& v : recs) {
@@ -1243,12 +1483,11 @@ private:
                                                    "started.");
             }
             // A local volume pins the instance to its server (Requirement
-            // 7.4); every instance this part launches has a local root.
-            const auto server = v.pinned_server();
-            if (server == 0) {
-                return lifecycle_detail::unsupported(
-                    "Starting an instance without local volumes needs network volumes.");
-            }
+            // 7.4). One with only network volumes could go anywhere in its
+            // zone, but its interface attachment names the server's VTEP
+            // until interfaces follow a move, so it goes back to its last
+            // server too.
+            const auto server = v.pinned_server() != 0 ? v.pinned_server() : v._server;
             auto cands = _fleet.candidates(v._zone);
             std::erase_if(cands, [&](const placement_candidate& c) { return c._server != server; });
             const auto choice = choose(placement_request{._account = v._account,

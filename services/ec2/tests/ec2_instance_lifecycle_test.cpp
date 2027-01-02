@@ -18,6 +18,9 @@
 //   DisableApiTermination and DisableApiStop refuse;
 // - a workflow lost after its record moved is started by the sweep;
 // - ClientToken answers the first launch again; refused features;
+// - snapshot images launch on a network root, block device mappings add
+//   network volumes, a refused volume makes nothing and a launch undone
+//   deletes its DeleteOnTermination volumes;
 // - AttachVolume plugs a network volume into a claimed storage function
 //   and DetachVolume takes it out; a refused attachment undoes itself;
 //   a stop retires the attachment and a start makes it again.
@@ -148,9 +151,13 @@ struct footprint_group {
     }
 };
 
-/// Network volumes AttachVolume may use.
+/// Network volumes AttachVolume may use and launches create.
 struct ebs_volumes final : ec2::volume_lookup {
     std::map<std::uint64_t, ec2::attachable_volume> volumes;
+    std::map<std::uint64_t, kythira::aws_ec2::params::map_type> asked;  ///< create params
+    std::uint64_t next = 0x1000;
+    std::optional<std::string> refuse;  ///< an error code create answers
+    std::size_t refuse_after = 0;       ///< creates that succeed first
     [[nodiscard]] auto find(std::string_view account, std::uint64_t id) const
         -> std::optional<ec2::attachable_volume> override {
         const auto it = volumes.find(id);
@@ -158,6 +165,27 @@ struct ebs_volumes final : ec2::volume_lookup {
             return std::nullopt;
         }
         return it->second;
+    }
+    auto create(const ec2::call_context&, const kythira::aws_ec2::params& p)
+        -> kythira::aws_ec2::result<ec2::attachable_volume> override {
+        if (refuse && refuse_after == 0) {
+            return kythira::aws_ec2::make_error(*refuse, "refused");
+        }
+        if (refuse_after > 0) {
+            --refuse_after;
+        }
+        const auto id = ++next;
+        const auto size = p.get("Size");
+        volumes[id] = {
+            ._id = id,
+            ._zone = std::string(p.get("AvailabilityZone").value_or("")),
+            ._size_gib = size ? static_cast<std::uint32_t>(std::stoul(std::string(*size))) : 8U};
+        asked[id] = p.all();
+        return volumes[id];
+    }
+    auto remove(std::string_view, std::uint64_t id) -> bool override {
+        volumes.erase(id);
+        return true;
     }
 };
 
@@ -571,8 +599,9 @@ BOOST_AUTO_TEST_CASE(client_token_answers_the_first_launch) {
 BOOST_AUTO_TEST_CASE(refusals) {
     world w({11});
     const auto subnet = w.subnet();
+    // A mapping with neither Ebs nor NoDevice.
     BOOST_TEST(w.code(run_body(subnet, 1, 1) + "&BlockDeviceMapping.1.DeviceName=/dev/sdb") ==
-               "UnsupportedOperation");
+               "InvalidParameterValue");
     BOOST_TEST(w.code(run_body(subnet, 1, 1) + "&InstanceMarketOptions.MarketType=spot") ==
                "UnsupportedOperation");
     BOOST_TEST(w.code(run_body(subnet, 1, 1) + "&SecurityGroupId.1=sg-0123456789abcdef0") ==
@@ -959,4 +988,168 @@ BOOST_AUTO_TEST_CASE(network_volumes_ride_in_workflow_params) {
     a._reservation = "launch/5";
     a._device = {._name = "/dev/sdf", ._volume_id = 1, ._attachment_id = 5};
     BOOST_TEST((ec2::decode_volume_attach_params(ec2::encode_volume_attach_params(a)) == a));
+}
+
+// ---- network volumes at launch ---------------------------------------------------
+
+namespace {
+
+constexpr std::uint64_t k_snapshot = 0x55;
+
+/// The world's image, rooted in an EBS snapshot.
+auto snapshot_root(world& w) -> void {
+    w.images.image._root = ec2::launch_image::root_kind::snapshot;
+    w.images.image._snapshot = k_snapshot;
+    w.images.image._size_gib = 8;
+}
+
+auto ebs_of(const ec2::instance_record& v) -> std::vector<ec2::instance_device> {
+    std::vector<ec2::instance_device> out;
+    for (const auto& d : v._devices) {
+        if (d._backing == ec2::device_backing::ebs) {
+            out.push_back(d);
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_snapshot_image_launches_on_a_network_root) {
+    world w({11});
+    snapshot_root(w);
+    const auto r = w.ok(run_body(w.subnet(), 1, 1) +
+                        "&BlockDeviceMapping.1.DeviceName=/dev/xvda"
+                        "&BlockDeviceMapping.1.Ebs.VolumeSize=20"
+                        "&BlockDeviceMapping.1.Ebs.VolumeType=gp3"
+                        "&BlockDeviceMapping.2.DeviceName=/dev/sdf"
+                        "&BlockDeviceMapping.2.Ebs.VolumeSize=5"
+                        "&BlockDeviceMapping.2.Ebs.DeleteOnTermination=false"
+                        "&BlockDeviceMapping.3.DeviceName=/dev/sdg&BlockDeviceMapping.3.NoDevice="
+                        "&TagSpecification.1.ResourceType=volume"
+                        "&TagSpecification.1.Tag.1.Key=team&TagSpecification.1.Tag.1.Value=db");
+    const auto id = element(r, "instanceId");
+    w.settle();
+    BOOST_TEST(w.state(id) == "running");
+    const auto v = w.record(id);
+    const auto ebs = ebs_of(v);
+    BOOST_REQUIRE(ebs.size() == 2U);
+    BOOST_TEST(v.pinned_server() == 0U);  // nothing local
+    BOOST_TEST(ebs[0]._name == "/dev/xvda");
+    BOOST_TEST(ebs[0]._size_gib == 20U);
+    BOOST_TEST(ebs[0]._delete_on_termination);
+    BOOST_TEST(!ebs[1]._delete_on_termination);
+    const auto& root_args = w.ebs.asked.at(ebs[0]._volume_id);
+    BOOST_TEST(root_args.at("SnapshotId") == ec2::render_id(ec2::id_kind::snapshot, k_snapshot));
+    BOOST_TEST(root_args.at("Size") == "20");
+    BOOST_TEST(root_args.at("VolumeType") == "gp3");
+    BOOST_TEST(root_args.at("AvailabilityZone") == "us-east-1a");
+    BOOST_TEST(root_args.at("TagSpecification.1.Tag.1.Key") == "team");
+    BOOST_TEST(!w.ebs.asked.at(ebs[1]._volume_id).contains("SnapshotId"));
+    // Both attached in the backend and plugged into the VM; no local root.
+    BOOST_TEST(w.volumes.attached.size() == 2U);
+    BOOST_TEST(plugged(w, v) == 2U);
+    BOOST_TEST(w.helms.at(v._server)->hull()._volumes.empty());
+    const auto d = w.ok("Action=DescribeInstances&InstanceId.1=" + id);
+    BOOST_TEST(element(d, "rootDeviceType") == "ebs");
+
+    // A stop and a start come back to the same server with both.
+    w.ok("Action=StopInstances&InstanceId.1=" + id);
+    w.settle();
+    BOOST_TEST(w.volumes.attached.empty());
+    w.ok("Action=StartInstances&InstanceId.1=" + id);
+    w.settle();
+    BOOST_TEST(w.state(id) == "running");
+    BOOST_TEST(w.volumes.attached.size() == 2U);
+    BOOST_TEST(w.record(id)._server == v._server);
+
+    // A termination deletes the root and keeps the other.
+    w.ok("Action=TerminateInstances&InstanceId.1=" + id);
+    w.settle();
+    BOOST_TEST(w.state(id) == "terminated");
+    BOOST_TEST(w.volumes.attached.empty());
+    BOOST_TEST(w.volumes.deleted == std::vector<std::uint64_t>{ebs[0]._volume_id});
+}
+
+BOOST_AUTO_TEST_CASE(mappings_add_network_volumes_to_a_local_root) {
+    world w({11});
+    const auto id =
+        element(w.ok(run_body(w.subnet(), 2, 2) + "&BlockDeviceMapping.1.DeviceName=/dev/sdf"
+                                                  "&BlockDeviceMapping.1.Ebs.VolumeSize=5"),
+                "instanceId");
+    w.settle();
+    BOOST_TEST(w.state(id) == "running");
+    BOOST_TEST(w.ebs.volumes.size() == 2U);  // one per instance
+    BOOST_TEST(w.volumes.attached.size() == 2U);
+    const auto v = w.record(id);
+    BOOST_TEST(v.pinned_server() == v._server);
+    BOOST_TEST(plugged(w, v) == 2U);
+}
+
+BOOST_AUTO_TEST_CASE(a_refused_volume_makes_nothing) {
+    world w({11});
+    snapshot_root(w);
+    const auto subnet = w.subnet();
+    const auto nics = w.interface_count();
+    w.ebs.refuse = "InvalidSnapshot.NotFound";
+    w.ebs.refuse_after = 2;  // the first instance's root and /dev/sdf
+    BOOST_TEST(w.code(run_body(subnet, 2, 2) + "&BlockDeviceMapping.1.DeviceName=/dev/sdf"
+                                               "&BlockDeviceMapping.1.Ebs.VolumeSize=5") ==
+               "InvalidSnapshot.NotFound");
+    BOOST_TEST(w.ebs.volumes.empty());
+    BOOST_TEST(w.interface_count() == nics);
+    std::size_t records = 0;
+    w.instances.read(
+        [&](const ec2::instance_state_machine& sm) { records = sm.instances().size(); });
+    BOOST_TEST(records == 0U);
+}
+
+BOOST_AUTO_TEST_CASE(a_launch_undone_deletes_its_volumes) {
+    world w({11});
+    snapshot_root(w);
+    const auto subnet = w.subnet();
+    w.volumes.refuse = kythira::block_volume_refusal::attached;
+    const auto id = element(
+        w.ok(run_body(subnet, 1, 1) + "&BlockDeviceMapping.1.DeviceName=/dev/sdf"
+                                      "&BlockDeviceMapping.1.Ebs.VolumeSize=5"
+                                      "&BlockDeviceMapping.1.Ebs.DeleteOnTermination=false"),
+        "instanceId");
+    w.settle();
+    BOOST_TEST(w.state(id) == "terminated");
+    BOOST_TEST(w.ebs.volumes.size() == 2U);
+    w.lifecycle->resume();  // the sweep deletes the DeleteOnTermination root
+    BOOST_TEST(w.ebs.volumes.size() == 1U);
+    BOOST_TEST(w.ebs.volumes.begin()->second._size_gib == 5U);
+    BOOST_TEST(w.volumes.attached.empty());
+}
+
+BOOST_AUTO_TEST_CASE(mapping_refusals) {
+    world w({11});
+    const auto subnet = w.subnet();
+    const auto run = run_body(subnet, 1, 1);
+    BOOST_TEST(w.code(run + "&BlockDeviceMapping.1.DeviceName=/dev/xvda"
+                            "&BlockDeviceMapping.1.Ebs.VolumeSize=20") == "UnsupportedOperation");
+    BOOST_TEST(w.code(run + "&BlockDeviceMapping.1.DeviceName=/dev/sdb"
+                            "&BlockDeviceMapping.1.VirtualName=ephemeral0") ==
+               "UnsupportedOperation");
+    BOOST_TEST(w.code(run + "&BlockDeviceMapping.1.DeviceName=/dev/xvda"
+                            "&BlockDeviceMapping.1.NoDevice=") == "InvalidParameterValue");
+    BOOST_TEST(w.code(run + "&BlockDeviceMapping.1.DeviceName=/dev/sdf"
+                            "&BlockDeviceMapping.1.Ebs.VolumeSize=5"
+                            "&BlockDeviceMapping.2.DeviceName=/dev/sdf"
+                            "&BlockDeviceMapping.2.Ebs.VolumeSize=5") == "InvalidParameterValue");
+    BOOST_TEST(w.code(run + "&BlockDeviceMapping.1.DeviceName=/dev/sdf"
+                            "&BlockDeviceMapping.1.Ebs.DeleteOnTermination=true") ==
+               "MissingParameter");
+    BOOST_TEST(w.code(run + "&BlockDeviceMapping.1.DeviceName=/dev/sdf"
+                            "&BlockDeviceMapping.1.Ebs.VolumeSize=5"
+                            "&BlockDeviceMapping.1.Ebs.OutpostArn=x") == "UnsupportedOperation");
+    snapshot_root(w);
+    BOOST_TEST(w.code(run + "&BlockDeviceMapping.1.DeviceName=/dev/xvda"
+                            "&BlockDeviceMapping.1.Ebs.SnapshotId=snap-0000000000000099") ==
+               "InvalidParameterValue");
+    world bare({12});
+    bare.lifecycle->set_volumes(nullptr);
+    snapshot_root(bare);
+    BOOST_TEST(bare.code(run_body(bare.subnet(), 1, 1)) == "UnsupportedOperation");
 }

@@ -492,7 +492,10 @@ protected:
             w.u32(*g);
             return step_outcome::done(w.take());
         }
-        if (g.error() == block_volume_refusal::unavailable) {
+        // Unavailable: no leader yet. Busy: the volume is still being
+        // created or hydrated (a launch's new volumes).
+        if (g.error() == block_volume_refusal::unavailable ||
+            g.error() == block_volume_refusal::busy) {
             return step_outcome::waiting();
         }
         return step_outcome::failed(std::string(k_reason_internal));

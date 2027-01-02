@@ -661,6 +661,23 @@ is one PR unless noted.
     running instance takes an attach (EC2 also attaches to stopped
     ones); the attachment's ID is the instance's. Tested by
     `ec2_instance_lifecycle_test` and `ec2_volumes_test`.
+  - Part done (January 2, 2027): network volumes at launch. An image
+    rooted in an EBS snapshot launches on a volume restored from it (a
+    mapping of the root device may change its size, type and
+    `DeleteOnTermination`, not its snapshot), and `BlockDeviceMapping`
+    `Ebs` entries add volumes. RunInstances creates them through the
+    volume service (`volume_service::create_for_instance`: CreateVolume's
+    checks, key and backend steps), all or none and before the
+    interfaces, so a refused mapping makes nothing; `volume` tags apply
+    to them. The launch workflow attaches them after the VM as AttachVolume
+    does. A launch undone leaves its `DeleteOnTermination` volumes to the
+    sweep, which deletes them (`delete_for_instance`, refused while the
+    backend still holds the attachment). An instance without local
+    volumes still starts on its last server: its interface attachment
+    names that server until interfaces follow a move (part 5).
+    Instance-store `VirtualName` mappings and a mapping of a local root
+    answer UnsupportedOperation; `NoDevice` may not name the root.
+    Tested by `ec2_instance_lifecycle_test` and `ec2_volumes_test`.
 
 - [ ] 13a. Hydration and local ↔ network conversion
   - Per-replica `total_bytes` / `hydrated_bytes` from `replica_status`
