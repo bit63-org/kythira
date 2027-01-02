@@ -70,7 +70,10 @@ KINDS = {"hull", "kythira-host", "discovery", "wipe", "card", "helm-guest", "sto
          "service-vm"}
 SERVICES = ("khold", "s3_storage")
 # Firmware-loaded binaries and the one file name each is published as.
-BOOT_KINDS = {"ipxe": "snponly.efi"}
+BOOT_KINDS = {"ipxe": "snponly.efi", "installer": "installer.efi"}
+# The boot kinds metal has a setting for (metal_module.hpp); antikythera's
+# kvm installer has none yet, so it is published but named in no setting.
+METAL_BOOT_SETTINGS = {"ipxe": "KYTHIRA_METAL_IPXE_BINARY"}
 METAL_TARGET = "KythiraMetal_20261127."
 METAL_CONTENT_TYPE = "application/x-amz-json-1.1"
 
@@ -127,7 +130,7 @@ def load_release(root):
             raise PublishError(f"{where}: a kythira-host image names its role, not a service")
         if kind == "kythira-host" and img.get("role") not in SERVICES:
             raise PublishError(f"{where}: kythira-host role is not khold or s3_storage")
-        if kind in ("kythira-host", "discovery", "wipe") and not is_hex64(img.get("pcr11")):
+        if kind in ("kythira-host", "discovery", "wipe", "hull") and not is_hex64(img.get("pcr11")):
             raise PublishError(f"{where}: {kind} needs pcr11")
         # The same digest may be listed twice (discovery and wipe are one
         # file), but only once per kind.
@@ -152,9 +155,11 @@ def load_release(root):
         where = f"release.json: boot {i}"
         if not isinstance(b, dict) or b.get("kind") not in BOOT_KINDS:
             raise PublishError(f"{where}: unknown kind {b.get('kind') if isinstance(b, dict) else b!r}")
-        if b["kind"] in kinds:
+        # One iPXE; one kvm installer per server model, by name.
+        key = (b["kind"], b.get("name")) if b["kind"] == "installer" else b["kind"]
+        if key in kinds:
             raise PublishError(f"{where}: {b['kind']} listed twice")
-        kinds.add(b["kind"])
+        kinds.add(key)
         if b.get("file") != BOOT_KINDS[b["kind"]]:
             raise PublishError(f"{where}: {b['kind']} is published as {BOOT_KINDS[b['kind']]}")
         if not is_hex64(b.get("digest")):
@@ -456,9 +461,11 @@ def publish(root, store, metal=None, store_bucket=None, store_prefix="", log=pri
     for b in entry.get("boot", []):
         # metal reads the iPXE binary from a local file
         # (KYTHIRA_METAL_IPXE_BINARY): this says which object to fetch.
+        if b["kind"] not in METAL_BOOT_SETTINGS:
+            continue
         key = f"v1/boot/{b['digest']}/{b['file']}"
         where = f"{store_bucket}/{store_prefix + '/' if store_prefix else ''}{key}"
-        settings[f"KYTHIRA_METAL_{b['kind'].upper()}_BINARY"] = f"{b['digest']} {where}"
+        settings[METAL_BOOT_SETTINGS[b["kind"]]] = f"{b['digest']} {where}"
     return {
         "fleet": entry["fleet"],
         "number": n,

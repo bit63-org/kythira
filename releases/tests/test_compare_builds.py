@@ -84,6 +84,23 @@ class CompareTest(unittest.TestCase):
         rc, text = self.run_main()
         self.assertIn("epoch: 1 != 2", text)
 
+    def test_antikythera_builds_are_compared_too(self):
+        for d in (self.a, self.b):
+            make_build(d, {"discovery": b"x" * 100})
+        make_build(self.a / "ak", {"hull": b"h" * 100, "card": b"c" * 10})
+        rc, text = self.run_main()
+        self.assertEqual(rc, 1)
+        self.assertIn("antikythera's build only in A", text)
+        make_build(self.b / "ak", {"hull": b"h" * 100, "card": b"C" * 10})
+        rc, text = self.run_main("--diffoscope", str(self.out))
+        self.assertEqual(rc, 1)
+        self.assertIn("ak/card: sha256 differ", text)
+        self.assertNotIn("ak/hull:", text)
+        make_build(self.b / "ak", {"hull": b"h" * 100, "card": b"c" * 10})
+        rc, text = self.run_main()
+        self.assertEqual(rc, 0, text)
+        self.assertIn("3 images match", text)
+
     def test_bad_input_is_a_usage_error(self):
         make_build(self.a, {"discovery": b"x"})
         self.b.mkdir()

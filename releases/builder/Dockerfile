@@ -66,6 +66,30 @@ RUN echo 'Acquire::Retries "10";' > /etc/apt/apt.conf.d/80-retries \
     && rm -rf /var/lib/apt/lists/* \
     && dpkg-query -W -f '${Package}=${Version}\n' | sort > /opt/packages.txt
 
+# antikythera's release build (its release/packages.txt, run by
+# releases/builder/build.sh step 6 and by the sign stage's
+# release/assemble.sh): SPDK's and libvfio-user's build needs, the
+# storage VM's and installer's file system tools, the musl toolchain the
+# patched Cloud Hypervisor links with, and the arm64 cross compilers and
+# libraries for the BlueField-2 card, json-c and cmocka among them for
+# the card's arm64 libvfio-user (releases/builder/arm64-libs.sh says how
+# those are pinned). Rust's toolchains come from the rustup
+# installed below, not Ubuntu's rustup.
+COPY releases/builder/arm64-libs.sh /opt/kythira-deps/arm64-libs.sh
+RUN apt-get update -qq \
+    && apt-get install -y --no-install-recommends \
+        bzip2 cryptsetup-bin dosfstools e2fsprogs erofs-utils \
+        g++-14-aarch64-linux-gnu gcc-aarch64-linux-gnu gdisk libaio-dev \
+        libbpf-dev libcmocka-dev libjson-c-dev libnuma-dev meson mtools \
+        musl-tools nasm patch python3-jinja2 python3-pyelftools \
+        python3-tabulate python3-yaml uuid-dev \
+    && /opt/kythira-deps/arm64-libs.sh \
+        libssl-dev:arm64 libboost-test-dev:arm64 libext2fs2t64:arm64 \
+        libcom-err2:arm64 libblkid1:arm64 libuuid1:arm64 \
+        libjson-c-dev:arm64 libcmocka-dev:arm64 \
+    && rm -rf /var/lib/apt/lists/* \
+    && dpkg-query -W -f '${Package}:${Architecture}=${Version}\n' | sort > /opt/packages.txt
+
 RUN curl -fsSLo /tmp/rustup-init \
         "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init" \
     && echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c - \

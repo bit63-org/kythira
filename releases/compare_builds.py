@@ -59,7 +59,25 @@ def load(build_dir):
 
 
 def compare(a_dir, b_dir):
-    """(differences, notes): differences fail the comparison, notes do not."""
+    """(differences, notes, mismatched, ai, bi): differences fail the
+    comparison, notes do not. antikythera's build (DIR/ak, its own
+    manifest) is compared the same way, its names as ak/<name>."""
+    diffs, notes, mismatched, ai, bi = compare_one(a_dir, b_dir)
+    has = [(pathlib.Path(d) / "ak" / "build-manifest.json").is_file() for d in (a_dir, b_dir)]
+    if has[0] != has[1]:
+        diffs.append(f"ak: antikythera's build only in {'A' if has[0] else 'B'}")
+    elif has[0]:
+        d2, n2, m2, a2, b2 = compare_one(pathlib.Path(a_dir) / "ak", pathlib.Path(b_dir) / "ak")
+        diffs += [f"ak/{d}" for d in d2]
+        notes += [f"ak/{n}" for n in n2]
+        mismatched += [f"ak/{m}" for m in m2]
+        for src, dst in ((a2, ai), (b2, bi)):
+            for name, i in src.items():
+                dst[f"ak/{name}"] = {**i, "file": f"ak/{i['file']}"}
+    return diffs, notes, mismatched, ai, bi
+
+
+def compare_one(a_dir, b_dir):
     a, b = load(a_dir), load(b_dir)
     diffs, notes = [], []
     for k in SAME_KEYS:
@@ -98,8 +116,9 @@ def run_diffoscope(a_dir, b_dir, names, ai, bi, out_dir, tool="diffoscope"):
     for name in names:
         fa = pathlib.Path(a_dir) / ai[name]["file"]
         fb = pathlib.Path(b_dir) / bi[name]["file"]
-        subprocess.run([tool, "--text", str(out / f"{name}.txt"), "--max-report-size",
-                        str(8 << 20), str(fa), str(fb)], check=False, capture_output=True)
+        report = out / f"{name.replace('/', '-')}.txt"
+        subprocess.run([tool, "--text", str(report), "--max-report-size", str(8 << 20),
+                        str(fa), str(fb)], check=False, capture_output=True)
 
 
 def main(argv=None):

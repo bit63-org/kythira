@@ -185,6 +185,28 @@ still need Clark's go to create.
     (with kythira's service VM images for the installer) in the
     release builder, and signs and packs the installer, hull-storage
     UKI and card container it makes (task 1's "assemble" list).
+    Written; `releases/antikythera.ref` now names antikythera's
+    `release/build-images.sh` (antikythera #393): `builder/build.sh`
+    step 6 runs it into `OUT/ak` (images, unsigned descriptors, parts;
+    no build trees); `compare_builds.py` compares `ak/` as `ak/<name>`;
+    `sign_release.py` signs hull.efi (packed as `hull`), the card's
+    UKIs (parts only) and the helm guest and storage VM (descriptors
+    to `--signed` as `*.raw.akhi.raw`), runs `release/assemble.sh`
+    through `--assemble` (`releases/builder/assemble.sh`, in the
+    builder) once unsigned, which must give the build's bytes, and once
+    signed with kythira's signed service VMs for the installer, then
+    Secure Boot signs and packs hull-storage (`hull`), packs the card
+    container (`card`), and Secure Boot signs each `installer-<model>`
+    into `boot/` (metal has no setting for it yet). `boot_check.py`
+    boots hull UKIs too (hull-init's PCR line); the card (arm64) and
+    the installers are left to antikythera's harbor cases. The builder
+    gains antikythera's `release/packages.txt` and the arm64 libraries
+    (`releases/builder/arm64-libs.sh`: ports.ubuntu.com has no
+    snapshot, so arm64 packages are held to the amd64 snapshot's
+    versions and the build fails once ports drops one). antikythera
+    builds the test fleet only yet, so another fleet's release holds
+    kythira's images alone (build.sh says so). Left: the builder digest
+    for the new packages, then the first run with antikythera's images.
 
 - [ ] 8. Publish: `releases/publish.py` (ordered, idempotent writes to
   `v1/images/<digest>/`, conditional ledger put) and metal `PutImage`

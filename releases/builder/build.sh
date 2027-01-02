@@ -19,12 +19,17 @@
 #      (antikythera needs std::expected) and the same flags;
 #   4. unpacks Ubuntu's linux-source-6.8.0 and fetches iPXE at the commit
 #      services/metal/images/ipxe/build.sh pins;
-#   5. runs releases/build-images.sh with the resolved profile and epoch.
+#   5. runs releases/build-images.sh with the resolved profile and epoch;
+#   6. runs antikythera's release/build-images.sh (once the pin has it)
+#      with the same profile and epoch, and keeps in OUT/ak what the
+#      sign stage reads: its manifest, its images, and the parts
+#      release/assemble.sh makes the nested images from again.
 #
 # OUT gets build-images.sh's images and build-manifest.json, plus
 # bin/ (the binaries the images were built from, which the sign stage's
-# ak-image-pack and ak-image-sign come from) and builder.json (the
-# builder's package list digest and the two commits).
+# ak-image-pack and ak-image-sign come from), ak/ (antikythera's images
+# and their build-manifest.json) and builder.json (the builder's package
+# list digest and the two commits).
 #
 # Usage (in the builder, the checkouts mounted read-only):
 #   releases/builder/build.sh --kythira /src/kythira \
@@ -162,6 +167,53 @@ git -C "${work}/ipxe" checkout -q --force FETCH_HEAD
 "${kythira}/releases/build-images.sh" --profile "${profile}" --epoch "${epoch}" \
     --bin "${bin}" --ak-bin "${ak_bin}" --kernel-src "${work}/linux" \
     --ipxe-src "${work}/ipxe" --out "${out}" -j "${jobs}"
+
+# 6. antikythera's images. Its build trees and kernel builds stay in
+# /build; OUT/ak keeps only what the sign stage reads, so the artifact
+# holds images, not trees.
+# antikythera builds the test fleet's images only, until helm takes its
+# host's identity from outside the image (antikythera
+# host-model-profiles task 11); another fleet's release holds kythira's
+# images alone until then, rather than failing.
+fleet="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["fleet"])' "${profile}")"
+if [[ -x "${antikythera}/release/build-images.sh" && "${fleet}" != test ]]; then
+    log "antikythera builds the test fleet only yet: fleet ${fleet}'s release holds kythira's images alone"
+elif [[ -x "${antikythera}/release/build-images.sh" ]]; then
+    log "antikythera's images (release/build-images.sh)"
+    ak_out="${work}/ak-out"
+    rm -rf "${ak_out}" "${out}/ak"
+    KCONFIG_PYTHON=/opt/kconfig/bin/python3 "${antikythera}/release/build-images.sh" \
+        --profile "${profile}" --epoch "${epoch}" --linux "${work}/linux" \
+        --deps "${work}/ak-deps" --out "${ak_out}" -j "${jobs}"
+    python3 -I - "${ak_out}" "${out}/ak" <<'PY'
+import json, pathlib, shutil, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+m = json.loads((src / "build-manifest.json").read_text())
+keep = {i["file"] for i in m["images"]}
+# What release/assemble.sh reads besides the images: the unsigned
+# descriptors, the card root's verity line, and every part.
+keep |= {"helm-guest/helm-guest.raw.akhi.raw", "storage-vm/storage-vm.raw.akhi.raw",
+         "card/root.verity"}
+keep |= {str(p.relative_to(src)) for p in (src / "parts").rglob("*") if p.is_file()}
+keep |= {str(p.relative_to(src)) for d in ("assembled",) for p in (src / d).rglob("pcr11")}
+for rel in sorted(keep):
+    f = src / rel
+    if not f.is_file():
+        continue
+    (dst / rel).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(f, dst / rel)
+shutil.copy2(src / "build-manifest.json", dst / "build-manifest.json")
+# The workflow artifact keeps no file modes, and release/assemble.sh
+# copies images and parts into the installer's archive with theirs (a
+# helm guest's vmlinux is 0755): the sign stage restores them from here
+# before it assembles again.
+modes = [f"{(dst / rel).stat().st_mode & 0o7777:04o} {rel}"
+         for rel in sorted(keep) if (dst / rel).is_file()]
+(dst / "file-modes").write_text("".join(m + "\n" for m in modes))
+PY
+else
+    log "antikythera ${ak_head} has no release/build-images.sh: its images are not in this build"
+fi
 
 python3 - "${out}/builder.json" "$(sha256sum /opt/packages.txt | cut -d' ' -f1)" \
     "$(git -C "${kythira}" rev-parse HEAD)" "${ak_head}" "$(rustc --version)" <<'PY'

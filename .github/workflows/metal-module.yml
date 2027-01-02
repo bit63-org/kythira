@@ -1066,9 +1066,11 @@ jobs:
 
       - name: Build ak-khold
         # antikythera needs GCC 14 or Clang 19 (std::expected, std::println).
+        # ak-khold's service VM link (--sideband vsock:PORT) is built only
+        # with AK_CARDLESS_HOSTS, which antikythera leaves off by default.
         run: |
           cmake -S antikythera -B "$RUNNER_TEMP/ak-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DAK_TESTS=OFF -DCMAKE_CXX_COMPILER=g++-14
+            -DAK_TESTS=OFF -DCMAKE_CXX_COMPILER=g++-14 -DAK_CARDLESS_HOSTS=ON
           ninja -C "$RUNNER_TEMP/ak-build" ak-khold
 
       - name: Boot the khold service VM
