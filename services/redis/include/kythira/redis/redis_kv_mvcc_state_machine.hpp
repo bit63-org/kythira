@@ -164,6 +164,7 @@ public:
         _format_level = head._format_level;
         _applied_time_ms = head._applied_time_ms;
         _fences = head._fences;
+        _oom_budget = head._oom_budget;
         recount();
         _last_applied_index = index;
         if (_apply_tap) {
@@ -192,6 +193,9 @@ public:
                 return redis_fenced_copy_result(fenced._inner);
             }
             return apply_at(fenced._inner, commit_ts);
+        }
+        if (redis_oom_refuses(*this, command)) {
+            return redis_oom_result(command);
         }
         if (is_redis_kv_v3_record(command)) {
             auto reply = apply_v3(decode_redis_kv_v3_command(command), commit_ts);
@@ -400,6 +404,7 @@ public:
         enable_format(head._format_level);
         advance_command_time(head._applied_time_ms);
         _fences.merge(head._fences);
+        _oom_budget = std::max(_oom_budget, head._oom_budget);
         recount();
         if (_apply_tap) {
             _apply_tap->on_reset(static_cast<std::uint64_t>(_last_applied_index));
@@ -531,6 +536,12 @@ public:
         _format_level = std::max(_format_level, level);
     }
 
+    /// The group's `noeviction` budget (task 47; 0: none), held against
+    /// the live values' bytes.
+    [[nodiscard]] auto oom_budget() const noexcept -> std::uint64_t { return _oom_budget; }
+    auto set_oom_budget(std::uint64_t budget) noexcept -> void { _oom_budget = budget; }
+    [[nodiscard]] auto oom_used_bytes() const noexcept -> std::uint64_t { return _live_bytes; }
+
     // ---- codec, public so tests can check the split/absorb law -------------
 
     /// The level and command time a gated blob starts with.
@@ -540,6 +551,9 @@ public:
         /// Written from level 6 (`k_redis_fence_level`) on, after the
         /// applied time.
         redis_stream_fences _fences;
+        /// Written from level 14 (`k_redis_memory_level`) on, after the
+        /// fences.
+        std::uint64_t _oom_budget = 0;
     };
 
     template<typename It>
@@ -553,6 +567,9 @@ public:
             redis_kv_detail::put_u64(out, head._applied_time_ms);
             if (head._format_level >= k_redis_fence_level) {
                 head._fences.encode(out);
+            }
+            if (head._format_level >= k_redis_memory_level) {
+                redis_kv_detail::put_u64(out, head._oom_budget);
             }
         }
         redis_kv_detail::put_u64(out, max_ts);
@@ -618,6 +635,9 @@ public:
             }
             if (head._format_level >= k_redis_fence_level) {
                 head._fences = redis_stream_fences::decode(in);
+            }
+            if (head._format_level >= k_redis_memory_level) {
+                head._oom_budget = in.u64();
             }
         }
         max_ts = in.u64();
@@ -893,7 +913,7 @@ private:
                                                              std::byte{'V'}, std::byte{'3'}};
 
     [[nodiscard]] auto header() const -> state_header {
-        return {_format_level, _applied_time_ms, _fences};
+        return {_format_level, _applied_time_ms, _fences, _oom_budget};
     }
 
     /// A format-0x03 record at `ts`: the gate and the refusal before it are
@@ -1117,6 +1137,7 @@ private:
     std::uint16_t _format_level{0};
     std::uint64_t _applied_time_ms{0};
     redis_stream_fences _fences;
+    std::uint64_t _oom_budget{0};
     LogIndex _last_applied_index{};
     std::shared_ptr<redis_apply_tap> _apply_tap;
 };

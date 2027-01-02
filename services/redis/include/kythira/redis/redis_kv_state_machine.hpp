@@ -537,6 +537,9 @@ private:
             }
             return apply_entry(fenced._inner, index);
         }
+        if (redis_oom_refuses(*this, command)) {
+            return redis_oom_result(command);
+        }
         if (is_redis_kv_v3_record(command)) {
             const auto record = decode_redis_kv_v3_command(command);
             if (auto status = apply_redis_v3_common(*this, record)) {
@@ -588,6 +591,7 @@ public:
         _format_level = head._format_level;
         _applied_time_ms = head._applied_time_ms;
         _fences = head._fences;
+        _oom_budget = head._oom_budget;
         _store = std::move(incoming);
         _bytes = bytes;
         _expiring = 0;
@@ -659,6 +663,12 @@ public:
     auto enable_format(std::uint16_t level) noexcept -> void {
         _format_level = std::max(_format_level, level);
     }
+
+    /// The group's `noeviction` budget (task 47; 0: none), set by an
+    /// applied `KYTHIRA.MAXMEMORY`, and the bytes it is held against.
+    [[nodiscard]] auto oom_budget() const noexcept -> std::uint64_t { return _oom_budget; }
+    auto set_oom_budget(std::uint64_t budget) noexcept -> void { _oom_budget = budget; }
+    [[nodiscard]] auto oom_used_bytes() const noexcept -> std::uint64_t { return _bytes; }
 
     // ---- kythira::splittable_state_machine ---------------------------------
 
@@ -763,6 +773,9 @@ public:
         enable_format(head._format_level);
         advance_command_time(head._applied_time_ms);
         _fences.merge(head._fences);
+        // The merged group's leader proposes a new budget; until then the
+        // larger one refuses less.
+        _oom_budget = std::max(_oom_budget, head._oom_budget);
         for (auto& [key, entry] : incoming) {
             insert_or_replace(key, std::move(entry));
         }
@@ -883,6 +896,9 @@ public:
         /// Written from level 6 (`k_redis_fence_level`) on, after the
         /// applied time.
         redis_stream_fences _fences;
+        /// Written from level 14 (`k_redis_memory_level`) on, after the
+        /// fences.
+        std::uint64_t _oom_budget = 0;
     };
 
     template<typename It>
@@ -895,6 +911,9 @@ public:
             redis_kv_detail::put_u64(out, head._applied_time_ms);
             if (head._format_level >= k_redis_fence_level) {
                 head._fences.encode(out);
+            }
+            if (head._format_level >= k_redis_memory_level) {
+                redis_kv_detail::put_u64(out, head._oom_budget);
             }
         }
         // Strings first, in the earlier layout; collections after them in a
@@ -958,6 +977,9 @@ public:
             }
             if (head._format_level >= k_redis_fence_level) {
                 head._fences = redis_stream_fences::decode(in);
+            }
+            if (head._format_level >= k_redis_memory_level) {
+                head._oom_budget = in.u64();
             }
         }
         auto count = in.u32();
@@ -1110,7 +1132,7 @@ private:
     }
 
     [[nodiscard]] auto header() const -> state_header {
-        return {_format_level, _applied_time_ms, _fences};
+        return {_format_level, _applied_time_ms, _fences, _oom_budget};
     }
 
     store_type _store;
@@ -1121,6 +1143,7 @@ private:
     std::uint16_t _format_level = 0;
     std::uint64_t _applied_time_ms = 0;
     redis_stream_fences _fences;
+    std::uint64_t _oom_budget = 0;
 };
 
 static_assert(state_machine<redis_kv_state_machine<std::uint64_t>, std::uint64_t>,

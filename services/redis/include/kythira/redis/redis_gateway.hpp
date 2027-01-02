@@ -2086,6 +2086,12 @@ protected:
     template<typename Desc>
     auto sweep_expired_fields(const group_id_type& group, const Desc& desc, std::uint64_t now)
         -> std::size_t;
+    /// `noeviction` (task 47): proposes `KYTHIRA.MAXMEMORY <budget>` to a
+    /// led group at level 14 when its recorded budget should change
+    /// (`redis_memory::budget_moved`). Answers the proposals made.
+    template<typename Desc>
+    auto propose_oom_budget(const group_id_type& group, const Desc& desc, std::uint64_t budget,
+                            std::uint64_t bytes, std::uint64_t now) -> std::size_t;
     /// `name` (`expired`, `evicted`) for each key of `keys` gone from
     /// `group` on this replica.
     auto notify_gone(const group_id_type& group, const std::vector<std::string>& keys,

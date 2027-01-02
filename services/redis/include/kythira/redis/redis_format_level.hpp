@@ -34,6 +34,7 @@
 
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
+#include <kythira/redis/redis_reply.hpp>
 
 #include <charconv>
 #include <cstddef>
@@ -117,6 +118,12 @@ inline constexpr std::uint16_t k_redis_sort_level = 12;
 /// new to an older replica. The TTL reads need no level.
 inline constexpr std::uint16_t k_redis_hash_ttl_level = 13;
 
+/// The level a group's `noeviction` budget needs (task 47): the
+/// `KYTHIRA.MAXMEMORY` record that sets it and the budget in the group's
+/// snapshot head, which `apply()` refuses growing writes against. A
+/// replica below it would accept writes the others refuse.
+inline constexpr std::uint16_t k_redis_memory_level = 14;
+
 /// The newest Redis format level this binary reads and writes. Level 4
 /// (redis-general-data-types task 23) adds the catalog group; it changes no
 /// data group's records. Level 5 (task 26) adds the `script` record, so a
@@ -124,20 +131,20 @@ inline constexpr std::uint16_t k_redis_hash_ttl_level = 13;
 /// it, and a script record reaching it halts the group as too new. Level 6
 /// adds the stream fence, level 7 the shared-chunk snapshot, level 8
 /// sorted sets, level 9 streams, level 10 their consumer groups, level
-/// 11 the bit commands, level 12 `SORT … STORE` and level 13 hash field
-/// deadlines. Levels
+/// 11 the bit commands, level 12 `SORT … STORE`, level 13 hash field
+/// deadlines and level 14 the `noeviction` budget. Levels
 /// are one line, so a build without Lua stops at 4 for them too: its
 /// inbound replication goes unfenced, its snapshots write every version
 /// whole, and it has no sorted sets or streams.
 inline constexpr std::uint16_t k_redis_format_level =
-    k_redis_has_scripting ? k_redis_hash_ttl_level : 4;
+    k_redis_has_scripting ? k_redis_memory_level : 4;
 
 /// The newest version byte of a data group's log record this build decodes.
 /// A record's version byte is the level it needs. Levels 4 (the catalog
 /// group), 7 (shared-chunk snapshots), 8 (sorted sets), 9 (streams), 10
-/// (consumer groups), 11 (bit commands), 12 (`SORT … STORE`) and 13 (hash
-/// field deadlines) added no data record format, so no record carries
-/// version byte 4 or 7 to 13.
+/// (consumer groups), 11 (bit commands), 12 (`SORT … STORE`), 13 (hash
+/// field deadlines) and 14 (the `noeviction` budget) added no data record
+/// format, so no record carries version byte 4 or 7 to 14.
 inline constexpr std::uint16_t k_redis_newest_record_version =
     k_redis_has_scripting ? k_redis_fence_level : 3;
 
@@ -262,6 +269,19 @@ inline auto require_redis_record_level(std::span<const std::byte> record) -> voi
 [[nodiscard]] constexpr auto redis_command_needs_hash_ttl_level(std::uint16_t id) noexcept -> bool {
     return (id >= 304 && id <= 307) || (id >= 312 && id <= 316);
 }
+
+/// `KYTHIRA.MAXMEMORY` (325) needs `k_redis_memory_level`.
+[[nodiscard]] constexpr auto redis_command_needs_memory_level(std::uint16_t id) noexcept -> bool {
+    return id == 325;
+}
+
+/// What `noeviction` answers a write over the budget.
+inline constexpr std::string_view k_redis_oom_error =
+    "OOM command not allowed when used memory > 'maxmemory'.";
+
+/// The apply result of a plain record refused as over the budget (a plain
+/// record's result is otherwise its change byte, 0 or 1).
+inline constexpr std::byte k_redis_oom_result{0x4F};
 
 /// Whether an `exec` record installs a whole value of `type` (`zset` needs
 /// `k_redis_zset_level` and `stream` `k_redis_stream_level`, as their
@@ -414,7 +434,72 @@ auto apply_redis_v3_common(SM& sm, const redis_kv_v3_command& record)
          redis_exec_installs_type(exec->_command_id, exec->_args, "hashttl"))) {
         return redis_v3_apply_status::refused_before_gate;
     }
+    if (const auto* exec = std::get_if<redis_kv_exec_command>(&record);
+        exec != nullptr && redis_command_needs_memory_level(exec->_command_id)) {
+        if (sm.format_level() < k_redis_memory_level) {
+            return redis_v3_apply_status::refused_before_gate;
+        }
+        // KYTHIRA.MAXMEMORY budget-bytes: the group's noeviction budget.
+        std::uint64_t budget = 0;
+        const auto& a = exec->_args;
+        if (a.size() != 1 ||
+            std::from_chars(a[0].data(), a[0].data() + a[0].size(), budget).ec != std::errc{}) {
+            throw redis_kv_codec_error("malformed KYTHIRA.MAXMEMORY record");
+        }
+        if (sm.oom_budget() == budget) {
+            return redis_v3_apply_status::unchanged;
+        }
+        sm.set_oom_budget(budget);
+        return redis_v3_apply_status::changed;
+    }
     return std::nullopt;
+}
+
+/// What a refused record applies as: a plain record's marker byte, or an
+/// `exec` or script record's `-OOM` reply.
+[[nodiscard]] inline auto redis_oom_result(std::span<const std::byte> command)
+    -> std::vector<std::byte> {
+    const auto op = peek_redis_kv_opcode(command);
+    if (op == redis_kv_opcode::exec || op == redis_kv_opcode::script) {
+        return encode_redis_reply(redis_reply::error(std::string(k_redis_oom_error)));
+    }
+    return {k_redis_oom_result};
+}
+
+/// `noeviction` (task 47, Requirement 46.2): whether `record` must be
+/// refused because the group is past its budget, as Redis refuses a
+/// `denyoom` command while used memory is over `maxmemory`. Growing
+/// records are refused: plain `SET` and chunk writes, `exec` records of
+/// `denyoom` commands, and scripts. Deletes, expiry, eviction and the
+/// commit of chunks already written are not. `SM` provides `oom_budget()`
+/// (0: none) and `oom_used_bytes()`.
+template<typename SM>
+[[nodiscard]] auto redis_oom_refuses(const SM& sm, std::span<const std::byte> command) -> bool {
+    const auto budget = sm.oom_budget();
+    if (budget == 0 || sm.oom_used_bytes() <= budget || command.empty()) {
+        return false;
+    }
+    const auto op = peek_redis_kv_opcode(command);
+    if (!op) {
+        return false;
+    }
+    switch (*op) {
+        case redis_kv_opcode::set:
+        case redis_kv_opcode::put_chunk:
+        case redis_kv_opcode::script:
+            return true;
+        case redis_kv_opcode::exec: {
+            const auto record = decode_redis_kv_v3_command(command);
+            const auto* exec = std::get_if<redis_kv_exec_command>(&record);
+            if (exec == nullptr) {
+                return false;
+            }
+            const auto* info = find_redis_command(static_cast<redis_command_id>(exec->_command_id));
+            return info != nullptr && (info->flags & redis_command_flag::denyoom) != 0;
+        }
+        default:
+            return false;
+    }
 }
 
 /// The apply result bytes for a status.

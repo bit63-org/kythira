@@ -1698,4 +1698,74 @@ BOOST_AUTO_TEST_CASE(maxmemory_evicts_by_the_policy, *boost::unit_test::timeout(
                "+OK\r\n");
 }
 
+// noeviction (task 47): past maxmemory a write is refused with -OOM, on
+// every gateway, while reads and deletes go on; the budget is the group's
+// state, so it holds whichever replica applies the write.
+BOOST_AUTO_TEST_CASE(maxmemory_noeviction_refuses_writes_with_oom,
+                     *boost::unit_test::timeout(240)) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_memory_level) {
+        return;
+    }
+    data_cluster c;
+    BOOST_REQUIRE(c.await([&] { return !c.voters_of(1).empty() && !c.voters_of(2).empty(); }, 20s));
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE", "4"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE",
+                                           std::to_string(kythira::k_redis_memory_level)}),
+                        "+OK\r\n");
+    auto one = admin(c, 1);
+    const std::string value(1000, 'v');
+    for (int i = 0; i < 40; ++i) {
+        BOOST_REQUIRE_EQUAL(one->call({"SET", "a" + std::to_string(i), value}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(one->call({"SET", "z" + std::to_string(i), value}), "+OK\r\n");
+    }
+    const auto tick = [&] {
+        for (node_id_t id = 1; id <= 3; ++id) {
+            (void)c.gateway(id).run_maintenance();
+        }
+    };
+    const std::string oom = "-OOM command not allowed when used memory > 'maxmemory'.\r\n";
+    BOOST_TEST(one->call({"CONFIG", "SET", "maxmemory", "20000"}) == "+OK\r\n");
+    std::string last;
+    const bool refused = c.await(
+        [&] {
+            tick();
+            last = one->call({"SET", "fresh", "v"});
+            return last == oom;
+        },
+        30s);
+    BOOST_REQUIRE_MESSAGE(refused, "SET answered " << last);
+    // Refused on every gateway, whichever group; nothing evicted, and
+    // reads go on. (This cluster's strings are write-once, so each write
+    // names a new key.)
+    for (node_id_t id = 1; id <= 3; ++id) {
+        auto g = admin(c, id);
+        BOOST_TEST(g->call({"SET", "b" + std::to_string(id), "x"}) == oom, id);
+        BOOST_TEST(g->call({"SET", "y" + std::to_string(id), "x"}) == oom, id);
+        BOOST_TEST(g->call({"GET", "a2"}).size() > 1000U, id);
+    }
+    BOOST_TEST(one->call({"DBSIZE"}) == ":80\r\n");
+    // Deletes free memory, so they go on; once under, writes land again.
+    for (int i = 0; i < 35; ++i) {
+        BOOST_REQUIRE_EQUAL(one->call({"DEL", "a" + std::to_string(i)}), ":1\r\n");
+        BOOST_REQUIRE_EQUAL(one->call({"DEL", "z" + std::to_string(i)}), ":1\r\n");
+    }
+    BOOST_REQUIRE(c.await(
+        [&] {
+            tick();
+            return one->call({"SET", "n", "v"}) == "+OK\r\n";
+        },
+        30s));
+    // maxmemory 0 takes the budget away.
+    for (int i = 0; i < 40; ++i) {
+        (void)one->call({"SET", "b" + std::to_string(i), value});
+    }
+    BOOST_TEST(one->call({"CONFIG", "SET", "maxmemory", "0"}) == "+OK\r\n");
+    BOOST_REQUIRE(c.await(
+        [&] {
+            tick();
+            return one->call({"SET", "c0", value}) == "+OK\r\n";
+        },
+        30s));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

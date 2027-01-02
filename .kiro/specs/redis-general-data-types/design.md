@@ -815,8 +815,24 @@ order from its cold end; LFU, random and TTL take the best of
 `maxmemory-samples` random keys per victim (keys a volatile policy cannot
 take are drawn again, within a bound). A group's budget is
 `min(KYTHIRA_REDIS_MAX_SHARD_BYTES, its share of maxmemory)`, so the old
-shard budget keeps working alongside. `noeviction`'s refusal in `apply()`
-comes with the budget entry in the next part.
+shard budget keeps working alongside.
+
+As built (task 47, second part): `noeviction` is format level 14
+(`k_redis_memory_level`). The leader proposes an internal exec record
+`KYTHIRA.MAXMEMORY <budget>` (id 325, never served) carrying the group's
+share of `maxmemory`, or 0 for none, when the share starts or stops
+refusing or moves by more than a sixteenth (`redis_memory::budget_moved`),
+so shares that move with every write do not flood the log. Each store
+keeps the budget in its snapshot head (memory and multi-version stores
+after the fences, engine store in its meta record), each split child
+keeps it, and a merge takes the larger one until the leader proposes
+anew. `apply()` refuses a growing record (plain `set`, `put_chunk`, a
+script, an exec record of a `denyoom` command) while the store's counted
+bytes are over the budget: a plain record answers the marker byte `O`,
+which the front end turns into `-OOM`, an exec or script record the
+`-OOM` reply itself. Because the decision is in `apply()` from replicated
+state, every replica refuses the same entries. Cross-group transactions
+are not refused.
 
 ### Component 21: Server surface
 

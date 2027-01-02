@@ -281,9 +281,10 @@ enum class redis_command_id : std::uint16_t {
     shutdown = 322,
     failover = 323,
     debug = 324,
+    kythira_maxmemory = 325,
 };
 
-inline constexpr std::array<redis_command_info, 258> k_redis_commands{{
+inline constexpr std::array<redis_command_info, 259> k_redis_commands{{
     {"ACL", 142, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "server", "6.0.0", 31, ""},
     {"APPEND", 41, 3, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::string | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "2.0.0", 3, ""},
     {"ASKING", 146, 1, redis_command_flag::fast, redis_acl_category::fast | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "cluster", "3.0.0", 32, ""},
@@ -389,6 +390,7 @@ inline constexpr std::array<redis_command_info, 258> k_redis_commands{{
     {"KYTHIRA.ISOLATION", 28, -1, redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale | redis_command_flag::fast, redis_acl_category::fast | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "kythira", "7.0.0", 0, ""},
     {"KYTHIRA.KEYSPACE", 147, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "kythira", "7.0.0", 33, ""},
     {"KYTHIRA.LOAD", 203, -6, redis_command_flag::write | redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::write | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "kythira", "7.0.0", 0, ""},
+    {"KYTHIRA.MAXMEMORY", 325, 2, redis_command_flag::write | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::fast, 0, 0, 0, redis_command_path::write, redis_command_status::internal, "kythira", "7.0.0", 47, ""},
     {"KYTHIRA.MIGRATE", 204, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "kythira", "7.0.0", 0, ""},
     {"KYTHIRA.RDB", 205, -3, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "kythira", "7.0.0", 0, ""},
     {"KYTHIRA.TXN", 29, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "kythira", "7.0.0", 0, ""},

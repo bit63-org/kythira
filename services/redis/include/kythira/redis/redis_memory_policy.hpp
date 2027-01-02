@@ -165,6 +165,27 @@ struct lfu {
     return std::max<std::uint64_t>(1, static_cast<std::uint64_t>(share));
 }
 
+/// Whether a group's recorded `noeviction` budget (`current`, 0: none)
+/// should be replaced by `next` for a group holding `bytes`. Shares move
+/// with every write anywhere on the node, so a proposal is made only when
+/// the budget appears or goes, when the new one refuses where the old one
+/// did not (or the other way round), or when it moved by more than a
+/// sixteenth.
+[[nodiscard]] inline auto budget_moved(std::uint64_t current, std::uint64_t next,
+                                       std::uint64_t bytes) -> bool {
+    if (current == next) {
+        return false;
+    }
+    if (current == 0 || next == 0) {
+        return true;
+    }
+    if ((bytes > current) != (bytes > next)) {
+        return true;
+    }
+    const auto diff = current > next ? current - next : next - current;
+    return diff > current / 16;
+}
+
 /// The `OBJECT IDLETIME` refusal under an LFU policy.
 inline constexpr std::string_view k_idletime_error =
     "ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when "

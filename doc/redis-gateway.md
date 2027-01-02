@@ -2901,9 +2901,21 @@ policy and `OBJECT IDLETIME` is refused there, as in Redis.
   and TTL take the best of `maxmemory-samples` keys drawn at random, as
   Redis's sampling approximates.
 - **`KYTHIRA_REDIS_MAX_SHARD_BYTES` still applies**: a group over it is
-  trimmed least-recently-used first whatever the policy, and
-  `noeviction` or no `maxmemory` leaves only that rule, under which
-  writes keep being accepted.
+  trimmed least-recently-used first whatever the policy, and no
+  `maxmemory` leaves only that rule, under which writes keep being
+  accepted.
+- **`noeviction` refuses writes** with Redis's `-OOM command not allowed
+  when used memory > 'maxmemory'.` once the groups a node leads are over
+  its `maxmemory`, from format level 14 (`KYTHIRA.FORMAT UPGRADE 14`; a
+  group below it keeps accepting writes). The leader records each group's
+  share as a budget in the group's own state (an internal
+  `KYTHIRA.MAXMEMORY` entry, on the policy tick when the share moves by
+  more than a sixteenth or starts or stops refusing), and the apply holds
+  growing writes to it: plain writes, commands Redis flags `denyoom`, and
+  scripts. Deletes, expiry and reads go on. Every replica refuses the
+  same writes, but the budget lags the node's total by a tick, so a burst
+  can pass `maxmemory` for a moment. Writes inside `MULTI`/`EXEC` across
+  groups are not refused.
 
 ### Client-side caching
 
@@ -3208,7 +3220,8 @@ records, level 3 adds the typed-value records, level 4 the catalog group
 level 5 the `script` record, level 6 the stream fence and level 7 the
 shared-chunk snapshot, level 8 sorted sets, level 9 streams, level 10
 stream consumer groups, level 11 the bit and HyperLogLog commands, level 12
-the `SORT … STORE` record and level 13 hash field deadlines (a build
+the `SORT … STORE` record, level 13 hash field deadlines and level 14
+the `noeviction` budget (a build
 without Lua stops at 4, and `UPGRADE 5` or higher names it as below the
 level). Each node reports its level
 as `kythira_format_level` in `INFO`, as the module's `format_level` health

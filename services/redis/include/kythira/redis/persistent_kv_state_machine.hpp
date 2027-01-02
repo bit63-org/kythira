@@ -585,6 +585,9 @@ struct meta_record {
     /// The group's stream positions (redis_stream_fence.hpp), written after
     /// `applied_time` from level 6 on.
     redis_stream_fences fences;
+    /// The group's `noeviction` budget (task 47; 0: none), written after
+    /// the fences from level 14 on.
+    std::uint64_t oom_budget = 0;
 
     static constexpr std::size_t k_encoded_size = 32;
     static constexpr std::size_t k_encoded_size_v3 = 48;
@@ -606,6 +609,9 @@ struct meta_record {
             std::vector<std::byte> f;
             fences.encode(f);
             out.append(reinterpret_cast<const char*>(f.data()), f.size());
+        }
+        if (level >= k_redis_memory_level) {
+            put_u64(out, oom_budget);
         }
         return out;
     }
@@ -634,6 +640,9 @@ struct meta_record {
                     std::as_bytes(std::span<const char>(rest.data(), rest.size())));
                 try {
                     m.fences = redis_stream_fences::decode(r);
+                    if (m.level >= k_redis_memory_level) {
+                        m.oom_budget = r.u64();
+                    }
                 } catch (const redis_kv_codec_error& e) {
                     throw persistent_storage_error(
                         std::string("persistent_kv_state_machine: meta record fences: ") +
@@ -744,6 +753,10 @@ public:
                     return redis_fenced_copy_result(fenced._inner);
                 }
                 record = fenced._inner;
+            }
+            if (redis_oom_refuses(*this, record)) {
+                _batch = nullptr;
+                return redis_oom_result(record);
             }
             if (is_redis_kv_v3_record(record)) {
                 reply = stage_v3(decode_redis_kv_v3_command(record));
@@ -954,6 +967,7 @@ public:
         next.level = std::max(_meta.level, source.level);
         next.applied_time = std::max(_meta.applied_time, source.applied_time);
         next.fences.merge(source.fences);
+        next.oom_budget = std::max(_meta.oom_budget, source.oom_budget);
         write_batch batch;
         const bool mine_gated = _meta.level >= k_redis_typed_values_level;
         const bool source_gated = source.level >= k_redis_typed_values_level;
@@ -1035,6 +1049,22 @@ public:
     /// a staged entry, the level that entry has reached.
     [[nodiscard]] auto format_level() const noexcept -> std::uint16_t {
         return static_cast<std::uint16_t>(_staged ? _staged->level : _meta.level);
+    }
+
+    /// The group's `noeviction` budget (task 47; 0: none), held against
+    /// the counted bytes. Set by an applied `KYTHIRA.MAXMEMORY`, inside
+    /// `stage`.
+    [[nodiscard]] auto oom_budget() const noexcept -> std::uint64_t {
+        return _staged ? _staged->oom_budget : _meta.oom_budget;
+    }
+    auto set_oom_budget(std::uint64_t budget) -> void {
+        if (!_staged) {
+            throw std::logic_error("persistent_kv_state_machine: set_oom_budget outside stage");
+        }
+        _staged->oom_budget = budget;
+    }
+    [[nodiscard]] auto oom_used_bytes() const noexcept -> std::uint64_t {
+        return _staged ? _staged->bytes : _meta.bytes;
     }
 
     /// Raises the group's format level (one way). Called by
@@ -1904,6 +1934,8 @@ private:
         // Every child keeps every stream's position: a copy that commits
         // late in any of them is still a copy.
         m.fences = from.fences;
+        // Each child keeps the budget until its leader proposes its own.
+        m.oom_budget = from.oom_budget;
     }
 
     /// Counts the keys, bytes and deadlines of a shard-key range.

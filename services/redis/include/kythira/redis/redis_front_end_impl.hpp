@@ -1007,6 +1007,12 @@ auto redis_front_end<Host, Logger, Metrics>::submit(
                 return false;
             }
             auto applied = std::move(future).get();
+            if (applied.size() == 1 && applied[0] == k_redis_oom_result) {
+                // The group is past its noeviction budget (task 47): the
+                // record changed nothing.
+                error_reply = s._writer.error(std::string(k_redis_oom_error));
+                return false;
+            }
             // Keyspace notifications (task 30): one flag check when off.
             if (_notify_flags.load(std::memory_order_relaxed) != 0 && !data().remote_for(key)) {
                 notify_committed(command, applied);
@@ -5667,8 +5673,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
     const auto maxmemory = _live._maxmemory.load();
     const auto policy = _live._maxmemory_policy.load();
     const bool policed = maxmemory > 0 && policy != redis_memory::policy::noeviction;
+    const bool refusing = maxmemory > 0 && policy == redis_memory::policy::noeviction;
     std::uint64_t led_bytes = 0;
-    if (policed) {
+    if (maxmemory > 0) {
         for (const auto& group : data().local_groups()) {
             auto* node = data().local_replica(group);
             if (node != nullptr && node->is_leader()) {
@@ -5778,6 +5785,12 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
                 return std::pair{kv.approximate_size_bytes(), kv.approximate_key_count()};
             }
         });
+        // noeviction (task 47): the group's share goes into its state as a
+        // budget its apply holds growing writes to, so every replica
+        // refuses the same ones.
+        proposals += propose_oom_budget(
+            group, *desc, refusing ? redis_memory::group_budget(maxmemory, bytes, led_bytes) : 0,
+            bytes, now);
         // The node disk budget (Requirement 6.1): bytes the fullest voter of
         // this shard holds over it, to be freed from this shard.
         const std::uint64_t excess =
@@ -14886,6 +14899,47 @@ auto redis_front_end<Host, Logger, Metrics>::notify_committed(const std::vector<
         }
     }
     notify_publish(events);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+template<typename Desc>
+auto redis_front_end<Host, Logger, Metrics>::propose_oom_budget(const group_id_type& group,
+                                                                const Desc& desc,
+                                                                std::uint64_t budget,
+                                                                std::uint64_t bytes,
+                                                                std::uint64_t now) -> std::size_t {
+    auto* node = data().local_replica(group);
+    if (node == nullptr) {
+        return 0;
+    }
+    const auto current = node->with_state_machine([](auto& sm) -> std::optional<std::uint64_t> {
+        const auto& kv = redis_gateway_detail::kv_of(sm);
+        if constexpr (requires { kv.oom_budget(); }) {
+            if (kv.format_level() >= k_redis_memory_level) {
+                return kv.oom_budget();
+            }
+        }
+        return std::nullopt;  // the group has not passed level 14
+    });
+    if (!current || !redis_memory::budget_moved(*current, budget, bytes)) {
+        return 0;
+    }
+    // The record names the group's first key, so it routes to the group.
+    auto record = make_redis_exec_record(
+        data().key_in(desc), static_cast<std::uint16_t>(redis_command_id::kythira_maxmemory),
+        {std::to_string(budget)}, now, false, false);
+    try {
+        auto f = data().propose_to(group, desc.epoch(), encode_redis_kv_command(record),
+                                   _config._command_timeout);
+        if (f.wait(_config._command_timeout)) {
+            (void)std::move(f).get();
+            return 1;
+        }
+    } catch (const std::exception& e) {
+        _logger.log(log_level::debug, "redis gateway: maxmemory budget proposal failed",
+                    {{"error", e.what()}});
+    }
+    return 0;
 }
 
 template<typename Host, typename Logger, typename Metrics>

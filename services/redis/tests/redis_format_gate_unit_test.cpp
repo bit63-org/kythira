@@ -178,3 +178,114 @@ BOOST_AUTO_TEST_CASE(the_engine_store_passes_the_gate_and_refuses_newer_records,
     BOOST_CHECK_THROW((void)engine_sm.apply(future, 2), redis_format_too_new);
     BOOST_CHECK_EQUAL(engine_sm.applied_index(), 1U);
 }
+
+namespace {
+
+auto maxmemory_record(std::uint64_t budget) -> std::vector<std::byte> {
+    return encode_redis_kv_command(
+        redis_kv_exec_command{"",
+                              static_cast<std::uint16_t>(redis_command_id::kythira_maxmemory),
+                              1000,
+                              0,
+                              {std::to_string(budget)},
+                              {}});
+}
+
+auto del_record(const std::string& key) -> std::vector<std::byte> {
+    return encode_redis_kv_command(redis_kv_del_command{key});
+}
+
+auto exec_set(const std::string& key) -> std::vector<std::byte> {
+    return encode_redis_kv_command(redis_kv_exec_command{
+        key, static_cast<std::uint16_t>(redis_command_id::set), 1000, 0, {key, "v"}, {}});
+}
+
+/// The noeviction budget (task 47) in one store: refused before level 14,
+/// then held against growing records only. `apply(record)` applies at the
+/// next index.
+template<typename Store, typename Apply>
+auto check_noeviction_budget(Store& sm, Apply apply) -> void {
+    BOOST_CHECK(status_of(apply(gate(3))) == redis_v3_apply_status::changed);
+    BOOST_CHECK(status_of(apply(maxmemory_record(1))) ==
+                redis_v3_apply_status::refused_before_gate);
+    BOOST_CHECK(status_of(apply(gate(k_redis_memory_level))) == redis_v3_apply_status::changed);
+    BOOST_CHECK(status_of(apply(maxmemory_record(1))) == redis_v3_apply_status::changed);
+    BOOST_CHECK(status_of(apply(maxmemory_record(1))) == redis_v3_apply_status::unchanged);
+    BOOST_CHECK_EQUAL(sm.oom_budget(), 1U);
+    // Under the budget a write lands; past it, growing records change
+    // nothing, and say so.
+    BOOST_CHECK(apply(set_record("a")) == std::vector<std::byte>{std::byte{1}});
+    BOOST_CHECK(sm.oom_used_bytes() > 1U);
+    BOOST_CHECK(apply(set_record("b")) == std::vector<std::byte>{k_redis_oom_result});
+    BOOST_CHECK(!sm.lookup("b"));
+    BOOST_CHECK(decode_redis_reply(apply(exec_set("c"))) ==
+                redis_reply::error(std::string(k_redis_oom_error)));
+    BOOST_CHECK(!sm.lookup("c"));
+    // A delete frees memory, so it is never refused.
+    BOOST_CHECK(apply(del_record("a")) == std::vector<std::byte>{std::byte{1}});
+    BOOST_CHECK(!sm.lookup("a"));
+    BOOST_CHECK(apply(set_record("a")) == std::vector<std::byte>{std::byte{1}});
+    // Budget 0 is none.
+    BOOST_CHECK(status_of(apply(maxmemory_record(0))) == redis_v3_apply_status::changed);
+    BOOST_CHECK(apply(set_record("b")) == std::vector<std::byte>{std::byte{1}});
+    BOOST_CHECK(status_of(apply(maxmemory_record(2))) == redis_v3_apply_status::changed);
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_noeviction_budget_refuses_growing_writes_in_the_memory_store,
+                     *boost::unit_test::timeout(10)) {
+    if constexpr (k_redis_format_level < k_redis_memory_level) {
+        return;
+    }
+    mem_sm sm;
+    std::uint64_t index = 0;
+    check_noeviction_budget(sm, [&](const auto& r) { return sm.apply(r, ++index); });
+    // The budget is group state: a snapshot and each split child keep it.
+    mem_sm restored;
+    restored.restore_from_snapshot(sm.get_state(), index);
+    BOOST_CHECK_EQUAL(restored.oom_budget(), 2U);
+    BOOST_CHECK(restored.apply(set_record("c"), index + 1) ==
+                std::vector<std::byte>{k_redis_oom_result});
+    for (const auto& part : sm.split_state({"aa"})) {
+        mem_sm child;
+        child.restore_from_snapshot(part, index);
+        BOOST_CHECK_EQUAL(child.oom_budget(), 2U);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_noeviction_budget_refuses_growing_writes_in_the_mvcc_store,
+                     *boost::unit_test::timeout(10)) {
+    if constexpr (k_redis_format_level < k_redis_memory_level) {
+        return;
+    }
+    redis_kv_mvcc_state_machine<std::uint64_t> sm;
+    std::uint64_t index = 0;
+    check_noeviction_budget(sm, [&](const auto& r) { return sm.apply(r, ++index); });
+    redis_kv_mvcc_state_machine<std::uint64_t> restored;
+    restored.restore_from_snapshot(sm.get_state(), index);
+    BOOST_CHECK_EQUAL(restored.oom_budget(), 2U);
+    BOOST_CHECK(restored.apply(set_record("c"), index + 1) ==
+                std::vector<std::byte>{k_redis_oom_result});
+}
+
+BOOST_AUTO_TEST_CASE(a_noeviction_budget_refuses_growing_writes_in_the_engine_store,
+                     *boost::unit_test::timeout(10)) {
+    if constexpr (k_redis_format_level < k_redis_memory_level) {
+        return;
+    }
+    memory_kv_engine engine;
+    const key_range everything{.start = "", .end = std::nullopt};
+    std::uint64_t index = 0;
+    {
+        persistent_kv_state_machine<memory_kv_engine> sm("ns/");
+        sm.open(engine, everything);
+        check_noeviction_budget(sm, [&](const auto& r) { return sm.apply(r, ++index); });
+    }
+    // A restart reads the budget back from the meta record.
+    persistent_kv_state_machine<memory_kv_engine> reopened("ns/");
+    reopened.open(engine, everything);
+    BOOST_CHECK_EQUAL(reopened.oom_budget(), 2U);
+    BOOST_CHECK(reopened.apply(set_record("c"), index + 1) ==
+                std::vector<std::byte>{k_redis_oom_result});
+}
