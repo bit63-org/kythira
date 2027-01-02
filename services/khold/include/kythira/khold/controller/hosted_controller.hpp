@@ -300,6 +300,49 @@ public:
         return kythira::block_volume_refusal::none;
     }
 
+    // A retry of an attach that committed answers its generation. A fast
+    // restore attaches once hydrated: until then the volume is busy.
+    auto attach(const kythira::block_attach_spec& a) -> kythira::block_attach_result override {
+        const auto mode = a._read_only ? proto::AttachMode::ro : proto::AttachMode::rw;
+        auto r = run(now_of(), [&](Controller& c) {
+            return c.attach(a._volume, a._attachment, a._server, mode, _now);
+        });
+        if (r) {
+            return *r;
+        }
+        if (r.error().kind == HostedFailureKind::refused && r.error().error) {
+            switch (*r.error().error) {
+                case Error::duplicate_attachment:
+                    if (const auto* v = find(a._volume)) {
+                        for (const auto& at : v->layout.attachments) {
+                            if (at.attachment_id == a._attachment && at.server_id == a._server) {
+                                return at.generation;
+                            }
+                        }
+                    }
+                    return kythira::block_volume_refusal::other;
+                case Error::multi_attach_needed:
+                case Error::attachment_limit:
+                    return kythira::block_volume_refusal::attached;
+                case Error::hydrating:
+                    return kythira::block_volume_refusal::busy;
+                default:
+                    break;
+            }
+        }
+        return refusal(std::unexpected(r.error()));
+    }
+
+    auto detach(std::uint64_t volume, std::uint64_t attachment)
+        -> kythira::block_volume_refusal override {
+        auto r = run(now_of(), [&](Controller& c) { return c.detach(volume, attachment, _now); });
+        if (!r && r.error().kind == HostedFailureKind::refused && r.error().error &&
+            *r.error().error == Error::unknown_attachment) {
+            return kythira::block_volume_refusal::none;  // already gone: a retry
+        }
+        return refusal(r);
+    }
+
     // khold never suspends a volume's I/O for a failover (its groups elect
     // leaders themselves), so there is nothing to resume.
     auto enable_io(std::uint64_t id) -> kythira::block_volume_refusal override {

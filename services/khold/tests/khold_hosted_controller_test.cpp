@@ -458,3 +458,41 @@ BOOST_AUTO_TEST_CASE(snapshot_ops_leave_only_once_committed, *boost::unit_test::
     value[1 + 8 + 8 + 8 + 8] = std::byte{1};  // completed -> queued, with a cut and a name
     BOOST_TEST((kc::hosted_state_of(bad).error() == kc::RecordError::bad_value));
 }
+
+BOOST_AUTO_TEST_CASE(attachments_leave_only_once_committed, *boost::unit_test::timeout(30)) {
+    Group g;
+    Leader l{g};
+    BOOST_TEST((l.host.attach({._volume = 1, ._attachment = 5, ._server = 9}).error() ==
+                block_volume_refusal::unavailable));
+    BOOST_REQUIRE(l.host.take_leadership(l.now));
+    l.register_servers(6);
+    BOOST_TEST((l.host.create(gp3(1)) == block_volume_refusal::none));
+    l.report_all(1);
+    BOOST_TEST((l.host.attach({._volume = 9, ._attachment = 5, ._server = 9}).error() ==
+                block_volume_refusal::unknown));
+
+    // The commit fails: no key leaves the leader.
+    const auto keys = l.sink.keys.size();
+    g.fail_next = true;
+    BOOST_TEST((l.host.attach({._volume = 1, ._attachment = 5, ._server = 9}).error() ==
+                block_volume_refusal::unavailable));
+    BOOST_TEST(l.sink.keys.size() == keys);
+
+    const auto gen = l.host.attach({._volume = 1, ._attachment = 5, ._server = 9});
+    BOOST_REQUIRE(gen.has_value());
+    BOOST_REQUIRE(l.sink.keys.size() == keys + 1);
+    BOOST_TEST(l.sink.keys.back().server_id == 9U);
+    BOOST_TEST(l.host.condition(1)->_attachments == 1U);
+    l.report_all(1);
+    // A retry answers the same generation; a second writer is refused.
+    const auto again = l.host.attach({._volume = 1, ._attachment = 5, ._server = 9});
+    BOOST_REQUIRE(again.has_value());
+    BOOST_TEST(*again == *gen);
+    BOOST_TEST((l.host.attach({._volume = 1, ._attachment = 6, ._server = 10}).error() ==
+                block_volume_refusal::attached));
+
+    BOOST_TEST((l.host.detach(1, 5) == block_volume_refusal::none));
+    l.report_all(1);
+    BOOST_TEST(l.host.condition(1)->_attachments == 0U);
+    BOOST_TEST((l.host.detach(1, 5) == block_volume_refusal::none));  // a retry
+}

@@ -457,7 +457,22 @@ public:
         }
         return cond;
     }
+    auto attach(const kythira::block_attach_spec& a) -> kythira::block_attach_result override {
+        attached = a;
+        calls.emplace_back("attach");
+        if (answer != ec2::volume_refusal::none) {
+            return answer;
+        }
+        return 42U;
+    }
+    auto detach(std::uint64_t volume, std::uint64_t attachment) -> ec2::volume_refusal override {
+        attached._volume = volume;
+        attached._attachment = attachment;
+        calls.emplace_back("detach");
+        return answer;
+    }
     ec2::volume_refusal answer = ec2::volume_refusal::none;
+    kythira::block_attach_spec attached{};
     ec2::volume_spec last{};
     ec2::volume_condition cond{};
     std::vector<std::string> calls;
@@ -539,6 +554,41 @@ BOOST_AUTO_TEST_CASE(backend_calls_reach_the_leader_and_back) {
             return std::vector<std::byte>{std::byte{1}, std::byte{0xEE}};
         });
     BOOST_TEST((garbled.destroy(1) == ec2::volume_refusal::unavailable));
+}
+
+BOOST_AUTO_TEST_CASE(attachments_reach_the_leader_and_back) {
+    scripted_backend leader;
+    ec2::forwarded_volume_backend follower(
+        [&](const std::vector<std::byte>& call) -> std::optional<std::vector<std::byte>> {
+            return ec2::serve_volume_call(leader, call);
+        });
+    const auto g =
+        follower.attach({._volume = 5, ._attachment = 6, ._server = 7, ._read_only = true});
+    BOOST_REQUIRE(g.has_value());
+    BOOST_TEST(*g == 42U);
+    BOOST_TEST(leader.attached._volume == 5U);
+    BOOST_TEST(leader.attached._attachment == 6U);
+    BOOST_TEST(leader.attached._server == 7U);
+    BOOST_TEST(leader.attached._read_only);
+    leader.answer = ec2::volume_refusal::attached;
+    const auto refused = follower.attach({._volume = 5, ._attachment = 8, ._server = 7});
+    BOOST_REQUIRE(!refused.has_value());
+    BOOST_TEST((refused.error() == ec2::volume_refusal::attached));
+    leader.answer = ec2::volume_refusal::none;
+    BOOST_TEST((follower.detach(5, 6) == ec2::volume_refusal::none));
+    BOOST_TEST(leader.attached._attachment == 6U);
+    BOOST_TEST((leader.calls == std::vector<std::string>{"attach", "attach", "detach"}));
+    auto truncated = ec2::encode_volume_attach({._volume = 5, ._attachment = 6, ._server = 7});
+    truncated.pop_back();
+    BOOST_TEST((ec2::decode_volume_attach(ec2::serve_volume_call(leader, truncated)).error() ==
+                ec2::volume_refusal::other));
+    ec2::forwarded_volume_backend lost(
+        [](const std::vector<std::byte>&) -> std::optional<std::vector<std::byte>> {
+            return std::nullopt;
+        });
+    BOOST_TEST((lost.attach({._volume = 5, ._attachment = 6, ._server = 7}).error() ==
+                ec2::volume_refusal::unavailable));
+    BOOST_TEST((lost.detach(5, 6) == ec2::volume_refusal::unavailable));
 }
 
 BOOST_AUTO_TEST_CASE(the_volume_master_follows_the_groups_leadership) {

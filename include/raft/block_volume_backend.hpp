@@ -114,6 +114,16 @@ enum class block_volume_refusal : std::uint8_t {
     snapshot_busy,     ///< a snapshot not completed, or one a restore still reads
 };
 
+/// One attachment of a volume to a server (EC2 task 13): its ID, the
+/// server whose VM it goes to, and whether it is read-only (the volume
+/// key reaches that server alone, for this attachment).
+struct block_attach_spec {
+    std::uint64_t _volume = 0;
+    std::uint64_t _attachment = 0;
+    std::uint64_t _server = 0;
+    bool _read_only = false;
+};
+
 /// One snapshot of a CreateSnapshot(s) call: all of one call's are cut at
 /// one point.
 struct block_snapshot_spec {
@@ -139,6 +149,34 @@ struct block_snapshot_condition {
     std::uint64_t _pending = 0;
 };
 
+/// An attach's generation, or why it was refused. The
+/// `std::expected<std::uint32_t, block_volume_refusal>` it stands for,
+/// spelled out because clang 18 over libstdc++ 13 (the clang build legs and
+/// clang-tidy) does not provide `std::expected`; the members match it.
+class block_attach_result {
+public:
+    // Implicit, as `std::expected`'s value and `std::unexpected`
+    // constructors are, so an attach returns a generation or a refusal.
+    // NOLINTBEGIN(google-explicit-constructor,hicpp-explicit-conversions)
+    block_attach_result(std::uint32_t generation) : _generation(generation) {}
+    block_attach_result(block_volume_refusal refusal)
+        : _refusal(refusal == block_volume_refusal::none ? block_volume_refusal::other : refusal) {}
+    // NOLINTEND(google-explicit-constructor,hicpp-explicit-conversions)
+
+    [[nodiscard]] auto has_value() const noexcept -> bool {
+        return _refusal == block_volume_refusal::none;
+    }
+    explicit operator bool() const noexcept { return has_value(); }
+    /// The generation (0 when refused).
+    [[nodiscard]] auto operator*() const noexcept -> std::uint32_t { return _generation; }
+    /// The refusal (`none` when there is a generation).
+    [[nodiscard]] auto error() const noexcept -> block_volume_refusal { return _refusal; }
+
+private:
+    std::uint32_t _generation = 0;
+    block_volume_refusal _refusal = block_volume_refusal::none;
+};
+
 class block_volume_backend {
 public:
     block_volume_backend() = default;
@@ -155,6 +193,22 @@ public:
     virtual auto enable_io(std::uint64_t id) -> block_volume_refusal = 0;
     [[nodiscard]] virtual auto condition(std::uint64_t id) const
         -> std::optional<block_volume_condition> = 0;
+
+    // ---- attachments -------------------------------------------------------
+
+    /// Adds an attachment and answers its generation: the volume's config
+    /// then names it, and its server receives the key. A retry of one
+    /// that landed (same ID, same server) answers the same generation. A
+    /// second read-write attachment without multi-attach is `attached`.
+    virtual auto attach(const block_attach_spec& /*spec*/) -> block_attach_result {
+        return block_volume_refusal::unsupported;
+    }
+    /// Retires the attachment's generation; one the volume no longer has
+    /// answers `none`.
+    virtual auto detach(std::uint64_t /*volume*/, std::uint64_t /*attachment*/)
+        -> block_volume_refusal {
+        return block_volume_refusal::unsupported;
+    }
 
     // ---- snapshots ---------------------------------------------------------
 

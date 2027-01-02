@@ -112,6 +112,37 @@ public:
         return refusal(r);
     }
 
+    auto attach(const block_attach_spec& a) -> block_attach_result override {
+        const auto mode = a._read_only ? ak::proto::AttachMode::ro : ak::proto::AttachMode::rw;
+        auto r = _master.attach(a._volume, a._attachment, a._server, mode, _now());
+        if (r) {
+            return *r;
+        }
+        if (r.error()._kind == volume_master_failure_kind::refused &&
+            r.error()._error == ak_master::Error::duplicate_attachment) {
+            // A retry of an attach that committed: its generation, if it is
+            // the same attachment.
+            if (const auto* v = find(a._volume)) {
+                for (const auto& at : v->attachments) {
+                    if (at.attachment_id == a._attachment && at.server_id == a._server) {
+                        return at.generation;
+                    }
+                }
+            }
+            return volume_refusal::other;
+        }
+        return attach_refusal(r.error());
+    }
+
+    auto detach(std::uint64_t volume, std::uint64_t attachment) -> volume_refusal override {
+        const auto r = _master.detach(volume, attachment, _now());
+        if (!r && r.error()._kind == volume_master_failure_kind::refused &&
+            r.error()._error == ak_master::Error::unknown_attachment) {
+            return volume_refusal::none;  // already gone: a retry
+        }
+        return refusal(r);
+    }
+
     [[nodiscard]] auto condition(std::uint64_t id) const
         -> std::optional<volume_condition> override {
         const auto* v = find(id);
@@ -139,6 +170,17 @@ public:
         c._impaired = (v->flags & ak::proto::replica_flags::impaired) != 0;
         c._loss_possible = v->loss_possible;
         return c;
+    }
+
+    /// An attach's refusal: a second read-write attachment without
+    /// multi-attach is the volume in use.
+    [[nodiscard]] static auto attach_refusal(const volume_master_failure& f) -> volume_refusal {
+        if (f._kind == volume_master_failure_kind::refused &&
+            (f._error == ak_master::Error::multi_attach_needed ||
+             f._error == ak_master::Error::attachment_limit)) {
+            return volume_refusal::attached;
+        }
+        return refusal(std::unexpected(f));
     }
 
     /// The master's refusal as the service's.

@@ -255,6 +255,17 @@ private:
         auto enable_io(std::uint64_t id) -> block_volume_refusal override {
             return call([&] { return _host._router.enable_io(id); });
         }
+        auto attach(const block_attach_spec& a) -> block_attach_result override {
+            const std::scoped_lock lock(_host._mutex);
+            if (!_host._master.leading()) {
+                return block_volume_refusal::unavailable;
+            }
+            return _host._router.attach(a);
+        }
+        auto detach(std::uint64_t volume, std::uint64_t attachment)
+            -> block_volume_refusal override {
+            return call([&] { return _host._router.detach(volume, attachment); });
+        }
         [[nodiscard]] auto condition(std::uint64_t id) const
             -> std::optional<block_volume_condition> override {
             const std::scoped_lock lock(_host._mutex);
@@ -309,6 +320,12 @@ public:
     }
     auto enable_io(std::uint64_t id) -> block_volume_refusal override {
         return pick().enable_io(id);
+    }
+    auto attach(const block_attach_spec& a) -> block_attach_result override {
+        return pick().attach(a);
+    }
+    auto detach(std::uint64_t volume, std::uint64_t attachment) -> block_volume_refusal override {
+        return pick().detach(volume, attachment);
     }
     [[nodiscard]] auto condition(std::uint64_t id) const
         -> std::optional<block_volume_condition> override {
