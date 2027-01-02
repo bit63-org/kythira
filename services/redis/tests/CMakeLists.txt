@@ -81,6 +81,8 @@ kythira_redis_test(redis_list_exec_unit_test redis_list_exec_unit_test.cpp)
 # Task 37: sorted sets, and scores printed as Redis prints them. Sorted
 # sets are format level 8, past the scripts level, so their cases need a
 # build with Lua (KYTHIRA_REDIS_SCRIPTING).
+# Task 38: geo over sorted sets.
+kythira_redis_test(redis_geo_unit_test redis_geo_unit_test.cpp)
 kythira_redis_test(redis_double_text_unit_test redis_double_text_unit_test.cpp)
 target_compile_definitions(redis_double_text_unit_test PRIVATE
     KYTHIRA_REDIS_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden/redis")

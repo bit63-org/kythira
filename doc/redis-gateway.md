@@ -890,6 +890,7 @@ destination first), which cluster clients ask before
 | set | † `SADD` `SREM` `SISMEMBER` `SMISMEMBER` `SMEMBERS` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERCARD` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SSCAN` |
 | list | † `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LRANGE` `LSET` `LINSERT` `LREM` `LTRIM` `LPOS` `LMOVE` `RPOPLPUSH` `LMPOP` |
 | sorted set | ‡ `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE` `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREVRANGE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` `ZRANGESTORE` `ZMPOP` `ZSCAN` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZINTERCARD` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
+| geo | ‡ `GEOADD` `GEODIST` `GEOHASH` `GEOPOS` `GEOSEARCH` `GEOSEARCHSTORE` `GEORADIUS` `GEORADIUSBYMEMBER` `GEORADIUS_RO` `GEORADIUSBYMEMBER_RO` |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `DBSIZE` `INFO`, and † `FLUSHDB` `FLUSHALL` `MEMORY USAGE` `SLOWLOG` |
@@ -920,6 +921,7 @@ for byte.
 | D7 | `KEYS` is admin-only and bounded by `KYTHIRA_REDIS_KEYS_LIMIT` | a full listing of a large cluster is an outage |
 | D9 | ACL lines take only `pbkdf2-sha256$...` secrets; Redis's `>password` and `#<sha256>` words are refused | an unsalted SHA-256 is weaker than the stored PBKDF2 format, and a cleartext password does not belong in the file |
 | D11 | the immutable-value rule refuses a change to an existing key outside the user's `mutable~` prefixes (*Mutability and categories*) | the compile-cache poisoning defence of `.kiro/specs/redis-compatible-kv/` Requirement 11 |
+| D12 | `GEOSEARCHSTORE` and `GEORADIUS … STORE` store what the node that received the command read, as an explicit list of members, not a result computed where the log entry applies; scripts refuse the geo commands that measure distances; members at exactly the same distance may come in another order after `COUNT` | `libm` trigonometry is not bit-identical across platforms, so it never runs where replicas apply entries |
 | D16 | `OBJECT ENCODING` reports the encoding Redis would choose, not Kythira's layout | tools branch on Redis's names |
 
 A key's commands also refuse a cross-shard pair without transactions with
@@ -1276,6 +1278,46 @@ the other collections. They need format level 8 (`KYTHIRA.FORMAT UPGRADE
 - A `ZADD` that only changes scores, without `CH`, raises no `zadd`
   keyspace notification. Redis raises one; the event is decided where the
   entry is proposed, from the reply.
+
+## Geo
+
+`GEOADD` (with `NX`, `XX` and `CH`), `GEODIST`, `GEOHASH`, `GEOPOS`,
+`GEOSEARCH` and `GEOSEARCHSTORE` (`FROMMEMBER`/`FROMLONLAT`,
+`BYRADIUS`/`BYBOX`, `ASC`/`DESC`, `COUNT` with `ANY`, `WITHCOORD`,
+`WITHDIST`, `WITHHASH`, `STOREDIST`) and the deprecated `GEORADIUS`,
+`GEORADIUSBYMEMBER` (with `STORE` and `STOREDIST`) and their `_RO` forms
+behave as in Redis 7.4, with the same errors in the same order. A geo set
+is a sorted set, so they need format level 8 as sorted sets do, and every
+`Z*` command reads one.
+
+- `GEOADD` is the `ZADD` Redis itself runs: the node that received it
+  turns each longitude and latitude into Redis's 52-bit geohash score
+  (latitude within ±85.05112878°), and the log entry is that `ZADD`, so
+  keyspace notifications say `zadd` as in Redis.
+- Reads and searches run on the node that serves the read, over the set
+  as that node reads it, with Redis's own geohash boxes, search-area
+  estimate, haversine distance on its 6,372,797.560856 m sphere, and
+  output formats (distances with four decimals, coordinates as Redis's
+  17-decimal text, as doubles in RESP3). The search was compared with
+  Redis 7.4 on 9,900 random searches: every reply matched except the
+  order of members at exactly the same distance after `COUNT`, where
+  Redis's partial sort leaves ties in its own order (D12).
+- A store (`GEOSEARCHSTORE`, `STORE`, `STOREDIST`) is one log entry that
+  writes the members and scores the search found, replacing the
+  destination, or deleting it when the search found nothing (D12). The
+  trigonometry never runs where entries apply, because `libm` does not
+  promise the same last bit on every platform. Only the destination is
+  written, so the source may be on another group; in cluster mode the two
+  keys must share a slot, as in Redis. `COMMAND GETKEYS` and the key
+  checks find a `GEORADIUS` store key as Redis's `georadiusGetKeys` does.
+- Key permissions follow Redis 7.4's key specifications: `GEOADD` needs
+  write access, the reads read access, and a store write access to its
+  destination and read access to its source. `@geo` is its own ACL
+  category.
+- All of them queue inside `MULTI`, where a search reads the transaction's
+  view. In a script, `GEOADD`, `GEOPOS` and `GEOHASH` run (plain
+  arithmetic, the same on every replica); the commands that measure
+  distances are refused there, since a script runs where entries apply.
 
 ## Serialization and key migration
 

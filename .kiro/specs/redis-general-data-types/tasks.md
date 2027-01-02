@@ -494,6 +494,11 @@ is extended as the rest land.
     `GEOSEARCHSTORE` computed by the front end and proposed as an explicit
     store (D12)
   - _Requirements: 39.1, 39.2_
+  - Progress (2027-01-01): every geo command (`GEOADD`, `GEODIST`,
+    `GEOHASH`, `GEOPOS`, `GEOSEARCH`, `GEOSEARCHSTORE`, `GEORADIUS*`),
+    checked against Redis 7.4, in `MULTI` and (without distances) in
+    scripts. Left: the differential generator's geo shapes and the client
+    suites' geo tests.
 
 - [ ] 39. Streams
   - `stream` type, `XADD` IDs from command time, `XRANGE`, `XREVRANGE`,

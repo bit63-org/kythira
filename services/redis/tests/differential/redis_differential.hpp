@@ -638,6 +638,18 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"BZPOPMIN", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZPOPMAX", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"BZMPOP", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
+        // Phase 3 task 38: geo, until its shapes land (checked against Redis
+        // 7.4 by redis_geo_unit_test meanwhile).
+        {"GEOADD", "phase 3 geo; shapes follow task 38's first PR"},
+        {"GEODIST", "phase 3 geo; shapes follow task 38's first PR"},
+        {"GEOHASH", "phase 3 geo; shapes follow task 38's first PR"},
+        {"GEOPOS", "phase 3 geo; shapes follow task 38's first PR"},
+        {"GEORADIUS", "phase 3 geo; shapes follow task 38's first PR"},
+        {"GEORADIUSBYMEMBER", "phase 3 geo; shapes follow task 38's first PR"},
+        {"GEORADIUS_RO", "phase 3 geo; shapes follow task 38's first PR"},
+        {"GEORADIUSBYMEMBER_RO", "phase 3 geo; shapes follow task 38's first PR"},
+        {"GEOSEARCH", "phase 3 geo; shapes follow task 38's first PR"},
+        {"GEOSEARCHSTORE", "phase 3 geo; shapes follow task 38's first PR"},
     };
     return table;
 }

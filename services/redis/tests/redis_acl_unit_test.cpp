@@ -527,4 +527,17 @@ BOOST_AUTO_TEST_CASE(subcommand_categories_and_key_positions, *boost::unit_test:
     // SMISMEMBER does need a read scope.
     BOOST_CHECK(redis_acl::authorize(writer, "SISMEMBER", {"a:1"}) == acl_decision::allow);
     BOOST_CHECK(redis_acl::authorize(writer, "SMISMEMBER", {"a:1"}) == acl_decision::deny_key);
+    // Geo (task 38): GEOADD writes only; a store writes its destination and
+    // reads its source; @geo is a category of its own.
+    BOOST_CHECK(redis_acl::authorize(writer, "GEOADD", {"a:1"}) == acl_decision::allow);
+    BOOST_CHECK(redis_acl::authorize(writer, "GEOPOS", {"a:1"}) == acl_decision::deny_key);
+    BOOST_CHECK(redis_acl::authorize(split, "GEOSEARCHSTORE", {"a:1", "d:1"}) ==
+                acl_decision::allow);
+    BOOST_CHECK(redis_acl::authorize(split, "GEOSEARCHSTORE", {"d:1", "a:1"}) ==
+                acl_decision::deny_key);
+    BOOST_CHECK(redis_acl::authorize(split, "GEORADIUS", {"d:1", "a:1"}) == acl_decision::allow);
+    BOOST_CHECK(redis_acl::authorize(split, "GEORADIUS", {"a:1", "d:1"}) == acl_decision::deny_key);
+    const auto no_geo = only_user("none on ~* +@all -@geo");
+    BOOST_CHECK(redis_acl::authorize(no_geo, "GEOADD", {"a:1"}) == acl_decision::deny_command);
+    BOOST_CHECK(redis_acl::authorize(no_geo, "ZADD", {"a:1"}) == acl_decision::allow);
 }

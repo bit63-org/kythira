@@ -48,6 +48,7 @@
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_server_identity.hpp>
 #include <kythira/redis/redis_typed_read.hpp>
+#include <kythira/redis/redis_geo.hpp>
 #include <kythira/redis/redis_zset_exec.hpp>
 
 #if defined(KYTHIRA_REDIS_SCRIPTING) && KYTHIRA_REDIS_SCRIPTING
@@ -520,6 +521,15 @@ namespace redis_script_detail {
         case redis_command_id::bzmpop:
             numkeys_at(2);
             return out;
+        case redis_command_id::georadius:
+        case redis_command_id::georadiusbymember:
+            if (argv.size() > 1) {
+                out.push_back(argv[1]);
+            }
+            if (const auto at = redis_geo::radius_store_key(argv)) {
+                out.push_back(argv[*at]);
+            }
+            return out;
         default:
             break;
     }
@@ -689,6 +699,9 @@ private:
                 break;
         }
         if (auto r = zset(info, a)) {
+            return std::move(*r);
+        }
+        if (auto r = geo(info, a)) {
             return std::move(*r);
         }
         if (auto r = string_write(id, name, a)) {
@@ -1227,6 +1240,53 @@ private:
             return flat(read(id, a[1], args));
         }
         return redis_reply::error(std::string(k_redis_script_not_allowed));
+    }
+
+    /// Geo (task 38): `GEOADD` as the `ZADD` it stands for, and `GEOPOS`
+    /// and `GEOHASH`, which are plain arithmetic on the score. The rest
+    /// measure distances with `libm` trigonometry, which may differ in its
+    /// last bit between platforms, and a script runs on every replica, so
+    /// they are refused here (deviation D12). `nullopt` for a command of
+    /// another group.
+    auto geo(const redis_command_info& info, std::span<const std::string> a)
+        -> std::optional<redis_reply> {
+        if (info.group != "geo") {
+            return std::nullopt;
+        }
+        const auto id = static_cast<redis_command_id>(info.id);
+        if (id == redis_command_id::geoadd) {
+            auto zadd = redis_geo::zadd_argv_of_geoadd(a);
+            if (auto* refusal = std::get_if<redis_reply>(&zadd)) {
+                return std::move(*refusal);
+            }
+            auto built = redis_zset_detail::write_args(
+                redis_command_id::zadd, std::get<std::vector<std::string>>(zadd),
+                _env._max_collection_bytes, _env._max_collection_elements);
+            if (auto* refusal = std::get_if<redis_reply>(&built)) {
+                return std::move(*refusal);
+            }
+            return exec(redis_command_id::zadd,
+                        std::get<std::vector<std::string>>(std::move(built)));
+        }
+        if (id != redis_command_id::geopos && id != redis_command_id::geohash) {
+            return redis_reply::error("ERR " + std::string(info.name) +
+                                      " is not allowed in a script: it measures distances, "
+                                      "and every replica must reach the same result");
+        }
+        auto e = _store.find(a[1]);
+        const redis_zset* z = nullptr;
+        if (live(e)) {
+            if constexpr (requires { e->_zset; }) {
+                if (redis_entry_type(*e) != redis_value_type::zset) {
+                    return redis_reply::error(std::string(k_redis_wrongtype));
+                }
+                z = e->_zset.get();
+            } else {
+                return redis_reply::error(std::string(k_redis_wrongtype));
+            }
+        }
+        return id == redis_command_id::geopos ? redis_geo::geopos_reply(z, a.subspan(2))
+                                              : redis_geo::geohash_reply(z, a.subspan(2));
     }
 
     auto collection_write(redis_command_id id, std::span<const std::string> a)

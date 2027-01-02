@@ -518,6 +518,19 @@ namespace detail {
                 add(zset, id == c::zpopmin ? "zpopmin" : "zpopmax", key);
             }
             break;
+        case c::geosearchstore:
+        case c::georadius:
+        case c::georadiusbymember:
+            // Storing nothing deletes the destination.
+            if (reply._kind != redis_reply_kind::integer) {
+                break;
+            }
+            if (reply._integer == 0) {
+                add(generic, "del", key);
+            } else {
+                add(zset, id == c::geosearchstore ? "geosearchstore" : "georadiusstore", key);
+            }
+            break;
         case c::zremrangebyrank:
         case c::zremrangebyscore:
         case c::zremrangebylex:

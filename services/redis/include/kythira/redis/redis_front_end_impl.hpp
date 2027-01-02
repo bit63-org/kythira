@@ -11,6 +11,7 @@
 #include <raft/group_storage.hpp>
 #include <kythira/redis/redis_dump_restore.hpp>
 #include <kythira/redis/redis_gateway.hpp>
+#include <kythira/redis/redis_geo.hpp>
 #include <kythira/redis/redis_cluster.hpp>
 #include <kythira/redis/redis_keyspace_move.hpp>
 #include <kythira/redis/redis_keyspace_plan.hpp>
@@ -1684,6 +1685,14 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
             return *arity(std::numeric_limits<std::size_t>::max(), 0);
         }
         return handle_zset(s, *info, cmd);
+    }
+    if (const auto* info = find_redis_command(upper);
+        info != nullptr && info->group == "geo" && info->status == redis_command_status::shipped) {
+        const auto argc = static_cast<std::ptrdiff_t>(cmd._argv.size());
+        if ((info->arity > 0 && argc != info->arity) || (info->arity < 0 && argc < -info->arity)) {
+            return *arity(std::numeric_limits<std::size_t>::max(), 0);
+        }
+        return handle_geo(s, *info, cmd);
     }
     if (const auto* info = find_redis_command(upper);
         info != nullptr &&
@@ -3882,7 +3891,8 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
     const bool keyed_group =
         info != nullptr &&
         (info->group == "string" || info->group == "generic" || info->group == "hash" ||
-         info->group == "set" || info->group == "list" || info->group == "sortedset");
+         info->group == "set" || info->group == "list" || info->group == "sortedset" ||
+         info->group == "geo");
     // A script runs against the transaction's view at EXEC (task 26).
     const bool script = info != nullptr && _config._scripting && k_redis_has_scripting &&
                         !k_string_only_store &&
@@ -7771,6 +7781,131 @@ auto redis_front_end<Host, Logger, Metrics>::handle_zset(session& s, const redis
     } else {
         return error(k_redis_string_only_store_error);
     }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_geo(session& s, const redis_command_info& info,
+                                                        const resp_command& cmd) -> std::string {
+    namespace geo = redis_geo;
+    using c = redis_command_id;
+    const auto id = static_cast<redis_command_id>(info.id);
+    const auto& a = cmd._argv;
+    const std::string upper(info.name);
+    const auto version = s._writer.version();
+    const auto render = [&](const redis_reply& r) { return render_redis_reply(r, version); };
+
+    if (id == c::geoadd) {
+        const auto& key = a[1];
+        if (auto e = authorize(s, upper, {key})) {
+            return *e;
+        }
+        auto zadd = geo::zadd_argv_of_geoadd(a);
+        if (auto* refusal = std::get_if<redis_reply>(&zadd)) {
+            return render(*refusal);
+        }
+        auto built = redis_zset_detail::write_args(
+            c::zadd, std::get<std::vector<std::string>>(zadd), _config._max_collection_bytes,
+            _config._max_collection_elements);
+        if (auto* refusal = std::get_if<redis_reply>(&built)) {
+            return render(*refusal);
+        }
+        if (auto refused = format_refusal(s, key, k_redis_zset_level)) {
+            return *refused;
+        }
+        // A geo set is a sorted set: the record is the ZADD Redis itself
+        // runs, so replicas apply no geometry and notifications say `zadd`.
+        return propose_exec(s, cmd, key, c::zadd,
+                            std::get<std::vector<std::string>>(std::move(built)), true);
+    }
+
+    std::optional<geo::search_form> form;
+    switch (id) {
+        case c::georadius:
+            form = geo::search_form::radius;
+            break;
+        case c::georadius_ro:
+            form = geo::search_form::radius_ro;
+            break;
+        case c::georadiusbymember:
+            form = geo::search_form::by_member;
+            break;
+        case c::georadiusbymember_ro:
+            form = geo::search_form::by_member_ro;
+            break;
+        case c::geosearch:
+            form = geo::search_form::search;
+            break;
+        case c::geosearchstore:
+            form = geo::search_form::search_store;
+            break;
+        default:
+            break;
+    }
+    const auto& src = form == geo::search_form::search_store ? a[2] : a[1];
+    if (auto e = authorize(s, upper, {src}, redis_key_access::read)) {
+        return *e;
+    }
+    // GEODIST checks its unit before the key's type, as Redis does.
+    double to_meter = 1;
+    if (id == c::geodist) {
+        auto unit = geo::parse_geodist_unit(a);
+        if (auto* refusal = std::get_if<redis_reply>(&unit)) {
+            return render(*refusal);
+        }
+        to_meter = std::get<double>(unit);
+    }
+    if (auto refused = format_refusal(s, src, k_redis_zset_level)) {
+        return *refused;
+    }
+    // The source as this front end reads it, here or from its node: the
+    // geometry runs here, never in apply() (deviation D12).
+    auto in = zset_input_of(s, src);
+    if (auto* e = std::get_if<std::string>(&in)) {
+        return *e;
+    }
+    const auto& input = std::get<zset_input>(in);
+    if (input._set) {
+        return s._writer.error(std::string(k_redis_wrongtype));
+    }
+    const redis_zset* z = input._zset.get();
+    switch (id) {
+        case c::geodist:
+            return render(geo::geodist_reply(z, a, to_meter));
+        case c::geopos:
+            return render(geo::geopos_reply(z, std::span(a).subspan(2)));
+        case c::geohash:
+            return render(geo::geohash_reply(z, std::span(a).subspan(2)));
+        default:
+            break;
+    }
+    if (!form) {
+        return s._writer.error("ERR unknown command id " + std::to_string(info.id));
+    }
+    auto parsed = geo::parse_query(*form, a, z);
+    if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+        return render(*refusal);
+    }
+    const auto& q = std::get<geo::query>(parsed);
+    if (!q._store) {
+        if (z == nullptr) {
+            return render(redis_reply::array({}));
+        }
+        return render(geo::search_reply(q, geo::run_query(*z, q)));
+    }
+    // A store: the destination written with what the search found here.
+    const auto& dst = *q._store;
+    if (auto e = authorize(s, upper, {dst}, redis_key_access::write)) {
+        return *e;
+    }
+    std::vector<std::string> args{dst, std::to_string(_config._max_collection_bytes),
+                                  std::to_string(_config._max_collection_elements)};
+    if (z != nullptr) {
+        for (const auto& e : geo::store_entries(q, geo::run_query(*z, q))) {
+            args.push_back(redis_zset_detail::score_arg(e._score));
+            args.push_back(e._member);
+        }
+    }
+    return propose_exec(s, cmd, dst, id, std::move(args), true);
 }
 
 template<typename Host, typename Logger, typename Metrics>
