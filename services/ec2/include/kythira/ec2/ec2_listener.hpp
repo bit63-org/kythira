@@ -21,6 +21,7 @@
 
 #include <kythira/ec2/ec2_account_settings.hpp>
 #include <kythira/ec2/ec2_actions.hpp>
+#include <kythira/ec2/ec2_empty_describes.hpp>
 #include <kythira/ec2/ec2_front_end.hpp>
 #include <kythira/ec2/ec2_key_pairs.hpp>
 #include <kythira/ec2/ec2_local_network.hpp>
@@ -164,6 +165,7 @@ public:
         _vpc.register_with(_front_end);
         _key_pairs.register_with(_front_end);
         _ebs_defaults.register_with(_front_end);
+        _empty.register_with(_front_end);
     }
 
     ec2_region_stack(const ec2_region_stack&) = delete;
@@ -217,6 +219,7 @@ private:
     vpc_service _vpc;
     key_pair_service _key_pairs;
     ebs_defaults_service _ebs_defaults;
+    empty_describe_service _empty;  ///< Requirement 14.2
     ec2_http_handler<kythira::ec2::front_end<aws_auth::static_key_authorizer>> _handler;
 };
 

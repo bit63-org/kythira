@@ -110,6 +110,12 @@ kythira_ec2_test(ec2_images_test ec2_images_test.cpp)
 # grouped by reservation with the network group's addresses,
 # DescribeInstanceStatus from the server's health, and the attribute calls.
 kythira_ec2_test(ec2_instances_test ec2_instances_test.cpp)
+# Task 13, Requirement 14.2: the read-only calls of refused features
+# (transit gateways, Spot, dedicated hosts, placement groups) answer empty
+# lists, checked against the pinned model's shapes.
+kythira_ec2_test(ec2_empty_describes_test ec2_empty_describes_test.cpp)
+target_compile_definitions(ec2_empty_describes_test PRIVATE
+    KYTHIRA_EC2_MODEL="${_ec2_dir}model/service-2.json")
 kythira_ec2_test(ec2_kms_client_test ec2_kms_client_test.cpp)
 # khold-block-service task 21, Requirement 18.3: EC2_VOLUME_BACKENDS
 # (each class's backend, hold by default), the router (new volumes by
