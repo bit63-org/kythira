@@ -1255,6 +1255,11 @@ protected:
     /// form of redis_zset_exec.hpp, reads evaluated on the entry handle.
     auto handle_zset(session& s, const redis_command_info& info, const resp_command& cmd)
         -> std::string;
+    /// The single-key stream commands (task 39, Requirement 40): writes as
+    /// `exec` records in the normal form of redis_stream_exec.hpp, reads
+    /// evaluated on the entry handle.
+    auto handle_stream(session& s, const redis_command_info& info, const resp_command& cmd)
+        -> std::string;
     /// The geo commands (task 38, Requirement 39): `GEOADD` as the `ZADD`
     /// of its geohash scores; reads and searches computed here on the set
     /// as this front end reads it; the stores proposed as an explicit store

@@ -73,9 +73,9 @@ namespace kythira::redis_acl_admin {
     if (bits == 0xFFFFFFFFU) {
         return "all";
     }
-    for (const char* name :
-         {"keyspace", "read", "write", "set", "list", "hash", "string", "admin", "fast", "slow",
-          "blocking", "dangerous", "connection", "transaction", "pubsub", "sortedset", "geo"}) {
+    for (const char* name : {"keyspace", "read", "write", "set", "list", "hash", "string", "admin",
+                             "fast", "slow", "blocking", "dangerous", "connection", "transaction",
+                             "pubsub", "sortedset", "geo", "stream"}) {
         if (parse_redis_acl_category(name) == bits) {
             return name;
         }

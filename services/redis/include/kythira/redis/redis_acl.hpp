@@ -359,7 +359,7 @@ enum class acl_decision : std::uint8_t {
         upper_name == "OBJECT" || upper_name == "MEMORY" || upper_name == "STRLEN" ||
         upper_name == "WATCH" || upper_name == "HLEN" || upper_name == "HEXISTS" ||
         upper_name == "HSTRLEN" || upper_name == "SCARD" || upper_name == "SISMEMBER" ||
-        upper_name == "LLEN" || upper_name == "ZCARD") {
+        upper_name == "LLEN" || upper_name == "ZCARD" || upper_name == "XLEN") {
         return none;
     }
     if (upper_name == "GETSET" || upper_name == "GETDEL" || upper_name == "GETEX" ||
@@ -446,7 +446,7 @@ enum class acl_decision : std::uint8_t {
         {"bitmap", 0},
         {"hyperloglog", 0},
         {"geo", c::geo},
-        {"stream", 0},
+        {"stream", c::stream},
         {"pubsub", c::pubsub},
         {"scripting", 0},
     }};

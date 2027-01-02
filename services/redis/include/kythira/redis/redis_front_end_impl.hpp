@@ -1687,6 +1687,15 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         return handle_zset(s, *info, cmd);
     }
     if (const auto* info = find_redis_command(upper);
+        info != nullptr && info->group == "stream" &&
+        info->status == redis_command_status::shipped) {
+        const auto argc = static_cast<std::ptrdiff_t>(cmd._argv.size());
+        if ((info->arity > 0 && argc != info->arity) || (info->arity < 0 && argc < -info->arity)) {
+            return *arity(std::numeric_limits<std::size_t>::max(), 0);
+        }
+        return handle_stream(s, *info, cmd);
+    }
+    if (const auto* info = find_redis_command(upper);
         info != nullptr && info->group == "geo" && info->status == redis_command_status::shipped) {
         const auto argc = static_cast<std::ptrdiff_t>(cmd._argv.size());
         if ((info->arity > 0 && argc != info->arity) || (info->arity < 0 && argc < -info->arity)) {
@@ -7776,6 +7785,85 @@ auto redis_front_end<Host, Logger, Metrics>::handle_zset(session& s, const redis
         }
         if (version < 3) {
             *reply = redis_flatten_pairs(std::move(*reply));
+        }
+        return render_redis_reply(*reply, version);
+    } else {
+        return error(k_redis_string_only_store_error);
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_stream(session& s,
+                                                           const redis_command_info& info,
+                                                           const resp_command& cmd) -> std::string {
+    using namespace redis_stream_detail;
+    const auto id = static_cast<redis_command_id>(info.id);
+    const auto& a = cmd._argv;
+    const auto& key = a[1];
+    const std::string upper(info.name);
+    const auto version = s._writer.version();
+    const auto error = [&](std::string_view text) { return s._writer.error(std::string(text)); };
+    // A reply relayed from another node in RESP2, in the client's protocol
+    // (stream replies have one shape in both but for a null array).
+    const auto shaped = [&](std::string reply) -> std::string {
+        if (version < 3 || reply.starts_with('-')) {
+            return reply;
+        }
+        if (auto tree = parse_resp2_reply(reply)) {
+            return render_redis_reply(*tree, version);
+        }
+        return reply;
+    };
+
+    if (is_stream_write(id)) {
+        if (auto e = authorize(s, upper, {key})) {
+            return *e;
+        }
+        auto built =
+            write_args(id, a, _config._max_collection_bytes, _config._max_collection_elements);
+        if (auto* refusal = std::get_if<redis_reply>(&built)) {
+            return render_redis_reply(*refusal, version);
+        }
+        if (auto refused = format_refusal(s, key, k_redis_stream_level)) {
+            return *refused;
+        }
+        return shaped(propose_exec(s, cmd, key, id,
+                                   std::get<std::vector<std::string>>(std::move(built)),
+                                   id == redis_command_id::xadd));
+    }
+
+    // A read: its arguments checked before the key is looked up.
+    if (auto e = authorize(s, upper, {key})) {
+        return *e;
+    }
+    std::vector<std::string> args(a.begin() + 2, a.end());
+    if (id == redis_command_id::xrange || id == redis_command_id::xrevrange) {
+        auto parsed = parse_range(id == redis_command_id::xrevrange, args);
+        if (auto* refusal = std::get_if<redis_reply>(&parsed)) {
+            return render_redis_reply(*refusal, version);
+        }
+    }
+    if (auto refused = format_refusal(s, key, k_redis_stream_level)) {
+        return *refused;
+    }
+    auto r = read_local(s, key);
+    if (!r._error.empty()) {
+        if (r._forward_to) {
+            if (auto reply = forward(s, cmd, *r._forward_to, true)) {
+                return shaped(std::move(*reply));
+            }
+        }
+        return r._error;
+    }
+    if constexpr (requires(const entry_type& e) {
+                      e._value;
+                      e._expire_at_ms;
+                  }) {
+        // The handle keeps the entry and its immutable stream alive: the
+        // reply is built after the lock (Requirement 10.2).
+        auto reply = evaluate_redis_read(r._entry.get(), id, args, now_ms());
+        if (!reply) {
+            return error("ERR unknown command id " + std::to_string(info.id));
         }
         return render_redis_reply(*reply, version);
     } else {

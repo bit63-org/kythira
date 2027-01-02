@@ -542,6 +542,24 @@ namespace detail {
                     key);
             }
             break;
+
+        // ---- streams (t)
+        case c::xadd:
+            // A null reply is NOMKSTREAM on a missing key. The trim an XADD
+            // did raises no `xtrim` here: the reply does not say.
+            if (!detail::is_nil(reply)) {
+                add(stream, "xadd", key);
+            }
+            break;
+        case c::xtrim:
+        case c::xdel:
+            if (detail::positive(reply)) {
+                add(stream, id == c::xtrim ? "xtrim" : "xdel", key);
+            }
+            break;
+        case c::xsetid:
+            add(stream, "xsetid", key);
+            break;
         default:
             break;
     }

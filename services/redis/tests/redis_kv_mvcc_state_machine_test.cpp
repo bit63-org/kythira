@@ -440,6 +440,15 @@ auto describe(const sm_type::entry_handle& h) -> std::string {
                 out += z._member + "=" + redis_double_text(z._score) + ",";
             });
             break;
+        case redis_value_type::stream:
+            for (const auto& c : h->_stream->chunks()) {
+                for (const auto& x : *c) {
+                    out += x._id.text() + "@" + std::to_string(x._ordinal) + ",";
+                }
+                out += "|";
+            }
+            out += h->_stream->meta()._last_id.text();
+            break;
     }
     return out;
 }
@@ -547,6 +556,67 @@ BOOST_AUTO_TEST_CASE(typed_writes_match_the_single_version_store_at_every_timest
         for (const auto& [ts, keys] : seen) {
             for (const auto& [k, v] : keys) {
                 BOOST_REQUIRE_EQUAL(describe(restored.read_at(k, ts)), v);
+            }
+        }
+    }
+}
+
+// Streams (task 39) at every timestamp, through a snapshot whose shared
+// chunks keep each version's chunking (the approximate trims depend on it).
+BOOST_AUTO_TEST_CASE(stream_versions_match_the_single_version_store,
+                     *boost::unit_test::timeout(60)) {
+    if constexpr (k_redis_format_level < k_redis_stream_level) {
+        BOOST_TEST_MESSAGE("this build stops below level 9");
+        return;
+    }
+    const auto level_gate =
+        encode_redis_kv_command(redis_kv_format_gate_command{"", k_redis_stream_level});
+    for (std::uint64_t seed = 1; seed <= 10; ++seed) {
+        std::mt19937_64 rng(seed);
+        sm_type sm;
+        mem_type mem;
+        (void)sm.apply_at(gate_cmd(), 1, 1);
+        (void)mem.apply(gate_cmd(), 1);
+        (void)sm.apply_at(level_gate, 2, 2);
+        (void)mem.apply(level_gate, 2);
+        std::map<std::uint64_t, std::map<std::string, std::string>> seen;
+        std::uint64_t now = 1000;
+        for (std::uint64_t i = 3; i < 400; ++i) {
+            now += rng() % 3;
+            const std::string k = rng() % 2 == 0 ? "a" : "b";
+            std::vector<std::byte> cmd;
+            switch (rng() % 6) {
+                case 0:
+                    cmd = exec_cmd(redis_command_id::xdel,
+                                   {k, std::to_string(now - rng() % 40) + "-0"}, now);
+                    break;
+                case 1:
+                    cmd = exec_cmd(
+                        redis_command_id::xtrim,
+                        {k, "maxlen", std::to_string(rng() % 200), rng() % 2 == 0 ? "=" : "~0"},
+                        now);
+                    break;
+                default:
+                    cmd = exec_cmd(redis_command_id::xadd,
+                                   {k, k_max_bytes, k_max_count, "0", "*", "none", "0", "=", "f",
+                                    std::to_string(i)},
+                                   now);
+                    break;
+            }
+            const std::uint64_t ts = i * 10;
+            BOOST_REQUIRE_MESSAGE(sm.apply_at(cmd, ts, i) == mem.apply(cmd, i),
+                                  "reply differs at seed " << seed << " step " << i);
+            for (const auto* key : {"a", "b"}) {
+                seen[ts][key] = describe(mem.lookup(key));
+                BOOST_REQUIRE_EQUAL(describe(sm.lookup(key)), seen[ts][key]);
+            }
+        }
+        sm_type restored;
+        restored.restore_from_snapshot(sm.get_state(), 400);
+        BOOST_REQUIRE(restored.get_state() == sm.get_state());
+        for (const auto& [ts, keys] : seen) {
+            for (const auto& [key, v] : keys) {
+                BOOST_REQUIRE_EQUAL(describe(restored.read_at(key, ts)), v);
             }
         }
     }

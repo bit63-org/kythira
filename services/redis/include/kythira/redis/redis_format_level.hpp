@@ -42,6 +42,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <variant>
 #include <vector>
@@ -80,22 +81,29 @@ inline constexpr std::uint16_t k_redis_shared_versions_level = 7;
 /// keeps every one away from such a replica.
 inline constexpr std::uint16_t k_redis_zset_level = 8;
 
+/// The level streams need (task 39): the `stream` value in snapshots,
+/// engine rows and `KYTHIRA.INSTALL`, and the stream `exec` records. Like
+/// level 8 it adds no record format.
+inline constexpr std::uint16_t k_redis_stream_level = 9;
+
 /// The newest Redis format level this binary reads and writes. Level 4
 /// (redis-general-data-types task 23) adds the catalog group; it changes no
 /// data group's records. Level 5 (task 26) adds the `script` record, so a
 /// build without Lua stops at 4: `KYTHIRA.FORMAT UPGRADE 5` then waits for
 /// it, and a script record reaching it halts the group as too new. Level 6
-/// adds the stream fence, level 7 the shared-chunk snapshot and level 8
-/// sorted sets. Levels are one line, so a build without Lua stops at 4 for
-/// them too: its inbound replication goes unfenced, its snapshots write
-/// every version whole, and it has no sorted sets.
+/// adds the stream fence, level 7 the shared-chunk snapshot, level 8
+/// sorted sets and level 9 streams. Levels are one line, so a build without
+/// Lua stops at 4 for them too: its inbound replication goes unfenced, its
+/// snapshots write every version whole, and it has no sorted sets or
+/// streams.
 inline constexpr std::uint16_t k_redis_format_level =
-    k_redis_has_scripting ? k_redis_zset_level : 4;
+    k_redis_has_scripting ? k_redis_stream_level : 4;
 
 /// The newest version byte of a data group's log record this build decodes.
 /// A record's version byte is the level it needs. Levels 4 (the catalog
-/// group), 7 (shared-chunk snapshots) and 8 (sorted sets) added no data
-/// record format, so no record carries version byte 4, 7 or 8.
+/// group), 7 (shared-chunk snapshots), 8 (sorted sets) and 9 (streams)
+/// added no data record format, so no record carries version byte 4, 7, 8
+/// or 9.
 inline constexpr std::uint16_t k_redis_newest_record_version =
     k_redis_has_scripting ? k_redis_fence_level : 3;
 
@@ -184,22 +192,31 @@ inline auto require_redis_record_level(std::span<const std::byte> record) -> voi
     return id >= 215 && id <= 259;
 }
 
-/// Whether an `exec` record installs a whole sorted set, which needs
-/// `k_redis_zset_level` as the sorted-set commands do: `KYTHIRA.INSTALL`
+/// Whether an `exec` record of command `id` can make or change a stream,
+/// so needs `k_redis_stream_level` (registry ids 260-279, the stream group
+/// of redis_commands.yaml).
+[[nodiscard]] constexpr auto redis_command_needs_stream_level(std::uint16_t id) noexcept -> bool {
+    return id >= 260 && id <= 279;
+}
+
+/// Whether an `exec` record installs a whole value of `type` (`zset` needs
+/// `k_redis_zset_level` and `stream` `k_redis_stream_level`, as their
+/// commands do): `KYTHIRA.INSTALL`
 /// (type at argument 1), `RESTORE` (type at argument 3) or `KYTHIRA.LOAD`
 /// (a mode, then key, deadline, type, count and that many elements per
 /// key). A malformed `KYTHIRA.LOAD` answers false
 /// here and its own error where it applies.
-[[nodiscard]] inline auto redis_exec_installs_zset(std::uint16_t id,
-                                                   const std::vector<std::string>& a) -> bool {
+[[nodiscard]] inline auto redis_exec_installs_type(std::uint16_t id,
+                                                   const std::vector<std::string>& a,
+                                                   std::string_view type) -> bool {
     switch (static_cast<redis_command_id>(id)) {
         case redis_command_id::kythira_install:
-            return a.size() > 1 && a[1] == "zset";
+            return a.size() > 1 && a[1] == type;
         case redis_command_id::restore:
-            return a.size() > 3 && a[3] == "zset";
+            return a.size() > 3 && a[3] == type;
         case redis_command_id::kythira_load:
             for (std::size_t at = 1; at + 3 < a.size();) {
-                if (a[at + 2] == "zset") {
+                if (a[at + 2] == type) {
                     return true;
                 }
                 std::uint64_t n = 0;
@@ -216,6 +233,12 @@ inline auto require_redis_record_level(std::span<const std::byte> record) -> voi
         default:
             return false;
     }
+}
+
+/// Whether an `exec` record installs a whole sorted set.
+[[nodiscard]] inline auto redis_exec_installs_zset(std::uint16_t id,
+                                                   const std::vector<std::string>& a) -> bool {
+    return redis_exec_installs_type(id, a, "zset");
 }
 
 /// What applying a format-`0x03` record did, as its apply result byte.
@@ -259,6 +282,12 @@ auto apply_redis_v3_common(SM& sm, const redis_kv_v3_command& record)
         exec != nullptr && sm.format_level() < k_redis_zset_level &&
         (redis_command_needs_zset_level(exec->_command_id) ||
          redis_exec_installs_zset(exec->_command_id, exec->_args))) {
+        return redis_v3_apply_status::refused_before_gate;
+    }
+    if (const auto* exec = std::get_if<redis_kv_exec_command>(&record);
+        exec != nullptr && sm.format_level() < k_redis_stream_level &&
+        (redis_command_needs_stream_level(exec->_command_id) ||
+         redis_exec_installs_type(exec->_command_id, exec->_args, "stream"))) {
         return redis_v3_apply_status::refused_before_gate;
     }
     return std::nullopt;

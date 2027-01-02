@@ -136,6 +136,20 @@ inline auto get_u64(std::string_view in, std::size_t at) -> std::uint64_t {
     return v;
 }
 
+inline auto put_u32(std::string& out, std::uint32_t v) -> void {
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        out.push_back(static_cast<char>((v >> shift) & 0xFFU));
+    }
+}
+
+inline auto get_u32(std::string_view in, std::size_t at) -> std::uint32_t {
+    std::uint32_t v = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        v = (v << 8U) | static_cast<unsigned char>(in[at + i]);
+    }
+    return v;
+}
+
 /// The smallest string greater than every string starting with `prefix`, or
 /// nullopt when there is none (empty, or all 0xFF bytes).
 inline auto prefix_successor(std::string prefix) -> std::optional<std::string> {
@@ -183,8 +197,9 @@ inline auto decode_value(std::string_view stored) -> std::shared_ptr<const redis
 // ---- typed-value rows (redis-general-data-types task 10) -------------------
 
 /// The suffixes after an escaped key: its header row, its hash or set
-/// element rows, its list element rows. The end of the element rows is
-/// `"\x00\x03"`.
+/// element rows (a stream's entries too, keyed by ID), its list element
+/// rows (a stream's metadata row is the bare list suffix). The end of the
+/// element rows is `"\x00\x03"`.
 inline constexpr std::string_view k_header_suffix{"\x00\x00", 2};
 inline constexpr std::string_view k_member_suffix{"\x00\x01", 2};
 inline constexpr std::string_view k_list_suffix{"\x00\x02", 2};
@@ -281,7 +296,7 @@ struct collection_header {
         }
         const auto type = static_cast<std::uint8_t>(in[8]);
         if (type < static_cast<std::uint8_t>(redis_value_type::hash) ||
-            type > static_cast<std::uint8_t>(redis_value_type::zset)) {
+            type > static_cast<std::uint8_t>(redis_value_type::stream)) {
             throw persistent_storage_error(
                 "persistent_kv_state_machine: collection header names an unknown type " +
                 std::to_string(type));
@@ -290,6 +305,41 @@ struct collection_header {
                 get_u64(in, 17), get_u64(in, 25)};
     }
 };
+
+/// A stream entry's row key after the member suffix: its ID as two
+/// big-endian u64s, so rows sort in ID order.
+inline auto stream_row(redis_stream_id id) -> std::string {
+    std::string out;
+    out.reserve(16);
+    put_u64(out, id._ms);
+    put_u64(out, id._seq);
+    return out;
+}
+
+/// A stream entry's row value: its ordinal, the string count, and each
+/// string as `u32 BE len, bytes`.
+inline auto stream_row_value(const redis_stream_entry& e) -> std::string {
+    std::string out;
+    put_u64(out, e._ordinal);
+    put_u32(out, static_cast<std::uint32_t>(e._fields.size()));
+    for (const auto& f : e._fields) {
+        put_u32(out, static_cast<std::uint32_t>(f.size()));
+        out += f;
+    }
+    return out;
+}
+
+/// A stream's metadata row value (redis_kv_detail::put_stream_meta's
+/// layout) and its reader.
+inline auto stream_meta_value(const redis_stream_meta& m) -> std::string {
+    std::string out;
+    for (const auto v :
+         {m._last_id._ms, m._last_id._seq, m._entries_added, m._max_deleted_id._ms,
+          m._max_deleted_id._seq, m._first_id._ms, m._first_id._seq, m._next_ordinal}) {
+        put_u64(out, v);
+    }
+    return out;
+}
 
 inline auto list_seq(std::uint64_t seq) -> std::string {
     std::string out;
@@ -318,6 +368,9 @@ public:
                 break;
             case redis_value_type::list:
                 _members.emplace_back(value);
+                break;
+            case redis_value_type::stream:
+                add_stream(suffix, value);
                 break;
             case redis_value_type::zset: {
                 if (value.size() != 8) {
@@ -368,6 +421,26 @@ public:
                     std::make_shared<redis_zset>(redis_zset::from_sorted(std::move(_scored)));
                 break;
             }
+            case redis_value_type::stream: {
+                n = _entries.size();
+                if (!_stream_meta) {
+                    throw persistent_storage_error(
+                        "persistent_kv_state_machine: a stream without its metadata row");
+                }
+                auto stream = redis_stream::from_entries(*_stream_meta, std::move(_entries));
+                if (!stream) {
+                    throw persistent_storage_error(
+                        "persistent_kv_state_machine: a malformed stream");
+                }
+                e->_stream = std::make_shared<redis_stream>(std::move(*stream));
+                // A stream may be empty, as in Redis.
+                if (n != _h.count) {
+                    throw persistent_storage_error(
+                        "persistent_kv_state_machine: a collection's "
+                        "rows do not match its header");
+                }
+                return e;
+            }
             case redis_value_type::string:
                 break;
         }
@@ -381,7 +454,53 @@ public:
     [[nodiscard]] auto header() const noexcept -> const collection_header& { return _h; }
 
 private:
+    auto add_stream(std::string_view suffix, std::string_view value) -> void {
+        const auto bad = [] {
+            throw persistent_storage_error("persistent_kv_state_machine: malformed stream row");
+        };
+        if (suffix == k_list_suffix) {
+            if (value.size() != 64) {
+                bad();
+            }
+            redis_stream_meta m;
+            m._last_id = {get_u64(value, 0), get_u64(value, 8)};
+            m._entries_added = get_u64(value, 16);
+            m._max_deleted_id = {get_u64(value, 24), get_u64(value, 32)};
+            m._first_id = {get_u64(value, 40), get_u64(value, 48)};
+            m._next_ordinal = get_u64(value, 56);
+            _stream_meta = m;
+            return;
+        }
+        const auto tail = suffix.substr(2);
+        if (suffix.substr(0, 2) != k_member_suffix || tail.size() != 16 || value.size() < 12) {
+            bad();
+        }
+        redis_stream_entry x;
+        x._id = {get_u64(tail, 0), get_u64(tail, 8)};
+        x._ordinal = get_u64(value, 0);
+        const auto count = get_u32(value, 8);
+        std::size_t at = 12;
+        for (std::uint32_t k = 0; k < count; ++k) {
+            if (value.size() < at + 4) {
+                bad();
+            }
+            const auto len = get_u32(value, at);
+            at += 4;
+            if (value.size() - at < len) {
+                bad();
+            }
+            x._fields.emplace_back(value.substr(at, len));
+            at += len;
+        }
+        if (at != value.size()) {
+            bad();
+        }
+        _entries.push_back(std::move(x));
+    }
+
     collection_header _h;
+    std::optional<redis_stream_meta> _stream_meta;
+    std::vector<redis_stream_entry> _entries;
     std::vector<std::pair<std::string, std::string>> _pairs;
     std::vector<std::string> _members;
     std::vector<redis_zset_entry> _scored;
@@ -1192,7 +1311,8 @@ private:
             uncount(key, *old.entry, m);
         }
         const auto next_type = redis_entry_type(*next);
-        if (next_type != redis_value_type::string && collection_size(*next) == 0) {
+        if (next_type != redis_value_type::string && next_type != redis_value_type::stream &&
+            collection_size(*next) == 0) {
             // An applier never leaves an empty collection; store nothing.
             if (old.entry) {
                 erase_rows(key, old);
@@ -1231,6 +1351,9 @@ private:
                 break;
             case redis_value_type::zset:
                 write_zset(rk, base.entry ? base.entry->_zset.get() : nullptr, *next->_zset);
+                break;
+            case redis_value_type::stream:
+                write_stream(rk, base.entry ? base.entry->_stream.get() : nullptr, *next->_stream);
                 break;
         }
         if (next_type != redis_value_type::string) {
@@ -1283,6 +1406,8 @@ private:
                 return e._list ? e._list->size() : 0;
             case redis_value_type::zset:
                 return e._zset ? e._zset->size() : 0;
+            case redis_value_type::stream:
+                return e._stream ? e._stream->size() : 0;
             case redis_value_type::string:
                 break;
         }
@@ -1356,6 +1481,63 @@ private:
             [&](std::string_view member) {
                 _batch->erase(column_family::data, prefix + std::string(member));
             });
+    }
+
+    /// A stream's rows: one per entry, keyed by its ID, plus the metadata
+    /// row. Entries never change once written, so only the chunks `next`
+    /// does not share with `old` are compared: an `XADD` writes one entry
+    /// row and the metadata row, whatever the stream's length.
+    auto write_stream(const std::string& rk, const redis_stream* old, const redis_stream& next)
+        -> void {
+        if (old == &next) {
+            return;
+        }
+        const auto prefix = rk + std::string(persistent_kv_detail::k_member_suffix);
+        std::vector<const redis_stream_entry*> gone;
+        std::vector<const redis_stream_entry*> fresh;
+        const auto unshared = [](const redis_stream* from, const redis_stream* other,
+                                 std::vector<const redis_stream_entry*>& out) {
+            if (from == nullptr) {
+                return;
+            }
+            std::vector<const redis_stream::chunk*> held;
+            if (other != nullptr) {
+                for (const auto& c : other->chunks()) {
+                    held.push_back(c.get());
+                }
+                std::ranges::sort(held);
+            }
+            for (const auto& c : from->chunks()) {
+                if (std::ranges::binary_search(held, c.get())) {
+                    continue;
+                }
+                for (const auto& x : *c) {
+                    out.push_back(&x);
+                }
+            }
+        };
+        unshared(old, &next, gone);
+        unshared(&next, old, fresh);
+        std::size_t i = 0;
+        std::size_t j = 0;
+        while (i < gone.size() || j < fresh.size()) {
+            if (j == fresh.size() || (i < gone.size() && gone[i]->_id < fresh[j]->_id)) {
+                _batch->erase(column_family::data,
+                              prefix + persistent_kv_detail::stream_row(gone[i]->_id));
+                ++i;
+            } else if (i == gone.size() || fresh[j]->_id < gone[i]->_id) {
+                _batch->put(column_family::data,
+                            prefix + persistent_kv_detail::stream_row(fresh[j]->_id),
+                            persistent_kv_detail::stream_row_value(*fresh[j]));
+                ++j;
+            } else {
+                // The same entry in a chunk both copied: unchanged.
+                ++i;
+                ++j;
+            }
+        }
+        _batch->put(column_family::data, rk + std::string(persistent_kv_detail::k_list_suffix),
+                    persistent_kv_detail::stream_meta_value(next.meta()));
     }
 
     /// A sorted set's rows: one per member, keyed by the member like a

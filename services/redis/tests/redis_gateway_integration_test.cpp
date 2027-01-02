@@ -3279,6 +3279,94 @@ BOOST_AUTO_TEST_CASE(geo_commands, *boost::unit_test::timeout(180)) {
                       "37.50266842333162032\r\n");
 }
 
+// Task 39: streams from a follower, with Redis 7.4's bytes. IDs given as
+// `*` come from the command time (the record's `t`), so every replica
+// assigns the same one; a trimmed-to-empty stream stays a key, as in
+// Redis; "a/s" sits on the other group.
+BOOST_AUTO_TEST_CASE(stream_commands, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_stream_level) {
+        return;
+    }
+    auto c = typed_cluster();
+    raise_both_groups(*c);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+    const std::string wrongtype =
+        "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/s", "1-1", "a", "1"}), "$3\r\n1-1\r\n");
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/s", "1-*", "b", "2"}), "$3\r\n1-2\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"XADD", "sccache/s", "1-1", "c", "3"}),
+        "-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n");
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/n", "0-0", "c", "3"}),
+                      "-ERR The ID specified in XADD must be greater than 0-0\r\n");
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/s", "MAXLEN", "2", "5-0", "c", "3"}), "$3\r\n5-0\r\n");
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/s", "MAXLEN", "~", "2", "6"}),
+                      "-ERR wrong number of arguments for 'xadd' command\r\n");
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/s", "x-1", "a", "1"}),
+                      "-ERR Invalid stream ID specified as stream command argument\r\n");
+    BOOST_CHECK_EQUAL(call({"XLEN", "sccache/s"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(call({"XRANGE", "sccache/s", "-", "+"}),
+                      "*2\r\n*2\r\n$3\r\n1-2\r\n*2\r\n$1\r\nb\r\n$1\r\n2\r\n*2\r\n$3\r\n5-0\r\n*"
+                      "2\r\n$1\r\nc\r\n$1\r\n3\r\n");
+    BOOST_CHECK_EQUAL(call({"XREVRANGE", "sccache/s", "+", "-", "COUNT", "1"}),
+                      "*1\r\n*2\r\n$3\r\n5-0\r\n*2\r\n$1\r\nc\r\n$1\r\n3\r\n");
+    BOOST_CHECK_EQUAL(call({"XRANGE", "sccache/s", "(1-2", "+"}),
+                      "*1\r\n*2\r\n$3\r\n5-0\r\n*2\r\n$1\r\nc\r\n$1\r\n3\r\n");
+    BOOST_CHECK_EQUAL(call({"XRANGE", "sccache/s", "5", "5"}),
+                      "*1\r\n*2\r\n$3\r\n5-0\r\n*2\r\n$1\r\nc\r\n$1\r\n3\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"XRANGE", "sccache/s", "(18446744073709551615-18446744073709551615", "+"}),
+        "-ERR invalid start ID for the interval\r\n");
+    BOOST_CHECK_EQUAL(call({"XRANGE", "sccache/s", "10", "1"}), "*0\r\n");
+    BOOST_CHECK_EQUAL(call({"XDEL", "sccache/s", "1-2", "9-9"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"XTRIM", "sccache/s", "MAXLEN", "0"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"XLEN", "sccache/s"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"EXISTS", "sccache/s"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"TYPE", "sccache/s"}), "+stream\r\n");
+    BOOST_CHECK_EQUAL(call({"OBJECT", "ENCODING", "sccache/s"}), "$6\r\nstream\r\n");
+    BOOST_CHECK_EQUAL(call({"XSETID", "sccache/s", "10-0"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"XADD", "sccache/s", "9-0", "x", "1"}),
+        "-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"XSETID", "sccache/s", "1-0"}),
+        "-ERR The ID specified in XSETID is smaller than current max_deleted_entry_id\r\n");
+    BOOST_CHECK_EQUAL(call({"XSETID", "sccache/none", "1-0"}), "-ERR no such key\r\n");
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/none", "NOMKSTREAM", "*", "a", "1"}), "$-1\r\n");
+    BOOST_CHECK_EQUAL(call({"EXISTS", "sccache/none"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"XTRIM", "sccache/none", "MAXLEN", "0"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/str", "v"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"XADD", "sccache/str", "*", "a", "1"}), wrongtype);
+    BOOST_CHECK_EQUAL(call({"XLEN", "sccache/str"}), wrongtype);
+    BOOST_CHECK_EQUAL(call({"XADD", "a/s", "2-0", "f", "v", "g", "w"}), "$3\r\n2-0\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"XRANGE", "a/s", "-", "+"}),
+        "*1\r\n*2\r\n$3\r\n2-0\r\n*4\r\n$1\r\nf\r\n$1\r\nv\r\n$1\r\ng\r\n$1\r\nw\r\n");
+    BOOST_CHECK_EQUAL(call({"XTRIM", "a/s", "MINID", "3"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"XADD", "a/s", "LIMIT", "10", "3-0", "f", "v"}),
+        "-ERR syntax error, LIMIT cannot be used without specifying a trimming strategy\r\n");
+
+    // An ID from the clock: `<ms>-0`, and the next one in the same
+    // millisecond (or a later one) is larger.
+    const auto first = call({"XADD", "sccache/t", "*", "f", "v"});
+    const auto second = call({"XADD", "sccache/t", "*", "f", "v"});
+    BOOST_REQUIRE(first.starts_with('$') && second.starts_with('$'));
+    BOOST_CHECK_EQUAL(call({"XLEN", "sccache/t"}), ":2\r\n");
+    BOOST_CHECK(call({"XRANGE", "sccache/t", "-", "+", "COUNT", "1"}).find(first) !=
+                std::string::npos);
+    BOOST_CHECK(first != second);
+
+    // RESP3: NOMKSTREAM's nil is a null.
+    resp_client v3(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE(v3.call({"HELLO", "3", "AUTH", "ops", "ops-secret"}).starts_with('%'));
+    BOOST_CHECK_EQUAL(v3.call({"XADD", "sccache/none", "NOMKSTREAM", "*", "a", "1"}), "_\r\n");
+    BOOST_CHECK_EQUAL(v3.call({"XLEN", "a/s"}), ":0\r\n");
+}
+
 // Task 9: lists end to end from a follower; the blocking forms stay
 // unknown until phase 2.
 

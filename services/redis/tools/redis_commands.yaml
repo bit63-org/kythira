@@ -2365,4 +2365,105 @@ commands:
     path: M
     status: shipped
     task: 38
+  - name: XADD
+    id: 260
+    group: stream
+    since: 5.0.0
+    arity: -5
+    flags: [write, denyoom, fast]
+    acl: [write, stream, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 39
+    tips: [nondeterministic_output]
+  - name: XRANGE
+    id: 261
+    group: stream
+    since: 5.0.0
+    arity: -4
+    flags: [readonly]
+    acl: [read, stream, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 39
+  - name: XREVRANGE
+    id: 262
+    group: stream
+    since: 5.0.0
+    arity: -4
+    flags: [readonly]
+    acl: [read, stream, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 39
+  - name: XLEN
+    id: 263
+    group: stream
+    since: 5.0.0
+    arity: 2
+    flags: [readonly, fast]
+    acl: [read, stream, fast]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 39
+  - name: XDEL
+    id: 264
+    group: stream
+    since: 5.0.0
+    arity: -3
+    flags: [write, fast]
+    acl: [write, stream, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 39
+  - name: XTRIM
+    id: 265
+    group: stream
+    since: 5.0.0
+    arity: -4
+    flags: [write]
+    acl: [write, stream, slow]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 39
+    tips: [nondeterministic_output]
+  - name: XSETID
+    id: 266
+    group: stream
+    since: 5.0.0
+    arity: -3
+    flags: [write, denyoom, fast]
+    acl: [write, stream, fast]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 39
+  - name: XREAD
+    id: 267
+    group: stream
+    since: 5.0.0
+    arity: -4
+    flags: [readonly, blocking, movablekeys]
+    acl: [read, stream, slow, blocking]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 39
+  - name: XINFO
+    id: 268
+    group: stream
+    since: 5.0.0
+    arity: -2
+    flags: []
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: R
+    status: planned
+    task: 39
 retired: []

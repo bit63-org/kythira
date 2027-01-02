@@ -26,11 +26,12 @@
 /// | `KYTHIRA.INSTALL` | key type expire-at-ms element [element ...]       | OK    |
 /// | `RESTORE`         | key flags ttl-ms type element [element ...]       | OK, or `BUSYKEY` |
 ///
-/// `type` is `string`, `hash`, `set`, `list` or `zset`; the elements are the
-/// value (a string's bytes; a hash's field and value pairs, fields in byte
-/// order; a set's members in byte order; a list's elements in order; a
-/// sorted set's member and score pairs in (score, member) order, each score
-/// as `redis_zset_detail::score_arg` writes it). A deadline
+/// `type` is `string`, `hash`, `set`, `list`, `zset` or `stream`; the
+/// elements are the value (a string's bytes; a hash's field and value
+/// pairs, fields in byte order; a set's members in byte order; a list's
+/// elements in order; a sorted set's member and score pairs in (score,
+/// member) order, each score as `redis_zset_detail::score_arg` writes it;
+/// a stream's metadata and entries as `stream_of` reads them). A deadline
 /// at or before the command time deletes the key, as `SET ... PXAT` does.
 /// The command has a registry id like any other, so the record format is
 /// unchanged (Requirement 14.1); no client can send it.
@@ -44,6 +45,7 @@
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
 #include <kythira/redis/redis_reply.hpp>
+#include <kythira/redis/redis_stream_exec.hpp>
 #include <kythira/redis/redis_string_exec.hpp>
 #include <kythira/redis/redis_value.hpp>
 #include <kythira/redis/redis_zset_exec.hpp>
@@ -104,11 +106,79 @@ template<typename Entry>
                 });
             }
             break;
+        case redis_value_type::stream:
+            if constexpr (requires { e._stream; }) {
+                const auto& m = e._stream->meta();
+                out.push_back(m._last_id.text());
+                out.push_back(std::to_string(m._entries_added));
+                out.push_back(m._max_deleted_id.text());
+                out.push_back(m._first_id.text());
+                out.push_back(std::to_string(m._next_ordinal));
+                out.emplace_back("0");
+                for (const auto& c : e._stream->chunks()) {
+                    for (const auto& x : *c) {
+                        out.push_back(x._id.text());
+                        out.push_back(std::to_string(x._ordinal));
+                        out.push_back(std::to_string(x._fields.size()));
+                        out.insert(out.end(), x._fields.begin(), x._fields.end());
+                    }
+                }
+            }
+            break;
     }
     return out;
 }
 
 namespace redis_install_detail {
+
+/// A stream's `KYTHIRA.INSTALL` elements: its metadata (last ID, entries
+/// added, largest deleted ID, recorded first ID, next ordinal), the
+/// consumer group count (0 until task 40), then each entry's ID, ordinal,
+/// string count and strings.
+template<typename It>
+[[nodiscard]] auto stream_of(It first, It last) -> std::optional<redis_stream> {
+    const auto id = [](const std::string& text) {
+        return redis_stream_detail::parse_id(text, 0, true);
+    };
+    const auto number = [](const std::string& text) -> std::optional<std::uint64_t> {
+        const auto v = redis_string_detail::parse_int64(text);
+        return v && *v >= 0 ? std::optional(static_cast<std::uint64_t>(*v)) : std::nullopt;
+    };
+    if (last - first < 6) {
+        return std::nullopt;
+    }
+    redis_stream_meta m;
+    const auto last_id = id(*first);
+    const auto added = number(*(first + 1));
+    const auto max_deleted = id(*(first + 2));
+    const auto first_id = id(*(first + 3));
+    const auto next = number(*(first + 4));
+    if (!last_id || !added || !max_deleted || !first_id || !next || *(first + 5) != "0") {
+        return std::nullopt;
+    }
+    m._last_id = *last_id;
+    m._entries_added = *added;
+    m._max_deleted_id = *max_deleted;
+    m._first_id = *first_id;
+    m._next_ordinal = *next;
+    std::vector<redis_stream_entry> entries;
+    for (auto it = first + 6; it != last;) {
+        if (last - it < 3) {
+            return std::nullopt;
+        }
+        const auto x = id(*it);
+        const auto ordinal = number(*(it + 1));
+        const auto count = number(*(it + 2));
+        it += 3;
+        if (!x || !ordinal || !count || std::cmp_less(last - it, *count)) {
+            return std::nullopt;
+        }
+        entries.push_back(
+            {*x, *ordinal, std::vector<std::string>(it, it + static_cast<std::ptrdiff_t>(*count))});
+        it += static_cast<std::ptrdiff_t>(*count);
+    }
+    return redis_stream::from_entries(m, std::move(entries));
+}
 
 /// The entry a `type element...` run describes, with deadline `expire`;
 /// null when the run is malformed (an unknown type, a string with other
@@ -176,6 +246,17 @@ template<typename Entry, typename It>
             }
             e->_type = redis_value_type::zset;
             e->_zset = std::make_shared<const redis_zset>(std::move(z));
+        } else {
+            return nullptr;
+        }
+    } else if (type == "stream") {
+        if constexpr (requires { e->_stream; }) {
+            auto s = stream_of(first, last);
+            if (!s) {
+                return nullptr;
+            }
+            e->_type = redis_value_type::stream;
+            e->_stream = std::make_shared<const redis_stream>(std::move(*s));
         } else {
             return nullptr;
         }

@@ -1261,7 +1261,7 @@ BOOST_AUTO_TEST_CASE(a_gateway_apart_holds_the_connection_state, *boost::unit_te
 /// Sorted sets (task 37) inside MULTI, across groups as a transaction, and
 /// in scripts, with Redis 7.4's replies. This cluster has no catalog
 /// group, which UPGRADE needs past level 4, so the peers' gate hop raises
-/// each group to level 8 on its leader.
+/// each group to the build's level (8 or above) on its leader.
 BOOST_AUTO_TEST_CASE(sorted_sets_in_multi_across_groups_and_in_scripts,
                      *boost::unit_test::timeout(180)) {
     if constexpr (kythira::k_redis_format_level < kythira::k_redis_zset_level) {
@@ -1275,7 +1275,7 @@ BOOST_AUTO_TEST_CASE(sorted_sets_in_multi_across_groups_and_in_scripts,
     resp_client r(c.port(1));
     BOOST_REQUIRE_EQUAL(r.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
     BOOST_REQUIRE_EQUAL(r.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
-    const auto level = std::to_string(kythira::k_redis_zset_level);
+    const auto level = std::to_string(kythira::k_redis_format_level);
     for (const auto& [group, key] : {std::pair<group_id_type, std::string>{1, "a/g"}, {2, "z/g"}}) {
         resp_client peer(c.port(c.leader_of(group)));
         BOOST_REQUIRE_EQUAL(peer.call({"AUTH", "kythira-internal", "internal-secret"}), "+OK\r\n");
@@ -1367,4 +1367,16 @@ BOOST_AUTO_TEST_CASE(sorted_sets_in_multi_across_groups_and_in_scripts,
                         "'a/undeclared')",
                         "1", "a/geo"})
                     .find("non local key") != std::string::npos);
+    // Streams (task 39a) reach MULTI and scripts with task 39b; until then
+    // both refuse them outright.
+    if constexpr (kythira::k_redis_format_level >= kythira::k_redis_stream_level) {
+        BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+        BOOST_CHECK_EQUAL(r.call({"XADD", "a/s", "1-1", "f", "v"}),
+                          "-ERR XADD is not supported inside MULTI on this gateway\r\n");
+        BOOST_CHECK(r.call({"EXEC"}).starts_with("-EXECABORT"));
+        BOOST_CHECK(
+            r.call({"EVAL", "return redis.call('XADD', KEYS[1], '1-1', 'f', 'v')", "1", "a/s"})
+                .find("not allowed from script") != std::string::npos);
+        BOOST_CHECK_EQUAL(r.call({"EXISTS", "a/s"}), ":0\r\n");
+    }
 }

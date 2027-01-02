@@ -891,15 +891,16 @@ destination first), which cluster clients ask before
 | list | † `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LRANGE` `LSET` `LINSERT` `LREM` `LTRIM` `LPOS` `LMOVE` `RPOPLPUSH` `LMPOP` |
 | sorted set | ‡ `ZADD` `ZINCRBY` `ZREM` `ZCARD` `ZCOUNT` `ZLEXCOUNT` `ZSCORE` `ZMSCORE` `ZRANK` `ZREVRANK` `ZRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZREVRANGE` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZREMRANGEBYLEX` `ZPOPMIN` `ZPOPMAX` `ZRANDMEMBER` `ZRANGESTORE` `ZMPOP` `ZSCAN` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZINTERCARD` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
 | geo | ‡ `GEOADD` `GEODIST` `GEOHASH` `GEOPOS` `GEOSEARCH` `GEOSEARCHSTORE` `GEORADIUS` `GEORADIUSBYMEMBER` `GEORADIUS_RO` `GEORADIUSBYMEMBER_RO` |
+| stream | ‡ `XADD` `XRANGE` `XREVRANGE` `XLEN` `XDEL` `XTRIM` `XSETID` (at format level 9) |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `DBSIZE` `INFO`, and † `FLUSHDB` `FLUSHALL` `MEMORY USAGE` `SLOWLOG` |
 | Kythira | `KYTHIRA.FORMAT` (*Format level and the rolling upgrade*), `KYTHIRA.ADVISE`, `KYTHIRA.ISOLATION` and `KYTHIRA.TXN` (*Transactions*), and † `KYTHIRA.USAGE` `KYTHIRA.DELPREFIX` (*Admin tools and introspection*) |
 
 ‡ marks a phase 3 command, served once the cluster has passed format
-level 8 (*Format level and the rolling upgrade*); below it the command
-answers the format refusal. Streams and the rest of Redis are later
-phase 3 tasks; until they ship they answer `unknown command`, exactly as
+level 8 (streams: 9, *Format level and the rolling upgrade*); below it
+the command answers the format refusal. `XREAD`, `XINFO`, consumer
+groups and the rest of Redis are later phase 3 tasks; until they ship they answer `unknown command`, exactly as
 a command Redis does not know.
 
 ### Differences from Redis
@@ -922,6 +923,7 @@ for byte.
 | D9 | ACL lines take only `pbkdf2-sha256$...` secrets; Redis's `>password` and `#<sha256>` words are refused | an unsalted SHA-256 is weaker than the stored PBKDF2 format, and a cleartext password does not belong in the file |
 | D11 | the immutable-value rule refuses a change to an existing key outside the user's `mutable~` prefixes (*Mutability and categories*) | the compile-cache poisoning defence of `.kiro/specs/redis-compatible-kv/` Requirement 11 |
 | D12 | `GEOSEARCHSTORE` and `GEORADIUS … STORE` store what the node that received the command read, as an explicit list of members, not a result computed where the log entry applies; scripts refuse the geo commands that measure distances; members at exactly the same distance may come in another order after `COUNT` | `libm` trigonometry is not bit-identical across platforms, so it never runs where replicas apply entries |
+| D13 | `XADD … MAXLEN ~` and `MINID ~` remove whole runs of 128 entries (by the order each entry was added), where Redis removes whole radix-tree nodes, whose sizes depend on its `stream-node-max-*` settings and history; `XADD` and `XTRIM` without `~`, and `LIMIT`, behave as in Redis | the runs are a function of the stream's entries, so every replica, and a replica rebuilt from a snapshot, trims the same entries |
 | D16 | `OBJECT ENCODING` reports the encoding Redis would choose, not Kythira's layout | tools branch on Redis's names |
 
 A key's commands also refuse a cross-shard pair without transactions with
@@ -1323,6 +1325,48 @@ is a sorted set, so they need format level 8 as sorted sets do, and every
   view. In a script, `GEOADD`, `GEOPOS` and `GEOHASH` run (plain
   arithmetic, the same on every replica); the commands that measure
   distances are refused there, since a script runs where entries apply.
+
+## Streams
+
+`XADD` (with `NOMKSTREAM`, `MAXLEN`/`MINID`, `=` or `~`, `LIMIT`, and
+IDs given as `*`, `<ms>-*` or `<ms>-<seq>`), `XRANGE` and `XREVRANGE`
+(with `-`, `+`, exclusive `(` bounds and `COUNT`), `XLEN`, `XDEL`,
+`XTRIM` and `XSETID` (with `ENTRIESADDED` and `MAXDELETEDID`) behave as in
+Redis 7.4, with the same errors in the same order. They need format level
+9 (`KYTHIRA.FORMAT UPGRADE 9`); below it they answer the format refusal,
+and a replica below 9 never sees a stream.
+
+- An ID given as `*` comes from the command time, the clock reading the
+  node that received the command put in the log entry, so every replica
+  assigns the same one; if that time is behind the stream's last ID, the
+  sequence goes up instead, as Redis does with its own clock.
+- A stream keeps Redis's metadata: the last ID, the entries ever added,
+  the largest ID deleted and the first ID, so `XSETID`'s checks and its
+  answers match. A stream trimmed or deleted down to no entries stays a
+  key (`TYPE` is `stream`), as in Redis.
+- Approximate trims (`~`) remove whole runs of 128 entries (D13): each
+  entry carries the number of the entry it was in the order of adding,
+  and run *k* is every entry numbered from 128*k* to 128*k*+127. Redis
+  removes whole radix-tree nodes instead, so after a `~` trim a Kythira
+  stream may hold a different number of entries than Redis, never fewer
+  than the threshold asks for. `LIMIT` counts entries, as in Redis (by
+  default 10,000 for `~`, Redis's 100 times its default node size).
+- `KYTHIRA_REDIS_MAX_COLLECTION_BYTES` and `_ELEMENTS` count a stream's
+  entries (each entry's field and value bytes, plus 24 for its ID and
+  number and the usual 16 per element); `XADD` checks them after its own
+  trim, so a stream capped with `MAXLEN` keeps accepting entries.
+- `XLEN` needs no key permission, as in Redis 7.4's key specifications;
+  `@stream` is its own ACL category. Keyspace notifications send `xadd`,
+  `xtrim`, `xdel` and `xsetid`; an `XADD` that trims does not yet send
+  Redis's extra `xtrim`.
+- Snapshots hold a stream as its metadata and its entries; the multi-
+  version store shares unchanged runs of 128 entries between versions,
+  and the engine store keeps one row per entry (keyed by its 16-byte ID),
+  so an `XADD` writes one entry row, the metadata row and the header.
+- Not yet (later parts of task 39): `XREAD` (and `BLOCK`), `XINFO STREAM`,
+  streams inside `MULTI` and scripts, and `DUMP`/`RESTORE` and RDB
+  files with streams (which answer that streams have no RDB encoding in
+  this build). Consumer groups are task 40.
 
 ## Serialization and key migration
 
@@ -2732,8 +2776,9 @@ and snapshot format (`0x03` records, the `KRV3` snapshot marker). A binary's
 **format level** is the newest format it reads: level 2 is the earlier
 records, level 3 adds the typed-value records, level 4 the catalog group
 level 5 the `script` record, level 6 the stream fence and level 7 the
-shared-chunk snapshot and level 8 sorted sets (a build without Lua stops
-at 4, and `UPGRADE 5` or higher names it as below the level). Each node reports its level
+shared-chunk snapshot, level 8 sorted sets and level 9 streams (a build
+without Lua stops at 4, and `UPGRADE 5` or higher names it as below the
+level). Each node reports its level
 as `kythira_format_level` in `INFO`, as the module's `format_level` health
 metric, and to `KYTHIRA.FORMAT LEVEL`. A node whose store does not read the
 newer formats (the disk-backed cache, and the multi-version store until its

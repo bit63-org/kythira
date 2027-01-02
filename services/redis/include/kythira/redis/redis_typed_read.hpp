@@ -16,6 +16,7 @@
 #include <kythira/redis/redis_list_exec.hpp>
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_set_exec.hpp>
+#include <kythira/redis/redis_stream_exec.hpp>
 #include <kythira/redis/redis_string_read.hpp>
 #include <kythira/redis/redis_value.hpp>
 #include <kythira/redis/redis_zset_exec.hpp>
@@ -44,6 +45,9 @@ namespace redis_typed_read_detail {
     if (redis_zset_detail::is_zset_read(id)) {
         return redis_value_type::zset;
     }
+    if (redis_stream_detail::is_stream_read(id)) {
+        return redis_value_type::stream;
+    }
     return std::nullopt;
 }
 
@@ -60,6 +64,8 @@ namespace redis_typed_read_detail {
             return evaluate_redis_list_read(nullptr, id, args);
         case redis_value_type::zset:
             return evaluate_redis_zset_read(nullptr, id, args);
+        case redis_value_type::stream:
+            return evaluate_redis_stream_read(nullptr, id, args);
         default:
             return std::nullopt;
     }
@@ -139,6 +145,17 @@ auto evaluate_redis_read(const Entry* entry, redis_command_id id, std::span<cons
             }
             if (collection_of(id) == redis_value_type::zset) {
                 return evaluate_redis_zset_read(entry->_zset.get(), id, args);
+            }
+        }
+    }
+    if constexpr (requires { entry->_stream; }) {
+        if (type == redis_value_type::stream) {
+            if (id == redis_command_id::object) {
+                // Redis's only stream encoding.
+                return redis_reply::bulk("stream");
+            }
+            if (collection_of(id) == redis_value_type::stream) {
+                return evaluate_redis_stream_read(entry->_stream.get(), id, args);
             }
         }
     }
