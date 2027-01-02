@@ -553,3 +553,96 @@ BOOST_AUTO_TEST_CASE(storage_functions_are_reserved_and_kept_in_snapshots) {
     BOOST_TEST(again->_reservations.at("other")._blk_functions.size() == 3U);
     BOOST_TEST(v._server == 11U);
 }
+
+// ---- VM exits and server loss (Requirement 7.6) ---------------------------------
+
+namespace {
+
+/// The guest (or the VMM) stops instance `id` on its own: hull's model
+/// drops the VM and helm reports the exit; the sweep then reads the
+/// server record.
+auto vm_exits(world& w, const std::string& id, p::ExitReason reason) -> void {
+    const auto v = w.record(id);
+    auto& helm = *w.helms.at(v._server);
+    // As hull does when a VM exits: the VM and the functions it held go.
+    helm.hull()._vms.erase(v._id);
+    std::erase_if(helm.hull()._devices, [&](const auto& kv) { return kv.second == v._id; });
+    (void)helm.report(p::VmExitedReport{.vm_id = v._id, .exit_status = 0, .reason = reason});
+    for (int i = 0; i < 4; ++i) {
+        w.now += 10;
+        helm.pump(w.now);
+    }
+    w.lifecycle->observe(*w.servers.leader.server(v._server));
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_guest_power_off_stops_the_instance_once) {
+    world w({11});
+    const auto subnet = w.subnet();
+    const auto id = element(w.ok(run_body(subnet, 1, 1)), "instanceId");
+    w.settle();
+    vm_exits(w, id, p::ExitReason::guest_shutdown);
+    BOOST_TEST(w.state(id) == "stopping");
+    w.settle();
+    BOOST_TEST(w.state(id) == "stopped");
+    const auto v = w.record(id);
+    BOOST_TEST(v._state_reason == "Client.InstanceInitiatedShutdown");
+    BOOST_TEST(w.helms.at(11)->hull()._volumes.size() == 1U);  // the root stays
+    BOOST_TEST(w.servers.leader.server(11)->_reservations.empty());
+    // Started again, the same report read again changes nothing.
+    w.ok("Action=StartInstances&InstanceId.1=" + id);
+    w.settle();
+    BOOST_TEST(w.state(id) == "running");
+    w.lifecycle->observe(*w.servers.leader.server(11));
+    w.settle();
+    BOOST_TEST(w.state(id) == "running");
+    BOOST_TEST(w.helms.at(11)->hull()._vms.contains(v._id));
+}
+
+BOOST_AUTO_TEST_CASE(a_guest_power_off_terminates_when_asked_to) {
+    world w({11});
+    const auto subnet = w.subnet();
+    const auto id =
+        element(w.ok(run_body(subnet, 1, 1) + "&InstanceInitiatedShutdownBehavior=terminate"),
+                "instanceId");
+    w.settle();
+    vm_exits(w, id, p::ExitReason::guest_shutdown);
+    BOOST_TEST(w.state(id) == "shutting-down");
+    w.settle();
+    BOOST_TEST(w.state(id) == "terminated");
+    BOOST_TEST(w.helms.at(11)->hull()._volumes.empty());
+    w.lifecycle->resume();
+    BOOST_TEST(w.interface_count() == 0U);
+}
+
+BOOST_AUTO_TEST_CASE(a_host_fault_stops_with_an_internal_error) {
+    world w({11});
+    const auto subnet = w.subnet();
+    const auto id = element(w.ok(run_body(subnet, 1, 1)), "instanceId");
+    w.settle();
+    vm_exits(w, id, p::ExitReason::vmm_failure);
+    w.settle();
+    BOOST_TEST(w.state(id) == "stopped");
+    BOOST_TEST(w.record(id)._state_reason == "Server.InternalError");
+}
+
+BOOST_AUTO_TEST_CASE(a_lost_server_terminates_its_instances) {
+    world w({11, 12});
+    const auto subnet = w.subnet();
+    const auto xml = w.ok(run_body(subnet, 2, 2));
+    w.settle();
+    const auto ids = all(xml, "instanceId");
+    BOOST_REQUIRE(ids.size() == 2U);
+    const auto on = w.record(ids[0])._server;
+    const auto& other = ids[1];
+    (void)w.servers.run(ec2::declare_lost_command{on, w.now});
+    w.lifecycle->observe(*w.servers.leader.server(on));
+    w.settle();
+    BOOST_TEST(w.state(ids[0]) == "terminated");
+    BOOST_TEST(w.record(ids[0])._state_reason == "Server.InternalError");
+    BOOST_TEST(w.servers.leader.server(on)->_reservations.empty());
+    BOOST_TEST(w.state(other) == "running");
+    w.lifecycle->resume();
+    BOOST_TEST(w.interface_count() == 1U);
+}

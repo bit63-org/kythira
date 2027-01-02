@@ -623,6 +623,26 @@ is one PR unless noted.
     mappings, security groups and existing interfaces at launch answer
     UnsupportedOperation until parts 4 and 5. Tested by
     `ec2_instance_lifecycle_test`.
+  - Part done (January 2, 2027): VM exits, lost servers and the empty
+    describes. `instance_lifecycle_service::observe` reads a server
+    record for the leader's sweep: a `vm_exited` report moves a running
+    instance to `stopping` (guest power-off:
+    `Client.InstanceInitiatedShutdown`; guest fault or VMM failure:
+    `Server.InternalError`) or, for a guest power-off with
+    `InstanceInitiatedShutdownBehavior = terminate`, to `shutting-down`,
+    under a workflow named after the report (`exit/<id>/<boot>/<seq>`),
+    so the same report read again before the next inventory changes
+    nothing (Requirement 7.6). A server declared lost terminates every
+    instance on it that no workflow is moving, with
+    `Server.InternalError`: its instance-store roots went with it. The
+    read-only calls of transit gateways, Spot, dedicated hosts and
+    placement groups answer empty lists (`ec2_empty_describes.hpp`,
+    served by `ec2_node` now; `DescribeSpotDatafeedSubscription` answers
+    `InvalidSpotDatafeed.NotFound`, as EC2 does without one), each
+    checked against the pinned model (Requirement 14.2); the Elastic IP,
+    security group and gateway describes are left to tasks 17a and 17b.
+    Tested by `ec2_instance_lifecycle_test` and
+    `ec2_empty_describes_test`.
 
 - [ ] 13a. Hydration and local ↔ network conversion
   - Per-replica `total_bytes` / `hydrated_bytes` from `replica_status`
