@@ -41,8 +41,10 @@
 ///
 /// ### Left for later
 ///
-/// `CreateImage` takes an instance's volumes and moves to task 13 with
-/// instances; `CopyImage`, deprecation, the recycle bin, organizations in
+/// `CreateImage` is `instance_image_service` (ec2_instance_images.hpp,
+/// task 13), which registers through `register_created`: its snapshots
+/// may still be pending, so an image's state follows them (`state_of`).
+/// `CopyImage`, deprecation, the recycle bin, organizations in
 /// launch permissions, product codes, kernels and ramdisks, paravirtual
 /// images and `DeleteAssociatedSnapshots` are refused.
 
@@ -611,6 +613,78 @@ public:
         return out;
     }
 
+    /// Registers an image CreateImage made from an instance's snapshots
+    /// (task 13). Unlike RegisterImage its snapshots may still be
+    /// pending: the image is `pending` until they complete (`state_of`).
+    /// Answers the image's ID; a name the account already uses is
+    /// InvalidAMIName.Duplicate.
+    auto register_created(const call_context& ctx, image_record v)
+        -> aws_ec2::result<std::uint64_t> {
+        if (auto e = name_error(ctx._principal.account, v._name)) {
+            return *e;
+        }
+        v._account = ctx._principal.account;
+        return put_new(std::move(v));
+    }
+
+    /// CreateImage's name checks before it snapshots anything: malformed,
+    /// or already one of the account's registered images.
+    [[nodiscard]] auto name_error(std::string_view account, std::string_view name) const
+        -> std::optional<aws_ec2::error> {
+        if (name.empty()) {
+            return missing("Name");
+        }
+        if (!valid_name(name)) {
+            return aws_ec2::make_error("InvalidAMIName.Malformed",
+                                       "AMI names must be between 3 and 128 characters long, and "
+                                       "may contain letters, numbers, '(', ')', '.', '-', '/' "
+                                       "and '_'");
+        }
+        bool taken = false;
+        _images.read([&](const image_state_machine& sm) {
+            taken = std::ranges::any_of(sm.images(), [&](const auto& kv) {
+                return kv.second._account == account && kv.second._name == name &&
+                       kv.second._deregistered_ms == 0;
+            });
+        });
+        if (taken) {
+            return aws_ec2::make_error(
+                "InvalidAMIName.Duplicate",
+                "AMI name " + std::string(name) + " is already in use by an AMI.");
+        }
+        return std::nullopt;
+    }
+
+    /// EC2's image state: `pending` while a snapshot it names is still
+    /// being taken, `failed` if one failed or is gone, else `available`
+    /// (manifest images always are).
+    [[nodiscard]] auto state_of(const image_record& v) const -> std::string_view {
+        bool pending = false;
+        for (const auto& m : v._mappings) {
+            if (m._snapshot == 0) {
+                continue;
+            }
+            bool failed = false;
+            bool known = false;
+            _volumes.read([&](const volume_record_state_machine& sm) {
+                if (const auto* r = sm.find_snapshot(v._account, m._snapshot)) {
+                    known = true;
+                    failed = r->_failed || r->_deleted_ms != 0;
+                }
+            });
+            // A backend that cannot answer now (no leader) changes nothing:
+            // the records alone decide.
+            const auto c = _backend.snapshot_condition(m._snapshot);
+            if (!known || failed ||
+                (c &&
+                 (c->_state == snapshot_state::failed || c->_state == snapshot_state::deleting))) {
+                return "failed";
+            }
+            pending = pending || (c && c->_state == snapshot_state::pending);
+        }
+        return pending ? "pending" : "available";
+    }
+
     /// The leader's sweep: drops images deregistered an hour ago.
     auto purge(std::int64_t now_ms) -> void { (void)_images.submit(purge_images_command{now_ms}); }
 
@@ -992,6 +1066,18 @@ private:
             found._manifest->_location = in->_location->first + "/" + in->_location->second;
             v._manifest = *found._manifest;
         }
+        v._account = ctx._principal.account;
+        const auto id = put_new(std::move(v));
+        if (!id) {
+            return id.err();
+        }
+        aws_query::xml_writer w;
+        w.element("imageId", render_id(id_kind::image, *id));
+        return w.str();
+    }
+
+    /// A new image's ID, creation time and record.
+    auto put_new(image_record v) -> aws_ec2::result<std::uint64_t> {
         const auto ids = _catalog.catalog(allocate_ids_command{id_kind::image, 1});
         if (!ids) {
             return unavailable();
@@ -1001,7 +1087,6 @@ private:
                                        "The region has run out of image identifiers.");
         }
         v._id = ids->_first;
-        v._account = ctx._principal.account;
         v._created_ms = now_ms();
         const auto r = _images.submit(put_image_command{v});
         if (!r || (*r != image_status::ok && *r != image_status::duplicate)) {
@@ -1011,9 +1096,7 @@ private:
             }
             return unavailable();
         }
-        aws_query::xml_writer w;
-        w.element("imageId", render_id(id_kind::image, v._id));
-        return w.str();
+        return v._id;
     }
 
     // ---- the rest ----------------------------------------------------------------------
@@ -1308,7 +1391,7 @@ private:
         w.element("imageId", render_id(id_kind::image, v._id))
             .element("imageLocation",
                      v._manifest ? v._manifest->_location : v._account + "/" + v._name)
-            .element("imageState", "available")
+            .element("imageState", state_of(v))
             .element("imageOwnerId", v._account)
             .element("creationDate", aws_ec2::timestamp(std::chrono::system_clock::time_point(
                                          std::chrono::milliseconds(v._created_ms))))
@@ -1507,7 +1590,7 @@ private:
                     return {"ebs"};
                 }
                 if (n == "state") {
-                    return {"available"};
+                    return {std::string(state_of(v))};
                 }
                 if (n == "sriov-net-support") {
                     return v._sriov ? std::vector<std::string>{"simple"}

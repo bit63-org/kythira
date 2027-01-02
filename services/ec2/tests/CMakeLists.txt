@@ -105,6 +105,7 @@ kythira_ec2_test(ec2_snapshots_test ec2_snapshots_test.cpp)
 # Task 12: RegisterImage, DescribeImages, DeregisterImage, launch
 # permissions and image attributes; images hold their snapshots.
 kythira_ec2_test(ec2_images_test ec2_images_test.cpp)
+kythira_ec2_test(ec2_instance_images_test ec2_instance_images_test.cpp)
 # Task 13, Requirements 5.6, 7.5, 7.7 and 7.8: the instance records
 # (guarded transitions, attributes, purge, snapshots), DescribeInstances
 # grouped by reservation with the network group's addresses,
