@@ -1221,9 +1221,13 @@ public:
             if (!SnapshotGeometry::of((*v)->layout)) {
                 return std::unexpected(Error::bad_spec);
             }
-            if (!hydrated(spec.volume_id)) {
-                // An unhydrated chunk reads as zeros in a frozen view: the
-                // upload would store holes for the source's data.
+            // A volume still hydrating can be snapshotted (as EBS allows):
+            // each cut records which chunks were still to hydrate, and the
+            // upload fetches their source content. Not under another key:
+            // khold cannot read that source (oar-blk hydrates it).
+            if (const auto& src = (*v)->layout.source;
+                !hydrated(spec.volume_id) && src &&
+                (src->flags & proto::source_flags::foreign_key) != 0) {
                 return std::unexpected(Error::hydrating);
             }
             SnapshotRecord r;
@@ -1354,7 +1358,11 @@ public:
         return std::ranges::any_of(_volumes,
                                    [&](const auto& kv) {
                                        const auto& s = kv.second.layout.source;
-                                       return s && from(*s) && !hydrated(kv.first);
+                                       // Until hydrated, and while a snapshot of
+                                       // it uploads (task 28: the upload
+                                       // fetches what was unhydrated at its cut).
+                                       return s && from(*s) &&
+                                              (!hydrated(kv.first) || snapshotting(kv.first, true));
                                    }) ||
                std::ranges::any_of(_pending_sources,
                                    [&](const auto& kv) { return from(kv.second); });
@@ -3264,8 +3272,10 @@ private:
                 continue;
             }
             const auto clone = r.clone->layout.volume_id;
+            // The cut stays while a snapshot of the clone uploads: that
+            // upload reads what was unhydrated at its own cut from it.
             if (r.state == SnapshotState::cloning &&
-                (!_volumes.contains(clone) || hydrated(clone))) {
+                (!_volumes.contains(clone) || (hydrated(clone) && !snapshotting(clone, true)))) {
                 auto next = r;
                 next.state = SnapshotState::failing;
                 d.snapshots.push_back(std::move(next));

@@ -373,6 +373,73 @@ BOOST_AUTO_TEST_CASE(cuts_and_their_copies_survive_a_reopen, *boost::unit_test::
     BOOST_TEST(changed_chunks(*s) == (Chunks{1}), boost::test_tools::per_element());
 }
 
+// Task 28: a cut records which chunks were still to hydrate when it was
+// taken, durably, once; later hydration does not change that record, and
+// a store not hydrating has none to record.
+BOOST_AUTO_TEST_CASE(a_cut_records_the_chunks_still_to_hydrate, *boost::unit_test::timeout(30)) {
+    kh::MemFileLayer files;
+    {
+        auto s = new_store(files);
+        BOOST_REQUIRE(s->enable_changes(chunk, true).has_value());
+        BOOST_REQUIRE(s->begin_cut(1, 2, kh::CutKind::snapshot).has_value());
+        BOOST_TEST(!*s->unhydrated_at_cut(1, 0));  // not hydrating: answers at once
+        BOOST_REQUIRE(s->capture_cut_hydration(1).has_value());
+        BOOST_TEST(!*s->unhydrated_at_cut(1, 0));
+        BOOST_REQUIRE(s->end_cut(1, true).has_value());
+
+        const auto chunks = sf::chunk_count(capacity, 4);
+        std::vector<std::uint8_t> start(sf::bitmap_bytes(chunks), 0);
+        sf::set_bit(start, 2);  // a hole of the source
+        BOOST_REQUIRE(s->enable_hydration(chunk, start).has_value());
+        BOOST_REQUIRE(s->mark_hydrated(0, chunk).has_value());  // chunk 0 in
+        BOOST_REQUIRE(s->begin_cut(2, 5, kh::CutKind::snapshot).has_value());
+        // Until the cut entry applies, a hydrating store cannot say.
+        BOOST_TEST(!s->unhydrated_at_cut(2, 1).has_value());
+        BOOST_REQUIRE(s->capture_cut_hydration(2).has_value());
+        BOOST_REQUIRE(s->mark_hydrated(chunk, chunk).has_value());  // chunk 1, after
+        BOOST_REQUIRE(s->capture_cut_hydration(2).has_value());     // again: no change
+        BOOST_REQUIRE(s->sync().has_value());
+        BOOST_TEST(!*s->unhydrated_at_cut(2, 0));
+        BOOST_TEST(*s->unhydrated_at_cut(2, 1));  // as at the cut
+        BOOST_TEST(!*s->unhydrated_at_cut(2, 2));
+        BOOST_TEST(*s->unhydrated_at_cut(2, 3));
+        BOOST_TEST(!s->unhydrated_at_cut(2, chunks).has_value());
+        BOOST_TEST(!s->unhydrated_at_cut(9, 0).has_value());
+    }
+    auto s = reopen(files);
+    BOOST_TEST(!*s->unhydrated_at_cut(2, 0));
+    BOOST_TEST(*s->unhydrated_at_cut(2, 1));
+    BOOST_TEST(*s->unhydrated_at_cut(2, 3));
+}
+
+// The upload's fill of a chunk still to hydrate at its cut: blocks never
+// written take the source's, written ones stay, a hole adds nothing.
+BOOST_AUTO_TEST_CASE(unwritten_blocks_take_the_source, *boost::unit_test::timeout(30)) {
+    const auto source = payload(4, 80);
+    std::vector<std::byte> out(4 * bs, std::byte{0});
+    std::vector<std::uint32_t> crcs(4, 0);
+    const auto mine = payload(1, 81);
+    std::ranges::copy(mine.data, out.begin() + bs);
+    crcs[1] = mine.crcs[0];
+    BOOST_TEST(kh::any_unwritten(out, crcs));
+    BOOST_REQUIRE(kh::fill_unwritten({}, 0, out, crcs));  // a hole: nothing
+    BOOST_TEST(crcs[0] == 0U);
+    BOOST_REQUIRE(kh::fill_unwritten(source.data, 0, out, crcs));
+    BOOST_TEST(std::ranges::equal(std::span{out}.first(bs), std::span{source.data}.first(bs)));
+    BOOST_TEST(std::ranges::equal(std::span{out}.subspan(bs, bs), mine.data));
+    BOOST_TEST(
+        std::ranges::equal(std::span{out}.subspan(2 * bs), std::span{source.data}.subspan(2 * bs)));
+    BOOST_TEST(crcs[0] == source.crcs[0]);
+    BOOST_TEST(crcs[3] == source.crcs[3]);
+    BOOST_TEST(!kh::any_unwritten(out, crcs));
+    // Part of a chunk, and a source too short for it.
+    std::vector<std::byte> tail(2 * bs, std::byte{0});
+    std::vector<std::uint32_t> tail_crcs(2, 0);
+    BOOST_REQUIRE(kh::fill_unwritten(source.data, 2, tail, tail_crcs));
+    BOOST_TEST(tail_crcs[1] == source.crcs[3]);
+    BOOST_TEST(!kh::fill_unwritten(source.data, 3, tail, tail_crcs = {0, 0}));
+}
+
 BOOST_AUTO_TEST_CASE(at_most_four_cuts_and_truncated_ones_drop, *boost::unit_test::timeout(30)) {
     kh::MemFileLayer files;
     auto s = new_store(files);

@@ -226,6 +226,15 @@ public:
         };
 #endif
         o.progress_interval = 50ms;
+        o.group.fetch_source = [this, id](const proto::VolumeLayout& l, std::uint64_t g,
+                                          std::uint64_t chunk,
+                                          std::function<void(kh::SourceChunk)> done) {
+            if (source) {
+                source(id, l, g, chunk, std::move(done));
+            } else {
+                done(std::unexpected(kh::SourceError::unavailable));
+            }
+        };
         servers[id] = std::make_unique<server_t>(std::move(cfg), std::move(o));
         servers[id]->start();
         return *servers[id];
@@ -423,6 +432,12 @@ public:
         }
         return f.get();
     }
+
+    // The snapshot or image a restored volume hydrates from, asked on the
+    // asking server's thread (set before that server starts).
+    std::function<void(std::uint64_t server, const proto::VolumeLayout&, std::uint64_t group,
+                       std::uint64_t chunk, std::function<void(kh::SourceChunk)>)>
+        source;
 
     auto write_ok(std::uint64_t lba, std::byte fill, std::uint64_t epoch) -> bool {
         return krg::wait_until([&] {
@@ -1158,6 +1173,102 @@ BOOST_AUTO_TEST_CASE(snapshot_upload_stores_the_column_and_ends_the_cut) {
     BOOST_REQUIRE(older.has_value());
     BOOST_TEST((older->status == proto::OpStatus::unknown_cut));
     BOOST_TEST(older->detail == 0U);
+}
+
+// Task 28: a snapshot of a restored volume still hydrating. Chunk 15 is
+// still to come from the source when the cut is taken, and the guest has
+// written one of its blocks; the upload stores that block and, for the
+// rest, the source's blocks, as a read at the cut would have returned.
+BOOST_AUTO_TEST_CASE(a_snapshot_of_a_volume_still_hydrating_takes_the_source_blocks) {
+    Cluster c;
+    std::mutex mu;
+    bool held = true;
+    std::vector<std::pair<std::uint64_t, std::function<void(kh::SourceChunk)>>> waiting;
+    const auto source_chunk = [](std::uint64_t chunk) {
+        kh::SourceData d;
+        if (chunk == 0 || chunk == 15) {
+            d.data.assign(std::size_t{16} * bs, chunk == 0 ? std::byte{0x66} : std::byte{0x55});
+        }
+        return d;
+    };
+    c.source = [&](std::uint64_t server, const proto::VolumeLayout&, std::uint64_t,
+                   std::uint64_t chunk, std::function<void(kh::SourceChunk)> done) {
+        {
+            const std::lock_guard lock{mu};
+            if (chunk == 15 && held) {
+                waiting.emplace_back(server, std::move(done));
+                return;
+            }
+        }
+        done(source_chunk(chunk));
+    };
+    for (std::uint64_t id = 1; id <= 3; ++id) {
+        c.start(id);
+    }
+    auto l = base_layout(1);
+    l.source = proto::LayoutSource{.kind = proto::LayoutSourceKind::snapshot,
+                                   .chunk_shift = 16,  // 16 blocks, the column chunk
+                                   .store_id = 1,
+                                   .hydrate_mib_per_s = 64};
+    l.source->manifest_name.fill(std::byte{0x5A});
+    l.flags |= proto::layout_flags::sourced;
+    for (std::uint64_t id = 1; id <= 3; ++id) {
+        c.send_layout(id, l);
+    }
+    BOOST_REQUIRE(krg::wait_until([&] { return c.leader().has_value(); }));
+    const auto leader = *c.leader();
+    const auto unhydrated = [&] {
+        return c.on(leader,
+                    [&] { return c.servers[leader]->local(group)->group()->unhydrated_chunks(); });
+    };
+    BOOST_REQUIRE(krg::wait_until([&] { return unhydrated() == 1; }));
+    BOOST_REQUIRE(c.write_ok(240, std::byte{0x44}, 1));  // writes never wait
+
+    std::uint64_t op = 10;
+    c.servers[leader]->accept_volume_op(
+        snapshot_op(leader, op, proto::SnapshotPrepare{.cut_id = 7, .timeout_ms = 3000}));
+    const auto prepared = outcome(c, op++);
+    BOOST_REQUIRE(prepared.has_value());
+    BOOST_REQUIRE((prepared->status == proto::OpStatus::ok));
+    c.servers[leader]->accept_volume_op(
+        snapshot_op(leader, op, proto::SnapshotCommit{.cut_id = 7, .uploader = leader}));
+    const auto committed = outcome(c, op++);
+    BOOST_REQUIRE(committed.has_value());
+    BOOST_REQUIRE((committed->status == proto::OpStatus::ok));
+    BOOST_TEST(unhydrated() == 1U);
+
+    // The source answers now: chunk 15 hydrates after the cut.
+    {
+        const std::lock_guard lock{mu};
+        held = false;
+        for (auto& [server, done] : waiting) {
+            c.servers[server]->post(
+                [done = std::move(done), d = source_chunk(15)]() mutable { done(std::move(d)); });
+        }
+        waiting.clear();
+    }
+    BOOST_REQUIRE(krg::wait_until([&] { return unhydrated() == 0; }));
+    c.servers[leader]->accept_volume_op(snapshot_op(
+        leader, op,
+        proto::SnapshotUpload{.cut_id = 7, .store_id = snapshot_store, .parent_manifest = {}}));
+    const auto uploaded = outcome(c, op++);
+    BOOST_REQUIRE(uploaded.has_value());
+    BOOST_TEST((uploaded->status == proto::OpStatus::ok));
+
+    const auto bytes = c.store->copy(
+        kh::part_key(snapshot_prefix, khold_test::lineage_id, khold_test::volume_id, 7, 0));
+    BOOST_REQUIRE(bytes.has_value());
+    const auto p = kh::decode_part(*bytes);
+    BOOST_REQUIRE(p.has_value());
+    BOOST_REQUIRE(p->chunks.size() == 16U);
+    const auto digest = [](std::byte first, std::byte rest) {
+        std::vector<std::byte> b(std::size_t{16} * bs, rest);
+        std::fill_n(b.begin(), bs, first);
+        return ak::objstore::sha256_digest(b).value();
+    };
+    BOOST_TEST((p->chunks[0] == digest(std::byte{0x66}, std::byte{0x66})));
+    BOOST_TEST(std::all_of(p->chunks.begin() + 1, p->chunks.end() - 1, &kh::ColumnPart::is_hole));
+    BOOST_TEST((p->chunks[15] == digest(std::byte{0x44}, std::byte{0x55})));
 }
 #endif
 

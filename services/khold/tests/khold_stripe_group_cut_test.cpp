@@ -372,3 +372,25 @@ BOOST_AUTO_TEST_CASE(a_replica_joining_mid_copy_takes_the_hydrated_chunks,
     late.group->restore_snapshot(old, leader.next - 1);
     BOOST_TEST(!late.group->hydrated(0));
 }
+
+// Task 28: which chunks a cut finds still to hydrate is decided when its
+// entry applies, not when it is stored: a follower stores the cut at
+// append, possibly before it has applied a `hydrated` entry that comes
+// earlier in the log, and the uploader must see the log's order.
+BOOST_AUTO_TEST_CASE(a_cut_sees_hydration_in_log_order, *boost::unit_test::timeout(30)) {
+    SourcedReplica r;
+    const auto h = r.append(hydrate_cmd(0, 16));
+    const auto m = r.append(hydrated_cmd(0, 16));
+    const auto cut = r.append(cut_cmd(5));
+    r.group->sync();
+    BOOST_REQUIRE(r.group->holds_cut(5));
+    BOOST_TEST(!r.group->unhydrated_at_cut(5, 0).has_value());  // not applied yet
+    r.group->apply(hydrate_cmd(0, 16), h);
+    r.group->apply(hydrated_cmd(0, 16), m);
+    r.group->apply(cut_cmd(5), cut);
+    BOOST_TEST((r.group->unhydrated_at_cut(5, 0) == std::optional<bool>{false}));
+    BOOST_TEST((r.group->unhydrated_at_cut(5, 1) == std::optional<bool>{true}));
+    // Chunk 1 hydrated after the cut: still to hydrate as the cut saw it.
+    r.commit(hydrated_cmd(16, 16));
+    BOOST_TEST((r.group->unhydrated_at_cut(5, 1) == std::optional<bool>{true}));
+}

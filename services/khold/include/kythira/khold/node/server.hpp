@@ -106,6 +106,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
@@ -476,6 +477,7 @@ private:
         clock::time_point next_check{};  // dropped: when to ask the leader again
         bool dropped{false};             // the newest layout no longer names us
         std::uint64_t reported_fail{0};  // store failure reported
+        SourceFetch fetch;               // the group's source, for uploads (task 28)
     };
 
     // A group being created: probing its peers.
@@ -893,16 +895,46 @@ private:
         up.term = h.local->leadership().term;
         up.progress.chunks_total = job.pending.size();
         up.thread = std::jthread([this, group = h.group, run = _o.upload, store_id, op_id, id,
+                                  source = h.fetch, layout = h.group->layout(),
                                   job = std::move(job)](std::stop_token stop) mutable {
+            // The group's fetch runs on the server's thread, as the
+            // group's own fetches do (a clone's goes through fetch_clone).
+            const SourceFetch fetch = [this, source](const proto::VolumeLayout& l, std::uint64_t g,
+                                                     std::uint64_t c,
+                                                     std::function<void(SourceChunk)> done) {
+                post([source, l, g, c, done = std::move(done)]() mutable {
+                    if (source) {
+                        source(l, g, c, std::move(done));
+                    } else {
+                        done(std::unexpected(SourceError::unavailable));
+                    }
+                });
+            };
             const auto cut = job.cut_id;
+            const auto chunk_blocks = job.geometry.chunk_blocks();
             const ReadFrozen read =
-                [group, cut](std::uint64_t lba, std::span<std::byte> out,
-                             std::span<std::uint32_t> crcs) -> std::expected<bool, UploadError> {
+                [group, cut, id, chunk_blocks, &fetch, &layout, &stop](
+                    std::uint64_t lba, std::span<std::byte> out,
+                    std::span<std::uint32_t> crcs) -> std::expected<bool, UploadError> {
                 const auto r = group->read_frozen(cut, lba, out, crcs);
                 if (!r) {
                     return std::unexpected(UploadError::read_failed);
                 }
-                return *r;
+                if (!*r) {
+                    return false;
+                }
+                // A chunk still to hydrate at the cut (task 28): its blocks
+                // never written stand for the source's, fetched now.
+                const auto c = lba / chunk_blocks;
+                const auto unhydrated = group->unhydrated_at_cut(cut, c);
+                if (!unhydrated) {
+                    return std::unexpected(UploadError::read_failed);
+                }
+                if (*unhydrated &&
+                    !fill_from_source(fetch, layout, id, c, lba % chunk_blocks, out, crcs, stop)) {
+                    return std::unexpected(UploadError::read_failed);
+                }
+                return true;
             };
             const auto progress = [this, op_id, id](const UploadProgress& p) {
                 post([this, op_id, id, p] {
@@ -915,6 +947,41 @@ private:
             auto r = run(store_id, std::move(job), read, progress, stop);
             post([this, op_id, id, r = std::move(r)] { upload_finished(op_id, id, r); });
         });
+    }
+
+    // Fills the blocks of `out` never written (CRC 0 and all zeros, as the
+    // frozen view reads them) from the source's column chunk `c`, starting
+    // `offset` blocks into it; waits for the fetch. False when there is no
+    // source to fetch from, or the fetch fails or returns a short chunk
+    // (the upload fails and the controller retries it).
+    [[nodiscard]] static auto fill_from_source(const SourceFetch& fetch,
+                                               const std::optional<proto::VolumeLayout>& layout,
+                                               std::uint64_t group_id, std::uint64_t c,
+                                               std::uint64_t offset, std::span<std::byte> out,
+                                               std::span<std::uint32_t> crcs,
+                                               const std::stop_token& stop) -> bool {
+        if (!fetch || !layout || !layout->source ||
+            (layout->source->flags & proto::source_flags::foreign_key) != 0) {
+            return false;
+        }
+        if (!any_unwritten(out, crcs)) {
+            return true;  // every block written: nothing of the source shows
+        }
+        std::promise<SourceChunk> got;
+        auto answer = got.get_future();
+        fetch(*layout, group_id, c,
+              [p = std::make_shared<std::promise<SourceChunk>>(std::move(got))](
+                  SourceChunk r) mutable { p->set_value(std::move(r)); });
+        while (answer.wait_for(std::chrono::milliseconds{100}) != std::future_status::ready) {
+            if (stop.stop_requested()) {
+                return false;
+            }
+        }
+        const auto r = answer.get();
+        if (!r) {
+            return false;
+        }
+        return fill_unwritten(r->data, offset, out, crcs);
     }
 
     [[nodiscard]] static auto upload_status(UploadError e) -> proto::OpStatus {
@@ -1465,6 +1532,7 @@ private:
         h.drive = me.drive;
         h.group = group;
         h.local = local;
+        h.fetch = opts.fetch_source;
         _hosted[id] = std::move(h);
         _gateway->add_group(local);
         if (_o.scrub && me.kind != proto::MemberKind::witness) {

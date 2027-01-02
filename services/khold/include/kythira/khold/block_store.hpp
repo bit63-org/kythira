@@ -667,6 +667,51 @@ struct CutInfo {
     friend constexpr auto operator==(const CutInfo&, const CutInfo&) -> bool = default;
 };
 
+// A chunk still to hydrate at its cut (task 28): in its frozen view a
+// block never written reads as zeros with CRC 0, and stands for the
+// source's block. Whether `out` holds any such block.
+[[nodiscard]] inline auto any_unwritten(std::span<const std::byte> out,
+                                        std::span<const std::uint32_t> crcs) -> bool {
+    const auto bs = crcs.empty() ? 0 : out.size() / crcs.size();
+    for (std::size_t i = 0; i < crcs.size(); ++i) {
+        if (crcs[i] == 0 && std::ranges::all_of(out.subspan(i * bs, bs),
+                                                [](std::byte b) { return b == std::byte{0}; })) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Fills those blocks of `out` from `source`, the source's column chunk
+// (empty: a hole, whose blocks are zeros already), starting `offset`
+// blocks into it, with their CRC32Cs; written blocks stay as they are.
+// False if `source` is too short to hold them.
+[[nodiscard]] inline auto fill_unwritten(std::span<const std::byte> source, std::uint64_t offset,
+                                         std::span<std::byte> out, std::span<std::uint32_t> crcs)
+    -> bool {
+    if (source.empty() || crcs.empty()) {
+        return true;
+    }
+    const auto bs = out.size() / crcs.size();
+    if (source.size() < (offset + crcs.size()) * bs) {
+        return false;
+    }
+    for (std::size_t i = 0; i < crcs.size(); ++i) {
+        const auto block = out.subspan(i * bs, bs);
+        if (crcs[i] != 0 ||
+            !std::ranges::all_of(block, [](std::byte b) { return b == std::byte{0}; })) {
+            continue;
+        }
+        const auto from = source.subspan((offset + i) * bs, bs);
+        if (std::ranges::all_of(from, [](std::byte b) { return b == std::byte{0}; })) {
+            continue;  // zeros either way: left unwritten, so a hole stays one
+        }
+        std::ranges::copy(from, block.begin());
+        crcs[i] = ak::crc32c::of(from);
+    }
+    return true;
+}
+
 class BlockStore {
 public:
     // What read() found: the blocks it could not vouch for, by LBA (an EIO
@@ -1549,6 +1594,7 @@ public:
                 .slot = slot,
                 .pending = _changes_bits,
                 .preserved = std::vector<std::uint8_t>(s::bitmap_bytes(chunks), 0),
+                .unhydrated = std::nullopt,
                 .preserved_file = nullptr,
                 .frozen_data = nullptr,
                 .frozen_meta = nullptr};
@@ -1733,6 +1779,82 @@ public:
         return bad;
     }
 
+    // ── snapshots of a volume still hydrating (task 28) ─────────────────────
+    //
+    // In a frozen view, a block never written reads as zeros. In a chunk
+    // that was hydrated at the cut that is what it held (a hole of the
+    // source, or a block the guest zeroed); in one that was not, it held
+    // the source's content, which the upload must fetch. hydrate() copies
+    // a chunk aside before filling it, so the frozen view keeps the chunk
+    // as it stood either way: only the chunk's hydration bit at the cut
+    // tells the two apart. The bit as of the cut is the one after every
+    // entry before the cut's applied, which is when the stripe group
+    // applies the cut entry (at append, a follower may not have applied
+    // a `hydrated` entry before it yet).
+
+    // Records, durably, which chunks are not hydrated as of now, for open
+    // cut `cut_id`. Again for the same cut it changes nothing (a replayed
+    // log applies the cut entry again, later bits set). A store not
+    // hydrating records that none are.
+    [[nodiscard]] auto capture_cut_hydration(std::uint64_t cut_id)
+        -> std::expected<void, StoreError> {
+        namespace s = snapshot_format;
+        if (failed()) {
+            return std::unexpected(StoreError::failed);
+        }
+        const auto it =
+            std::ranges::find_if(_cuts, [&](const Cut& c) { return c.info.cut_id == cut_id; });
+        if (it == _cuts.end() || it->unhydrated) {
+            return {};
+        }
+        const auto chunks = chunk_count();
+        std::vector<std::uint8_t> bits(s::bitmap_bytes(chunks), 0);
+        if (_hydration) {
+            if (_hydration_header.chunk_shift != _chunk_shift) {
+                return std::unexpected(StoreError::bad_request);
+            }
+            for (std::uint64_t c = 0; c < chunks; ++c) {
+                if (!hydrated(c)) {
+                    s::set_bit(bits, c);
+                }
+            }
+        }
+        const auto dir = cut_dir(it->slot);
+        auto f = _files->open(dir / unhydrated_name, true);
+        if (!f) {
+            return fail(f.error());
+        }
+        if (auto r = (*f)->pwrite(0, std::as_bytes(std::span{bits})); !r) {
+            return fail(r.error());
+        }
+        if (auto r = (*f)->sync(); !r) {
+            return fail(r.error());
+        }
+        if (auto r = _files->sync_dir(dir); !r) {
+            return fail(r.error());
+        }
+        it->unhydrated = std::move(bits);
+        return {};
+    }
+
+    // Whether chunk `c` was not yet hydrated at open cut `cut_id`. A store
+    // not hydrating answers false before any capture; a hydrating one
+    // cannot answer until the cut entry applied (bad_request).
+    [[nodiscard]] auto unhydrated_at_cut(std::uint64_t cut_id, std::uint64_t c) const
+        -> std::expected<bool, StoreError> {
+        const auto* cut = find_cut(cut_id);
+        if (cut == nullptr || c >= chunk_count()) {
+            return std::unexpected(StoreError::bad_request);
+        }
+        if (!cut->unhydrated) {
+            if (_hydration) {
+                return std::unexpected(StoreError::bad_request);
+            }
+            return false;
+        }
+        return snapshot_format::bit(*cut->unhydrated, c);
+    }
+
 private:
     static constexpr const char* data_name = "data";
     static constexpr const char* meta_name = "meta";
@@ -1742,6 +1864,7 @@ private:
     static constexpr const char* preserved_name = "preserved";
     static constexpr const char* frozen_data_name = "frozen.data";
     static constexpr const char* frozen_meta_name = "frozen.meta";
+    static constexpr const char* unhydrated_name = "unhydrated";
 
     BlockStore(FileLayer& files, std::filesystem::path dir, BlockStoreHeader header,
                std::unique_ptr<File> data, std::unique_ptr<File> meta, std::uint64_t fs_block)
@@ -1958,6 +2081,9 @@ private:
         std::size_t slot{0};
         std::vector<std::uint8_t> pending;
         std::vector<std::uint8_t> preserved;
+        // The chunks not yet hydrated as of the cut (capture_cut_hydration);
+        // none until captured.
+        std::optional<std::vector<std::uint8_t>> unhydrated;
         std::unique_ptr<File> preserved_file;
         std::unique_ptr<File> frozen_data;
         std::unique_ptr<File> frozen_meta;
@@ -2229,11 +2355,33 @@ private:
         for (std::size_t i = 0; i < bits.size(); ++i) {
             bits[i] = static_cast<std::uint8_t>(bits[i] & decoded->pending[i]);
         }
+        // The hydration capture, if the cut entry applied before the crash
+        // (a short file is one whose write did not finish: not captured,
+        // and applying the entry again captures it).
+        std::optional<std::vector<std::uint8_t>> unhydrated;
+        if (_files->exists(dir / unhydrated_name)) {
+            auto f = _files->open(dir / unhydrated_name, false);
+            if (!f) {
+                return fail(f.error());
+            }
+            auto size = (*f)->size();
+            if (!size) {
+                return fail(EIO);
+            }
+            if (*size == s::bitmap_bytes(chunks)) {
+                std::vector<std::uint8_t> u(*size);
+                if (auto r = (*f)->pread(0, std::as_writable_bytes(std::span{u})); !r) {
+                    return fail(r.error());
+                }
+                unhydrated = std::move(u);
+            }
+        }
         return std::optional<Cut>{
             Cut{.info = {decoded->cut_id, decoded->index, static_cast<CutKind>(decoded->kind)},
                 .slot = slot,
                 .pending = std::move(decoded->pending),
                 .preserved = std::move(bits),
+                .unhydrated = std::move(unhydrated),
                 .preserved_file = std::move(*preserved),
                 .frozen_data = std::move(*fdata),
                 .frozen_meta = std::move(*fmeta)}};

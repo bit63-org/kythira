@@ -1155,6 +1155,19 @@ public:
     // when one is bad, nothing when the cut is gone or the store fails.
     // Safe from an uploader's own thread: the group's lock covers it
     // against the applies that preserve chunks.
+    // Whether column chunk `c` was not yet hydrated when cut `cut_id` was
+    // taken, so that its unwritten blocks in the frozen view stand for
+    // the source's content (task 28); nullopt when this member cannot say.
+    [[nodiscard]] auto unhydrated_at_cut(std::uint64_t cut_id, std::uint64_t c) const
+        -> std::optional<bool> {
+        const std::lock_guard lock{_mu};
+        if (!_store) {
+            return std::nullopt;
+        }
+        auto r = _store->unhydrated_at_cut(cut_id, c);
+        return r ? std::optional<bool>{*r} : std::nullopt;
+    }
+
     [[nodiscard]] auto read_frozen(std::uint64_t cut_id, std::uint64_t lba,
                                    std::span<std::byte> out, std::span<std::uint32_t> crcs)
         -> std::optional<bool> {
@@ -1867,6 +1880,13 @@ private:
             if (const auto body = cut_body(c);
                 body && (_open_cuts.contains(body->cut_id) || _open_cuts.size() < max_open_cuts)) {
                 _open_cuts.try_emplace(body->cut_id, OpenCut{index, body->kind});
+                // Which chunks were still to hydrate when the cut was taken:
+                // every entry before it has applied now (see
+                // BlockStore::capture_cut_hydration). A store that fails
+                // here fails the group, which the leader's checks see.
+                if (_store && _store->tracking()) {
+                    (void)_store->capture_cut_hydration(body->cut_id);
+                }
             }
             return;
         }
