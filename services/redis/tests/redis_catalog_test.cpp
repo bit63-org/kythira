@@ -146,7 +146,8 @@ class data_cluster {
 public:
     /// `bus_base`: each gateway gets two cluster bus ports from
     /// `bus_base + 2 * (id - 1)` (redis-migration-tooling task 13); 0, none.
-    explicit data_cluster(std::uint16_t bus_base = 0) {
+    /// `any_replica`: gateways read from whichever replica they hold.
+    explicit data_cluster(std::uint16_t bus_base = 0, bool any_replica = false) {
         _acl.reload(acl_text());
         for (node_id_t id = 1; id <= k_nodes; ++id) {
             _hosts.push_back(std::make_unique<host_type>(make_config(id)));
@@ -186,6 +187,9 @@ public:
             cfg._worker_threads = 4;
             cfg._command_timeout = 3000ms;
             cfg._allow_plaintext_forwarding = true;
+            if (any_replica) {
+                cfg._read_consistency = kythira::redis_read_consistency::any_replica;
+            }
             if (bus_base != 0) {
                 cfg._cluster_bus_port = static_cast<std::uint16_t>(bus_base + 2 * (id - 1));
                 cfg._cluster_bus_ports = 2;
@@ -1766,6 +1770,81 @@ BOOST_AUTO_TEST_CASE(maxmemory_noeviction_refuses_writes_with_oom,
             return one->call({"SET", "c0", value}) == "+OK\r\n";
         },
         30s));
+}
+
+// Requirement 46.4: reads a follower serves reach the leader's statistics
+// in its advisory batches, OBJECT FREQ asks the leader, and a CLIENT
+// NO-TOUCH connection's reads leave the statistics alone (TOUCH aside).
+BOOST_AUTO_TEST_CASE(follower_reads_and_no_touch_feed_the_memory_policies,
+                     *boost::unit_test::timeout(240)) {
+    data_cluster c(0, true);
+    BOOST_REQUIRE(c.await([&] { return !c.voters_of(1).empty() && !c.voters_of(2).empty(); }, 20s));
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE", "4"}), "+OK\r\n");
+    auto one = admin(c, 1);
+    BOOST_REQUIRE_EQUAL(one->call({"SET", "a", "v"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SET", "b", "v"}), "+OK\r\n");
+    // Every access counts one: LFU's log factor 0 makes the increment sure.
+    BOOST_REQUIRE_EQUAL(one->call({"CONFIG", "SET", "maxmemory", "100000000"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"CONFIG", "SET", "maxmemory-policy", "allkeys-lfu"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"CONFIG", "SET", "lfu-log-factor", "0"}), "+OK\r\n");
+    const auto leader_of = [&](std::uint64_t g) -> node_id_t {
+        for (node_id_t id = 1; id <= 3; ++id) {
+            auto* n = c.host(id).group_node(g);
+            if (n != nullptr && n->is_leader()) {
+                return id;
+            }
+        }
+        return 0;
+    };
+    const auto lead = leader_of(1);
+    BOOST_REQUIRE(lead != 0);
+    node_id_t follower = 0;
+    for (node_id_t id = 1; id <= 3 && follower == 0; ++id) {
+        if (id != lead && c.host(id).group_node(1) != nullptr) {
+            follower = id;
+        }
+    }
+    BOOST_REQUIRE(follower != 0);
+    const auto freq = [&](node_id_t id, const std::string& key) {
+        const auto r = admin(c, id)->call({"OBJECT", "FREQ", key});
+        BOOST_REQUIRE_MESSAGE(r.rfind(':', 0) == 0, r);
+        return std::stol(r.substr(1));
+    };
+    const auto tick = [&] {
+        for (node_id_t id = 1; id <= 3; ++id) {
+            (void)c.gateway(id).run_maintenance();
+        }
+    };
+    tick();
+    const auto before = freq(lead, "a");
+    // The follower serves these itself and reports them in a batch: one
+    // touch per key per batch.
+    auto reader = admin(c, follower);
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 5; ++j) {
+            BOOST_REQUIRE_EQUAL(reader->call({"GET", "a"}), "$1\r\nv\r\n");
+        }
+        tick();
+    }
+    BOOST_TEST(freq(lead, "a") >= before + 3);
+    // Asked on the follower, the answer is the leader's.
+    BOOST_TEST(freq(follower, "a") == freq(lead, "a"));
+
+    // NO-TOUCH: reads on the leader's gateway leave the counter alone.
+    auto quiet = admin(c, lead);
+    BOOST_REQUIRE_EQUAL(quiet->call({"CLIENT", "NO-TOUCH", "on"}), "+OK\r\n");
+    const auto b_before = freq(lead, "b");
+    for (int i = 0; i < 5; ++i) {
+        BOOST_REQUIRE_EQUAL(quiet->call({"GET", "b"}), "$1\r\nv\r\n");
+    }
+    BOOST_TEST(freq(lead, "b") == b_before);
+    // TOUCH still touches, as in Redis.
+    BOOST_REQUIRE_EQUAL(quiet->call({"TOUCH", "b"}), ":1\r\n");
+    BOOST_TEST(freq(lead, "b") == b_before + 1);
+    // And off again, a read counts.
+    BOOST_REQUIRE_EQUAL(quiet->call({"CLIENT", "NO-TOUCH", "off"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(quiet->call({"GET", "b"}), "$1\r\nv\r\n");
+    BOOST_TEST(freq(lead, "b") == b_before + 2);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

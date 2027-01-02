@@ -822,10 +822,14 @@ auto redis_front_end<Host, Logger, Metrics>::authorize(session& s, std::string_v
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::touch_lru(group_id_type group, const std::string& key)
     -> void {
+    if (redis_gateway_detail::t_no_touch) {
+        return;  // CLIENT NO-TOUCH
+    }
     if (auto* node = data().local_replica(group); node != nullptr && !node->is_leader()) {
         // A follower keeps no LRU of its own; the read is queued for the
-        // leader's (Requirement 6.2), and only when something will send it.
-        if (!_cache_hooks._advisory) {
+        // leader's (Requirement 6.2; Requirement 46.4 for the memory
+        // policies), and only when something will send it.
+        if (!sends_advisories()) {
             return;
         }
         std::lock_guard<std::mutex> lock(_lru_mutex);
@@ -6025,8 +6029,17 @@ auto redis_front_end<Host, Logger, Metrics>::space_refusal(const std::string& ke
 }
 
 template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::sends_advisories() const -> bool {
+    // The cache hooks' reports, or the reads an eviction policy ranks by.
+    return static_cast<bool>(_cache_hooks._advisory) ||
+           (_live._maxmemory.load(std::memory_order_relaxed) != 0 &&
+            _live._maxmemory_policy.load(std::memory_order_relaxed) !=
+                redis_memory::policy::noeviction);
+}
+
+template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::send_advisories() -> void {
-    if (!_cache_hooks._advisory || !_running.load() || _config._internal_secret.empty() ||
+    if (!sends_advisories() || !_running.load() || _config._internal_secret.empty() ||
         (!_config._forward_tls && !_config._allow_plaintext_forwarding)) {
         return;
     }
@@ -6057,7 +6070,9 @@ auto redis_front_end<Host, Logger, Metrics>::send_advisories() -> void {
     if (batches.empty()) {
         return;
     }
-    const auto payload = _cache_hooks._advisory();
+    // Without cache hooks the payload is empty, and a receiver's hooks
+    // ignore it.
+    const auto payload = _cache_hooks._advisory ? _cache_hooks._advisory() : std::string{};
     const auto budget = _config._command_timeout.count() > 0
                             ? std::chrono::steady_clock::duration{_config._command_timeout}
                             : std::chrono::steady_clock::duration{std::chrono::seconds{5}};
@@ -6150,7 +6165,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_advise(session& s, const res
             }
         }
     }
-    if (_cache_hooks._on_advisory) {
+    if (_cache_hooks._on_advisory && !cmd._argv[1].empty()) {
         _cache_hooks._on_advisory(cmd._argv[1]);
     }
     return s._writer.simple_string("OK");
@@ -7723,6 +7738,20 @@ auto redis_front_end<Host, Logger, Metrics>::handle_object(session& s, const res
         return s._writer.null();
     }
     const auto policy = _live._maxmemory_policy.load();
+    if (sub == "FREQ" || sub == "IDLETIME") {
+        // The statistics are the leader's, fed by the followers' reads
+        // (Requirement 46.4): a follower asks it.
+        if (auto desc = data().route(key)) {
+            auto* node = data().local_replica(desc->group_id());
+            if (node != nullptr && !node->is_leader()) {
+                if (const auto leader = node->known_leader(); leader && *leader != data().self()) {
+                    if (auto reply = forward(s, cmd, *leader)) {
+                        return *reply;
+                    }
+                }
+            }
+        }
+    }
     if (sub == "FREQ") {
         if (!redis_memory::uses_lfu(policy)) {
             return s._writer.error(std::string(k_redis_object_freq_error));

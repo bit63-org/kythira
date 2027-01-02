@@ -729,6 +729,19 @@ template<typename NodeId>
 using redis_endpoint_resolver = std::function<std::optional<std::string>(const NodeId&)>;
 
 namespace redis_gateway_detail {
+/// `CLIENT NO-TOUCH` (task 47): set while a command of a connection that
+/// turned it on runs on this thread, except `TOUCH` itself, so its reads
+/// and writes leave the memory policies' statistics alone, as Redis's
+/// `LOOKUP_NOTOUCH`. Commands run to completion on their thread, so the
+/// flag needs no session to be passed down to every access.
+inline thread_local bool t_no_touch = false;
+struct no_touch_scope {
+    explicit no_touch_scope(bool on) noexcept : _saved(t_no_touch) { t_no_touch = on; }
+    ~no_touch_scope() { t_no_touch = _saved; }
+    no_touch_scope(const no_touch_scope&) = delete;
+    auto operator=(const no_touch_scope&) -> no_touch_scope& = delete;
+    bool _saved;
+};
 template<typename SM, bool = is_transactional_state_machine_v<SM>>
 struct is_mvcc : std::false_type {};
 template<typename SM> struct is_mvcc<SM, true> : std::bool_constant<SM::k_mvcc == mvcc::on> {};
@@ -2249,6 +2262,9 @@ protected:
     /// Send each shard leader the reads this node served for it and the
     /// cache hooks' advisory payload.
     auto send_advisories() -> void;
+    /// Whether followers queue their reads for the leaders: cache hooks
+    /// are set, or an eviction policy ranks keys (task 47).
+    [[nodiscard]] auto sends_advisories() const -> bool;
     /// The write refusal for the shard owning `key`, if any.
     auto space_refusal(const std::string& key) -> std::optional<std::string>;
 

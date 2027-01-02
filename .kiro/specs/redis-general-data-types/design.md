@@ -834,6 +834,16 @@ which the front end turns into `-OOM`, an exec or script record the
 state, every replica refuses the same entries. Cross-group transactions
 are not refused.
 
+As built (task 47, third part): followers queue the keys of the reads
+they serve and send them to each leader with the existing `touch` batch
+(`KYTHIRA.ADVISE`) whenever an eviction policy is set, not only when the
+build cache's advisory hooks are; an advisory without hooks carries an
+empty payload, which a receiver's hooks ignore. A batch holds each key
+once, so a follower's reads count at most one access per key per tick.
+`OBJECT FREQ`/`IDLETIME` on a follower forward to the leader. `CLIENT
+NO-TOUCH` is a thread-local flag set for the duration of each command of
+such a connection, `TOUCH` excepted, which every statistics update checks.
+
 ### Component 21: Server surface
 
 `CONFIG` parameters live in a generated table

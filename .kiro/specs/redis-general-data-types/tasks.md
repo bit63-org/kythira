@@ -586,7 +586,7 @@ is extended as the rest land.
     (D17)
   - _Requirements: 45.3_
 
-- [ ] 47. Memory policies
+- [x] 47. Memory policies
   - Per-group budgets, `noeviction` `-OOM` in `apply()`, LRU/LFU victim
     selection with follower `touch` reports, `evict` entries, deviations
     documented (D20)

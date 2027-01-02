@@ -2895,7 +2895,13 @@ policy and `OBJECT IDLETIME` is refused there, as in Redis.
   while where Redis would evict before each command. The victims are an
   `evict` entry the leader proposes, so every replica drops the same keys.
 - **The statistics are the leader's.** LRU order and LFU counters follow
-  the reads and writes the leader sees, and start over on a new leader,
+  the reads and writes the leader sees, plus the reads followers serve
+  (with `KYTHIRA_REDIS_READ_CONSISTENCY=any_replica`), which each follower
+  reports to the leader once a policy tick, one touch per key per batch.
+  `OBJECT FREQ` and `OBJECT IDLETIME` asked on a follower are answered by
+  the leader. A connection with `CLIENT NO-TOUCH on` changes no statistic
+  except through `TOUCH`, as in Redis. The statistics start over on a new
+  leader,
   with the keys nobody read behind the ones read; LFU counters decay on
   the leader's clock. The LRU policies walk an exact order; LFU, random
   and TTL take the best of `maxmemory-samples` keys drawn at random, as

@@ -397,6 +397,7 @@ tests/test_commands.py::TestRedisCommands::test_client_no_evict
 tests/test_commands.py::TestRedisCommands::test_client_reply
 tests/test_commands.py::TestRedisCommands::test_client_trackinginfo
 tests/test_commands.py::TestRedisCommands::test_client_tracking
+tests/test_commands.py::TestRedisCommands::test_object
 # tests/test_cache.py: redis-py's own client-side cache runs only over RESP3 and from Redis 7.4; the run uses RESP2 and Kythira announces 7.0.0
 tests/test_commands.py::TestRedisCommands::test_client_unblock
 tests/test_commands.py::TestRedisCommands::test_config_set
@@ -422,7 +423,6 @@ tests/test_monitor.py::TestMonitor::test_command_with_escaped_data
 # tests/test_commands.py::TestRedisCommands::test_command_list: expects more than 300 commands; Kythira lists only what it ships
 # tests/test_commands.py::TestRedisCommands::test_copy_to_another_database: Kythira has only database 0
 # tests/test_commands.py::TestRedisCommands::test_mset_on_cluster_multiple_slots: checks a cluster client refusal; this run is a standalone client
-# tests/test_commands.py::TestRedisCommands::test_object: OBJECT REFCOUNT is not offered (ENCODING is)
 # tests/test_commands.py::TestRedisCommands::test_select: Kythira has only database 0
 # tests/test_hash.py (HEXPIRE to HSETEX): redis-py skips them below Redis 7.3.240, and Kythira announces 7.0.0; with 8.0.0 announced all pass locally but the three that read TIME (test_hgetex_expiration_configs, test_hsetex_expiration_pxat_and_fnx, test_hsetex_expiration_exat_and_fxx)
 # tests/test_commands.py::TestRedisCommands::test_lastsave: LASTSAVE comes with the persistence commands (task 48)

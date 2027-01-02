@@ -1308,6 +1308,7 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
     }
     ++_stats._commands;
     const auto upper = resp_to_upper(cmd._argv[0]);
+    const redis_gateway_detail::no_touch_scope no_touch(s._no_touch && upper != "TOUCH");
     const auto started = std::chrono::steady_clock::now();
     if (_config._log_commands) {
         // AUTH/HELLO arguments are secrets: never in a trace (Requirement 11.4);
