@@ -169,5 +169,34 @@ class FindStale(unittest.TestCase):
                          [a["id"], b["id"]])
 
 
+WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/cancel-stale-runs.yml"
+
+
+class WorkflowTest(unittest.TestCase):
+    """The workflow runs the default branch's canceller, not the PR's.
+
+    A pull_request run checks out the PR merged into its base; for a
+    stacked PR that base is another PR's branch, whose canceller can be
+    older than main's. On 2027-01-01 such a run cancelled a started main
+    run with rules main had already replaced.
+    """
+
+    def steps(self) -> list[str]:
+        text = WORKFLOW.read_text()
+        return text.split("\n      - name: ")[1:]
+
+    def test_cancel_step_runs_the_default_branch_checkout(self):
+        steps = self.steps()
+        checkout = [s for s in steps
+                    if "ref: ${{ github.event.repository.default_branch }}" in s]
+        self.assertEqual(len(checkout), 1, "one checkout of the default branch")
+        self.assertIn("path: default-branch", checkout[0])
+        cancel = [s for s in steps if s.startswith("Cancel\n")]
+        self.assertEqual(len(cancel), 1)
+        self.assertIn("python3 default-branch/scripts/cancel_stale_runs.py", cancel[0])
+        self.assertNotIn("python3 scripts/cancel_stale_runs.py", cancel[0])
+        self.assertLess(steps.index(checkout[0]), steps.index(cancel[0]))
+
+
 if __name__ == "__main__":
     unittest.main()
