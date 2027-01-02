@@ -1049,6 +1049,25 @@ BOOST_AUTO_TEST_CASE(volume_backend_drives_the_master) {
     BOOST_TEST((b.modify(smaller) == ec2::volume_refusal::shrink));
 
     BOOST_TEST((b.enable_io(10) == ec2::volume_refusal::none));  // not suspended: nothing to do
+
+    // Attachments (task 13): a generation, the same one again for a
+    // retry, a second writer refused, and the volume in use until the
+    // attachment is retired.
+    const auto gen = b.attach({._volume = 10, ._attachment = 77, ._server = 900});
+    BOOST_REQUIRE(gen.has_value());
+    const auto again = b.attach({._volume = 10, ._attachment = 77, ._server = 900});
+    BOOST_REQUIRE(again.has_value());
+    BOOST_TEST(*again == *gen);
+    BOOST_TEST((b.attach({._volume = 10, ._attachment = 78, ._server = 901}).error() ==
+                ec2::volume_refusal::attached));
+    BOOST_TEST((b.attach({._volume = 99, ._attachment = 79, ._server = 901}).error() ==
+                ec2::volume_refusal::unknown));
+    BOOST_TEST(b.condition(10)->_attachments == 1U);
+    BOOST_TEST((b.destroy(10) == ec2::volume_refusal::attached));
+    BOOST_TEST((b.detach(10, 77) == ec2::volume_refusal::none));
+    BOOST_TEST(b.condition(10)->_attachments == 0U);
+    BOOST_TEST((b.detach(10, 77) == ec2::volume_refusal::none));  // a retry
+
     BOOST_TEST((b.destroy(10) == ec2::volume_refusal::none));
     BOOST_TEST(!b.condition(10).has_value());
     BOOST_TEST((b.destroy(10) == ec2::volume_refusal::unknown));
