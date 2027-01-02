@@ -185,7 +185,7 @@ still need Clark's go to create.
     (with kythira's service VM images for the installer) in the
     release builder, and signs and packs the installer, hull-storage
     UKI and card container it makes (task 1's "assemble" list).
-    Written, waiting for the antikythera pin to reach
+    Written; `releases/antikythera.ref` now names antikythera's
     `release/build-images.sh` (antikythera #393): `builder/build.sh`
     step 6 runs it into `OUT/ak` (images, unsigned descriptors, parts;
     no build trees); `compare_builds.py` compares `ak/` as `ak/<name>`;
@@ -203,9 +203,10 @@ still need Clark's go to create.
     gains antikythera's `release/packages.txt` and the arm64 libraries
     (`releases/builder/arm64-libs.sh`: ports.ubuntu.com has no
     snapshot, so arm64 packages are held to the amd64 snapshot's
-    versions and the build fails once ports drops one). Left: move the
-    pin and the builder digest, then the first run with antikythera's
-    images.
+    versions and the build fails once ports drops one). antikythera
+    builds the test fleet only yet, so another fleet's release holds
+    kythira's images alone (build.sh says so). Left: the builder digest
+    for the new packages, then the first run with antikythera's images.
 
 - [ ] 8. Publish: `releases/publish.py` (ordered, idempotent writes to
   `v1/images/<digest>/`, conditional ledger put) and metal `PutImage`

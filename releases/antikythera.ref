@@ -8,4 +8,4 @@
 # CI that tested it use the same antikythera. Move it with an ordinary PR,
 # together with vcpkg-overlays/antikythera-proto's REF when that moves.
 # The one line that is 40 hex digits is the commit.
-73c13c7a7ee8aec66ef2f7c8ad5d078602992192
+84ea86aa195ff414bf2823b687c6e9f625f6c163
