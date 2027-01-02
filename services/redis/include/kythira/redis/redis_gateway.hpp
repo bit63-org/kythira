@@ -73,6 +73,7 @@
 #include <kythira/redis/redis_lolwut.hpp>
 #include <kythira/redis/redis_change_feed.hpp>
 #include <kythira/redis/redis_feed_server.hpp>
+#include <kythira/redis/redis_databases.hpp>
 #include <kythira/redis/redis_rdb_export.hpp>
 #include <kythira/redis/redis_rdb_import.hpp>
 #include <kythira/redis/resp_protocol.hpp>
@@ -585,6 +586,15 @@ struct redis_gateway_config {
     /// daemon maps it into the Redis module's group space; unset, the
     /// numbers are the ids.
     std::function<std::uint64_t(std::uint64_t)> _keyspace_group_id;
+    /// Databases 1-15 (task 44): the host of key space `space` (1 to
+    /// `redis_databases::k_max_databases - 1`) on this node, made and
+    /// started on its first call and ticked by the daemon from then on;
+    /// the same host on every later call. Unset, only database 0 exists.
+    /// Its group numbers are `_keyspace_group_id` of the key space's local
+    /// ids (`redis_databases::local_group_id`).
+    std::function<void*(std::uint32_t space)> _database_host;
+    /// `databases` (CONFIG): how many a client may select.
+    std::uint32_t _databases = 16;
 };
 
 /// Counters the gateway keeps for INFO and for the metrics back-end.
@@ -741,6 +751,28 @@ struct no_touch_scope {
     no_touch_scope(const no_touch_scope&) = delete;
     auto operator=(const no_touch_scope&) -> no_touch_scope& = delete;
     bool _saved;
+};
+/// The database a command runs in (task 44): set by the gateway while a
+/// command of a connection that selected a database other than key space
+/// 0's runs on this thread, so `data()` answers that key space's data
+/// layer with no session passed down. `_owner` is the front end that set
+/// it: the in-process test clusters run several on one process, and a
+/// front end reads only its own.
+struct database_context {
+    const void* _owner = nullptr;
+    void* _access = nullptr;
+    std::uint32_t _space = 0;
+};
+inline thread_local database_context t_database{};
+struct database_scope {
+    database_scope(const void* owner, void* access, std::uint32_t space) noexcept
+        : _saved(t_database) {
+        t_database = database_context{._owner = owner, ._access = access, ._space = space};
+    }
+    ~database_scope() { t_database = _saved; }
+    database_scope(const database_scope&) = delete;
+    auto operator=(const database_scope&) -> database_scope& = delete;
+    database_context _saved;
 };
 template<typename SM, bool = is_transactional_state_machine_v<SM>>
 struct is_mvcc : std::false_type {};
@@ -900,6 +932,20 @@ public:
     /// groups, switches the serving host, destroys retired groups. Only a
     /// node with both hosts follows it.
     auto keyspace_sync(bool force) -> void;
+    /// Follows the catalog's databases (redis_databases.hpp, task 44) when
+    /// they moved on, or `force`: the database-to-key-space mapping, and
+    /// this node's replicas of each founded key space's groups, on that
+    /// key space's host (made here on first need).
+    auto database_sync(bool force) -> void;
+    /// How many databases a client may select here: `databases` (at most
+    /// 16) on a data node of a cluster at `k_redis_database_level`, else 1.
+    [[nodiscard]] auto databases_served() -> std::uint32_t;
+    /// Key space `space`'s data layer here, or null when it has none yet.
+    [[nodiscard]] auto space_data(std::uint32_t space) noexcept -> redis_data_access<Host>*;
+    /// The key space database `db` is in, as last read from the catalog.
+    [[nodiscard]] auto database_space(std::uint32_t db) const noexcept -> std::uint32_t {
+        return _db_space.at(db).load(std::memory_order_acquire);
+    }
 
     /// A read or write of `key` that reached its shard without this gateway
     /// (the cache HTTP front end): it moves the key in the least-recently-
@@ -978,6 +1024,8 @@ protected:
         /// not touch the LRU (task 47).
         bool _no_evict = false;
         bool _no_touch = false;
+        /// The database `SELECT` chose (task 44).
+        std::uint32_t _db = 0;
         /// `CLIENT REPLY OFF|SKIP` (task 45): replies are dropped while
         /// off; SKIP drops the next command's.
         bool _reply_off = false;
@@ -1824,9 +1872,16 @@ protected:
     /// The host commands run on: the node's own until a keyspace migration
     /// switches it to the target's (task 33).
     [[nodiscard]] auto data() noexcept -> redis_data_access<Host>& {
+        // A command of a connection in another database (task 44).
+        if (const auto& db = redis_gateway_detail::t_database; db._owner == this) {
+            return *static_cast<redis_data_access<Host>*>(db._access);
+        }
         return *_serving.load(std::memory_order_acquire);
     }
     [[nodiscard]] auto data() const noexcept -> const redis_data_access<Host>& {
+        if (const auto& db = redis_gateway_detail::t_database; db._owner == this) {
+            return *static_cast<const redis_data_access<Host>*>(db._access);
+        }
         return *_serving.load(std::memory_order_acquire);
     }
     /// `n` timestamps from the host's oracle, or from the oracle leader's
@@ -1945,6 +2000,13 @@ protected:
     /// `KYTHIRA.KEYSPACE MIGRATE TO KEYSPACE [GROUPS n] | STATUS | ABORT`, and
     /// the gateways' own `COUNT KEYSPACE <group>` (task 33).
     auto handle_keyspace(session& s, const resp_command& cmd) -> std::string;
+    /// `SELECT`'s work (task 44): database `db` usable here, its key space
+    /// founded first if no client selected it before. An error reply, or
+    /// none when `s` may switch to it.
+    auto select_database(session& s, std::uint32_t db) -> std::optional<std::string>;
+    /// Founds key space `space`'s groups and gates them at `level`.
+    auto found_database(session& s, std::uint32_t space, std::uint16_t level)
+        -> std::optional<std::string>;
     /// The refusal for a data-layer call that names no keyspace (from a
     /// front end without data that runs one host, or an older build) while
     /// this node runs both and a migration moves keys, or after the cluster
@@ -2322,6 +2384,16 @@ protected:
     std::unique_ptr<redis_data_access<Host>> _other_data;
     /// `data()`: `_data` or `*_other_data`.
     std::atomic<redis_data_access<Host>*> _serving{nullptr};
+    /// Databases (task 44): each key space's data layer on this node, made
+    /// once and kept until the front end goes (`_spaces` owns them), and
+    /// the database-to-key-space mapping the catalog last gave.
+    std::mutex _spaces_mu;
+    std::vector<std::unique_ptr<redis_data_access<Host>>> _spaces;
+    std::array<std::atomic<redis_data_access<Host>*>, redis_databases::k_max_databases>
+        _space_ptr{};
+    std::array<std::atomic<std::uint32_t>, redis_databases::k_max_databases> _db_space{};
+    std::mutex _database_mu;
+    std::uint64_t _database_seen = 0;
     /// The keyspace keys move out of (`redis_keyspace` as an int), or -1.
     std::atomic<int> _move_source{-1};
     /// The catalog version `keyspace_sync` last followed, and whether the

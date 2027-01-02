@@ -124,6 +124,13 @@ inline constexpr std::uint16_t k_redis_hash_ttl_level = 13;
 /// replica below it would accept writes the others refuse.
 inline constexpr std::uint16_t k_redis_memory_level = 14;
 
+/// The level databases 1-15 need (task 44): each is a key space of its
+/// own whose groups the catalog's `keyspace` section lists, and a command
+/// in one reaches a peer wrapped in `KYTHIRA.INDB`. A node below it knows
+/// neither, so `SELECT` of any database but 0 waits for every node to
+/// have it. It adds no record to any data group.
+inline constexpr std::uint16_t k_redis_database_level = 15;
+
 /// The newest Redis format level this binary reads and writes. Level 4
 /// (redis-general-data-types task 23) adds the catalog group; it changes no
 /// data group's records. Level 5 (task 26) adds the `script` record, so a
@@ -132,19 +139,20 @@ inline constexpr std::uint16_t k_redis_memory_level = 14;
 /// adds the stream fence, level 7 the shared-chunk snapshot, level 8
 /// sorted sets, level 9 streams, level 10 their consumer groups, level
 /// 11 the bit commands, level 12 `SORT … STORE`, level 13 hash field
-/// deadlines and level 14 the `noeviction` budget. Levels
+/// deadlines, level 14 the `noeviction` budget and level 15 databases
+/// 1-15. Levels
 /// are one line, so a build without Lua stops at 4 for them too: its
 /// inbound replication goes unfenced, its snapshots write every version
 /// whole, and it has no sorted sets or streams.
 inline constexpr std::uint16_t k_redis_format_level =
-    k_redis_has_scripting ? k_redis_memory_level : 4;
+    k_redis_has_scripting ? k_redis_database_level : 4;
 
 /// The newest version byte of a data group's log record this build decodes.
 /// A record's version byte is the level it needs. Levels 4 (the catalog
 /// group), 7 (shared-chunk snapshots), 8 (sorted sets), 9 (streams), 10
 /// (consumer groups), 11 (bit commands), 12 (`SORT … STORE`), 13 (hash
-/// field deadlines) and 14 (the `noeviction` budget) added no data record
-/// format, so no record carries version byte 4 or 7 to 14.
+/// field deadlines), 14 (the `noeviction` budget) and 15 (databases) added
+/// no data record format, so no record carries version byte 4 or 7 to 15.
 inline constexpr std::uint16_t k_redis_newest_record_version =
     k_redis_has_scripting ? k_redis_fence_level : 3;
 

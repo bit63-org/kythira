@@ -202,6 +202,11 @@ public:
                 return _controllers.at(id - 1)->handle(args, internal);
             };
             cfg._catalog = _catalogs[id - 1];
+            // Databases 1-15 (task 44): each key space's hosts on a fabric
+            // of their own, as a node's take a mux view each.
+            cfg._database_host = [this, id](std::uint32_t space) -> void* {
+                return database_host(id, space);
+            };
             cfg._catalog_peers = [this, id] {
                 std::vector<std::string> out;
                 for (node_id_t other = 1; other <= k_nodes; ++other) {
@@ -248,10 +253,18 @@ public:
         _ready = true;
         _running = true;
         for (std::size_t i = 0; i < _hosts.size(); ++i) {
-            _drivers.emplace_back([this, h = _hosts[i].get(), c = _catalogs[i].get()] {
+            _drivers.emplace_back([this, i, h = _hosts[i].get(), c = _catalogs[i].get()] {
                 while (_running.load()) {
                     h->tick();
                     c->tick();
+                    {
+                        const std::lock_guard lock(_database_mu);
+                        for (auto& [key, dh] : _database_hosts) {
+                            if (key.first == i + 1) {
+                                dh->tick();
+                            }
+                        }
+                    }
                     std::this_thread::sleep_for(5ms);
                 }
             });
@@ -275,6 +288,9 @@ public:
         }
         for (auto& c : _catalogs) {
             c->stop();
+        }
+        for (auto& [key, dh] : _database_hosts) {
+            dh->stop();
         }
         for (auto& h : _hosts) {
             h->stop();
@@ -420,11 +436,30 @@ private:
         return "127.0.0.1:" + std::to_string(_gateways.at(id - 1)->port());
     }
 
-    auto make_config(node_id_t id) -> config_type {
+    /// Node `id`'s host of key space `space`, made and started on first
+    /// need (the gateway's `_database_host`).
+    auto database_host(node_id_t id, std::uint32_t space) -> host_type* {
+        const std::lock_guard lock(_database_mu);
+        auto& h = _database_hosts[{id, space}];
+        if (!h) {
+            auto& f = _database_fabrics[space];
+            if (!f) {
+                f = std::make_unique<message_fabric>(8);
+            }
+            auto cfg = make_config(id, *f);
+            cfg.lookup_descriptor = nullptr;
+            h = std::make_unique<host_type>(std::move(cfg));
+            h->start();
+        }
+        return h.get();
+    }
+
+    auto make_config(node_id_t id) -> config_type { return make_config(id, _fabric); }
+    auto make_config(node_id_t id, message_fabric& fabric) -> config_type {
         config_type cfg{
             .node_id = id,
-            .network_client = fabric_client{_fabric, id},
-            .network_server = fabric_server{_fabric, id},
+            .network_client = fabric_client{fabric, id},
+            .network_server = fabric_server{fabric, id},
             .store_factory =
                 [](const group_id_type&) { return host_types::persistence_engine_type{}; },
         };
@@ -450,6 +485,9 @@ private:
 
     message_fabric _fabric{8};
     message_fabric _catalog_fabric{4};
+    std::mutex _database_mu;
+    std::map<std::uint32_t, std::unique_ptr<message_fabric>> _database_fabrics;
+    std::map<std::pair<node_id_t, std::uint32_t>, std::unique_ptr<host_type>> _database_hosts;
     std::vector<std::shared_ptr<catalog_type>> _catalogs;
     /// Nodes cut off: one may still believe it leads.
     std::array<std::atomic<bool>, k_nodes> _isolated{};
@@ -1845,6 +1883,66 @@ BOOST_AUTO_TEST_CASE(follower_reads_and_no_touch_feed_the_memory_policies,
     BOOST_REQUIRE_EQUAL(quiet->call({"CLIENT", "NO-TOUCH", "off"}), "+OK\r\n");
     BOOST_REQUIRE_EQUAL(quiet->call({"GET", "b"}), "$1\r\nv\r\n");
     BOOST_TEST(freq(lead, "b") == b_before + 2);
+}
+
+/// Databases (task 44): `SELECT` of a database other than 0 founds its
+/// key space on first use, once the cluster is at the databases' level;
+/// each database holds its own keys, on every gateway, and a command in
+/// one reaches the key's leader in that database.
+BOOST_AUTO_TEST_CASE(select_serves_each_database_apart, *boost::unit_test::timeout(240)) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_database_level) {
+        return;
+    }
+    data_cluster c;
+    BOOST_REQUIRE(c.await([&] { return !c.voters_of(1).empty() && !c.voters_of(2).empty(); }, 20s));
+    auto one = admin(c, 1);
+    BOOST_TEST(one->call({"SELECT", "0"}) == "+OK\r\n");
+    BOOST_TEST(one->call({"SELECT", "16"}) == "-ERR DB index is out of range\r\n");
+    BOOST_TEST(one->call({"SELECT", "-1"}) == "-ERR DB index is out of range\r\n");
+    BOOST_TEST(one->call({"SELECT", "one"}) == "-ERR value is not an integer or out of range\r\n");
+    // Below the level, database 0 only.
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE", "4"}), "+OK\r\n");
+    BOOST_TEST(
+        one->call({"SELECT", "1"}).rfind("-ERR databases other than 0 need format level", 0) == 0);
+    BOOST_TEST(one->call({"CONFIG", "GET", "databases"}) ==
+               "*2\r\n" + bulk("databases") + bulk("1"));
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE",
+                                           std::to_string(kythira::k_redis_database_level)}),
+                        "+OK\r\n");
+    BOOST_TEST(one->call({"CONFIG", "GET", "databases"}) ==
+               "*2\r\n" + bulk("databases") + bulk("16"));
+    BOOST_REQUIRE_EQUAL(one->call({"SET", "k", "zero"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SELECT", "1"}), "+OK\r\n");
+    BOOST_TEST(one->call({"GET", "k"}) == "$-1\r\n");
+    BOOST_TEST(one->call({"DBSIZE"}) == ":0\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"SET", "k", "one"}), "+OK\r\n");
+    BOOST_TEST(one->call({"GET", "k"}) == "$3\r\none\r\n");
+    BOOST_TEST(one->call({"CLIENT", "INFO"}).find(" db=1 ") != std::string::npos);
+    // Every gateway of the groups' nodes (node 4 joined and routes no
+    // key until a group adds it): each database apart, whichever node
+    // leads its group.
+    for (node_id_t id = 1; id <= 3; ++id) {
+        auto g = admin(c, id);
+        const auto zero = g->call({"GET", "k"});
+        BOOST_TEST(zero == "$4\r\nzero\r\n", id << ": " << zero);
+        BOOST_REQUIRE_EQUAL(g->call({"SELECT", "1"}), "+OK\r\n");
+        BOOST_TEST(g->call({"GET", "k"}) == "$3\r\none\r\n", id);
+        const auto key = "n" + std::to_string(id);
+        BOOST_TEST(g->call({"SET", key, "v"}) == "+OK\r\n", id);
+        BOOST_REQUIRE_EQUAL(g->call({"SELECT", "2"}), "+OK\r\n");
+        BOOST_TEST(g->call({"GET", key}) == "$-1\r\n", id);
+        BOOST_TEST(g->call({"SET", key, "two"}) == "+OK\r\n", id);
+    }
+    BOOST_TEST(one->call({"DBSIZE"}) == ":4\r\n");
+    BOOST_TEST(one->call({"KEYS", "n*"}).find("n3") != std::string::npos);
+    BOOST_TEST(one->call({"SELECT", "2"}) == "+OK\r\n");
+    BOOST_TEST(one->call({"DBSIZE"}) == ":3\r\n");
+    BOOST_TEST(one->call({"GET", "n3"}) == "$3\r\ntwo\r\n");
+    // RESET goes back to database 0.
+    BOOST_TEST(one->call({"RESET"}) == "+RESET\r\n");
+    BOOST_REQUIRE_EQUAL(one->call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_TEST(one->call({"DBSIZE"}) == ":1\r\n");
+    BOOST_TEST(one->call({"GET", "n1"}) == "$-1\r\n");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

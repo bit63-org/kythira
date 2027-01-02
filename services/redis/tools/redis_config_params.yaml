@@ -471,7 +471,7 @@ params:
     default: "16"
     flags: [immutable]
     class: mapped
-    kythira: "one database until task 44"
+    kythira: "16 on data nodes of the in-memory store at format level 15, else 1"
   - name: port
     type: int
     min: 0

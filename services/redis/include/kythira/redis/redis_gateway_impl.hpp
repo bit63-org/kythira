@@ -810,6 +810,7 @@ private:
         _info._readonly = _session._cluster_readonly;
         _info._no_evict = _session._no_evict;
         _info._no_touch = _session._no_touch;
+        _info._db = _session._db;
         _info._replica = _session._feed_replica != nullptr;
         _info._monitor = _session._monitor;
     }
@@ -1309,6 +1310,49 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         inner._argv.assign(cmd._argv.begin() + 2, cmd._argv.end());
         return execute(s, inner);
     }
+    // `KYTHIRA.INDB <space> <command...>` (task 44): a command another
+    // gateway forwarded from a connection in another database, run in
+    // that database's key space here.
+    const auto* self = static_cast<const front_end*>(this);
+    if (s._internal && cmd._argv.size() >= 3 && resp_to_upper(cmd._argv[0]) == "KYTHIRA.INDB") {
+        const auto space = redis_keyspace_plan::detail::parse_u64(cmd._argv[1]);
+        if (!space || *space == 0 || *space >= redis_databases::k_max_databases) {
+            return s._writer.error("ERR KYTHIRA.INDB needs a key space from 1 to " +
+                                   std::to_string(redis_databases::k_max_databases - 1));
+        }
+        const auto k = static_cast<std::uint32_t>(*space);
+        auto* d = this->space_data(k);
+        if (d == nullptr) {
+            this->database_sync(true);
+            d = this->space_data(k);
+        }
+        if (d == nullptr) {
+            return s._writer.error("TRYAGAIN that database is not ready on this node yet");
+        }
+        const redis_gateway_detail::database_scope in_db(self, d, k);
+        resp_command inner;
+        inner._argv.assign(cmd._argv.begin() + 2, cmd._argv.end());
+        return execute(s, inner);
+    }
+    // A client's command in the database it selected (task 44). A scope
+    // already set (KYTHIRA.INDB, a nested run) stands.
+    std::optional<redis_gateway_detail::database_scope> in_db;
+    if (redis_gateway_detail::t_database._owner != self &&
+        (s._db != 0 || this->database_space(0) != 0)) {
+        const auto space = this->database_space(s._db);
+        if (space != 0) {
+            auto* d = this->space_data(space);
+            if (d == nullptr) {
+                this->database_sync(true);
+                d = this->space_data(space);
+            }
+            if (d == nullptr) {
+                return s._writer.error("TRYAGAIN database " + std::to_string(s._db) +
+                                       " is not ready on this node yet");
+            }
+            in_db.emplace(self, d, space);
+        }
+    }
     ++_stats._commands;
     const auto upper = resp_to_upper(cmd._argv[0]);
     const redis_gateway_detail::no_touch_scope no_touch(s._no_touch && upper != "TOUCH");
@@ -1386,6 +1430,8 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
             s._link->_protocol = 2;
         }
         s._client_name.clear();
+        s._db = 0;
+        s._no_touch = false;
         if (_config._allow_anonymous && _acl.empty()) {
             s._identity = redis_anonymous_identity();
         }
@@ -2545,6 +2591,7 @@ auto redis_gateway<Host, Logger, Metrics>::handle_client(session& s, const resp_
         r._addr = s._source;
         r._name = s._client_name;
         r._cmd = "client|info";
+        r._db = s._db;
         r._user = s._identity ? s._identity->_user : std::string{};
         r._resp = s._writer.version();
         return s._writer.verbatim(redis_client_info::line(r) + "\n");

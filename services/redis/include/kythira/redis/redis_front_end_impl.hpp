@@ -378,6 +378,9 @@ redis_front_end<Host, Logger, Metrics>::redis_front_end(Host& host, redis_acl& a
       _config(std::move(config)),
       _resolver(std::move(resolver)) {
     _serving.store(&_data, std::memory_order_release);
+    for (std::uint32_t i = 0; i < redis_databases::k_max_databases; ++i) {
+        _db_space.at(i).store(i, std::memory_order_relaxed);
+    }
     // CONFIG SET's run-time parameters start as configured (task 45).
     _live._slowlog_slower_than_us = _config._slowlog_slower_than_us;
     _live._slowlog_max_len = _config._slowlog_max_len;
@@ -1327,7 +1330,15 @@ auto redis_front_end<Host, Logger, Metrics>::forward_to_endpoint(
     -> std::optional<std::string> {
     ++_stats._forwards;
     emit("redis.forwards", what);
-    auto r = exchange(argv, endpoint);
+    // A command in another database (task 44) runs there on the peer too.
+    std::vector<std::string> in_db;
+    if (const auto& db = redis_gateway_detail::t_database;
+        db._owner == static_cast<const void*>(this) && db._space != 0 && !argv.empty() &&
+        argv.front() != "KYTHIRA.INDB") {
+        in_db = {"KYTHIRA.INDB", std::to_string(db._space)};
+        in_db.insert(in_db.end(), argv.begin(), argv.end());
+    }
+    auto r = exchange(in_db.empty() ? argv : in_db, endpoint);
     if (r._kind == exchange_result::kind::answered) {
         return std::move(r._reply);
     }
@@ -1522,8 +1533,19 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         if (auto e = authorize(s, upper, {})) {
             return *e;
         }
-        return cmd._argv[1] == "0" ? s._writer.simple_string("OK")
-                                   : s._writer.error("ERR DB index is out of range");
+        const auto parsed = redis_databases::parse_index(
+            cmd._argv[1], std::min(_config._databases, redis_databases::k_max_databases));
+        if (parsed._error == redis_databases::index_error::not_an_integer) {
+            return s._writer.error("ERR value is not an integer or out of range");
+        }
+        if (parsed._error) {
+            return s._writer.error("ERR DB index is out of range");
+        }
+        if (auto e = select_database(s, parsed._db)) {
+            return *e;
+        }
+        s._db = parsed._db;
+        return s._writer.simple_string("OK");
     }
     if (upper == "GET") {
         if (auto e = arity(2, 2)) {
@@ -3308,6 +3330,13 @@ auto redis_front_end<Host, Logger, Metrics>::attach_keyspace(Host& host, redis_k
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::data_of(redis_keyspace ks) noexcept
     -> redis_data_access<Host>* {
+    // A command in another database (task 44): that database's key space
+    // stands for the ordered keyspace.
+    if (const auto& db = redis_gateway_detail::t_database;
+        db._owner == static_cast<const void*>(this) &&
+        static_cast<redis_data_access<Host>*>(db._access)->keyspace() == ks) {
+        return static_cast<redis_data_access<Host>*>(db._access);
+    }
     if (ks == _data.keyspace()) {
         return &_data;
     }
@@ -5365,6 +5394,253 @@ auto redis_front_end<Host, Logger, Metrics>::maybe_cut_over() -> void {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// databases (.kiro/specs/redis-general-data-types/ task 44)
+// ─────────────────────────────────────────────────────────────────────────────
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::space_data(std::uint32_t space) noexcept
+    -> redis_data_access<Host>* {
+    if (space == 0) {
+        return _serving.load(std::memory_order_acquire);
+    }
+    if (space >= redis_databases::k_max_databases) {
+        return nullptr;
+    }
+    return _space_ptr.at(space).load(std::memory_order_acquire);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::database_sync(bool force) -> void {
+    namespace kd = redis_databases;
+    if (!_config._database_host || !_config._catalog) {
+        return;
+    }
+    auto& cat = catalog();
+    const auto version = cat.version();
+    std::lock_guard lock(_database_mu);
+    if (version == 0 || (!force && version == _database_seen)) {
+        return;
+    }
+    const auto st = cat.read(_config._catalog_max_age);
+    if (!st) {
+        return;
+    }
+    const auto layout = kd::read_layout(
+        [&st](const std::string& name) { return st->get(redis_catalog::section::keyspace, name); });
+    const auto self = node_id_traits<node_id_type>::to_text(_data.self());
+    bool complete = true;
+    for (std::uint32_t space = 1; space < kd::k_max_databases; ++space) {
+        const auto& groups = layout._groups.at(space);
+        if (!groups) {
+            continue;
+        }
+        // The key space's host here, made on the first group it needs.
+        auto* d = _space_ptr.at(space).load(std::memory_order_acquire);
+        if (d == nullptr) {
+            Host* host = nullptr;
+            try {
+                host = static_cast<Host*>(_config._database_host(space));
+            } catch (const std::exception& e) {
+                _logger.log(log_level::warning, "redis databases: could not make a key space host",
+                            {{"space", std::to_string(space)}, {"error", e.what()}});
+            }
+            if (host == nullptr) {
+                complete = false;
+                continue;
+            }
+            std::lock_guard spaces(_spaces_mu);
+            _spaces.push_back(std::make_unique<redis_data_access<Host>>(*host, _data.keyspace()));
+            d = _spaces.back().get();
+            _space_ptr.at(space).store(d, std::memory_order_release);
+        }
+        for (const auto& g : *groups) {
+            if (d->host().has_group(g._id)) {
+                continue;
+            }
+            typename Host::descriptor_type desc;
+            desc._group_id = g._id;
+            desc._range = shard_range<std::string>{._start = g._start, ._end = g._end};
+            for (const auto& v : g._voters) {
+                if (auto id = node_id_traits<node_id_type>::from_text(v)) {
+                    desc._voters.push_back(*id);
+                }
+            }
+            // A node outside the group routes to it, as database 0's
+            // joined nodes do.
+            if (std::find(g._voters.begin(), g._voters.end(), self) == g._voters.end()) {
+                if (!d->host().resolve(g._start.value_or(std::string{}))) {
+                    std::ignore = d->host().learn_descriptors({desc});
+                }
+                continue;
+            }
+            try {
+                d->host().create_group(desc);
+                _logger.log(log_level::info, "redis databases: founded a key space's group",
+                            {{"group", std::to_string(g._id)}, {"space", std::to_string(space)}});
+            } catch (const std::exception& e) {
+                complete = false;
+                _logger.log(log_level::warning, "redis databases: could not found a group",
+                            {{"group", std::to_string(g._id)}, {"error", e.what()}});
+            }
+        }
+    }
+    for (std::uint32_t db = 0; db < kd::k_max_databases; ++db) {
+        _db_space.at(db).store(layout._space.at(db), std::memory_order_release);
+    }
+    // A group that failed is retried on the next pass.
+    if (complete) {
+        _database_seen = st->_version;
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::databases_served() -> std::uint32_t {
+    if (!_config._database_host || !_config._catalog ||
+        _serving.load(std::memory_order_acquire)->keyspace() == redis_keyspace::slot) {
+        return 1;
+    }
+    if constexpr (k_transactional) {
+        if (_config._transactions) {
+            return 1;
+        }
+    }
+    const auto st = catalog().read(_config._catalog_max_age);
+    if (!st) {
+        return 1;
+    }
+    const auto level_text = st->get(redis_catalog::section::setting,
+                                    std::string(redis_catalog::k_catalog_format_level_setting));
+    const auto level =
+        level_text ? redis_keyspace_plan::detail::parse_u64(*level_text) : std::nullopt;
+    if (!level || *level < k_redis_database_level) {
+        return 1;
+    }
+    return std::min(_config._databases, redis_databases::k_max_databases);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::select_database(session& s, std::uint32_t db)
+    -> std::optional<std::string> {
+    namespace kd = redis_databases;
+    if (db == 0 && database_space(0) == 0) {
+        return std::nullopt;
+    }
+    // The slot keyspace has database 0 only, as a Redis Cluster
+    // (Requirement 43.3).
+    if (_serving.load(std::memory_order_acquire)->keyspace() == redis_keyspace::slot) {
+        return s._writer.error("ERR SELECT is not allowed in cluster mode");
+    }
+    if (!_config._database_host || !_config._catalog) {
+        // A front end without data, a disk-backed cache or an engine
+        // node: database 0 only.
+        return s._writer.error("ERR DB index is out of range");
+    }
+    if constexpr (k_transactional) {
+        if (_config._transactions) {
+            return s._writer.error(
+                "ERR databases other than 0 are not served with transactions on yet");
+        }
+    }
+    auto& cat = catalog();
+    auto st = cat.read(_config._catalog_max_age);
+    if (!st) {
+        return s._writer.error("ERR DB index is out of range");
+    }
+    const auto level_text = st->get(redis_catalog::section::setting,
+                                    std::string(redis_catalog::k_catalog_format_level_setting));
+    const auto level =
+        level_text ? redis_keyspace_plan::detail::parse_u64(*level_text) : std::nullopt;
+    if (!level || *level < k_redis_database_level) {
+        return s._writer.error("ERR databases other than 0 need format level " +
+                               std::to_string(k_redis_database_level) +
+                               " (KYTHIRA.FORMAT UPGRADE " +
+                               std::to_string(k_redis_database_level) + ")");
+    }
+    database_sync(false);
+    const auto space = database_space(db);
+    if (space == 0) {
+        return std::nullopt;
+    }
+    const auto layout = kd::read_layout(
+        [&st](const std::string& name) { return st->get(redis_catalog::section::keyspace, name); });
+    if (!layout._groups.at(space)) {
+        if (auto e = found_database(s, space, static_cast<std::uint16_t>(*level))) {
+            return e;
+        }
+    }
+    database_sync(true);
+    if (space_data(space) == nullptr) {
+        return s._writer.error("TRYAGAIN database " + std::to_string(db) +
+                               " is not ready on this node yet");
+    }
+    return std::nullopt;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::found_database(session& s, std::uint32_t space,
+                                                            std::uint16_t level)
+    -> std::optional<std::string> {
+    namespace kd = redis_databases;
+    namespace kp = redis_keyspace_plan;
+    constexpr auto sec = redis_catalog::section::keyspace;
+    auto& cat = catalog();
+    // One group over the whole key space, on database 0's first group's
+    // voters: a database starts small, as Redis's does, and splits as
+    // database 0's groups do.
+    const auto routes = _data.all_routes();
+    if (routes.empty()) {
+        return s._writer.error("TRYAGAIN database 0 has no groups here yet, retry");
+    }
+    kp::group g;
+    const auto local = kd::local_group_id(space, 0, 0);
+    g._id = _config._keyspace_group_id ? _config._keyspace_group_id(local) : local;
+    for (const auto& v : routes.front().voters()) {
+        g._voters.push_back(node_id_traits<node_id_type>::to_text(v));
+    }
+    redis_catalog::batch b;
+    b._expect = cat.version();
+    b._ops.emplace_back(redis_catalog::put_op{sec, kd::space_entry(space), kp::encode_groups({g})});
+    if (auto e = keyspace_write(b)) {
+        // Another gateway founding it at once wins; this one uses it.
+        const auto st = cat.read(std::chrono::milliseconds{0});
+        if (!st || !st->get(sec, kd::space_entry(space))) {
+            return s._writer.error("TRYAGAIN founding the database's key space: " + *e);
+        }
+    }
+    database_sync(true);
+    auto* d = space_data(space);
+    if (d == nullptr) {
+        return s._writer.error("TRYAGAIN the database's key space has no host here yet, retry");
+    }
+    // The group elected and gated at the cluster's level, as every group
+    // a level-`level` cluster founds.
+    const auto key = d->key_in(
+        typename Host::descriptor_type{._group_id = g._id, ._range = shard_range<std::string>{}});
+    const auto entry = encode_redis_kv_command(redis_kv_format_gate_command{key, level});
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::max(_config._command_timeout * 5, std::chrono::milliseconds{5000});
+    while (std::chrono::steady_clock::now() < deadline) {
+        try {
+            auto f = d->propose(key, entry, _config._command_timeout);
+            if (f.wait(_config._command_timeout)) {
+                (void)std::move(f).get();
+                return std::nullopt;
+            }
+        } catch (const std::exception&) {
+        }
+        if (const auto to = d->leader_of(key); to && *to != d->self()) {
+            auto reply = call_peer(*to, {"KYTHIRA.INDB", std::to_string(space), "KYTHIRA.FORMAT",
+                                         "GATE", std::to_string(level), key});
+            if (reply && reply->rfind("+OK", 0) == 0) {
+                return std::nullopt;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+    return s._writer.error("TRYAGAIN the database's group has no leader yet, retry");
+}
+
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::keyspace_write(const redis_catalog::batch& b)
     -> std::optional<std::string> {
@@ -5685,6 +5961,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
     acl_sync(false);
     acl_watch_file();
     keyspace_sync(false);
+    database_sync(false);
     if (!data().running()) {
         return 0;
     }
@@ -6644,6 +6921,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_catalog_data(session& s,
         refresh_notify_flags(false);
         refresh_client_pause(false);
         keyspace_sync(false);
+        database_sync(false);
     }
     if (r.index() == 1) {
         return s._writer.error(std::get<1>(r));
@@ -14735,7 +15013,7 @@ auto redis_front_end<Host, Logger, Metrics>::config_value(const redis_config_par
         return _config._cluster_compat_mode ? "yes" : "no";
     }
     if (n == "databases") {
-        return "1";  // one database until task 44
+        return std::to_string(const_cast<redis_front_end*>(this)->databases_served());
     }
     if (n == "slowlog-log-slower-than") {
         return std::to_string(_config._slowlog_slower_than_us);

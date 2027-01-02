@@ -103,7 +103,7 @@ inline constexpr std::array<redis_config_param, 188> k_redis_config_params{{
     {"propagation-error-behavior", "", redis_config_type::enumeration, 0LL, 0ULL, "ignore panic panic-on-replicas", false, "ignore", 0, redis_config_class::inert, true, ""},
     {"shutdown-on-sigint", "", redis_config_type::enumeration, 0LL, 0ULL, "default save nosave now force", true, "default", redis_config_flag::multi_arg, redis_config_class::inert, true, ""},
     {"shutdown-on-sigterm", "", redis_config_type::enumeration, 0LL, 0ULL, "default save nosave now force", true, "default", redis_config_flag::multi_arg, redis_config_class::inert, true, ""},
-    {"databases", "", redis_config_type::integer, 1LL, 2147483647ULL, "", false, "16", redis_config_flag::immutable, redis_config_class::mapped, true, "one database until task 44"},
+    {"databases", "", redis_config_type::integer, 1LL, 2147483647ULL, "", false, "16", redis_config_flag::immutable, redis_config_class::mapped, true, "16 on data nodes of the in-memory store at format level 15, else 1"},
     {"port", "", redis_config_type::integer, 0LL, 65535ULL, "", false, "6379", 0, redis_config_class::mapped, false, "the port of KYTHIRA_REDIS_LISTEN"},
     {"io-threads", "", redis_config_type::integer, 1LL, 128ULL, "", false, "1", redis_config_flag::debug | redis_config_flag::immutable, redis_config_class::inert, true, ""},
     {"auto-aof-rewrite-percentage", "", redis_config_type::integer, 0LL, 2147483647ULL, "", false, "100", 0, redis_config_class::inert, true, ""},

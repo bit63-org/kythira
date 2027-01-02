@@ -71,6 +71,8 @@ struct record {
     bool _readonly = false;
     bool _no_evict = false;
     bool _no_touch = false;
+    /// The database the connection selected (task 44).
+    std::uint32_t _db = 0;
     std::size_t _sub = 0;
     std::size_t _psub = 0;
     std::size_t _ssub = 0;
@@ -152,7 +154,7 @@ struct record {
     field("age", num(r._age_s));
     field("idle", num(r._idle_s));
     field("flags", flags(r));
-    field("db", "0");
+    field("db", num(r._db));
     field("sub", num(r._sub));
     field("psub", num(r._psub));
     field("ssub", num(r._ssub));

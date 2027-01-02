@@ -950,7 +950,9 @@ for byte.
 | D24 | a hash field past its deadline is absent for every command at once, `HLEN` included; Redis 7.4 counts such a field in `HLEN` until its sweep or an access deletes it | a read must not depend on when a replica last swept |
 
 A key's commands also refuse a cross-shard pair without transactions with
-`-CROSSSLOT`, as a Redis Cluster does, and `SELECT` takes only database 0.
+`-CROSSSLOT`, as a Redis Cluster does. `SELECT` takes databases 0-15 as
+*Databases* below describes; in the slot keyspace only database 0 exists,
+as in a Redis Cluster.
 
 ### Mutability and categories
 
@@ -2340,7 +2342,8 @@ watch the gateway, without a client walking the keyspace.
     on every gateway at once. `port`, `bind`, `tls-port`, `tls-cert-file`,
     `tls-key-file`, `tls-ca-cert-file`, `tls-auth-clients`,
     `proto-max-bulk-len` and `repl-backlog-size` are the node's own start-up
-    settings and answer `can't set immutable config`; `databases` is `1` and
+    settings and answer `can't set immutable config`; `databases` is `16`
+    where `SELECT` takes databases 1-15 (*Databases*), else `1`, and
     `cluster-enabled` follows `KYTHIRA_REDIS_CLUSTER_MODE`.
   - **emulated**: stored and honoured. `notify-keyspace-events`
     (*Keyspace notifications*), `slowlog-log-slower-than` and
@@ -2943,6 +2946,37 @@ groups rather than on a file: no `dump.rdb` or AOF file is written.
   `rdb_bgsave_in_progress`, `rdb_saves`, `rdb_last_bgsave_status` and the
   matching `aof_rewrite_*` fields. `SAVE` may not run inside `MULTI`;
   `BGSAVE`, `BGREWRITEAOF` and `LASTSAVE` queue there.
+
+### Databases
+
+`SELECT 0` to `SELECT 15` work on the data nodes of the in-memory store
+once the cluster is at format level 15 (`KYTHIRA.FORMAT UPGRADE 15`);
+below it, `SELECT` of any database but 0 answers why, and `CONFIG GET
+databases` answers `1`.
+
+- **Each database is a key space of its own.** Database 0 is the key
+  space the cluster always had. Each other database gets its own Raft
+  groups, on a host of its own on every data node, founded the first time
+  any client selects it: one group on database 0's first group's voters,
+  gated at the cluster's level. The catalog records which key space each
+  database is in and each key space's groups, so every node founds its
+  replicas and routes to them.
+- **Every command runs in the connection's database**, on whichever
+  gateway it reaches: a command another gateway forwards to the key's
+  leader runs in the same database there. `DBSIZE`, `KEYS`, `SCAN` and
+  `RANDOMKEY` see that database only, and `FLUSHDB` empties it alone.
+  `CLIENT LIST` and `CLIENT INFO`
+  show the `db` field, and `RESET` selects database 0.
+- **Not yet in another database** (task 44's later parts): transactions
+  (nodes started with `KYTHIRA_REDIS_TRANSACTIONS=on` take database 0
+  only), `FLUSHALL` across every database, `INFO keyspace` lines for
+  databases 1-15, keyspace notifications naming the database, the
+  leader's expiry sweep and eviction (keys past their deadline still read
+  as gone), `MOVE`, `COPY … DB`, `SWAPDB`, `SELECT` inside `MULTI` or a
+  script, front ends without data, engine nodes and the disk-backed cache.
+- In the slot keyspace only database 0 exists: `SELECT` of another
+  answers `ERR SELECT is not allowed in cluster mode`, as a Redis Cluster
+  does.
 
 ### Client-side caching
 

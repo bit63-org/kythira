@@ -782,6 +782,42 @@ read the mapping by catalog version and refuse to route a command with a
 mapping older than one they have seen. `MOVE` is a transaction across two
 key spaces' groups.
 
+As built (task 44, first part): `SELECT` and a key space per database on
+the in-memory store's data nodes.
+
+- **Hosts and ids.** Each key space is a multi-Raft host of its own,
+  made on a node the first time the catalog lists groups for it
+  (`redis_gateway_config::_database_host`, which the daemon implements
+  and ticks). Key space `k` (1-15) takes local group ids `[2^39 + k *
+  2^34, 2^39 + (k + 1) * 2^34)` through a mux view of its own; the
+  ordered keyspace's view now stops at local `2^39 - 1`, below them, and
+  the slot keyspace keeps `2^40` up (`redis_databases.hpp`).
+- **Catalog.** The `keyspace` section's `db.<n>` entries map a database
+  to a key space (absent: `n` itself) and `space.<k>` lists key space
+  `k`'s groups in the migration plan's line format. The first `SELECT`
+  of a database whose key space has none writes one group over the whole
+  key range on database 0's first group's voters (a race between two
+  gateways founding at once leaves the first write standing), waits for
+  it to elect, and gates it at the cluster's format level. Every node's
+  `database_sync` (each maintenance pass and each catalog refresh) makes
+  the host, founds its replicas, and teaches a node outside the group
+  the route.
+- **Format level 15** (`k_redis_database_level`) guards it: it adds no
+  record, but a node below it knows neither the catalog entries nor
+  `KYTHIRA.INDB`, so `SELECT` of any database but 0 waits for every node.
+- **Routing a command.** The session keeps its database; the gateway sets
+  a thread-local scope (`redis_gateway_detail::t_database`) for the
+  command, and `data()` and `data_of()` answer that key space's data
+  layer while it is set, so no handler changes. A forward to another
+  gateway is wrapped in `KYTHIRA.INDB <space> …`, which sets the same
+  scope there; naming the key space rather than the database keeps a
+  forward exact across a later `SWAPDB`.
+- **Left for the later parts:** transactional hosts (their forwarders
+  name only the ordered and slot keyspaces), `FLUSHALL`, `INFO keyspace`,
+  notifications, the expiry sweep and eviction per key space, `MOVE`,
+  `COPY … DB`, `SWAPDB`, `SELECT` in `MULTI` and scripts, front ends
+  without data and the engine store (one database directory per node).
+
 ### Component 19: RDB value codec
 
 `redis_rdb.hpp` reads and writes the RDB value encodings of RDB versions

@@ -425,9 +425,13 @@ public:
             const auto other = home == kythira::redis_keyspace::ordered
                                    ? kythira::redis_keyspace::slot
                                    : kythira::redis_keyspace::ordered;
+            // The ordered keyspace stops below the database key spaces'
+            // ids (task 44).
             const auto view = [&](kythira::redis_keyspace ks) {
                 return ks == kythira::redis_keyspace::ordered
-                           ? node.mux().view(space.first(), split - 1)
+                           ? node.mux().view(
+                                 space.first(),
+                                 space.to_host(kythira::redis_databases::k_ordered_last_local_id))
                            : node.mux().view(split, top);
             };
             _host = std::make_unique<host_type>(make_config(node, space, home, view(home)));
@@ -435,10 +439,34 @@ public:
             _other_keyspace = other;
             _keyspace_group_id = [space](std::uint64_t local) { return space.to_host(local); };
         } else {
+            // With the catalog, databases 1-15 (task 44) may take key
+            // spaces of their own above the ordered keyspace's ids.
+            const auto last =
+                databases()
+                    ? std::min(top,
+                               space.to_host(kythira::redis_databases::k_ordered_last_local_id))
+                    : top;
             _host = std::make_unique<host_type>(
                 make_config(node, space, home,
-                            _catalog || _membership_voter ? node.mux().view(space.first(), top)
+                            _catalog || _membership_voter ? node.mux().view(space.first(), last)
                                                           : node.server_for(space)));
+        }
+        if (databases()) {
+            _keyspace_group_id = [space](std::uint64_t local) { return space.to_host(local); };
+            _make_database_host = [this, &node, space](std::uint32_t k) -> host_type* {
+                const std::lock_guard lock(_database_hosts_mu);
+                auto& h = _database_hosts.at(k);
+                if (!h) {
+                    namespace kd = kythira::redis_databases;
+                    auto made = std::make_unique<host_type>(
+                        make_config(node, space, kythira::redis_keyspace::ordered,
+                                    node.mux().view(space.to_host(kd::first_local_id(k)),
+                                                    space.to_host(kd::last_local_id(k)))));
+                    made->start();
+                    h = std::move(made);
+                }
+                return h.get();
+            };
         }
         _host_ptr.store(_host.get(), std::memory_order_release);
 
@@ -558,8 +586,13 @@ public:
                 return e->handle(args, internal);
             };
         }
-        if (_other_host) {
+        if (_keyspace_group_id) {
             gateway_cfg._keyspace_group_id = _keyspace_group_id;
+        }
+        if (_make_database_host) {
+            gateway_cfg._database_host = [this](std::uint32_t k) -> void* {
+                return _make_database_host(k);
+            };
         }
         _gateway = std::make_unique<gateway_type>(
             *_host, *_acl, _logger, _metrics, gateway_cfg,
@@ -661,12 +694,26 @@ public:
         if (_other_host) {
             _other_host->stop();
         }
+        {
+            const std::lock_guard lock(_database_hosts_mu);
+            for (auto& h : _database_hosts) {
+                if (h) {
+                    h->stop();
+                }
+            }
+        }
         if (_host) {
             _host->stop();
         }
         _host_ptr.store(nullptr, std::memory_order_release);
         _evacuation.reset();
         _other_host.reset();
+        {
+            const std::lock_guard lock(_database_hosts_mu);
+            for (auto& h : _database_hosts) {
+                h.reset();
+            }
+        }
         _host.reset();
         _gateway.reset();
         _started = false;
@@ -688,6 +735,18 @@ private:
     /// of the cluster build on the in-memory store with transactions on,
     /// which a keyspace migration needs. Not with snapshot isolation, whose
     /// oracle group sits at the top of the space the slot host takes.
+    /// Whether databases 1-15 (task 44) may be served here: a data node
+    /// of the in-memory store with the catalog group's host. The engine
+    /// store keeps one database directory per node, and the disk-backed
+    /// cache never passes a gate.
+    [[nodiscard]] auto databases() const -> bool {
+        if constexpr (Storage::on_disk || Storage::engine) {
+            return false;
+        } else {
+            return _catalog != nullptr;
+        }
+    }
+
     [[nodiscard]] auto both_keyspaces() const -> bool {
 #if defined(KYTHIRA_REDIS_GATEWAY_CLUSTER) && defined(KYTHIRA_REDIS_GATEWAY_TRANSACTIONS) && \
     !defined(KYTHIRA_REDIS_GATEWAY_SNAPSHOT_ISOLATION)
@@ -1205,6 +1264,14 @@ private:
                 if (_other_host) {
                     std::ignore = _other_host->tick();
                 }
+                if (_make_database_host) {
+                    const std::lock_guard lock(_database_hosts_mu);
+                    for (auto& h : _database_hosts) {
+                        if (h) {
+                            std::ignore = h->tick();
+                        }
+                    }
+                }
                 if (_membership) {
                     _membership->tick();
                 }
@@ -1290,6 +1357,12 @@ private:
     std::unique_ptr<host_type> _other_host;
     kythira::redis_keyspace _other_keyspace = kythira::redis_keyspace::slot;
     std::function<std::uint64_t(std::uint64_t)> _keyspace_group_id;
+    /// Databases 1-15 (task 44): each key space's host, made on first
+    /// need by `_make_database_host` and ticked by the driver.
+    std::mutex _database_hosts_mu;
+    std::array<std::unique_ptr<host_type>, kythira::redis_databases::k_max_databases>
+        _database_hosts;
+    std::function<host_type*(std::uint32_t)> _make_database_host;
     std::unique_ptr<gateway_type> _gateway;
     std::unique_ptr<front_end_type> _front_end;
     /// Task 19: whether this data node joined rather than founded, the
