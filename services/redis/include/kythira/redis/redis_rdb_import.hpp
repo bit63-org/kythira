@@ -33,8 +33,10 @@
 ///   answer is the job id and `KYTHIRA.MIGRATE STATUS` follows it.
 ///
 /// A key whose deadline has passed is skipped and counted (Requirement
-/// 3.4). Sorted sets, streams and module types are refused by name until
-/// Kythira holds them. Function libraries (`FUNCTION2`) go to the caller's
+/// 3.4). Module types, and streams with consumer groups (task 40), are
+/// refused by name until Kythira holds them; a sorted set below format
+/// level 8 or a stream below 9 is refused as unsupported by the group. Function libraries
+/// (`FUNCTION2`) go to the caller's
 /// `_load_library` (redis-migration-tooling task 11b), which loads each one
 /// with `FUNCTION LOAD REPLACE`; one it refuses is a refusal like a key's,
 /// named `(function library) <name>`. Without a loader, and in a dry run,

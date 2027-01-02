@@ -159,7 +159,10 @@ struct redis_verify_options {
 /// The SHA-256 of a value's canonical encoding, as 64 hex digits: the
 /// type's name, then each item as an 8-byte big-endian length and its
 /// bytes (a string as one item; a list in order; a set sorted; a hash as
-/// field, value pairs sorted by field). Two values with the same digest
+/// field, value pairs sorted by field; a sorted set as member, score bits
+/// pairs sorted by member; a stream as its last ID, entries-added and
+/// largest deleted ID, then each entry's ID, field count and fields, in
+/// ID order). Two values with the same digest
 /// hold the same data however each side happens to order or encode it.
 /// Hash field deadlines are not part of it (they are compared with the
 /// tolerance).
@@ -223,6 +226,20 @@ struct redis_verify_options {
             }
             break;
         }
+        case rdb_value_kind::stream:
+            // The recorded first ID is left out: no command sets it, so a
+            // copy made with XADD and XSETID cannot carry it.
+            item(v._stream._last_id.text());
+            item(std::to_string(v._stream._entries_added));
+            item(v._stream._max_deleted_id.text());
+            for (const auto& e : v._stream._entries) {
+                item(e._id.text());
+                item(std::to_string(e._fields.size()));
+                for (const auto& f : e._fields) {
+                    item(f);
+                }
+            }
+            break;
     }
     std::array<unsigned char, 32> md{};
     unsigned int len = 0;

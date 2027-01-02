@@ -10,7 +10,8 @@
 /// `RESTORE` hands the codec bytes from any client, so it must never read
 /// out of bounds, allocate from a length it was given, or fail any way but
 /// `rdb_error`. The seeds are every `DUMP` in `golden/rdb/*.keys` (each
-/// encoding Redis 7.2-8.4 and Valkey 7.2-9.0 write, and Kythira's own).
+/// encoding Redis 7.2-8.4 and Valkey 7.2-9.0 write, and Kythira's own)
+/// and in `golden/rdb/streams.dumps` (every stream node shape).
 /// Each mutation flips a bit, sets a byte, cuts the payload, inserts random
 /// bytes, duplicates a range or splices bytes from another seed; the
 /// footer is recomputed for half of them so the mutation reaches the value
@@ -65,6 +66,17 @@ auto unhex(std::string_view h) -> std::string {
 auto seeds() -> std::vector<std::string> {
     std::vector<std::string> out;
     for (const auto& e : std::filesystem::directory_iterator(KYTHIRA_REDIS_RDB_GOLDEN_DIR)) {
+        if (e.path().filename() == "streams.dumps") {
+            // `<key> <deleted> <DUMP hex>` (task 39c).
+            std::ifstream in(e.path());
+            std::string name;
+            std::string deleted;
+            std::string dump;
+            while (in >> name >> deleted >> dump) {
+                out.push_back(unhex(dump));
+            }
+            continue;
+        }
         if (e.path().extension() != ".keys") {
             continue;
         }

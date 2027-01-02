@@ -7128,6 +7128,12 @@ auto redis_front_end<Host, Logger, Metrics>::handle_restore(session& s, const re
             return *refused;
         }
     }
+    // Likewise a stream at level 9.
+    if (value._type == "stream") {
+        if (auto refused = format_refusal(s, key, k_redis_stream_level)) {
+            return *refused;
+        }
+    }
     if (value._type == "string") {
         if (value._bytes > _config._max_value_bytes) {
             ++_stats._oversize_rejections;

@@ -11,13 +11,14 @@
 /// byte and a payload: the value's serialization after the type byte, which
 /// is also the body of a `DUMP` reply without its footer. This header turns
 /// a payload into a value and a value back into a payload, for every type
-/// Kythira holds (strings, lists, sets and hashes), and wraps and unwraps
+/// Kythira holds (strings, lists, sets, hashes, sorted sets and streams),
+/// and wraps and unwraps
 /// the `DUMP` envelope around one.
 ///
 /// ## Decoding
 ///
 /// `rdb_decode_value(format, type, payload)` reads every encoding the
-/// reference servers write or still load for those four types:
+/// reference servers write or still load for those types:
 ///
 /// | type | encoding                                    | written by      |
 /// |------|---------------------------------------------|-----------------|
@@ -37,6 +38,9 @@
 /// | 12   | ziplist sorted set                          | before 7.0      |
 /// | 17   | listpack sorted set                         | 7.0 and later   |
 /// | 20   | listpack set                                | 7.2 and later   |
+/// | 15   | stream (radix tree of listpacks)            | 5.0 to 6.2      |
+/// | 19   | stream, with first/deleted IDs and counts   | 7.0             |
+/// | 21   | stream, with consumer active times          | 7.2 and later   |
 /// | 22   | Valkey hash with field expiry (`HASH_2`)    | Valkey 9.0      |
 /// | 24   | Redis hash with field expiry, table form    | Redis 7.4-8.4   |
 /// | 25   | Redis hash with field expiry, listpack form | Redis 7.4-8.4   |
@@ -48,12 +52,18 @@
 /// member or field twice is refused. Nothing is sized from a count in the
 /// input, so a corrupt count runs out of bytes instead of memory.
 ///
-/// Streams (15, 19, 21), module values (6, 7)
-/// and the pre-release field-expiry hashes of the Redis 7.4 release
-/// candidates (22 and 23 in `REDIS0012`) are refused as `unsupported_type`
-/// with the type's name: Kythira does not hold them yet, and a caller (an
-/// import job, `RESTORE`) reports the key rather than storing something
-/// else.
+/// A stream's nodes are checked as `streamValidateListpackIntegrity` does
+/// in deep mode (master entry, flags, `lp-count` of every entry), and
+/// further: node keys and entry IDs rise, each node's live count is right,
+/// the length matches and no entry is above the last ID. Deleted entries
+/// (Redis's tombstones) are dropped; a type-15 stream gets the metadata
+/// Redis gives it on load (entries-added = length, first ID = first entry).
+///
+/// A stream with consumer groups (task 40), module values (6, 7) and the
+/// pre-release field-expiry hashes of the Redis 7.4 release candidates (22
+/// and 23 in `REDIS0012`) are refused as `unsupported_type` with the
+/// type's name: Kythira does not hold them yet, and a caller (an import
+/// job, `RESTORE`) reports the key rather than storing something else.
 ///
 /// ## Encoding
 ///
@@ -77,7 +87,13 @@
 ///   most 64 bytes (`zset-max-listpack-*`), scores written as Redis 7.2's
 ///   `zzlInsertAt` writes them (an integral score within +-2^62 as an
 ///   integer, otherwise its `d2string` text), else as `ZSET_2` with the
-///   highest score first, as `rdbSaveObject` walks the skiplist (task 37).
+///   highest score first, as `rdbSaveObject` walks the skiplist (task 37);
+/// - streams as the radix tree of listpacks a stream built by `XADD`
+///   alone has at `stream-node-max-bytes 4096` and
+///   `stream-node-max-entries 100` (task 39): type 19 for RDB 10, 21
+///   after it. Without LZF, the bytes are exactly what Redis 7.2-8.4 and
+///   Valkey 7.2-9.0 write for such a stream (`streams.dumps`); Kythira's
+///   LZF differs from liblzf's, so compressed nodes differ in bytes only.
 ///
 /// The thresholds only choose an encoding: every server converts a value
 /// past its own configured limits on load, so a value encoded for one
@@ -101,6 +117,7 @@
 #include <kythira/redis/redis_rdb_crc64.hpp>
 #include <kythira/redis/redis_double_text.hpp>
 #include <kythira/redis/redis_rdb_file.hpp>
+#include <kythira/redis/redis_stream_value.hpp>
 
 #include <algorithm>
 #include <array>
@@ -134,6 +151,7 @@ enum class rdb_value_kind : std::uint8_t {
     set,
     hash,
     zset,
+    stream,
 };
 
 [[nodiscard]] constexpr auto to_string(rdb_value_kind k) noexcept -> std::string_view {
@@ -148,6 +166,8 @@ enum class rdb_value_kind : std::uint8_t {
             return "hash";
         case rdb_value_kind::zset:
             return "zset";
+        case rdb_value_kind::stream:
+            return "stream";
     }
     return "unknown";
 }
@@ -168,17 +188,36 @@ struct rdb_zset_member {
     friend auto operator==(const rdb_zset_member&, const rdb_zset_member&) -> bool = default;
 };
 
+/// One stream entry: its ID and its fields and values, alternating.
+struct rdb_stream_entry {
+    redis_stream_id _id;
+    std::vector<std::string> _fields;
+    friend auto operator==(const rdb_stream_entry&, const rdb_stream_entry&) -> bool = default;
+};
+
+/// A stream: its live entries in ID order and the metadata Redis keeps
+/// beside them. Consumer groups are not held yet (task 40).
+struct rdb_stream {
+    std::vector<rdb_stream_entry> _entries;
+    redis_stream_id _last_id;
+    redis_stream_id _first_id;
+    redis_stream_id _max_deleted_id;
+    std::uint64_t _entries_added = 0;
+    friend auto operator==(const rdb_stream&, const rdb_stream&) -> bool = default;
+};
+
 /// A decoded value. Only the member for `_kind` is used: `_string` for a
 /// string, `_elements` for a list (in order) or a set (in the order the
 /// server wrote, which carries no meaning), `_fields` for a hash (likewise),
 /// `_scored` for a sorted set (in (score, member) order, whatever order the
-/// server wrote).
+/// server wrote), `_stream` for a stream.
 struct rdb_value {
     rdb_value_kind _kind = rdb_value_kind::string;
     std::string _string;
     std::vector<std::string> _elements;
     std::vector<rdb_hash_field> _fields;
     std::vector<rdb_zset_member> _scored;
+    rdb_stream _stream;
 
     [[nodiscard]] static auto make_string(std::string s) -> rdb_value {
         rdb_value v;
@@ -207,6 +246,13 @@ struct rdb_value {
         rdb_value v;
         v._kind = rdb_value_kind::zset;
         v._scored = std::move(members);
+        return v;
+    }
+
+    [[nodiscard]] static auto make_stream(rdb_stream stream) -> rdb_value {
+        rdb_value v;
+        v._kind = rdb_value_kind::stream;
+        v._stream = std::move(stream);
         return v;
     }
 
@@ -786,6 +832,129 @@ inline void refuse_duplicate_scored(const std::vector<rdb_zset_member>& members)
     return n;
 }
 
+// --- streams -----------------------------------------------------------------
+
+inline constexpr std::int64_t stream_flag_deleted = 1;
+inline constexpr std::int64_t stream_flag_samefields = 2;
+
+/// A stream ID from a radix-tree node key: 16 bytes, ms then seq, each big
+/// endian (streamDecodeID).
+[[nodiscard]] inline auto stream_node_id(std::string_view key) -> redis_stream_id {
+    if (key.size() != 16) {
+        corrupt("stream node key is not the size of a stream ID");
+    }
+    redis_stream_id id;
+    for (std::size_t i = 0; i < 8; ++i) {
+        id._ms = (id._ms << 8U) | u8(key, i);
+        id._seq = (id._seq << 8U) | u8(key, 8 + i);
+    }
+    return id;
+}
+
+/// The node key for `id` (streamEncodeID).
+[[nodiscard]] inline auto stream_node_key(redis_stream_id id) -> std::string {
+    std::string key(16, '\0');
+    for (std::size_t i = 0; i < 8; ++i) {
+        const auto shift = 8U * static_cast<unsigned>(7 - i);
+        key[i] = static_cast<char>((id._ms >> shift) & 0xffU);
+        key[8 + i] = static_cast<char>((id._seq >> shift) & 0xffU);
+    }
+    return key;
+}
+
+/// Appends the live entries of one stream node (a listpack whose master
+/// entry ID is `master`) to `out`, checking the node as Redis's
+/// `streamValidateListpackIntegrity` does in deep mode, and further that
+/// the count of live entries is right and every ID rises.
+inline void stream_node_entries(std::string_view blob, redis_stream_id master,
+                                std::vector<rdb_stream_entry>& out) {
+    const auto lp = listpack_entries(blob);
+    if (lp.empty()) {
+        corrupt("empty listpack inside stream");
+    }
+    std::size_t at = 0;
+    const auto next = [&]() -> const std::string& {
+        if (at >= lp.size()) {
+            corrupt("stream listpack ends inside an entry");
+        }
+        return lp[at++];
+    };
+    const auto integer = [&](std::int64_t least) {
+        const auto v = canonical_int64(next());
+        if (!v || *v < least) {
+            corrupt("stream listpack holds an invalid integer");
+        }
+        return *v;
+    };
+    const auto count = integer(0);
+    const auto deleted = integer(0);
+    const auto master_fields = integer(0);
+    std::vector<std::string> names;
+    for (std::int64_t i = 0; i < master_fields; ++i) {
+        names.push_back(next());
+    }
+    if (integer(0) != 0) {
+        corrupt("stream master entry lacks its zero terminator");
+    }
+    std::int64_t live = 0;
+    for (std::int64_t k = 0; k < count + deleted; ++k) {
+        const auto flags = integer(0);
+        if (flags > (stream_flag_deleted | stream_flag_samefields)) {
+            corrupt("stream entry has unknown flags");
+        }
+        // Deltas are signed in the listpack and wrap like Redis's uint64
+        // arithmetic.
+        const redis_stream_id id{
+            master._ms +
+                static_cast<std::uint64_t>(integer(std::numeric_limits<std::int64_t>::min())),
+            master._seq +
+                static_cast<std::uint64_t>(integer(std::numeric_limits<std::int64_t>::min()))};
+        rdb_stream_entry e;
+        e._id = id;
+        std::int64_t fields = master_fields;
+        std::int64_t extra = 3;
+        if ((flags & stream_flag_samefields) != 0) {
+            for (const auto& name : names) {
+                e._fields.push_back(name);
+                e._fields.push_back(next());
+            }
+        } else {
+            fields = integer(0);
+            for (std::int64_t i = 0; i < 2 * fields; ++i) {
+                e._fields.push_back(next());
+            }
+            extra += fields + 1;
+        }
+        if (integer(0) != fields + extra) {
+            corrupt("stream entry lp-count does not match its entry");
+        }
+        if ((flags & stream_flag_deleted) != 0) {
+            continue;
+        }
+        if (e._fields.empty()) {
+            corrupt("stream entry without fields");
+        }
+        if (!out.empty() && out.back()._id >= id) {
+            corrupt("stream entries out of ID order");
+        }
+        ++live;
+        out.push_back(std::move(e));
+    }
+    if (at != lp.size()) {
+        corrupt("bytes after the stream node's entries");
+    }
+    if (live != count) {
+        corrupt("stream node count does not match its live entries");
+    }
+}
+
+/// Bytes one element adds to a listpack (its encoding and back-length).
+[[nodiscard]] inline auto listpack_element_bytes(std::string_view s) -> std::size_t {
+    listpack_builder one;
+    one.append(s);
+    return one.size() - lp_header - 1;
+}
+
 }  // namespace rdb_value_detail
 
 // ---------------------------------------------------------------------------
@@ -1008,7 +1177,49 @@ struct rdb_value_limits {
         }
         v = rdb_value::make_hash(std::move(fields));
     } else if (type == stream_listpacks || type == stream_listpacks_2 ||
-               type == stream_listpacks_3 || type == module_2 || type == module_pre_ga ||
+               type == stream_listpacks_3) {
+        // rdbLoadObject: the radix tree's nodes (key, listpack), then the
+        // length, the last ID and, from type 19, the first ID, the largest
+        // deleted ID and entries-added, then the consumer groups.
+        rdb_stream st;
+        std::optional<redis_stream_id> prev_node;
+        for (auto n = read_count(c, payload.size(), 2); n > 0; --n) {
+            const auto master = stream_node_id(read_string(c, max));
+            if (prev_node && *prev_node >= master) {
+                corrupt("stream nodes out of ID order");
+            }
+            prev_node = master;
+            stream_node_entries(read_string(c, max), master, st._entries);
+        }
+        const std::uint64_t length = c.length();
+        st._last_id._ms = c.length();
+        st._last_id._seq = c.length();
+        if (type != stream_listpacks) {
+            st._first_id._ms = c.length();
+            st._first_id._seq = c.length();
+            st._max_deleted_id._ms = c.length();
+            st._max_deleted_id._seq = c.length();
+            st._entries_added = c.length();
+        } else {
+            // What Redis sets when it loads the first stream type.
+            st._entries_added = length;
+            if (!st._entries.empty()) {
+                st._first_id = st._entries.front()._id;
+            }
+        }
+        if (length != st._entries.size()) {
+            corrupt("stream length does not match its entries");
+        }
+        if (!st._entries.empty() && st._entries.back()._id > st._last_id) {
+            corrupt("stream entry above the stream's last ID");
+        }
+        if (c.length() != 0) {
+            throw rdb_error(rdb_error_kind::unsupported_type, 0,
+                            "Kythira does not hold consumer groups of " +
+                                std::string(rdb_type_name(f, type)) + " values yet");
+        }
+        v = rdb_value::make_stream(std::move(st));
+    } else if (type == module_2 || type == module_pre_ga ||
                (!valkey &&
                 (type == redis_hash_metadata_pre_ga || type == redis_hash_listpack_ex_pre_ga))) {
         refuse();
@@ -1057,10 +1268,134 @@ struct rdb_encode_options {
     std::size_t _hash_max_listpack_value = 64;
     std::size_t _zset_max_listpack_entries = 128;
     std::size_t _zset_max_listpack_value = 64;
+    /// `stream-node-max-bytes` and `stream-node-max-entries`.
+    std::size_t _stream_node_max_bytes = 4096;
+    std::size_t _stream_node_max_entries = 100;
     /// LZF-compress strings and blobs longer than 20 bytes when it pays
     /// (`rdbcompression yes`).
     bool _compress = true;
 };
+
+namespace rdb_value_detail {
+
+/// A stream as `rdbSaveObject` writes it, its nodes split as a stream
+/// built by `XADD` alone would be (streamAppendItem): a node closes once
+/// its listpack bytes plus the next entry's field and value bytes reach
+/// `stream-node-max-bytes`, or it holds `stream-node-max-entries`, and
+/// an entry whose field names match the node's first entry's writes only
+/// its values (`SAMEFIELDS`). Kythira keeps no deleted entries, so no
+/// node carries one. Type 19 for RDB 10 (Redis 7.0), 21 for later ones;
+/// with no consumer groups the two differ only in their type byte.
+[[nodiscard]] inline auto encode_stream(const rdb_stream& st, rdb_format target,
+                                        const rdb_encode_options& opt) -> rdb_encoded_value {
+    for (std::size_t i = 0; i < st._entries.size(); ++i) {
+        const auto& e = st._entries[i];
+        if (e._fields.empty() || e._fields.size() % 2 != 0) {
+            corrupt("stream entry without field/value pairs");
+        }
+        if (i > 0 && st._entries[i - 1]._id >= e._id) {
+            corrupt("stream entries out of ID order");
+        }
+    }
+    if (!st._entries.empty() && st._entries.back()._id > st._last_id) {
+        corrupt("stream entry above the stream's last ID");
+    }
+    rdb_encoded_value out;
+    out._type = target._magic == rdb_magic::redis && target._version < 11
+                    ? rdb_type::stream_listpacks_2
+                    : rdb_type::stream_listpacks_3;
+    constexpr std::size_t max_size = std::size_t{1} << 30U;  // STREAM_LISTPACK_MAX_SIZE
+    const std::size_t max_bytes =
+        opt._stream_node_max_bytes == 0 || opt._stream_node_max_bytes > max_size
+            ? max_size
+            : opt._stream_node_max_bytes;
+    struct node {
+        redis_stream_id _master;
+        std::vector<std::string> _names;
+        std::vector<std::string> _elements;
+        std::size_t _bytes = lp_header + 1;
+        std::int64_t _count = 0;
+        void add(std::string s) {
+            _bytes += listpack_element_bytes(s);
+            _elements.push_back(std::move(s));
+        }
+    };
+    std::string nodes;
+    std::size_t node_count = 0;
+    std::optional<node> cur;
+    const auto flush = [&] {
+        if (cur) {
+            listpack_builder lp;
+            for (const auto& e : cur->_elements) {
+                lp.append(e);
+            }
+            rdb_detail::put_string(nodes, stream_node_key(cur->_master), opt._compress);
+            rdb_detail::put_string(nodes, std::move(lp).finish(), opt._compress);
+            ++node_count;
+            cur.reset();
+        }
+    };
+    for (const auto& e : st._entries) {
+        const std::size_t pairs = e._fields.size() / 2;
+        std::size_t total = 0;
+        for (const auto& f : e._fields) {
+            total += f.size();
+        }
+        if (cur && (cur->_bytes + total >= max_bytes ||
+                    (opt._stream_node_max_entries != 0 &&
+                     std::cmp_greater_equal(cur->_count, opt._stream_node_max_entries)))) {
+            flush();
+        }
+        bool same = true;
+        if (!cur) {
+            cur.emplace();
+            cur->_master = e._id;
+            cur->_count = 1;
+            cur->add("1");
+            cur->add("0");
+            cur->add(std::to_string(pairs));
+            for (std::size_t i = 0; i < pairs; ++i) {
+                cur->_names.push_back(e._fields[2 * i]);
+                cur->add(e._fields[2 * i]);
+            }
+            cur->add("0");
+        } else {
+            cur->_bytes -= listpack_element_bytes(cur->_elements.front());
+            cur->_elements.front() = std::to_string(++cur->_count);
+            cur->_bytes += listpack_element_bytes(cur->_elements.front());
+            same = cur->_names.size() == pairs;
+            for (std::size_t i = 0; same && i < pairs; ++i) {
+                same = cur->_names[i] == e._fields[2 * i];
+            }
+        }
+        cur->add(std::to_string(same ? stream_flag_samefields : 0));
+        cur->add(std::to_string(static_cast<std::int64_t>(e._id._ms - cur->_master._ms)));
+        cur->add(std::to_string(static_cast<std::int64_t>(e._id._seq - cur->_master._seq)));
+        if (same) {
+            for (std::size_t i = 0; i < pairs; ++i) {
+                cur->add(e._fields[2 * i + 1]);
+            }
+        } else {
+            cur->add(std::to_string(pairs));
+            for (const auto& f : e._fields) {
+                cur->add(f);
+            }
+        }
+        cur->add(std::to_string(same ? pairs + 3 : 2 * pairs + 4));
+    }
+    flush();
+    rdb_detail::put_length(out._payload, node_count);
+    out._payload.append(nodes);
+    for (const std::uint64_t n :
+         {std::uint64_t{st._entries.size()}, st._last_id._ms, st._last_id._seq, st._first_id._ms,
+          st._first_id._seq, st._max_deleted_id._ms, st._max_deleted_id._seq, st._entries_added,
+          std::uint64_t{0}}) {
+        rdb_detail::put_length(out._payload, n);
+    }
+    return out;
+}
+
+}  // namespace rdb_value_detail
 
 /// `value` as format `target` writes it. Throws `rdb_error`
 /// (`unsupported_type`) when the format cannot express it (hash field
@@ -1290,6 +1625,8 @@ struct rdb_encode_options {
             }
             return out;
         }
+        case rdb_value_kind::stream:
+            return encode_stream(value._stream, target, opt);
     }
     corrupt("unknown value kind");
 }

@@ -402,4 +402,19 @@ BOOST_AUTO_TEST_CASE(type_by_type_writes) {
     BOOST_TEST((redis_copy_fallback_writes(
                     "k", rdb_value::make_hash({{"f", "1", 0}, {"g", "2", 0}, {"h", "3", 0}}), 2) ==
                 cmds{{"HSET", "k", "f", "1", "g", "2"}, {"HSET", "k", "h", "3"}}));
+    // A stream: each entry with its ID, then XSETID for the metadata; an
+    // empty one is made by an XADD that keeps nothing.
+    rdb_stream st;
+    st._entries = {{{1, 1}, {"a", "1"}}, {{2, 0}, {"b", "2", "c", "3"}}};
+    st._last_id = {5, 0};
+    st._entries_added = 3;
+    st._max_deleted_id = {1, 5};
+    BOOST_TEST((redis_copy_fallback_writes("k", rdb_value::make_stream(st), 2) ==
+                cmds{{"XADD", "k", "1-1", "a", "1"},
+                     {"XADD", "k", "2-0", "b", "2", "c", "3"},
+                     {"XSETID", "k", "5-0", "ENTRIESADDED", "3", "MAXDELETEDID", "1-5"}}));
+    st._entries.clear();
+    BOOST_TEST((redis_copy_fallback_writes("k", rdb_value::make_stream(st), 2) ==
+                cmds{{"XADD", "k", "MAXLEN", "0", "0-1", "f", "v"},
+                     {"XSETID", "k", "5-0", "ENTRIESADDED", "3", "MAXDELETEDID", "1-5"}}));
 }

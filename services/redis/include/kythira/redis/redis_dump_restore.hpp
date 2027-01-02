@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <iterator>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -122,6 +123,45 @@ struct redis_restore_options {
     return o;
 }
 
+/// A decoded stream as `KYTHIRA.INSTALL` stream elements (what
+/// redis_install_exec.hpp's `stream_of` reads): the metadata, no consumer
+/// groups, then each entry with ordinal 0, 1, 2... as if the entries were
+/// appended in order, since an RDB value carries no ordinals. Every
+/// replica installs the record's elements, so they all chunk the stream
+/// alike. `_count` is the entries and `_bytes` as redis_stream counts them.
+struct redis_stream_install {
+    std::vector<std::string> _elements;
+    std::size_t _count = 0;
+    std::size_t _bytes = 0;
+};
+
+[[nodiscard]] inline auto redis_stream_install_of(rdb_stream st) -> redis_stream_install {
+    redis_stream_install out;
+    out._count = st._entries.size();
+    std::size_t n = 6;
+    for (const auto& e : st._entries) {
+        n += 3 + e._fields.size();
+    }
+    out._elements.reserve(n);
+    out._elements.push_back(st._last_id.text());
+    out._elements.push_back(std::to_string(st._entries_added));
+    out._elements.push_back(st._max_deleted_id.text());
+    out._elements.push_back(st._first_id.text());
+    out._elements.push_back(std::to_string(st._entries.size()));
+    out._elements.emplace_back("0");
+    std::uint64_t ordinal = 0;
+    for (auto& e : st._entries) {
+        redis_stream_entry counted{e._id, ordinal, {}};
+        counted._fields = std::move(e._fields);
+        out._bytes += counted.bytes();
+        out._elements.push_back(e._id.text());
+        out._elements.push_back(std::to_string(ordinal++));
+        out._elements.push_back(std::to_string(counted._fields.size()));
+        std::ranges::move(counted._fields, std::back_inserter(out._elements));
+    }
+    return out;
+}
+
 /// A decoded value as `KYTHIRA.INSTALL` elements: the type name and the
 /// elements, hash fields and set members in byte order (the order the
 /// install record requires). Hash field expirations are refused: Kythira
@@ -181,6 +221,14 @@ struct redis_restore_value {
                 out._elements.push_back(std::move(m._member));
                 out._elements.push_back(redis_zset_detail::score_arg(m._score));
             }
+            return out;
+        }
+        case rdb_value_kind::stream: {
+            auto installed = redis_stream_install_of(std::move(v._stream));
+            out._type = "stream";
+            out._count = installed._count;
+            out._bytes = installed._bytes;
+            out._elements = std::move(installed._elements);
             return out;
         }
     }
@@ -264,11 +312,23 @@ template<typename Entry>
             }
             return rdb_value::make_zset(std::move(members));
         }
-        case redis_value_type::stream:
-            // The stream listpack encoding comes with XREAD and XINFO (task
-            // 39's second part); until then DUMP and RDB writers refuse it.
-            throw rdb_error(rdb_error_kind::unsupported_type, 0,
-                            "streams have no RDB encoding in this build");
+        case redis_value_type::stream: {
+            rdb_stream st;
+            if constexpr (requires { e._stream; }) {
+                const auto& m = e._stream->meta();
+                st._last_id = m._last_id;
+                st._first_id = m._first_id;
+                st._max_deleted_id = m._max_deleted_id;
+                st._entries_added = m._entries_added;
+                st._entries.reserve(e._stream->size());
+                for (const auto& c : e._stream->chunks()) {
+                    for (const auto& x : *c) {
+                        st._entries.push_back({x._id, x._fields});
+                    }
+                }
+            }
+            return rdb_value::make_stream(std::move(st));
+        }
     }
     return rdb_value::make_string(std::string(string_bytes));
 }

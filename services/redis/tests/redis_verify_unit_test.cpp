@@ -15,6 +15,7 @@
 
 #include <kythira/redis/redis_verify.hpp>
 
+#include <functional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -98,6 +99,31 @@ BOOST_AUTO_TEST_CASE(digest_ignores_set_and_hash_order) {
     // Field deadlines are compared separately, with the tolerance.
     BOOST_TEST(redis_verify_digest(rdb_value::make_hash({{"f", "1", 5}})) ==
                redis_verify_digest(rdb_value::make_hash({{"f", "1", 0}})));
+}
+
+// A stream's digest covers its entries and the metadata a copy can set
+// (XSETID), not the recorded first ID, which no command sets.
+BOOST_AUTO_TEST_CASE(digest_of_a_stream) {
+    rdb_stream st;
+    st._entries = {{{1, 1}, {"a", "1"}}, {{2, 0}, {"b", "2"}}};
+    st._last_id = {5, 0};
+    st._entries_added = 3;
+    st._max_deleted_id = {1, 5};
+    const auto base = redis_verify_digest(rdb_value::make_stream(st));
+    auto other = st;
+    other._first_id = {1, 1};
+    BOOST_TEST(redis_verify_digest(rdb_value::make_stream(other)) == base);
+    for (const auto& change : std::vector<std::function<void(rdb_stream&)>>{
+             [](rdb_stream& s) { s._last_id = {6, 0}; },
+             [](rdb_stream& s) { s._entries_added = 4; },
+             [](rdb_stream& s) { s._max_deleted_id = {0, 0}; },
+             [](rdb_stream& s) { s._entries[1]._id = {3, 0}; },
+             [](rdb_stream& s) { s._entries[0]._fields = {"a", "2"}; },
+             [](rdb_stream& s) { s._entries.pop_back(); }}) {
+        other = st;
+        change(other);
+        BOOST_TEST(redis_verify_digest(rdb_value::make_stream(other)) != base);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(digest_keeps_list_order_type_and_boundaries) {

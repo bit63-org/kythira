@@ -42,6 +42,7 @@
 /// whole batch failed (no leader, a timeout), which stops the writer: the
 /// job resumes from its last checkpoint.
 
+#include <kythira/redis/redis_dump_restore.hpp>
 #include <kythira/redis/redis_load_exec.hpp>
 #include <kythira/redis/redis_rdb.hpp>
 #include <kythira/redis/redis_zset_exec.hpp>
@@ -281,6 +282,14 @@ public:
                 }
                 break;
             }
+            case rdb_value_kind::stream: {
+                auto installed = redis_stream_install_of(std::move(value._stream));
+                item._type = "stream";
+                count = installed._count;
+                bytes = installed._bytes;
+                item._elements = std::move(installed._elements);
+                break;
+            }
         }
         if (auto why = over_limit(item._type, count, bytes)) {
             refuse(db, item._key, redis_refusal::too_large, *why);
@@ -317,7 +326,7 @@ public:
     }
 
     /// Report a key the caller could not even decode for the target (a
-    /// sorted set or stream before Kythira holds them, a module type): it
+    /// stream with consumer groups, a module type): it
     /// is counted and refused like any other, ending at source position
     /// `end`. Throws `redis_key_writer_stopped` under `strict`.
     void reject(std::int64_t db, const std::string& key, std::string_view reason,
@@ -477,7 +486,8 @@ private:
                 } else {
                     refuse(db, item._key, redis_refusal::exists, r._text);
                 }
-            } else if (r._text == k_redis_load_zset_level_error) {
+            } else if (r._text == k_redis_load_zset_level_error ||
+                       r._text == k_redis_load_stream_level_error) {
                 refuse(db, item._key, redis_refusal::unsupported, r._text);
             } else if (r._text.rfind("ERR value conflict", 0) == 0) {
                 refuse(db, item._key, redis_refusal::immutable, r._text);

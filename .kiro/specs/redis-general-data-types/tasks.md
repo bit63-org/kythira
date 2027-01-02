@@ -510,8 +510,10 @@ is extended as the rest land.
     `XREVRANGE`, `XLEN`, `XDEL`, `XTRIM` and `XSETID` checked against
     Redis 7.4; approximate trims by runs of 128 entries (D13). Then
     `XREAD` (with `BLOCK`, parked as the blocking pops are) and `XINFO`,
-    and streams in `MULTI` and scripts. Left: RDB and `DUMP`/`RESTORE`,
-    then the differential shapes and client suites.
+    and streams in `MULTI` and scripts. Then RDB types 15, 19 and 21 in
+    `DUMP`, `RESTORE`, imports, key copies and the verifier, byte for byte
+    as every reference server writes them without LZF. Left: the
+    differential shapes and client suites.
 
 - [ ] 40. Stream consumer groups
   - `XGROUP …`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`,

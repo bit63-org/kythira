@@ -79,31 +79,50 @@ inline constexpr std::string_view k_redis_load_expired = "EXPIRED";
 inline constexpr std::string_view k_redis_load_zset_level_error =
     "ERR sorted sets need format level 8 (KYTHIRA.FORMAT UPGRADE 8)";
 
+/// The same for a stream, whose group is below `k_redis_stream_level`.
+inline constexpr std::string_view k_redis_load_stream_level_error =
+    "ERR streams need format level 9 (KYTHIRA.FORMAT UPGRADE 9)";
+
 /// Sends `items` as one `KYTHIRA.LOAD` batch through `send`, unless the
-/// target group's format `level` is known and below `k_redis_zset_level`
-/// and the batch carries sorted sets. A group's apply refuses such a
-/// batch whole (it cannot hold the record), so one sorted set would fail
-/// every key beside it; here each sorted set is answered
-/// `k_redis_load_zset_level_error` and only the rest is sent. `items`
-/// stays as it was: the caller reads it again to match the replies.
+/// target group's format `level` is known and too low for some of them:
+/// a sorted set needs `k_redis_zset_level`, a stream
+/// `k_redis_stream_level`. A group's apply refuses such a batch whole (it
+/// cannot hold the record), so one such value would fail every key beside
+/// it; here each is answered its level error
+/// (`k_redis_load_zset_level_error`, `k_redis_load_stream_level_error`)
+/// and only the rest is sent. `items` stays as it was: the caller reads it
+/// again to match the replies.
 template<typename Send>
 auto redis_load_write_at_level(std::optional<std::uint16_t> level,
                                const std::vector<redis_load_item>& items, Send&& send)
     -> std::vector<redis_reply> {
-    const auto is_zset = [](const redis_load_item& it) { return it._type == "zset"; };
-    if (!level || *level >= k_redis_zset_level || std::ranges::none_of(items, is_zset)) {
+    const auto refusal = [&](const redis_load_item& it) -> std::optional<std::string_view> {
+        if (!level) {
+            return std::nullopt;
+        }
+        if (it._type == "zset" && *level < k_redis_zset_level) {
+            return k_redis_load_zset_level_error;
+        }
+        if (it._type == "stream" && *level < k_redis_stream_level) {
+            return k_redis_load_stream_level_error;
+        }
+        return std::nullopt;
+    };
+    if (std::ranges::none_of(items,
+                             [&](const redis_load_item& it) { return refusal(it).has_value(); })) {
         return std::forward<Send>(send)(items);
     }
     std::vector<redis_load_item> rest;
     std::vector<std::size_t> where;
+    std::vector<redis_reply> out(items.size(), redis_reply::null());
     for (std::size_t i = 0; i < items.size(); ++i) {
-        if (!is_zset(items[i])) {
+        if (const auto why = refusal(items[i])) {
+            out[i] = redis_reply::error(std::string(*why));
+        } else {
             where.push_back(i);
             rest.push_back(items[i]);
         }
     }
-    std::vector<redis_reply> out(items.size(),
-                                 redis_reply::error(std::string(k_redis_load_zset_level_error)));
     if (rest.empty()) {
         return out;
     }
