@@ -1943,6 +1943,45 @@ auto multi_raft<Types, Key, GroupId>::handle_unknown_group(const GroupId& group)
         return unknown_group_action::drop;
     }
 
+    // 3a. A persistent state machine keeps every group of the host in one
+    //     engine, each on its own range. A replica created over a range that
+    //     a local group still covers would share its keys with a group that
+    //     has not cut them off yet: a node back from a restart, its parent
+    //     still applying the entries before a split the others made while
+    //     it was down, got the child from the first inbound message, the
+    //     child's snapshot installed the split's later state into the range,
+    //     and the parent's replayed writes then found their items already
+    //     there. Its conditional puts failed and logged no stream record, so
+    //     this node's copy of the parent's stream held fewer records than
+    //     every other replica's (the DynamoDB chaos scenario's "items with no
+    //     stream record", with no hole in any shard). The local group makes
+    //     the child itself when it applies the split; until then the leader
+    //     retries, and this replica is simply behind.
+    if constexpr (detail::persistent_group_state_machine<Types>) {
+        if (const auto owner = local_group_overlapping(*desc)) {
+            // The leader retries at heartbeat rate: warn once per lookup
+            // interval, not once per message.
+            const auto now = std::chrono::steady_clock::now();
+            bool warn = false;
+            {
+                std::lock_guard lock(_lookup_mutex);
+                auto it = _last_overlap_warning.find(group);
+                if (it == _last_overlap_warning.end() ||
+                    now - it->second >= _cfg.unknown_group_lookup_interval) {
+                    _last_overlap_warning[group] = now;
+                    warn = true;
+                }
+            }
+            if (warn) {
+                _cfg.logger.warning(
+                    "Not creating a replica over a range a local group still covers",
+                    {{"group", detail::describe_value(group)},
+                     {"local_group", detail::describe_value(*owner)}});
+            }
+            return unknown_group_action::drop;
+        }
+    }
+
     // 4. An UNINITIALISED replica: empty store, empty log. It is populated by
     //    the InstallSnapshot the leader sends once it sees how far behind this
     //    replica is — exactly the one snapshot transfer design §9 prices this
@@ -4199,6 +4238,30 @@ requires is_transactional_state_machine_v<typename Types::state_machine_type>
                                       ._learners = {},
                                       ._leader_hint = std::nullopt},
                       {}, false);
+}
+
+template<raft_types Types, shard_key Key, raft_group_id GroupId>
+auto multi_raft<Types, Key, GroupId>::local_group_overlapping(const descriptor_type& desc) const
+    -> std::optional<GroupId> {
+    const auto& want = desc._range;
+    std::shared_lock lock(_registry_mutex);
+    for (const auto& [id, g] : _groups) {
+        if (id == desc._group_id || is_oracle_group(id) ||
+            g->_destroyed.load(std::memory_order_acquire)) {
+            continue;
+        }
+        const auto& have = g->_descriptor._range;
+        // [a, b) and [c, d) share a key when a < d and c < b, an absent
+        // bound being unbounded on its side.
+        const bool below =
+            !want.end().has_value() || !have.start().has_value() || *have.start() < *want.end();
+        const bool above =
+            !have.end().has_value() || !want.start().has_value() || *want.start() < *have.end();
+        if (below && above) {
+            return id;
+        }
+    }
+    return std::nullopt;
 }
 
 template<raft_types Types, shard_key Key, raft_group_id GroupId>
