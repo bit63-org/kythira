@@ -358,8 +358,8 @@ enum class acl_decision : std::uint8_t {
     if (upper_name == "EXISTS" || upper_name == "TYPE" || upper_name == "TOUCH" ||
         upper_name == "OBJECT" || upper_name == "MEMORY" || upper_name == "STRLEN" ||
         upper_name == "WATCH" || upper_name == "HLEN" || upper_name == "HEXISTS" ||
-        upper_name == "HSTRLEN" || upper_name == "SCARD" || upper_name == "LLEN" ||
-        upper_name == "ZCARD") {
+        upper_name == "HSTRLEN" || upper_name == "SCARD" || upper_name == "SISMEMBER" ||
+        upper_name == "LLEN" || upper_name == "ZCARD") {
         return none;
     }
     if (upper_name == "GETSET" || upper_name == "GETDEL" || upper_name == "GETEX" ||

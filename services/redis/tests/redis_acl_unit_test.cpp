@@ -521,4 +521,10 @@ BOOST_AUTO_TEST_CASE(subcommand_categories_and_key_positions, *boost::unit_test:
     }
     BOOST_CHECK(redis_acl::authorize(writer, "ZCARD", {"a:1"}) ==
                 redis_acl::authorize(writer, "SCARD", {"a:1"}));
+    // SISMEMBER only says whether a member is there: Redis's key spec is
+    // `RO` without `ACCESS`, so a write-only scope is enough (the
+    // differential suite's access-string probes found this), while
+    // SMISMEMBER does need a read scope.
+    BOOST_CHECK(redis_acl::authorize(writer, "SISMEMBER", {"a:1"}) == acl_decision::allow);
+    BOOST_CHECK(redis_acl::authorize(writer, "SMISMEMBER", {"a:1"}) == acl_decision::deny_key);
 }
