@@ -1,0 +1,267 @@
+# Copyright (c) 2027 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+name: Kinesis Cloud Measurement
+# The Kinesis hot-shard rows on separate disks: streams task 8's open re-run
+# and the co-located against four-way split question from independent
+# layers task 15 (services/kinesis/doc/throughput.md). The sandbox rows were
+# taken with every process on one shared virtual disk; this run gives each
+# node an m7i.xlarge and a gp3 volume of its own
+# (scripts/perf-cloud/run-aws-kinesis-layers.sh has the shape).
+#
+# Dispatch-only, no schedule, behind the same layered opt-in as
+# perf-cloud.yml, so a run that costs money is a decision someone made.
+# Cost, registered before the first run: 8 x m7i.xlarge ($0.2016/h),
+# 1 x m7i.2xlarge ($0.4032/h) and 8 gp3 volumes of 200 GiB at 6000 IOPS and
+# 250 MB/s, about $2.40 an hour in all, so about $10 for a four-hour run.
+# Clark approved one run on January 2, 2027, capped at $15. The ceilings:
+# the instances' own dead-man shutdown (ceiling_minutes, at most 300, which
+# the script enforces), this job's timeout, and the leak audit at the end,
+# which is the one that proves billing stopped.
+on:
+  workflow_dispatch:
+    inputs:
+      run_kinesis_cloud:
+        description: "Master switch (overrides KINESIS_CLOUD_MEASURE_ENABLED for this run only)"
+        type: boolean
+        required: false
+      ceiling_minutes:
+        description: "Dead-man shutdown on every instance, minutes from boot (at most 300)"
+        type: string
+        required: false
+        default: "240"
+      shards:
+        description: "Hot shard counts to measure, space separated"
+        type: string
+        required: false
+        default: "4 8 16 32"
+      seconds:
+        description: "Seconds per throughput run"
+        type: string
+        required: false
+        default: "60"
+      repeat:
+        description: "Runs per shard count and layout"
+        type: string
+        required: false
+        default: "2"
+
+permissions:
+  contents: read
+
+jobs:
+  kinesis-layers:
+    name: Kinesis layers on separate disks (AWS)
+    runs-on: ${{ vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    environment: real-cloud-tests
+    # Build (up to ~55 min cold) plus the ceiling plus teardown.
+    timeout-minutes: 420
+    permissions:
+      id-token: write
+      contents: read
+    if: |
+      github.event.inputs.run_kinesis_cloud == 'true'
+        || (github.event.inputs.run_kinesis_cloud == null && vars.KINESIS_CLOUD_MEASURE_ENABLED == 'true')
+    env:
+      AWS_REGION: ${{ vars.AWS_PERF_CLOUD_REGION || 'us-east-1' }}
+      CEILING_MINUTES: ${{ github.event.inputs.ceiling_minutes || '240' }}
+      SHARDS: ${{ github.event.inputs.shards || '4 8 16 32' }}
+      SECONDS_PER_RUN: ${{ github.event.inputs.seconds || '60' }}
+      REPEAT: ${{ github.event.inputs.repeat || '2' }}
+      TAG_KEY: kythira-perf-run
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Self-hosted runner baseline
+        uses: ./.github/actions/self-hosted-baseline
+
+      - name: Mint a run tag
+        id: tag
+        run: echo "value=kinesis-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          for attempt in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 600 sudo apt-get install -y --no-install-recommends \
+                 g++-13 cmake ninja-build libfiu-dev ccache \
+                 autoconf autoconf-archive automake libtool mold; then
+              exit 0
+            fi
+            echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
+            sleep 30
+          done
+          echo "::error::apt-get install failed after 3 attempts" >&2
+          exit 1
+
+      - name: Install Python tools
+        run: |
+          pip3 install --user -r scripts/kconfig/requirements.txt
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+
+      - name: Resolve vcpkg triplet
+        id: triplet
+        run: |
+          if [ "${{ runner.arch }}" = "ARM64" ]; then
+            echo "value=arm64-linux" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=x64-linux" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Exports the environment vcpkg's x-aws backend reads (and sccache's,
+      # where a leg uses it). Writer policy lives in the action: only a push
+      # to main gets the read-write key. See .kiro/specs/oci-build-cache/.
+      - name: OCI build cache
+        id: buildcache
+        uses: ./.github/actions/oci-build-cache
+        with:
+          triplet: ${{ steps.triplet.outputs.value }}
+          rw-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RW_ACCESS_KEY_ID }}
+          rw-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RW_SECRET_ACCESS_KEY }}
+          ro-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RO_ACCESS_KEY_ID }}
+          ro-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RO_SECRET_ACCESS_KEY }}
+          bucket: ${{ vars.OCI_BUILD_CACHE_BUCKET }}
+          namespace: ${{ vars.OCI_BUILD_CACHE_NAMESPACE }}
+          region: ${{ vars.OCI_CI_REGION }}
+          kythira-cache-url: ${{ vars.KYTHIRA_BUILD_CACHE_URL }}
+          kythira-cache-rw-user: ${{ vars.KYTHIRA_BUILD_CACHE_RW_USER }}
+          kythira-cache-rw-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RW_PASSWORD }}
+          kythira-cache-pr-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_USER }}
+          kythira-cache-pr-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD }}
+          kythira-cache-pr-write-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER }}
+          kythira-cache-pr-write-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD }}
+          kythira-cache-redis-endpoint: ${{ vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT }}
+          kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
+          kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
+
+      - name: Cache vcpkg packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg-cache
+        with:
+          path: vcpkg_installed
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-edhoc-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+
+      - name: Bootstrap vcpkg and install dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        run: |
+          # VCPKG_BINARY_SOURCES comes from the OCI build cache action as x-aws
+          # against the bucket; re-exporting here would override it, and x-gha
+          # is a backend vcpkg removed some time ago.
+          echo "vcpkg binary cache: ${VCPKG_BINARY_SOURCES:-<none>}"
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git /tmp/vcpkg
+          git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          /tmp/vcpkg/vcpkg install --triplet ${{ steps.triplet.outputs.value }} --no-print-usage --x-feature=edhoc
+        env:
+          VCPKG_DEFAULT_TRIPLET: ${{ steps.triplet.outputs.value }}
+
+      - name: Start sccache
+        id: sccache
+        if: steps.buildcache.outputs.enabled == 'true'
+        run: scripts/oci-build-cache/start-sccache.sh
+
+      # Release with ci_full_defconfig: the configuration the Kinesis
+      # container job ships, text node ids included.
+      - name: Configure (Release)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DKYTHIRA_KCONFIG=configs/ci_full_defconfig \
+            -DKYTHIRA_KCONFIG_STRICT=ON \
+            -DKYTHIRA_COMPILER_LAUNCHER=${{ steps.sccache.outputs.launcher || 'none' }} \
+            -DKYTHIRA_LINKER=mold \
+            -DCMAKE_PREFIX_PATH=${{ github.workspace }}/vcpkg_installed/${{ steps.triplet.outputs.value }}
+
+      # One target: the daemon every node runs.
+      - name: Build kinesis_gateway_node
+        run: cmake --build build --target kinesis_gateway_node -j$(nproc)
+
+      # Same check as ci.yml's build-and-test; see scripts/check-linker.sh.
+      - name: Assert binaries were linked by mold
+        run: scripts/check-linker.sh mold build
+
+      - name: sccache statistics
+        if: always() && steps.sccache.outputs.launcher == 'sccache'
+        run: |
+          {
+            echo "### sccache — kinesis layers"
+            echo '```'
+            sccache --show-stats
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          sccache --show-stats
+      # Credentials after the build, so the one-hour OIDC session is spent
+      # on the cloud part alone: boot and deploy (~10 min) and the measured
+      # phase at the defaults (two layouts, each 500 latency rounds and
+      # 4 shard counts x 2 runs of 60 s, ~25 min), then the teardown. The build cache step exported Oracle's
+      # endpoint; clear it so STS and EC2 reach AWS.
+      - name: Clear the build cache's Oracle endpoint
+        run: echo "AWS_ENDPOINT_URL=" >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
+          role-session-name: kythira-kinesis-cloud
+          aws-region: ${{ vars.AWS_PERF_CLOUD_REGION || 'us-east-1' }}
+
+      # The script's EXIT trap tears down and audits; the two always() steps
+      # below cover a runner that kills this step before the trap runs.
+      - name: Provision, measure and tear down
+        run: |
+          bash scripts/perf-cloud/run-aws-kinesis-layers.sh \
+            --binary build/kinesis_gateway_node \
+            --region "$AWS_REGION" \
+            --run-tag "${{ steps.tag.outputs.value }}" \
+            --shards "$SHARDS" \
+            --seconds "$SECONDS_PER_RUN" \
+            --repeat "$REPEAT" \
+            --ceiling-minutes "$CEILING_MINUTES" \
+            --out-dir kinesis-cloud-results
+
+      - name: Tear down everything tagged for this run
+        if: always()
+        run: |
+          ids=$(aws ec2 describe-instances --region "$AWS_REGION" \
+                  --filters "Name=tag:${TAG_KEY},Values=${{ steps.tag.outputs.value }}" \
+                            "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+                  --query 'Reservations[].Instances[].InstanceId' --output text)
+          if [ -n "$ids" ]; then
+            aws ec2 terminate-instances --region "$AWS_REGION" --instance-ids $ids >/dev/null
+            aws ec2 wait instance-terminated --region "$AWS_REGION" --instance-ids $ids || true
+          fi
+          for sg in $(aws ec2 describe-security-groups --region "$AWS_REGION" \
+                        --filters "Name=tag:${TAG_KEY},Values=${{ steps.tag.outputs.value }}" \
+                        --query 'SecurityGroups[].GroupId' --output text); do
+            aws ec2 delete-security-group --region "$AWS_REGION" --group-id "$sg" || true
+          done
+          for kp in $(aws ec2 describe-key-pairs --region "$AWS_REGION" \
+                        --filters "Name=tag:${TAG_KEY},Values=${{ steps.tag.outputs.value }}" \
+                        --query 'KeyPairs[].KeyName' --output text); do
+            aws ec2 delete-key-pair --region "$AWS_REGION" --key-name "$kp" || true
+          done
+
+      - name: Post-run leak audit
+        if: always()
+        run: |
+          bash scripts/perf-cloud/audit-aws-leaks.sh \
+            "${{ steps.tag.outputs.value }}" "$AWS_REGION"
+
+      - name: Upload result artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kinesis-cloud-${{ github.run_id }}
+          path: |
+            kinesis-cloud-results/**
+          if-no-files-found: ignore
+          retention-days: 30
