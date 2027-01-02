@@ -678,6 +678,22 @@ is one PR unless noted.
     Instance-store `VirtualName` mappings and a mapping of a local root
     answer UnsupportedOperation; `NoDevice` may not name the root.
     Tested by `ec2_instance_lifecycle_test` and `ec2_volumes_test`.
+  - Part done (January 2, 2027): `CreateSnapshots` and `CreateImage`
+    (`ec2_instance_images.hpp`, built without the fleet layer). Both take
+    the instance's attached network volumes in one multi-volume cut
+    (`snapshot_service::snapshot_volumes`: every record, then one
+    `create_snapshots` call), so the snapshots are crash-consistent with
+    each other. CreateSnapshots honours `ExcludeBootVolume`,
+    `ExcludeDataVolumeId` and `CopyTagsFromSource=volume`. CreateImage
+    checks the name first, registers the image at once with one `Ebs`
+    mapping per snapshot (`image_service::register_created`), and the
+    image is `pending` until its snapshots complete (`failed` if one
+    fails), so DescribeImages and its `state` filter now derive the state
+    from the snapshots. `NoReboot` is the crash-consistent cut; without
+    it the cut is the same, as there is no guest agent to shut the guest
+    down cleanly (a documented difference). Only network-volume roots
+    make images; a mapping may only drop a data volume with `NoDevice`.
+    Tested by `ec2_instance_images_test`.
 
 - [ ] 13a. Hydration and local ↔ network conversion
   - Per-replica `total_bytes` / `hydrated_bytes` from `replica_status`

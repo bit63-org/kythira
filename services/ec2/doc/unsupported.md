@@ -124,7 +124,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `CreateFleet` | none (out of scope) | EC2 Fleet has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateFlowLogs` | none (out of scope) | Flow logs have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `CreateFpgaImage` | none (out of scope) | FPGA images have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `CreateImage` | task 13 | Planned: an instance's volumes snapshotted and registered, so it needs instances (moved from task 12). | `UnsupportedOperation`, HTTP 400 |
+| `CreateImage` | task 13 | Built (`ec2_instance_images.hpp`); `ec2_node` serves it once task 13 wires instances in. | `UnsupportedOperation`, HTTP 400 |
 | `CreateImageUsageReport` | none (out of scope) | Image usage reports are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `CreateInstanceConnectEndpoint` | none (out of scope) | EC2 Instance Connect endpoints have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateInstanceEventWindow` | none (out of scope) | Scheduled-event windows have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -169,7 +169,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `CreateSecondarySubnet` | none (out of scope) | Secondary networks have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `CreateSecurityGroup` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `CreateSnapshot` | task 13 | Built (`ec2_snapshots.hpp` over the volume backend; khold's only); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
-| `CreateSnapshots` | task 13 | Planned: an instance's volumes at one cut, so it needs instances (moved from task 12). | `UnsupportedOperation`, HTTP 400 |
+| `CreateSnapshots` | task 13 | Built (`ec2_instance_images.hpp`); `ec2_node` serves it once task 13 wires instances in. | `UnsupportedOperation`, HTTP 400 |
 | `CreateSpotDatafeedSubscription` | task 13 (refusal) | Spot capacity has no Kythira counterpart (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `CreateStoreImageTask` | none (out of scope) | Storing AMIs in S3 is not in the spec; images are kept in the configured store already. | `UnsupportedOperation`, HTTP 400 |
 | `CreateSubnetCidrReservation` | none (out of scope) | Subnet CIDR reservations are not in the spec. | `UnsupportedOperation`, HTTP 400 |

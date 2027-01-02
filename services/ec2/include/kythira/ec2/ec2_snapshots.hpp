@@ -56,8 +56,9 @@
 ///
 /// ### Left for later
 ///
-/// `CreateSnapshots` (an instance's volumes at one cut) needs instances
-/// and moves to task 13; snapshot sharing (`createVolumePermission`),
+/// `CreateSnapshots` (an instance's volumes at one cut) is
+/// `instance_image_service` (ec2_instance_images.hpp, task 13) over
+/// `snapshot_volumes`; snapshot sharing (`createVolumePermission`),
 /// archive tiers, locks, the recycle bin and `CopySnapshot` are not part
 /// of task 12 and stay in doc/unsupported.md. `DeleteSnapshot` of a
 /// snapshot a registered image uses answers InvalidSnapshot.InUse through
@@ -132,6 +133,107 @@ public:
     /// Set by the image service: DeleteSnapshot refuses a snapshot an image
     /// still names.
     auto set_in_use(in_use_fn f) -> void { _in_use = std::move(f); }
+
+    /// One volume of a multi-volume snapshot (CreateSnapshots, CreateImage).
+    struct volume_snapshot_request {
+        std::uint64_t _volume = 0;
+        std::string _description{};
+        tag_map _tags{};
+        bool _copy_volume_tags = false;  ///< CopyTagsFromSource=volume
+    };
+
+    /// Snapshots of several volumes of `account` cut at one point (the
+    /// backend takes one `create_snapshots` call): every record first,
+    /// then the cut; a refusal marks every record failed. Each volume
+    /// must be live; the answer is in the requests' order.
+    auto snapshot_volumes(std::string_view account,
+                          const std::vector<volume_snapshot_request>& requests)
+        -> aws_ec2::result<std::vector<snapshot_record>> {
+        std::vector<volume_record> vols;
+        for (const auto& q : requests) {
+            std::optional<volume_record> v;
+            _records.read([&](const volume_record_state_machine& sm) {
+                if (const auto* r = sm.find(account, q._volume)) {
+                    v = *r;
+                }
+            });
+            if (!v || v->_deleted_ms != 0 || v->_failed) {
+                return volume_not_found(render_id(id_kind::volume, q._volume));
+            }
+            vols.push_back(*v);
+        }
+        if (requests.empty()) {
+            return std::vector<snapshot_record>{};
+        }
+        const auto ids = _catalog.catalog(
+            allocate_ids_command{id_kind::snapshot, static_cast<std::uint64_t>(requests.size())});
+        if (!ids) {
+            return unavailable();
+        }
+        if (ids->_status != catalog_status::ok || ids->_end - ids->_first < requests.size()) {
+            return aws_ec2::make_error(aws_ec2::codes::internal_error,
+                                       "The region has run out of snapshot identifiers.");
+        }
+        std::vector<snapshot_record> out;
+        std::vector<snapshot_spec> specs;
+        const auto now = now_ms();
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            snapshot_record r;
+            r._id = ids->_first + i;
+            r._account = std::string(account);
+            r._volume = vols[i]._id;
+            r._lineage = vols[i]._lineage;
+            r._volume_size = vols[i]._size_gib;
+            r._kms_key = vols[i]._kms_key;
+            r._description = requests[i]._description;
+            r._created_ms = now;
+            if (requests[i]._copy_volume_tags) {
+                r._tags = vols[i]._tags;
+            }
+            for (const auto& [k, v] : requests[i]._tags) {
+                r._tags[k] = v;  // the call's own tags win over the volume's
+            }
+            const auto put = _records.submit(put_snapshot_command{r});
+            if (!put ||
+                (*put != volume_record_status::ok && *put != volume_record_status::duplicate)) {
+                for (const auto& done : out) {
+                    (void)_records.submit(fail_snapshot_command{done._account, done._id});
+                }
+                return unavailable();
+            }
+            specs.push_back(snapshot_spec{._id = r._id, ._volume = r._volume});
+            out.push_back(std::move(r));
+        }
+        const auto refused = _backend.create_snapshots(specs);
+        if (refused != volume_refusal::none) {
+            for (auto& r : out) {
+                (void)_records.submit(fail_snapshot_command{r._account, r._id});
+            }
+            return refusal_error(refused, render_id(id_kind::volume, out.front()._volume));
+        }
+        return out;
+    }
+
+    /// A snapshot's condition now, from the backend.
+    [[nodiscard]] auto condition(std::uint64_t id) const -> std::optional<snapshot_condition> {
+        return _backend.snapshot_condition(id);
+    }
+
+    /// CreateSnapshots' `SnapshotInfo` for `s`.
+    auto render_info(aws_query::xml_writer& w, const snapshot_record& s) const -> void {
+        const auto c = _backend.snapshot_condition(s._id);
+        w.element("description", s._description);
+        aws_ec2::tag_set(w, s._tags);
+        w.boolean("encrypted", true)
+            .element("volumeId", render_id(id_kind::volume, s._volume))
+            .element("state", state_of(s, c))
+            .element("volumeSize", std::to_string(s._volume_size))
+            .element("startTime", aws_ec2::timestamp(std::chrono::system_clock::time_point(
+                                      std::chrono::milliseconds(s._created_ms))))
+            .element("progress", progress_of(s, c))
+            .element("ownerId", s._account)
+            .element("snapshotId", render_id(id_kind::snapshot, s._id));
+    }
 
     /// The EBS state of a snapshot (DescribeSnapshots' `status`).
     [[nodiscard]] static auto state_of(const snapshot_record& s,
