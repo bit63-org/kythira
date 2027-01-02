@@ -9750,6 +9750,9 @@ auto redis_front_end<Host, Logger, Metrics>::block_attempt(session& s,
         }
         resp_command c;
         c._argv = argv;
+        if (info->group == "sortedset") {
+            return handle_zset(s, *info, c);
+        }
         return handle_collection(s, *info, c);
     };
     std::optional<std::string> transient;
@@ -9760,13 +9763,13 @@ auto redis_front_end<Host, Logger, Metrics>::block_attempt(session& s,
         // error such as WRONGTYPE is the pop's to report.
         std::vector<std::string> lists;
         if (!probe) {
-        } else if (argv[0] == "LMPOP") {
+        } else if (argv[0] == "LMPOP" || argv[0] == "ZMPOP") {
             lists = r._keys;
         } else if (argv.size() > 1) {
             lists.push_back(argv[1]);
         }
         if (!lists.empty() && std::ranges::all_of(lists, [&](const std::string& k) {
-                return run({"LLEN", k}) == ":0\r\n";
+                return run({r._length, k}) == ":0\r\n";
             })) {
             continue;
         }
@@ -9782,7 +9785,10 @@ auto redis_front_end<Host, Logger, Metrics>::block_attempt(session& s,
             case attempt_result::final_error:
                 return {attempt_result::final_error, std::move(reply)};
             case attempt_result::served:
-                if (r._wrap_key) {
+                if (r._splice && reply.starts_with("*2\r\n")) {
+                    // [member, score] becomes [key, member, score].
+                    reply = "*3\r\n" + s._writer.bulk(argv[1]) + reply.substr(4);
+                } else if (r._wrap_key) {
                     reply = "*2\r\n" + s._writer.bulk(argv[1]) + reply;
                 }
                 return {attempt_result::served, std::move(reply)};

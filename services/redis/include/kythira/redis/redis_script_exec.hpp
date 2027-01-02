@@ -501,9 +501,23 @@ namespace redis_script_detail {
     switch (id) {
         case redis_command_id::lmpop:
         case redis_command_id::sintercard:
+        case redis_command_id::zmpop:
+        case redis_command_id::zunion:
+        case redis_command_id::zinter:
+        case redis_command_id::zdiff:
+        case redis_command_id::zintercard:
             numkeys_at(1);
             return out;
+        case redis_command_id::zunionstore:
+        case redis_command_id::zinterstore:
+        case redis_command_id::zdiffstore:
+            if (argv.size() > 1) {
+                out.push_back(argv[1]);
+            }
+            numkeys_at(2);
+            return out;
         case redis_command_id::blmpop:
+        case redis_command_id::bzmpop:
             numkeys_at(2);
             return out;
         default:
@@ -524,7 +538,8 @@ namespace redis_script_detail {
 
 /// A reply that means "nothing there" to a blocking command's attempt.
 [[nodiscard]] inline auto is_empty_reply(const redis_reply& r) -> bool {
-    return r._kind == redis_reply_kind::null || r._kind == redis_reply_kind::null_array;
+    return r._kind == redis_reply_kind::null || r._kind == redis_reply_kind::null_array ||
+           (r._kind == redis_reply_kind::array && r._elements.empty());
 }
 
 }  // namespace redis_script_detail
@@ -707,6 +722,14 @@ private:
             }
             if (redis_script_detail::is_empty_reply(reply)) {
                 continue;
+            }
+            if (request._splice && reply._kind == redis_reply_kind::array) {
+                // [member, score] becomes [key, member, score].
+                std::vector<redis_reply> out{redis_reply::bulk(attempt[1])};
+                for (auto& e : reply._elements) {
+                    out.push_back(std::move(e));
+                }
+                return redis_reply::array(std::move(out));
             }
             if (request._wrap_key) {
                 return redis_reply::array({redis_reply::bulk(attempt[1]), std::move(reply)});

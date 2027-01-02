@@ -59,8 +59,10 @@ template<typename Range>
 
 /// The keys of `argv` (the command name first) by `info`'s key triple or,
 /// for a `movablekeys` command, its `numkeys` argument: the scripts and
-/// functions (`EVAL script numkeys key...`), `BLMPOP timeout numkeys
-/// key...`, and `LMPOP`/`SINTERCARD numkeys key...`. Another movable
+/// functions (`EVAL script numkeys key...`), `BLMPOP`/`BZMPOP timeout
+/// numkeys key...`, `LMPOP`/`SINTERCARD` and the sorted-set `ZMPOP`,
+/// `ZUNION`, `ZINTER`, `ZDIFF` and `ZINTERCARD numkeys key...`, and the
+/// `Z*STORE destination numkeys key...` forms. Another movable
 /// command names no keys here. A malformed count names none either: the
 /// command's own parser refuses it.
 [[nodiscard]] inline auto command_keys(const redis_command_info& info,
@@ -70,17 +72,25 @@ template<typename Range>
     const auto args = static_cast<std::int64_t>(argv.size());
     if ((info.flags & redis_command_flag::movablekeys) != 0) {
         std::int64_t at = 0;
+        const bool store =
+            info.name == "ZUNIONSTORE" || info.name == "ZINTERSTORE" || info.name == "ZDIFFSTORE";
         if (info.name == "EVAL" || info.name == "EVALSHA" || info.name == "EVAL_RO" ||
             info.name == "EVALSHA_RO" || info.name == "FCALL" || info.name == "FCALL_RO" ||
-            info.name == "BLMPOP") {
+            info.name == "BLMPOP" || info.name == "BZMPOP" || store) {
             at = 2;
-        } else if (info.name == "LMPOP" || info.name == "SINTERCARD") {
+        } else if (info.name == "LMPOP" || info.name == "SINTERCARD" || info.name == "ZMPOP" ||
+                   info.name == "ZUNION" || info.name == "ZINTER" || info.name == "ZDIFF" ||
+                   info.name == "ZINTERCARD") {
             at = 1;
         } else {
             return keys;
         }
         if (at >= args) {
             return keys;
+        }
+        if (store) {
+            // The destination, then the sources (Redis's two key specs).
+            keys.emplace_back(argv[1]);
         }
         std::int64_t n = 0;
         for (const char c : argv[static_cast<std::size_t>(at)]) {

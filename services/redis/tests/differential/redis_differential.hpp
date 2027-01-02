@@ -628,6 +628,9 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"ZDIFF", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
         {"ZINTERSTORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
         {"ZUNIONSTORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
+        {"BZPOPMIN", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
+        {"BZPOPMAX", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
+        {"BZMPOP", "phase 3 blocking pop; timing-dependent, checked by the blocking tests"},
         {"ZDIFFSTORE", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
         {"ZINTERCARD", "phase 3 sorted set (level 8); redis_zset_exec_unit_test pins Redis 7.4"},
     };

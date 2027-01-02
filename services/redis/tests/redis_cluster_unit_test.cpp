@@ -97,6 +97,18 @@ BOOST_AUTO_TEST_CASE(command_keys_follow_the_registry, *boost::unit_test::timeou
     BOOST_CHECK(keys_of({"BLMPOP", "0", "1", "a", "LEFT"}) == std::vector<std::string>{"a"});
     BOOST_CHECK(keys_of({"SINTERCARD", "2", "a", "b", "LIMIT", "1"}) ==
                 (std::vector<std::string>{"a", "b"}));
+    // The sorted-set forms, as Redis 7.4's COMMAND GETKEYS names them.
+    BOOST_CHECK(keys_of({"ZUNIONSTORE", "d", "2", "a", "b", "WEIGHTS", "1", "2"}) ==
+                (std::vector<std::string>{"d", "a", "b"}));
+    BOOST_CHECK(keys_of({"ZDIFFSTORE", "d", "1", "a"}) == (std::vector<std::string>{"d", "a"}));
+    BOOST_CHECK(keys_of({"ZUNION", "2", "a", "b"}) == (std::vector<std::string>{"a", "b"}));
+    BOOST_CHECK(keys_of({"ZINTERCARD", "1", "a", "LIMIT", "1"}) == std::vector<std::string>{"a"});
+    BOOST_CHECK(keys_of({"ZMPOP", "2", "a", "b", "MIN"}) == (std::vector<std::string>{"a", "b"}));
+    BOOST_CHECK(keys_of({"BZMPOP", "0", "2", "a", "b", "MIN"}) ==
+                (std::vector<std::string>{"a", "b"}));
+    BOOST_CHECK(keys_of({"BZPOPMIN", "a", "b", "0"}) == (std::vector<std::string>{"a", "b"}));
+    BOOST_CHECK(keys_of({"ZRANGESTORE", "d", "s", "0", "1"}) ==
+                (std::vector<std::string>{"d", "s"}));
     // A count past the arguments takes what is there; garbage takes none.
     BOOST_CHECK(keys_of({"EVAL", "s", "5", "a"}) == std::vector<std::string>{"a"});
     BOOST_CHECK(keys_of({"EVAL", "s", "x", "a"}).empty());
