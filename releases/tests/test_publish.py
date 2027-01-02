@@ -228,6 +228,30 @@ class ReleaseDirTest(Base):
         self.edit(lambda e: e.pop("boot"))
         publish.load_release(self.rel)
 
+    def test_antikythera_kinds(self):
+        # antikythera's kvm installer is a boot binary metal has no
+        # setting for yet: published, named in no metal setting.
+        inst = b"signed installer.efi" * 40
+        (self.rel / "boot" / sha(inst)).mkdir(parents=True)
+        (self.rel / "boot" / sha(inst) / "installer.efi").write_bytes(inst)
+        self.edit(lambda e: e["boot"].append(
+            {"kind": "installer", "name": "installer", "digest": sha(inst),
+             "file": "installer.efi", "unsigned_sha256": "f" * 64, "pcr11": "9" * 64}))
+        out = self.run_publish()
+        self.assertTrue((self.store_dir / "v1/boot" / sha(inst) / "installer.efi").is_file())
+        self.assertEqual([k for k in out["metal_settings"] if "INSTALLER" in k], [])
+        # One installer per server model, each by its name.
+        self.edit(lambda e: e["boot"].append({**e["boot"][1], "name": "installer-r640"}))
+        publish.load_release(self.rel)
+        self.edit(lambda e: e["boot"].append(dict(e["boot"][1])))
+        self.refused("installer listed twice")
+        self.edit(lambda e: e["boot"][1].update(file="snponly.efi"))
+        self.refused("installer is published as installer.efi")
+        # A hull image, like the UKIs kythira builds, needs its PCR 11.
+        self.entry = make_release(self.rel)
+        self.edit(lambda e: e["images"][0].update(kind="hull", pcr11=None))
+        self.refused("hull needs pcr11")
+
 
 class S3StoreTest(Base):
     def setUp(self):

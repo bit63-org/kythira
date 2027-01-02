@@ -20,6 +20,13 @@ carries a discovery one beside the UKI (systemd-stub passes
 BOOTX64.EFI.extra.d/*.cred to it as /.extra/credentials/). Its boot URL
 leads nowhere: the check stops once the PCR line is out.
 
+antikythera's hull UKIs (kind hull: hull, and hull-storage, which holds
+the storage VM) are booted the same way: hull-init prints the same PCR 11
+line before it reads its provisioning, so the kythira provisioning file
+beside them does no harm. The card's images are arm64 and the kvm
+installer (in boot/, not images/) writes a disk, so neither is booted
+here; antikythera's harbor cases boot them.
+
 Service VM images (no UKI) are not booted here; the metal workflow's
 service VM checks boot them.
 
@@ -49,6 +56,8 @@ PROVISIONING = (
     "boot_url https://192.0.2.1:8443\n"
 )
 INIT = "kythira-metal-image: "
+# The init that prints the PCR 11 line, by kind: hull's is hull-init.
+INITS = {"hull": "hull-init: "}
 
 
 class CheckError(Exception):
@@ -151,7 +160,7 @@ def boot(d, esp, vars_fd, seconds, done):
 
 
 def ukis(release_dir):
-    """(name, signed UKI path, predicted PCR 11) for each UKI."""
+    """(name, signed UKI path, predicted PCR 11, init prefix) for each UKI."""
     rel = pathlib.Path(release_dir)
     try:
         doc = json.loads((rel / "release.json").read_text())
@@ -168,15 +177,15 @@ def ukis(release_dir):
         data = rel / "images" / img["digest"] / "data"
         if not data.is_file():
             raise InputError(f"{img['name']}: no {data}")
-        out.append((img["name"], data, pcr11))
+        out.append((img["name"], data, pcr11, INITS.get(img.get("kind"), INIT)))
     if not out:
         raise InputError(f"{rel}/release.json lists no UKI")
     return out
 
 
-def check_one(d, name, uki, pcr11, db_vars, other_vars, seconds, log):
+def check_one(d, name, uki, pcr11, db_vars, other_vars, seconds, log, init=INIT):
     esp = disk(d, uki)
-    want_pcr = f"{INIT}PCR 11 sha256 {pcr11}"
+    want_pcr = f"{init}PCR 11 sha256 {pcr11}"
 
     console = boot(d, esp, db_vars, seconds, lambda s: want_pcr in s or "PCR 11 sha256" in s
                    or "Kernel panic" in s)
@@ -192,7 +201,7 @@ def check_one(d, name, uki, pcr11, db_vars, other_vars, seconds, log):
     console = boot(d, esp, other_vars, min(seconds, 120),
                    lambda s: "Linux version" in s or "Access Denied" in s)
     (log / f"{name}-other-db.log").write_text(console)
-    if "Linux version" in console or INIT in console:
+    if "Linux version" in console or init in console:
         raise CheckError(f"{name}: booted with another db certificate enrolled "
                          f"(console in {log}/{name}-other-db.log)")
 
@@ -227,8 +236,8 @@ def main(argv=None):
              "-out", str(other)])
         db_vars = ovmf_vars(d, "fleet", a.db_cert)
         other_vars = ovmf_vars(d, "other", other)
-        for name, uki, pcr11 in images:
-            check_one(d, name, uki, pcr11, db_vars, other_vars, a.timeout, log)
+        for name, uki, pcr11, init in images:
+            check_one(d, name, uki, pcr11, db_vars, other_vars, a.timeout, log, init)
             print(f"boot-check: {name}: boots under the fleet's db with PCR 11 {pcr11}, "
                   "refused under another")
     except CheckError as e:

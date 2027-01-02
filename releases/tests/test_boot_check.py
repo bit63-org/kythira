@@ -31,16 +31,20 @@ def release(root, images, files=True):
     return root
 
 
-UKI = {"name": "discovery", "digest": "a" * 64, "pcr11": "b" * 64}
-VM = {"name": "service-vm-s3", "digest": "c" * 64}
+UKI = {"name": "discovery", "kind": "discovery", "digest": "a" * 64, "pcr11": "b" * 64}
+VM = {"name": "service-vm-s3", "kind": "service-vm", "digest": "c" * 64}
+HULL = {"name": "hull", "kind": "hull", "digest": "d" * 64, "pcr11": "e" * 64}
+CARD = {"name": "card", "kind": "card", "digest": "f" * 64}
 
 
 class BootCheckTest(unittest.TestCase):
     def test_boots_only_the_ukis(self):
         with tempfile.TemporaryDirectory() as d:
-            got = boot_check.ukis(release(d, [UKI, VM, {**UKI, "name": "wipe"}]))
-            self.assertEqual([(n, p.name, pcr) for n, p, pcr in got],
-                             [("discovery", "data", "b" * 64)])
+            got = boot_check.ukis(release(d, [UKI, VM, {**UKI, "name": "wipe"}, HULL, CARD]))
+            # hull's PCR line comes from hull-init; the card is not a UKI.
+            self.assertEqual([(n, p.name, pcr, init) for n, p, pcr, init in got],
+                             [("discovery", "data", "b" * 64, "kythira-metal-image: "),
+                              ("hull", "data", "e" * 64, "hull-init: ")])
 
     def test_refuses_a_release_without_ukis_or_files(self):
         with tempfile.TemporaryDirectory() as d:

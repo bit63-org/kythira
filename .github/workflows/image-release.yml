@@ -113,7 +113,8 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -x scripts/ci-cloud-credentials/aws/provision-image-release-keys.sh \
-            releases/build-images.sh releases/builder/build.sh releases/builder/deps-inputs.sh
+            releases/build-images.sh releases/builder/build.sh releases/builder/deps-inputs.sh \
+            releases/builder/assemble.sh
 
   resolve:
     name: Resolve the release inputs
@@ -388,16 +389,35 @@ jobs:
     # Requirement 4 over the hosted build, with this run's test keys as
     # file keys, then the boot checks of Requirement 6. A fleet's release
     # signs in sign-fleet instead.
+    #
+    # antikythera's images (the build's ak/, once the pin has
+    # release/build-images.sh) are signed in the same job: the images
+    # that hold signed images (the kvm installer, the hull-storage UKI,
+    # the card container) are assembled again from the signed parts by
+    # antikythera's release/assemble.sh in the release builder
+    # (releases/builder/assemble.sh), then signed (task 7c).
     name: Sign with the run's test keys and boot the UKIs
     needs: [resolve, compare]
     if: "!cancelled() && needs.compare.result == 'success' && github.event_name != 'workflow_dispatch'"
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
+    env:
+      BUILDER: ${{ needs.resolve.outputs.builder }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Checkout antikythera
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: bit63-org/antikythera
+          ref: ${{ needs.resolve.outputs.ak-ref }}
+          path: antikythera
       - name: Fetch the hosted build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -423,6 +443,33 @@ jobs:
             echo "::notice::the antikythera pin has no ak-image-sign yet, so the release is not signed in this run"
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Ready antikythera's parts and the builder
+        # The artifact keeps no file modes: the images and parts get back
+        # the ones antikythera's build gave them (builder/build.sh records
+        # them in ak/file-modes), so the assembly here is byte for byte
+        # the build's.
+        id: ak
+        if: steps.tools.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ak="$RUNNER_TEMP/build/ak"
+          if [[ ! -f "${ak}/build-manifest.json" ]]; then
+            echo "::notice::the antikythera pin has no release/build-images.sh yet, so the release holds kythira's images alone"
+            echo "assemble=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          while read -r mode rel; do
+            chmod "${mode}" "${ak}/${rel}"
+          done < "${ak}/file-modes"
+          printf '%s' "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          for attempt in 1 2 3; do
+            docker pull -q "${BUILDER}" && break
+            [[ "${attempt}" -lt 3 ]] || exit 1
+            echo "::warning::pull failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
+          echo "assemble=releases/builder/assemble.sh --builder ${BUILDER} --antikythera ${GITHUB_WORKSPACE}/antikythera --mount ${RUNNER_TEMP} --" >> "$GITHUB_OUTPUT"
       - name: Install sbsigntool, QEMU, OVMF and swtpm
         if: steps.tools.outputs.ready == 'true'
         run: |
@@ -446,6 +493,12 @@ jobs:
           sudo udevadm trigger --name-match=kvm || true
       - name: Sign
         if: steps.tools.outputs.ready == 'true'
+        env:
+          ASSEMBLE: ${{ steps.ak.outputs.assemble }}
+          # sign_release.py assembles antikythera's images in its temporary
+          # directory, which builder/assemble.sh can only reach under its
+          # --mount (RUNNER_TEMP).
+          TMPDIR: ${{ runner.temp }}
         run: |
           keys="$RUNNER_TEMP/in/release-run-keys"
           python3 -I releases/sign_release.py --build "$RUNNER_TEMP/build" \
@@ -455,7 +508,8 @@ jobs:
             --ak-bin "$RUNNER_TEMP/build/ak-bin" --out "$RUNNER_TEMP/signed" \
             --kythira "${GITHUB_SHA}" --antikythera "${{ needs.resolve.outputs.ak-ref }}" \
             --approver "pull request (test keys)" \
-            --run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            --run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --assemble "${ASSEMBLE}"
       - name: Boot every UKI under Secure Boot
         if: steps.tools.outputs.ready == 'true'
         run: |
@@ -575,7 +629,8 @@ jobs:
     # environment's jobs may assume and only once Clark approves the run
     # (Requirements 3.3-3.5). Then every UKI boots under Secure Boot with
     # the fleet's own db certificate (Requirement 6) before anything is
-    # handed on.
+    # handed on. antikythera's images, once a fleet's build has them,
+    # are signed as in the sign job above, nested ones last.
     name: Sign ${{ inputs.fleet }}'s release
     needs: [resolve, fleet-inputs, compare]
     if: >-
@@ -588,7 +643,9 @@ jobs:
       contents: read
       id-token: write
       actions: read
+      packages: read
     env:
+      BUILDER: ${{ needs.resolve.outputs.builder }}
       FLEET: ${{ inputs.fleet }}
       CHANNEL: ${{ inputs.channel }}
       NUMBER: ${{ needs.fleet-inputs.outputs.number }}
@@ -599,6 +656,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Checkout antikythera
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: bit63-org/antikythera
+          ref: ${{ needs.resolve.outputs.ak-ref }}
+          path: antikythera
       - name: Check the environment
         env:
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
@@ -619,6 +683,32 @@ jobs:
         with:
           name: release-profile
           path: ${{ runner.temp }}/profile
+      - name: Ready antikythera's parts and the builder
+        # The artifact keeps no file modes: the images and parts get back
+        # the ones antikythera's build gave them (builder/build.sh records
+        # them in ak/file-modes), so the assembly here is byte for byte
+        # the build's.
+        id: ak
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ak="$RUNNER_TEMP/build/ak"
+          if [[ ! -f "${ak}/build-manifest.json" ]]; then
+            echo "::notice::the antikythera pin has no release/build-images.sh yet, so the release holds kythira's images alone"
+            echo "assemble=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          while read -r mode rel; do
+            chmod "${mode}" "${ak}/${rel}"
+          done < "${ak}/file-modes"
+          printf '%s' "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          for attempt in 1 2 3; do
+            docker pull -q "${BUILDER}" && break
+            [[ "${attempt}" -lt 3 ]] || exit 1
+            echo "::warning::pull failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
+          echo "assemble=releases/builder/assemble.sh --builder ${BUILDER} --antikythera ${GITHUB_WORKSPACE}/antikythera --mount ${RUNNER_TEMP} --" >> "$GITHUB_OUTPUT"
       - name: Who approved
         # The ledger records the person who approved this run at this
         # environment, read from GitHub rather than typed by anyone.
@@ -658,6 +748,9 @@ jobs:
       - name: Sign
         env:
           APPROVER: ${{ steps.approver.outputs.login }}
+          ASSEMBLE: ${{ steps.ak.outputs.assemble }}
+          # As the test signing job: assemble.sh reaches only RUNNER_TEMP.
+          TMPDIR: ${{ runner.temp }}
         run: |
           chmod +x "$RUNNER_TEMP"/build/ak-bin/*
           python3 -I releases/sign_release.py --build "$RUNNER_TEMP/build" \
@@ -667,7 +760,8 @@ jobs:
             --ak-bin "$RUNNER_TEMP/build/ak-bin" --out "$RUNNER_TEMP/signed" \
             --kythira "${GITHUB_SHA}" --antikythera "${{ needs.resolve.outputs.ak-ref }}" \
             --approver "${APPROVER} (image-release-${FLEET})" \
-            --run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            --run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --assemble "${ASSEMBLE}"
       - name: Drop the role
         # Nothing after this needs to sign: the boot checks run without it.
         run: |
