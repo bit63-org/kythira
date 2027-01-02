@@ -577,9 +577,12 @@ BOOST_AUTO_TEST_CASE(the_ec2_snapshot_calls_map_onto_the_controller,
     l.report_all(2, 5);  // five chunks still to copy
     BOOST_TEST(l.host.condition(2)->_hydrating);
     BOOST_TEST((l.host.delete_snapshot(50) == block_volume_refusal::snapshot_busy));
-    // ... and so is the restored volume for a snapshot of its own.
+    // The restored volume takes a snapshot of its own while it hydrates
+    // (the upload fills the chunks still to copy from the source).
     const kythira::block_snapshot_spec of_restore{._id = 54, ._volume = 2};
-    BOOST_TEST((l.host.create_snapshots({&of_restore, 1}) == block_volume_refusal::busy));
+    BOOST_REQUIRE((l.host.create_snapshots({&of_restore, 1}) == block_volume_refusal::none));
+    complete_snapshot(l, 54, std::byte{9});
+    BOOST_TEST((l.host.snapshot_condition(54)->_state == block_snapshot_state::completed));
 
     // A copy is a clone cut on its source until the cut is taken.
     auto copy = gp3(4);
