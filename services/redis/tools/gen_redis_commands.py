@@ -34,12 +34,12 @@ import sys
 FLAGS = [
     "write", "readonly", "denyoom", "admin", "noscript", "loading", "stale",
     "skip_slowlog", "fast", "no_auth", "movablekeys", "allow_busy", "no_multi",
-    "blocking",
+    "blocking", "module",
 ]
 CATEGORIES = [
     "keyspace", "read", "write", "set", "list", "hash", "string", "admin",
     "fast", "slow", "blocking", "dangerous", "connection", "transaction",
-    "pubsub", "sortedset", "geo", "stream", "bitmap", "hyperloglog",
+    "pubsub", "sortedset", "geo", "stream", "bitmap", "hyperloglog", "json",
 ]
 PATHS = {"R": "read", "W": "write", "M": "multi_key", "F": "fan_out",
          "A": "admin", "L": "local"}

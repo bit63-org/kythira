@@ -296,7 +296,7 @@ struct collection_header {
         }
         const auto type = static_cast<std::uint8_t>(in[8]);
         if (type < static_cast<std::uint8_t>(redis_value_type::hash) ||
-            type > static_cast<std::uint8_t>(redis_value_type::stream)) {
+            type > static_cast<std::uint8_t>(redis_value_type::json)) {
             throw persistent_storage_error(
                 "persistent_kv_state_machine: collection header names an unknown type " +
                 std::to_string(type));
@@ -422,6 +422,18 @@ public:
             case redis_value_type::stream:
                 add_stream(suffix, value);
                 break;
+            case redis_value_type::json:
+                // One row, the document's binary form (task 49).
+                if (suffix != k_member_suffix || _json) {
+                    throw persistent_storage_error(
+                        "persistent_kv_state_machine: malformed JSON row");
+                }
+                _json = redis_json::decode(value);
+                if (!_json) {
+                    throw persistent_storage_error(
+                        "persistent_kv_state_machine: a malformed JSON document");
+                }
+                break;
             case redis_value_type::zset: {
                 if (value.size() != 8) {
                     throw persistent_storage_error(
@@ -497,6 +509,10 @@ public:
                 }
                 return e;
             }
+            case redis_value_type::json:
+                n = _json ? 1 : 0;
+                e->_json = _json;
+                break;
             case redis_value_type::string:
                 break;
         }
@@ -563,6 +579,7 @@ private:
     }
 
     collection_header _h;
+    redis_json::node _json;
     std::optional<redis_stream_meta> _stream_meta;
     redis_stream_groups _stream_groups;
     std::vector<redis_stream_entry> _entries;
@@ -1500,6 +1517,13 @@ private:
             case redis_value_type::stream:
                 write_stream(rk, base.entry ? base.entry->_stream.get() : nullptr, *next->_stream);
                 break;
+            case redis_value_type::json:
+                // The whole document in one row (task 49): a write copies
+                // only its path in memory, but the row is rewritten.
+                _batch->put(column_family::data,
+                            rk + std::string(persistent_kv_detail::k_member_suffix),
+                            redis_json::encode(*next->_json));
+                break;
         }
         if (next_type != redis_value_type::string) {
             persistent_kv_detail::collection_header h{next->_expire_at_ms, next_type,
@@ -1553,6 +1577,8 @@ private:
                 return e._zset ? e._zset->size() : 0;
             case redis_value_type::stream:
                 return e._stream ? e._stream->size() : 0;
+            case redis_value_type::json:
+                return e._json ? 1 : 0;
             case redis_value_type::string:
                 break;
         }

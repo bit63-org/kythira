@@ -3013,4 +3013,268 @@ commands:
     path: M
     status: shipped
     task: 44
+  - name: JSON.SET
+    id: 340
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, json]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 49
+  - name: JSON.GET
+    id: 341
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, json]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 49
+  - name: JSON.DEL
+    id: 342
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, module]
+    acl: [write, json]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 49
+  - name: JSON.FORGET
+    id: 343
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, module]
+    acl: [write, json]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 49
+  - name: JSON.TYPE
+    id: 344
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, json]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 49
+  - name: JSON.MGET
+    id: 345
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, json]
+    keys: [1, 1, 1]
+    path: F
+    status: shipped
+    task: 49
+  - name: JSON.MSET
+    id: 346
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, json]
+    keys: [1, -1, 3]
+    path: M
+    status: shipped
+    task: 49
+  - name: JSON.NUMINCRBY
+    id: 347
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, module]
+    acl: [write, json]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 49
+  - name: JSON.NUMMULTBY
+    id: 348
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, module]
+    acl: [write, json]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 49
+  - name: JSON.STRAPPEND
+    id: 349
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, json]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 49
+  - name: JSON.STRLEN
+    id: 350
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, json]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 49
+  - name: JSON.ARRAPPEND
+    id: 351
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, json]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 49
+  - name: JSON.ARRINDEX
+    id: 352
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, json]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 49
+  - name: JSON.ARRINSERT
+    id: 353
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, json]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 49
+  - name: JSON.ARRLEN
+    id: 354
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, json]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 49
+  - name: JSON.ARRPOP
+    id: 355
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, module]
+    acl: [write, json]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 49
+  - name: JSON.ARRTRIM
+    id: 356
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, module]
+    acl: [write, json]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 49
+  - name: JSON.OBJKEYS
+    id: 357
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, json]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 49
+  - name: JSON.OBJLEN
+    id: 358
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, json]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 49
+  - name: JSON.CLEAR
+    id: 359
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, module]
+    acl: [write, json]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 49
+  - name: JSON.TOGGLE
+    id: 360
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, json]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 49
+  - name: JSON.MERGE
+    id: 361
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [write, denyoom, module]
+    acl: [write, json]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 49
+  - name: JSON.RESP
+    id: 362
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, json]
+    keys: [1, 1, 1]
+    path: R
+    status: planned
+    task: 49
+  - name: JSON.DEBUG
+    id: 363
+    group: json
+    since: 1.0.0
+    arity: -1
+    flags: [readonly, module]
+    acl: [read, json]
+    keys: [2, 2, 1]
+    path: R
+    status: planned
+    task: 49
 retired: []

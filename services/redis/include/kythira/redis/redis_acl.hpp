@@ -421,6 +421,12 @@ enum class acl_decision : std::uint8_t {
     if (info == nullptr) {
         return none;
     }
+    // A module command's key spec is `RW ACCESS UPDATE`, reads' too
+    // (RedisJSON's), so each needs read and write access: Redis 8 refuses
+    // JSON.GET to a %R~ user (found by probing it).
+    if ((info->flags & redis_command_flag::module) != 0) {
+        return read | write;
+    }
     if ((info->flags & redis_command_flag::write) != 0) {
         return write;
     }
@@ -475,7 +481,7 @@ enum class acl_decision : std::uint8_t {
         std::string_view name;
         std::uint32_t bits;
     };
-    static constexpr std::array<entry, 22> k_names{{
+    static constexpr std::array<entry, 23> k_names{{
         {"keyspace", c::keyspace},
         {"read", c::read},
         {"write", c::write},
@@ -498,6 +504,7 @@ enum class acl_decision : std::uint8_t {
         {"stream", c::stream},
         {"pubsub", c::pubsub},
         {"scripting", 0},
+        {"json", c::json},
     }};
     for (const auto& e : k_names) {
         if (e.name == name) {

@@ -74,9 +74,9 @@ namespace kythira::redis_acl_admin {
         return "all";
     }
     for (const char* name :
-         {"keyspace", "read",      "write", "set",      "list",      "hash",       "string",
-          "admin",    "fast",      "slow",  "blocking", "dangerous", "connection", "transaction",
-          "pubsub",   "sortedset", "geo",   "stream",   "bitmap",    "hyperloglog"}) {
+         {"keyspace", "read",      "write", "set",      "list",      "hash",        "string",
+          "admin",    "fast",      "slow",  "blocking", "dangerous", "connection",  "transaction",
+          "pubsub",   "sortedset", "geo",   "stream",   "bitmap",    "hyperloglog", "json"}) {
         if (parse_redis_acl_category(name) == bits) {
             return name;
         }
@@ -86,10 +86,10 @@ namespace kythira::redis_acl_admin {
 
 /// The categories `ACL CAT` lists, in Redis's order.
 [[nodiscard]] inline auto category_names() -> std::vector<std::string> {
-    return {"keyspace",   "read",        "write",    "set",         "sortedset", "list",
-            "hash",       "string",      "bitmap",   "hyperloglog", "geo",       "stream",
-            "pubsub",     "admin",       "fast",     "slow",        "blocking",  "dangerous",
-            "connection", "transaction", "scripting"};
+    return {"keyspace",   "read",        "write",     "set",         "sortedset", "list",
+            "hash",       "string",      "bitmap",    "hyperloglog", "geo",       "stream",
+            "pubsub",     "admin",       "fast",      "slow",        "blocking",  "dangerous",
+            "connection", "transaction", "scripting", "json"};
 }
 
 namespace detail {

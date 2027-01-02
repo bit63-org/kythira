@@ -72,6 +72,12 @@ namespace kythira {
                 out.push_back(i);
             }
             break;
+        case redis_command_id::json_mset:
+            // max-bytes key path value [key path value ...] (task 49)
+            for (std::size_t i = 1; i < args.size(); i += 3) {
+                out.push_back(i);
+            }
+            break;
         case redis_command_id::lmove:
         case redis_command_id::smove:
             // src dst max-bytes max-count member

@@ -18,6 +18,7 @@
 #include <kythira/redis/redis_geo.hpp>
 #include <kythira/redis/redis_info_fields.hpp>
 #include <kythira/redis/redis_cluster.hpp>
+#include <kythira/redis/redis_json_exec.hpp>
 #include <kythira/redis/redis_keyspace_move.hpp>
 #include <kythira/redis/redis_keyspace_plan.hpp>
 #include <kythira/redis/redis_rdb.hpp>
@@ -1928,6 +1929,11 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         return handle_zset(s, *info, cmd);
     }
     if (const auto* info = find_redis_command(upper);
+        info != nullptr && info->group == "json" && _config._json &&
+        info->status == redis_command_status::shipped) {
+        return handle_json(s, *info, cmd);
+    }
+    if (const auto* info = find_redis_command(upper);
         info != nullptr && info->group == "stream" &&
         info->status == redis_command_status::shipped) {
         const auto argc = static_cast<std::ptrdiff_t>(cmd._argv.size());
@@ -2883,16 +2889,21 @@ auto redis_front_end<Host, Logger, Metrics>::handle_command(session& s, const re
             "movablekeys", "allow_busy", "no_multi",     "blocking"};
         // Redis lists a command's categories in its own category order
         // (the order of ACL CAT), not this registry's bit order.
-        static constexpr std::array<std::string_view, 20> category_names = {
-            "keyspace", "read",   "write",       "set",       "sortedset",  "list",       "hash",
-            "string",   "bitmap", "hyperloglog", "geo",       "stream",     "pubsub",     "admin",
-            "fast",     "slow",   "blocking",    "dangerous", "connection", "transaction"};
+        static constexpr std::array<std::string_view, 21> category_names = {
+            "keyspace", "read",   "write",       "set",       "sortedset",  "list",        "hash",
+            "string",   "bitmap", "hyperloglog", "geo",       "stream",     "pubsub",      "admin",
+            "fast",     "slow",   "blocking",    "dangerous", "connection", "transaction", "json"};
         std::vector<std::string> flags;
         for (std::size_t i = 0; i < flag_names.size(); ++i) {
             if ((c.flags & (1U << i)) != 0U) {
                 flags.push_back(w.simple_string(flag_names[i]));
             }
+            // Redis prints a module command's `module` after `denyoom`.
+            if (i == 2 && (c.flags & redis_command_flag::module) != 0U) {
+                flags.push_back(w.simple_string("module"));
+            }
         }
+        const bool from_module = (c.flags & redis_command_flag::module) != 0U;
         // Redis flags every pub/sub command `pubsub`, exactly the commands
         // in the @pubsub category; redis-py's cluster client reads the flag
         // to route PUBLISH by its channel (without it, "Missing key").
@@ -2910,11 +2921,15 @@ auto redis_front_end<Host, Logger, Metrics>::handle_command(session& s, const re
         if (c.first_key > 0) {
             // One key specification from the legacy triple; its flags follow
             // the command's access (RO/ACCESS for reads, RW/UPDATE otherwise).
+            // A module command's one specification is RW, access and
+            // update, a read's too (RedisJSON's).
             const bool ro = (c.flags & redis_command_flag::readonly) != 0U;
             const auto last = c.last_key < 0 ? -1 : c.last_key - c.first_key;
             key_specs.push_back(w.map(
-                {{"flags", w.array({w.simple_string(ro ? "RO" : "RW"),
-                                    w.simple_string(ro ? "ACCESS" : "UPDATE")})},
+                {{"flags", from_module ? w.array({w.simple_string("RW"), w.simple_string("access"),
+                                                  w.simple_string("update")})
+                                       : w.array({w.simple_string(ro ? "RO" : "RW"),
+                                                  w.simple_string(ro ? "ACCESS" : "UPDATE")})},
                  {"begin_search", w.map({{"type", w.bulk("index")},
                                          {"spec", w.map({{"index", w.integer(c.first_key)}})}})},
                  {"find_keys", w.map({{"type", w.bulk("range")},
@@ -2933,6 +2948,11 @@ auto redis_front_end<Host, Logger, Metrics>::handle_command(session& s, const re
                         w.array(categories), w.array(tips), w.array(key_specs), w.array({})});
     };
     const auto docs = [&](const redis_command_info& c) {
+        // A module command's documentation is its module's (RedisJSON's
+        // is `ReJSON`).
+        if ((c.flags & redis_command_flag::module) != 0U) {
+            return w.map({{"group", w.bulk("module")}, {"module", w.bulk("ReJSON")}});
+        }
         return w.map({{"since", w.bulk(c.since)}, {"group", w.bulk(c.group)}});
     };
     std::vector<const redis_command_info*> all;
@@ -9496,6 +9516,125 @@ auto redis_front_end<Host, Logger, Metrics>::handle_stream(session& s,
         return render_redis_reply(*reply, version);
     } else {
         return error(k_redis_string_only_store_error);
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_json(session& s, const redis_command_info& info,
+                                                         const resp_command& cmd) -> std::string {
+    using namespace redis_json_detail;
+    const auto id = static_cast<redis_command_id>(info.id);
+    const auto& a = cmd._argv;
+    const auto version = s._writer.version();
+    const std::string upper(info.name);
+    // A reply from another node (RESP2) in the client's protocol.
+    const auto relayed = [&](std::string reply) -> std::string {
+        if (version < 3 && id != redis_command_id::json_type) {
+            return reply;
+        }
+        if (auto tree = parse_resp2_reply(reply)) {
+            return render_redis_reply(shaped(id, std::move(*tree), version), version);
+        }
+        return reply;
+    };
+
+    if (is_json_write(id)) {
+        auto built = write_args(id, a, _config._max_collection_bytes);
+        if (auto* refusal = std::get_if<redis_reply>(&built)) {
+            return render_redis_reply(*refusal, version);
+        }
+        auto args = std::get<std::vector<std::string>>(std::move(built));
+        std::vector<std::string_view> keys;
+        for (const auto pos : redis_exec_key_positions(id, args)) {
+            keys.emplace_back(args[pos]);
+        }
+        if (auto e = authorize(s, upper, keys)) {
+            return *e;
+        }
+        for (const auto key : keys) {
+            if (auto refused = format_refusal(s, std::string(key), k_redis_json_level)) {
+                return *refused;
+            }
+        }
+        const std::string first(keys.front());
+        const bool may_grow =
+            id != redis_command_id::json_del && id != redis_command_id::json_forget;
+        return relayed(propose_exec(s, cmd, first, id, std::move(args), may_grow));
+    }
+
+    if (auto refusal = read_precheck(id, a, version)) {
+        return render_redis_reply(*refusal, version);
+    }
+    const auto keys = read_keys(id, a);
+    if (auto e = authorize(s, upper, keys)) {
+        return *e;
+    }
+    if constexpr (requires(const entry_type& e) {
+                      e._value;
+                      e._expire_at_ms;
+                  }) {
+        // One key's answer, here or where it lives, as RESP2's tree.
+        const auto one =
+            [&](const std::string& key, const std::vector<std::string>& hop_argv,
+                std::span<const std::string> local_args) -> std::variant<redis_reply, std::string> {
+            if (auto refused = format_refusal(s, key, k_redis_json_level)) {
+                return *refused;
+            }
+            auto r = read_local(s, key);
+            if (!r._error.empty()) {
+                if (r._forward_to) {
+                    if (auto reply = forward_argv(hop_argv, *r._forward_to, info.name)) {
+                        auto tree = parse_resp2_reply(*reply);
+                        if (!tree) {
+                            return *reply;
+                        }
+                        // A hop's JSON.MGET answers an array of one.
+                        if (id == redis_command_id::json_mget &&
+                            tree->_kind == redis_reply_kind::array && tree->_elements.size() == 1) {
+                            auto only = std::move(tree->_elements.front());
+                            return only;
+                        }
+                        return std::move(*tree);
+                    }
+                }
+                return r._error;
+            }
+            // The handle keeps the entry and its immutable document alive:
+            // the reply is built after the lock (Requirement 10.2).
+            if (auto reply = evaluate_redis_read(r._entry.get(), id, local_args, now_ms())) {
+                return std::move(*reply);
+            }
+            return s._writer.error("ERR unknown command id " + std::to_string(info.id));
+        };
+        if (id == redis_command_id::json_mget) {
+            // Each key where it lives (not one snapshot of them all); one
+            // path for all of them.
+            const std::vector<std::string> path{a.back()};
+            std::vector<redis_reply> out;
+            for (const auto key : keys) {
+                const std::string k(key);
+                auto got = one(k, {"JSON.MGET", k, a.back()}, path);
+                if (auto* text = std::get_if<std::string>(&got)) {
+                    return *text;
+                }
+                auto& tree = std::get<redis_reply>(got);
+                if (tree.is_error()) {
+                    return render_redis_reply(tree, version);
+                }
+                out.push_back(std::move(tree));
+            }
+            return render_redis_reply(redis_reply::array(std::move(out)), version);
+        }
+        const std::vector<std::string> args(a.begin() + 2, a.end());
+        const auto hop = id == redis_command_id::json_get ? get_without_format(a) : a;
+        auto got = one(a[1], hop, args);
+        if (auto* text = std::get_if<std::string>(&got)) {
+            return *text;
+        }
+        return render_redis_reply(shaped(id, std::get<redis_reply>(std::move(got)), version),
+                                  version);
+    } else {
+        return s._writer.error(std::string(k_redis_string_only_store_error));
     }
 }
 

@@ -357,6 +357,11 @@ template<typename Entry>
             }
             return rdb_value::make_stream(std::move(st));
         }
+        case redis_value_type::json:
+            // The ReJSON-RL module type's encoding comes with task 49's
+            // third part; until then DUMP and the RDB writers refuse it.
+            throw rdb_error(rdb_error_kind::unsupported_type, 0,
+                            "JSON documents have no RDB encoding in this build yet");
     }
     return rdb_value::make_string(std::string(string_bytes));
 }

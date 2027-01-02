@@ -187,6 +187,18 @@ config REDIS_GATEWAY_PUBSUB
 	  (notify-keyspace-events). See .kiro/specs/
 	  redis-general-data-types/ tasks 29-30 and doc/redis-gateway.md.
 
+config REDIS_GATEWAY_JSON
+	bool "JSON documents in redis_gateway_node (JSON.SET, JSON.GET, ...)"
+	default y
+	depends on REDIS_GATEWAY
+	help
+	  Accepts the JSON.* commands of Redis 8 / RedisJSON 2 with
+	  JSONPath and legacy paths. Documents are a value type of their
+	  own ("ReJSON-RL"), applied in apply() and needing format level
+	  16 (KYTHIRA.FORMAT UPGRADE 16). Off, the commands answer as
+	  unknown. See .kiro/specs/redis-general-data-types/ task 49 and
+	  doc/redis-gateway.md.
+
 config REDIS_MIGRATION
 	bool "Migration tooling in redis_gateway_node and kythira-redis-migrate"
 	default n

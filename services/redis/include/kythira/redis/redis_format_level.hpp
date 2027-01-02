@@ -131,6 +131,11 @@ inline constexpr std::uint16_t k_redis_memory_level = 14;
 /// have it. It adds no record to any data group.
 inline constexpr std::uint16_t k_redis_database_level = 15;
 
+/// The level JSON needs (task 49): the `json` value in snapshots, engine
+/// rows and `KYTHIRA.INSTALL`, and the JSON `exec` records (registry ids
+/// 340-369). A replica below it could not hold a document.
+inline constexpr std::uint16_t k_redis_json_level = 16;
+
 /// The newest Redis format level this binary reads and writes. Level 4
 /// (redis-general-data-types task 23) adds the catalog group; it changes no
 /// data group's records. Level 5 (task 26) adds the `script` record, so a
@@ -139,20 +144,21 @@ inline constexpr std::uint16_t k_redis_database_level = 15;
 /// adds the stream fence, level 7 the shared-chunk snapshot, level 8
 /// sorted sets, level 9 streams, level 10 their consumer groups, level
 /// 11 the bit commands, level 12 `SORT … STORE`, level 13 hash field
-/// deadlines, level 14 the `noeviction` budget and level 15 databases
-/// 1-15. Levels
+/// deadlines, level 14 the `noeviction` budget, level 15 databases
+/// 1-15 and level 16 JSON. Levels
 /// are one line, so a build without Lua stops at 4 for them too: its
 /// inbound replication goes unfenced, its snapshots write every version
 /// whole, and it has no sorted sets or streams.
 inline constexpr std::uint16_t k_redis_format_level =
-    k_redis_has_scripting ? k_redis_database_level : 4;
+    k_redis_has_scripting ? k_redis_json_level : 4;
 
 /// The newest version byte of a data group's log record this build decodes.
 /// A record's version byte is the level it needs. Levels 4 (the catalog
 /// group), 7 (shared-chunk snapshots), 8 (sorted sets), 9 (streams), 10
 /// (consumer groups), 11 (bit commands), 12 (`SORT … STORE`), 13 (hash
-/// field deadlines), 14 (the `noeviction` budget) and 15 (databases) added
-/// no data record format, so no record carries version byte 4 or 7 to 15.
+/// field deadlines), 14 (the `noeviction` budget), 15 (databases) and 16
+/// (JSON) added no data record format, so no record carries version byte 4
+/// or 7 to 16.
 inline constexpr std::uint16_t k_redis_newest_record_version =
     k_redis_has_scripting ? k_redis_fence_level : 3;
 
@@ -241,9 +247,15 @@ inline auto require_redis_record_level(std::span<const std::byte> record) -> voi
     return id >= 215 && id <= 259;
 }
 
+/// Whether an `exec` record of command `id` is a JSON command, so needs
+/// `k_redis_json_level` (registry ids 340-369, the json group of
+/// redis_commands.yaml).
+[[nodiscard]] constexpr auto redis_command_needs_json_level(std::uint16_t id) noexcept -> bool {
+    return id >= 340 && id <= 369;
+}
+
 /// Whether an `exec` record of command `id` can make or change a stream,
-/// so needs `k_redis_stream_level` (registry ids 260-279, the stream group
-/// of redis_commands.yaml).
+/// so needs `k_redis_stream_level`.
 [[nodiscard]] constexpr auto redis_command_needs_stream_level(std::uint16_t id) noexcept -> bool {
     return id >= 260 && id <= 279;
 }
@@ -418,6 +430,12 @@ auto apply_redis_v3_common(SM& sm, const redis_kv_v3_command& record)
         exec != nullptr && sm.format_level() < k_redis_stream_level &&
         (redis_command_needs_stream_level(exec->_command_id) ||
          redis_exec_installs_type(exec->_command_id, exec->_args, "stream"))) {
+        return redis_v3_apply_status::refused_before_gate;
+    }
+    if (const auto* exec = std::get_if<redis_kv_exec_command>(&record);
+        exec != nullptr && sm.format_level() < k_redis_json_level &&
+        (redis_command_needs_json_level(exec->_command_id) ||
+         redis_exec_installs_type(exec->_command_id, exec->_args, "json"))) {
         return redis_v3_apply_status::refused_before_gate;
     }
     if (const auto* exec = std::get_if<redis_kv_exec_command>(&record);

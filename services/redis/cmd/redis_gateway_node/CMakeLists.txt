@@ -109,7 +109,8 @@ endfunction()
 # (on by default) accepts the blocking list commands (redis-general-data-
 # types task 24), CONFIG_REDIS_GATEWAY_SCRIPTING (on by default) the
 # scripting commands (task 26) and CONFIG_REDIS_GATEWAY_PUBSUB (on by
-# default) pub/sub (task 29); IAM and the engine stack as above.
+# default) pub/sub (task 29), CONFIG_REDIS_GATEWAY_JSON (on by default)
+# the JSON commands (task 49); IAM and the engine stack as above.
 function(_kythira_redis_gateway_kconfig target scope)
     # CONFIG_REDIS_GATEWAY_DATA_TYPES (redis-general-data-types
     # Requirement 37.1, default y): off, the gateway serves only the
@@ -132,6 +133,9 @@ function(_kythira_redis_gateway_kconfig target scope)
     endif()
     if(KCONFIG_REDIS_GATEWAY_PUBSUB)
         target_compile_definitions(${target} ${scope} KYTHIRA_REDIS_GATEWAY_PUBSUB)
+    endif()
+    if(KCONFIG_REDIS_GATEWAY_JSON)
+        target_compile_definitions(${target} ${scope} KYTHIRA_REDIS_GATEWAY_JSON)
     endif()
     # CONFIG_REDIS_MIGRATION (redis-migration-tooling Requirement 16.1).
     if(KCONFIG_REDIS_MIGRATION)
@@ -221,6 +225,7 @@ target_compile_definitions(redis_gateway_node_snapshot PRIVATE
     KYTHIRA_REDIS_GATEWAY_REPLICATED_ACL
     KYTHIRA_REDIS_GATEWAY_CLUSTER
     KYTHIRA_REDIS_GATEWAY_PUBSUB
+    KYTHIRA_REDIS_GATEWAY_JSON
     KYTHIRA_REDIS_CLUSTER_MEMBER
     KYTHIRA_REDIS_GATEWAY_MIGRATION
 )

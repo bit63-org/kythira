@@ -846,6 +846,15 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"SWAPDB", "databases other than 0 need format level 15 (task 44)"},
         {"MOVE", "databases other than 0 need format level 15 (task 44)"},
         {"BGREWRITEAOF", "compacts the groups (D21); a reference server writes a file"},
+        // Task 49: Redis 8's JSON, which the reference servers (Redis 7.2,
+        // Valkey 8) lack without the module.
+        {"JSON.SET", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.GET", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.MGET", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.MSET", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.DEL", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.FORGET", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
+        {"JSON.TYPE", "Redis 8 JSON; checked by the JSON unit test against Redis 8"},
     };
     return table;
 }

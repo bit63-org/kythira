@@ -1191,12 +1191,13 @@ BOOST_AUTO_TEST_CASE(authentication_and_authorization, *boost::unit_test::timeou
         BOOST_CHECK(info.find("kythira_authz_denials:") != std::string::npos);
         BOOST_CHECK_EQUAL(ops.call({"DBSIZE"}), ":1\r\n");
         // COMMAND answers from the registry: its shipped commands, less the
-        // transaction commands this cluster (transactions off) refuses.
+        // transaction commands this cluster (transactions off) refuses and
+        // the JSON commands it is not configured for.
         const auto shipped = std::ranges::count_if(kythira::k_redis_commands, [](const auto& cmd) {
-            return cmd.status == kythira::redis_command_status::shipped && cmd.name != "MULTI" &&
-                   cmd.name != "EXEC" && cmd.name != "DISCARD" && cmd.name != "WATCH" &&
-                   cmd.name != "UNWATCH" && cmd.name != "KYTHIRA.ISOLATION" &&
-                   cmd.name != "KYTHIRA.TXN";
+            return cmd.status == kythira::redis_command_status::shipped && cmd.group != "json" &&
+                   cmd.name != "MULTI" && cmd.name != "EXEC" && cmd.name != "DISCARD" &&
+                   cmd.name != "WATCH" && cmd.name != "UNWATCH" &&
+                   cmd.name != "KYTHIRA.ISOLATION" && cmd.name != "KYTHIRA.TXN";
         });
         BOOST_CHECK_EQUAL(ops.call({"COMMAND", "COUNT"}), ":" + std::to_string(shipped) + "\r\n");
         // COMMAND LIST FILTERBY, parsed as Redis parses it.
@@ -3861,6 +3862,112 @@ auto bulk_body(const std::string& reply) -> std::string {
     return reply.substr(crlf + 2, n);
 }
 }  // namespace
+
+// Task 49: the JSON commands from a follower, on both groups, with Redis
+// 8's bytes (RedisJSON 2.8): writes as exec records, reads on the entry or
+// at the key's node, JSON.MGET one key at a time, RESP3's shapes, the
+// value type's TYPE and OBJECT ENCODING, and COMMAND INFO's module form.
+BOOST_AUTO_TEST_CASE(json_commands, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_json_level) {
+        return;
+    }
+    redis_gateway_config cfg;
+    cfg._json = true;
+    auto c = typed_cluster(cfg);
+    raise_both_groups(*c);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+    const auto bulk = [](const std::string& s) {
+        return "$" + std::to_string(s.size()) + "\r\n" + s + "\r\n";
+    };
+
+    BOOST_CHECK_EQUAL(call({"JSON.SET", "sccache/j", "$", R"({"a":[1,2.5,"x"],"b":{"c":null}})"}),
+                      "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.SET", "sccache/j", "$.a[0]", "10"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.SET", "sccache/j", "$.d", "true", "NX"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.SET", "sccache/j", "$.d", "false", "NX"}), "$-1\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.SET", "sccache/j", "$.e.f", "1"}), "$-1\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.SET", "sccache/n", "$.a", "1"}),
+                      "-ERR new objects must be created at the root\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.SET", "sccache/j", "$", "{"}),
+                      "-EOF while parsing an object at line 1 column 1\r\n");
+    BOOST_CHECK_EQUAL(call({"json.set", "sccache/j", "$"}),
+                      "-ERR wrong number of arguments for 'json.set' command\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.GET", "sccache/j"}),
+                      bulk(R"({"a":[10,2.5,"x"],"b":{"c":null},"d":true})"));
+    BOOST_CHECK_EQUAL(call({"JSON.GET", "sccache/j", "$..c", "INDENT", "  "}), bulk("[  null]"));
+    // Several paths: the members in argument order (Redis's are in hash
+    // order).
+    BOOST_CHECK_EQUAL(call({"JSON.GET", "sccache/j", ".a", "$.d"}),
+                      bulk(R"({".a":[[10,2.5,"x"]],"$.d":[true]})"));
+    BOOST_CHECK_EQUAL(call({"JSON.GET", "sccache/j", ".zz"}),
+                      "-ERR Path '$.zz' does not exist\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.GET", "sccache/none"}), "$-1\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.GET", "sccache/j", "FORMAT", "STRING"}),
+                      "-ERR FORMAT argument is not supported on RESP2\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.TYPE", "sccache/j", "$.a[*]"}),
+                      "*3\r\n$7\r\ninteger\r\n$6\r\nnumber\r\n$6\r\nstring\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.TYPE", "sccache/j"}), "$6\r\nobject\r\n");
+    BOOST_CHECK_EQUAL(call({"TYPE", "sccache/j"}), "+ReJSON-RL\r\n");
+    BOOST_CHECK_EQUAL(call({"OBJECT", "ENCODING", "sccache/j"}), "$3\r\nraw\r\n");
+    BOOST_CHECK_EQUAL(call({"GET", "sccache/j"}),
+                      "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/s", "v"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.GET", "sccache/s"}), "-Existing key has wrong Redis type\r\n");
+
+    // The other group's key: the write and the read go to its node.
+    BOOST_CHECK_EQUAL(call({"JSON.SET", "a/j", "$", "[1,[2]]"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.MGET", "sccache/j", "a/j", "sccache/s", "sccache/none", "$[1]"}),
+                      "*4\r\n$2\r\n[]\r\n$5\r\n[[2]]\r\n$-1\r\n$-1\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.MGET", "sccache/j", "a/j", ".b"}),
+                      "*2\r\n" + bulk(R"({"c":null})") + "$-1\r\n");
+    // JSON.MSET in one group; the plan sees the documents as they were.
+    BOOST_CHECK_EQUAL(call({"JSON.MSET", "sccache/m", "$", "{}", "sccache/j", "$.b.c", "7"}),
+                      "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.GET", "sccache/j", "$.b.c"}), bulk("[7]"));
+    BOOST_CHECK_EQUAL(call({"JSON.MSET", "sccache/m", "$", "1", "sccache/s", "$", "2"}),
+                      "-Existing key has wrong Redis type\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.GET", "sccache/m"}), bulk("{}"));
+
+    BOOST_CHECK_EQUAL(call({"JSON.DEL", "sccache/j", "$.a[0,1]"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.FORGET", "sccache/j", "$..c"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.GET", "sccache/j"}), bulk(R"({"a":["x"],"b":{},"d":true})"));
+    BOOST_CHECK_EQUAL(call({"JSON.DEL", "a/j"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"EXISTS", "a/j"}), ":0\r\n");
+    // A document is a key like any other.
+    BOOST_CHECK_EQUAL(call({"COPY", "sccache/j", "sccache/j2"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"RENAME", "sccache/j2", "sccache/j3"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.GET", "sccache/j3", "$.d"}), bulk("[true]"));
+    BOOST_CHECK_EQUAL(
+        call({"SCAN", "0", "MATCH", "sccache/j*", "TYPE", "ReJSON-RL", "COUNT", "1000"}),
+        "*2\r\n$1\r\n0\r\n*2\r\n$9\r\nsccache/j\r\n$10\r\nsccache/j3\r\n");
+    BOOST_CHECK_EQUAL(call({"PEXPIRE", "sccache/j3", "100000"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"JSON.SET", "sccache/j3", "$.d", "false"}), "+OK\r\n");
+    BOOST_CHECK(call({"PTTL", "sccache/j3"}) != ":-1\r\n");
+
+    // RESP3: nulls, and JSON.TYPE's one more array.
+    resp_client v3(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE(v3.call({"HELLO", "3", "AUTH", "ops", "ops-secret"}).starts_with('%'));
+    BOOST_CHECK_EQUAL(v3.call({"JSON.SET", "sccache/j", "$.d", "1", "NX"}), "_\r\n");
+    BOOST_CHECK_EQUAL(v3.call({"JSON.TYPE", "sccache/j", "$.a"}), "*1\r\n*1\r\n$5\r\narray\r\n");
+    BOOST_CHECK_EQUAL(v3.call({"JSON.TYPE", "sccache/none"}), "*1\r\n_\r\n");
+    BOOST_CHECK_EQUAL(v3.call({"JSON.GET", "sccache/j", "$.d", "FORMAT", "STRING"}),
+                      bulk("[true]"));
+    BOOST_CHECK_EQUAL(v3.call({"JSON.MGET", "a/none", "$"}), "*1\r\n_\r\n");
+
+    // The module's command metadata.
+    BOOST_CHECK_EQUAL(
+        call({"COMMAND", "INFO", "json.get"}),
+        "*1\r\n*10\r\n$8\r\njson.get\r\n:-1\r\n*2\r\n+readonly\r\n+module\r\n:1\r\n:1\r\n:1\r\n"
+        "*2\r\n+@read\r\n+@json\r\n*0\r\n*1\r\n*6\r\n$5\r\nflags\r\n*3\r\n+RW\r\n+access\r\n"
+        "+update\r\n$12\r\nbegin_search\r\n*4\r\n$4\r\ntype\r\n$5\r\nindex\r\n$4\r\nspec\r\n*2"
+        "\r\n$5\r\nindex\r\n:1\r\n$9\r\nfind_keys\r\n*4\r\n$4\r\ntype\r\n$5\r\nrange\r\n$4\r\n"
+        "spec\r\n*6\r\n$7\r\nlastkey\r\n:0\r\n$7\r\nkeystep\r\n:1\r\n$5\r\nlimit\r\n:0\r\n*0\r\n");
+    BOOST_CHECK_EQUAL(call({"COMMAND", "DOCS", "json.get"}),
+                      "*2\r\n$8\r\njson.get\r\n*4\r\n$5\r\ngroup\r\n$6\r\nmodule\r\n$6\r\nmodule"
+                      "\r\n$6\r\nReJSON\r\n");
+}
 
 // Task 39c: DUMP writes a stream as Redis does and RESTORE takes back a
 // stream Redis 7.4.12 dumped; both need format level 9, and a stream with

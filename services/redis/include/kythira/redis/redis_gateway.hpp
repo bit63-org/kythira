@@ -531,6 +531,10 @@ struct redis_gateway_config {
     /// `CONFIG_REDIS_GATEWAY_PUBSUB`): `SUBSCRIBE`, `PSUBSCRIBE`, their
     /// `UN` forms, `PUBLISH` and `PUBSUB`. Off, they answer as unknown.
     bool _pubsub = false;
+    /// JSON documents (redis-general-data-types task 49,
+    /// `CONFIG_REDIS_GATEWAY_JSON`): the `JSON.*` commands. Off, they
+    /// answer as unknown.
+    bool _json = false;
     /// Bytes of messages waiting to go to the other gateways; past it a
     /// message reaches only this gateway's subscribers (at most once).
     std::size_t _pubsub_outbox_bytes = 64U * 1024U * 1024U;
@@ -1426,6 +1430,11 @@ protected:
     /// evaluated on the entry handle.
     auto handle_stream(session& s, const redis_command_info& info, const resp_command& cmd)
         -> std::string;
+    /// The JSON commands (task 49, Requirement 48.1): writes as `exec`
+    /// records of redis_json_exec.hpp, reads on the entry handle, JSON.MGET
+    /// one key at a time where each lives.
+    auto handle_json(session& s, const redis_command_info& info, const resp_command& cmd)
+        -> std::string;
     /// `XREAD` (task 39): each stream read where it lives, and with
     /// `BLOCK` parked as the blocking pops are, its `$` resolved first.
     auto handle_xread(session& s, const resp_command& cmd) -> std::string;
@@ -2004,8 +2013,11 @@ protected:
     /// stays: peers ask every node's level before a gate, and a node
     /// without the data types must answer 2 so that the gate is refused.
     [[nodiscard]] auto serves(const redis_command_info* info) const noexcept -> bool {
+        // The JSON commands only with `_json` (CONFIG_REDIS_GATEWAY_JSON),
+        // so a build without them neither lists nor serves them.
         return info != nullptr && info->status == redis_command_status::shipped &&
-               (_config._data_types || info->task <= k_redis_format_gate_task);
+               (_config._data_types || info->task <= k_redis_format_gate_task) &&
+               (_config._json || info->group != "json");
     }
     /// Sends `argv` to `node`'s gateway on the internal link and returns the
     /// raw reply, or `nullopt` when there is no link or no answer in time.

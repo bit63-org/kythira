@@ -46,6 +46,8 @@ enum class redis_value_type : std::uint8_t {
     zset = 4,
     /// A stream (task 39, Requirement 40; redis_stream_value.hpp).
     stream = 5,
+    /// A JSON document (task 49, Requirement 48.1; redis_json.hpp).
+    json = 6,
 };
 
 [[nodiscard]] inline auto redis_value_type_name(redis_value_type t) -> std::string_view {
@@ -62,6 +64,9 @@ enum class redis_value_type : std::uint8_t {
             return "zset";
         case redis_value_type::stream:
             return "stream";
+        case redis_value_type::json:
+            // Redis 8's name for the JSON module's type.
+            return "ReJSON-RL";
     }
     return "none";
 }

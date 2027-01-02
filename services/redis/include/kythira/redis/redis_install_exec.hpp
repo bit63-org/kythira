@@ -46,6 +46,7 @@
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
 #include <kythira/redis/redis_reply.hpp>
+#include <kythira/redis/redis_json.hpp>
 #include <kythira/redis/redis_stream_exec.hpp>
 #include <kythira/redis/redis_string_exec.hpp>
 #include <kythira/redis/redis_value.hpp>
@@ -154,6 +155,14 @@ template<typename Entry>
                         out.insert(out.end(), x._fields.begin(), x._fields.end());
                     }
                 }
+            }
+            break;
+        case redis_value_type::json:
+            // One element, the document's binary form (task 49), under the
+            // type word `json` (TYPE's `ReJSON-RL` is Redis's name for it).
+            if constexpr (requires { e._json; }) {
+                out[1] = "json";
+                out.push_back(redis_json::encode(*e._json));
             }
             break;
     }
@@ -362,6 +371,20 @@ template<typename Entry, typename It>
             }
             e->_type = redis_value_type::zset;
             e->_zset = std::make_shared<const redis_zset>(std::move(z));
+        } else {
+            return nullptr;
+        }
+    } else if (type == "json") {
+        if constexpr (requires { e->_json; }) {
+            if (n != 1) {
+                return nullptr;
+            }
+            auto doc = redis_json::decode(*first);
+            if (!doc) {
+                return nullptr;
+            }
+            e->_type = redis_value_type::json;
+            e->_json = std::move(doc);
         } else {
             return nullptr;
         }

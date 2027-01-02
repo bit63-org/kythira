@@ -896,6 +896,7 @@ destination first), which cluster clients ask before
 | stream | ‡ `XADD` `XRANGE` `XREVRANGE` `XLEN` `XDEL` `XTRIM` `XSETID` `XREAD` `XINFO` (at format level 9), and the consumer groups' `XGROUP` `XREADGROUP` `XACK` `XPENDING` `XCLAIM` `XAUTOCLAIM` (at 10) |
 | bitmap | ‡ `SETBIT` `GETBIT` `BITCOUNT` `BITPOS` `BITOP` `BITFIELD` `BITFIELD_RO` (at format level 11) |
 | hyperloglog | ‡ `PFADD` `PFCOUNT` `PFMERGE` (at format level 11) |
+| json | ‡ `JSON.SET` `JSON.GET` `JSON.MGET` `JSON.MSET` `JSON.DEL` `JSON.FORGET` `JSON.TYPE` (at format level 16, with `CONFIG_REDIS_GATEWAY_JSON`; *JSON*) |
 | transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` (with `KYTHIRA_REDIS_TRANSACTIONS=on`) |
 | connection | `AUTH` `HELLO` `CLIENT` `ECHO` `PING` `QUIT` `RESET` `SELECT` |
 | server | `COMMAND` `CONFIG` `DBSIZE` `INFO` `TIME` `LOLWUT` `WAITAOF` `MEMORY` (`USAGE`, `STATS`, `DOCTOR`, `MALLOC-STATS`, `PURGE`), and † `FLUSHDB` `FLUSHALL` `SLOWLOG` `LATENCY` |
@@ -1605,6 +1606,60 @@ again).
 - The commands queue inside `MULTI` and run in scripts. `PFADD` and
   `PFMERGE` raise the `pfadd` notification, as Redis does.
 - `PFDEBUG` and `PFSELFTEST`, Redis's testing commands, are not served.
+
+## JSON
+
+A build with `CONFIG_REDIS_GATEWAY_JSON=y` (the default) serves Redis 8's
+JSON documents, the commands of RedisJSON 2.8 (Requirement 48.1 of
+`.kiro/specs/redis-general-data-types/`, task 49). A document is a value
+type of its own: `TYPE` answers `ReJSON-RL` and `OBJECT ENCODING` `raw`,
+as in Redis, string commands on it answer `WRONGTYPE`, and `COPY`,
+`RENAME`, `DEL`, deadlines and `SCAN … TYPE ReJSON-RL` treat it as any
+key. The commands need format level 16 (`KYTHIRA.FORMAT UPGRADE 16`),
+which only builds with Lua reach; below it they answer the format
+refusal, and a replica below it refuses the records. Off in the build,
+they answer `unknown command`.
+
+| Command | Notes |
+|---|---|
+| `JSON.SET key path value [NX\|XX]` | a log record carrying the value's text, read in `apply()` by the same reader everywhere |
+| `JSON.GET key [INDENT s] [NEWLINE s] [SPACE s] [NOESCAPE] [FORMAT STRING] [path ...]` | `FORMAT` only in RESP3 |
+| `JSON.MGET key [key ...] path` | each key read where it lives |
+| `JSON.MSET key path value [key path value ...]` | one record, or a transaction across groups |
+| `JSON.DEL key [path]`, `JSON.FORGET key [path]` | deleting the last member of the root deletes the key |
+| `JSON.TYPE key [path]` | one array more in RESP3, as Redis |
+
+The reader, the writer and the path engine follow RedisJSON's own
+(serde_json and its JSONPath): the same parse errors with line and column,
+the same number text (`1e16`, `1.0`, `-0.0`), legacy paths (`.a`, `a[0]`)
+beside JSONPath (`$..a[?(@.b > 1)]`), and the module's quirks kept on
+purpose, such as a filter over an object naming each match by its member's
+position, so a write through it reaches no member, and the answer of a
+write to several locations following one of them. `services/redis/tests/
+golden/redis/json_vectors.txt` holds Redis 8.0.6's answers to 8,360
+seeded calls in RESP2 and RESP3, with each document read after every
+write, which the unit tests replay (`services/redis/tools/
+generate_json_vectors.py` records them again).
+
+- The documents live in memory as an immutable tree; a write copies the
+  path it changes and shares the rest, and `MEMORY USAGE` and the
+  collection byte limit count the tree. A document past the limit is
+  refused with `ERR collection exceeds the configured maximum of N bytes`
+  and stays as it was.
+- Writes keep the key's deadline. Outside the user's mutable prefixes a
+  write may create a document but not change one.
+- `JSON.GET` of several paths answers an object whose members come in the
+  order of the paths; RedisJSON's come in its hash map's order, which
+  changes between runs.
+- `JSON.MGET` reads each key where it lives, one after another, so it is
+  not one snapshot of its keys. A key of another type answers nil, as in
+  Redis.
+- RedisJSON 2.8 aborts the server on a `JSON.DEL` or `JSON.FORGET`
+  through a filter over an object (`JSON.FORGET k '$[?(true)]'` on an
+  object); Kythira answers, deleting nothing there.
+- Not yet served (later parts of task 49): the other `JSON.*` commands,
+  `FORMAT EXPAND`, `DUMP`/`RESTORE` and RDB files of documents (`DUMP`
+  refuses them), `MULTI` and scripts, and keyspace notifications.
 
 ## Serialization and key migration
 

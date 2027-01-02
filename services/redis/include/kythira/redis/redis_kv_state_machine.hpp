@@ -30,6 +30,7 @@
 #include <kythira/redis/redis_expiry_exec.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_hash_exec.hpp>
+#include <kythira/redis/redis_json.hpp>
 #include <kythira/redis/redis_exec_appliers.hpp>
 #include <kythira/redis/redis_script_exec.hpp>
 #include <kythira/redis/redis_key_order.hpp>
@@ -94,6 +95,9 @@ struct redis_kv_value_entry {
     std::shared_ptr<const redis_zset> _zset;
     /// The stream when `_type` is `stream` (task 39).
     std::shared_ptr<const redis_stream> _stream;
+    /// The document when `_type` is `json` (task 49): immutable nodes,
+    /// shared between versions but for the path a write copied.
+    redis_json::node _json;
 };
 
 /// The bytes an entry counts for size accounting (key excluded).
@@ -109,6 +113,8 @@ struct redis_kv_value_entry {
             return e._zset ? e._zset->bytes() : 0;
         case redis_value_type::stream:
             return e._stream ? e._stream->bytes() : 0;
+        case redis_value_type::json:
+            return e._json ? redis_json::bytes_of(*e._json) : 0;
         default:
             return e._value.size();
     }
@@ -205,6 +211,12 @@ template<typename Chunk, typename Bytes>
                 same_type && newer->_stream ? &newer->_stream->chunks() : nullptr,
                 [](const redis_stream_entry& e) { return e.bytes(); });
         }
+        case redis_value_type::json:
+            if (!older._json) {
+                return 0;
+            }
+            return redis_json::unshared_bytes(*older._json,
+                                              same_type ? newer->_json.get() : nullptr);
         default:
             return older._value.size();
     }
@@ -367,6 +379,12 @@ inline auto put_collection_body(std::vector<std::byte>& out, const redis_kv_valu
         case redis_value_type::stream:
             put_stream_body(out, *e._stream);
             break;
+        case redis_value_type::json: {
+            // The document's exact binary form (redis_json::encode).
+            const auto bytes = redis_json::encode(*e._json);
+            put_text(bytes);
+            break;
+        }
         default:
             throw redis_kv_codec_error("a value type this build cannot store");
     }
@@ -472,6 +490,15 @@ inline auto read_collection_body(reader& in, std::uint8_t tag, redis_kv_value_en
             e._type = redis_value_type::stream;
             e._stream = std::make_shared<const redis_stream>(read_stream_body(in));
             return;
+        case redis_value_type::json: {
+            auto doc = redis_json::decode(in.string(in.u32()));
+            if (!doc) {
+                throw redis_kv_codec_error("a malformed JSON document in a state blob");
+            }
+            e._type = redis_value_type::json;
+            e._json = std::move(doc);
+            return;
+        }
         default:
             throw redis_kv_codec_error("unknown value type " + std::to_string(tag) +
                                        " in a state blob");

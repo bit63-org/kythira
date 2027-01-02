@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <optional>
 #include <random>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -594,6 +595,10 @@ auto describe(const kythira::redis_kv_value_entry& e) -> std::string {
             out += "#" + std::to_string(e._stream->bytes());
             break;
         }
+        case kythira::redis_value_type::json:
+            out += kythira::redis_json::to_text(*e._json) + "#" +
+                   std::to_string(kythira::redis_json::bytes_of(*e._json));
+            break;
     }
     return out;
 }
@@ -1001,6 +1006,90 @@ BOOST_AUTO_TEST_CASE(stream_workloads_match_the_in_memory_machine) {
             }
         }
     }
+}
+
+/// A random JSON write (task 49) as the front end logs it: `JSON.SET`,
+/// `JSON.DEL`, `JSON.MSET` and `DEL`, through a few paths and documents.
+auto random_json_args(std::mt19937_64& rng, const std::vector<std::string>& keys)
+    -> std::pair<kythira::redis_command_id, std::vector<std::string>> {
+    static const std::vector<std::string> paths{"$",    "$",   "$.a", "$.b[0]",
+                                                "$..a", "$.*", ".c",  "$.b[*].a"};
+    static const std::vector<std::string> docs{R"({"a":1,"b":[{"a":"x"},2]})",
+                                               R"([1,{"a":[true,null]}])",
+                                               R"({"c":{"a":2.5}})",
+                                               "7",
+                                               R"("s")",
+                                               R"({"a":{"a":{"a":-1}},"b":[]})"};
+    const auto key = [&] { return keys[rng() % keys.size()]; };
+    const auto path = [&] { return paths[rng() % paths.size()]; };
+    const auto doc = [&] { return docs[rng() % docs.size()]; };
+    switch (rng() % 6) {
+        case 0:
+        case 1:
+        case 2: {
+            static const std::vector<std::string> conds{"-", "-", "NX", "XX"};
+            return {kythira::redis_command_id::json_set,
+                    {key(), "100000", path(), doc(), conds[rng() % conds.size()]}};
+        }
+        case 3:
+            return {rng() % 2 == 0 ? kythira::redis_command_id::json_del
+                                   : kythira::redis_command_id::json_forget,
+                    {key(), path()}};
+        case 4:
+            return {kythira::redis_command_id::json_mset,
+                    {"100000", key(), path(), doc(), key(), path(), doc()}};
+        default:
+            return {kythira::redis_command_id::del, {key()}};
+    }
+}
+
+BOOST_AUTO_TEST_CASE(json_workloads_match_the_in_memory_machine) {
+    if constexpr (kythira::k_redis_format_level < kythira::k_redis_json_level) {
+        return;
+    }
+    const auto keys = typed_universe();
+    std::size_t documents = 0;
+    for (std::uint64_t seed = 1; seed <= 10; ++seed) {
+        std::mt19937_64 rng(seed);
+        memory_kv_engine engine;
+        auto p = std::make_unique<psm>("ns/");
+        p->open(engine, k_everything);
+        oracle o;
+        std::uint64_t index = 0;
+        for (const std::uint16_t level : {std::uint16_t{3}, kythira::k_redis_format_level}) {
+            const auto g =
+                kythira::encode_redis_kv_command(kythira::redis_kv_format_gate_command{"", level});
+            ++index;
+            BOOST_REQUIRE(p->apply(g, index) == o.apply(g, index));
+        }
+        std::uint64_t now = 1000;
+        for (int step = 0; step < 600; ++step) {
+            now += rng() % 3;
+            auto [id, args] = random_json_args(rng, keys);
+            const auto cmd =
+                id == kythira::redis_command_id::del ? del(args[0]) : exec_record(id, args, now);
+            ++index;
+            const auto rp = p->apply(cmd, index);
+            const auto ro = o.apply(cmd, index);
+            BOOST_REQUIRE_MESSAGE(rp == ro, "reply differs at seed " << seed << " step " << step);
+            if (step % 50 == 49) {
+                for (const auto& k : keys) {
+                    const auto e = o.lookup(k);
+                    documents += e != nullptr && kythira::redis_entry_type(*e) ==
+                                                     kythira::redis_value_type::json
+                                     ? 1U
+                                     : 0U;
+                }
+                check_same_typed(*p, o, keys, now);
+                // A restart reads every document back from its row.
+                p = std::make_unique<psm>("ns/");
+                p->open(engine, k_everything);
+                check_same_typed(*p, o, keys, now);
+            }
+        }
+    }
+    // The workload holds documents, not only refusals.
+    BOOST_TEST(documents > 100U);
 }
 
 /// A random hash write with field deadlines (task 42).

@@ -598,9 +598,11 @@ public:
                             "a typed value in a state blob without a format level");
                     }
                     // A hash with field deadlines (task 42) goes whole, as
-                    // version kind 2: the chunks do not carry deadlines.
-                    const bool shared = share && !(v._entry->_type == redis_value_type::hash &&
-                                                   v._entry->_hash->deadlines() != nullptr);
+                    // version kind 2: the chunks do not carry deadlines. So
+                    // does a JSON document (task 49), which has no chunks.
+                    const bool shared = share && v._entry->_type != redis_value_type::json &&
+                                        !(v._entry->_type == redis_value_type::hash &&
+                                          v._entry->_hash->deadlines() != nullptr);
                     out.push_back(shared ? std::byte{3} : std::byte{2});
                     redis_kv_detail::put_u64(out, v._entry->_expire_at_ms);
                     out.push_back(static_cast<std::byte>(v._entry->_type));

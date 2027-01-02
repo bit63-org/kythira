@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -471,6 +472,9 @@ auto describe(const sm_type::entry_handle& h) -> std::string {
                 out += "}";
             }
             break;
+        case redis_value_type::json:
+            out += redis_json::to_text(*h->_json);
+            break;
     }
     return out;
 }
@@ -660,6 +664,83 @@ BOOST_AUTO_TEST_CASE(stream_versions_match_the_single_version_store,
         BOOST_REQUIRE(restored.get_state() == sm.get_state());
         for (const auto& [ts, keys] : seen) {
             for (const auto& [key, v] : keys) {
+                BOOST_REQUIRE_EQUAL(describe(restored.read_at(key, ts)), v);
+            }
+        }
+    }
+}
+
+/// A random JSON write (task 49) as the front end logs it: `JSON.SET`,
+/// `JSON.DEL`, `JSON.MSET` and `DEL`, through a few paths and documents.
+auto random_json_args(std::mt19937_64& rng, const std::vector<std::string>& keys)
+    -> std::pair<redis_command_id, std::vector<std::string>> {
+    static const std::vector<std::string> paths{"$",    "$",   "$.a", "$.b[0]",
+                                                "$..a", "$.*", ".c",  "$.b[*].a"};
+    static const std::vector<std::string> docs{R"({"a":1,"b":[{"a":"x"},2]})",
+                                               R"([1,{"a":[true,null]}])",
+                                               R"({"c":{"a":2.5}})",
+                                               "7",
+                                               R"("s")",
+                                               R"({"a":{"a":{"a":-1}},"b":[]})"};
+    const auto key = [&] { return keys[rng() % keys.size()]; };
+    const auto path = [&] { return paths[rng() % paths.size()]; };
+    const auto doc = [&] { return docs[rng() % docs.size()]; };
+    switch (rng() % 6) {
+        case 0:
+        case 1:
+        case 2: {
+            static const std::vector<std::string> conds{"-", "-", "NX", "XX"};
+            return {redis_command_id::json_set,
+                    {key(), "100000", path(), doc(), conds[rng() % conds.size()]}};
+        }
+        case 3:
+            return {rng() % 2 == 0 ? redis_command_id::json_del : redis_command_id::json_forget,
+                    {key(), path()}};
+        case 4:
+            return {redis_command_id::json_mset,
+                    {"100000", key(), path(), doc(), key(), path(), doc()}};
+        default:
+            return {redis_command_id::del, {key()}};
+    }
+}
+
+// JSON documents (task 49) at every timestamp, through a snapshot: each
+// version is written whole.
+BOOST_AUTO_TEST_CASE(json_versions_match_the_single_version_store, *boost::unit_test::timeout(60)) {
+    if constexpr (k_redis_format_level < k_redis_json_level) {
+        BOOST_TEST_MESSAGE("this build stops below level 16");
+        return;
+    }
+    const auto level_gate =
+        encode_redis_kv_command(redis_kv_format_gate_command{"", k_redis_format_level});
+    const std::vector<std::string> keys{"a", "b"};
+    for (std::uint64_t seed = 1; seed <= 10; ++seed) {
+        std::mt19937_64 rng(seed);
+        sm_type sm;
+        mem_type mem;
+        (void)sm.apply_at(gate_cmd(), 1, 1);
+        (void)mem.apply(gate_cmd(), 1);
+        (void)sm.apply_at(level_gate, 2, 2);
+        (void)mem.apply(level_gate, 2);
+        std::map<std::uint64_t, std::map<std::string, std::string>> seen;
+        std::uint64_t now = 1000;
+        for (std::uint64_t i = 3; i < 400; ++i) {
+            now += rng() % 3;
+            auto [id, args] = random_json_args(rng, keys);
+            const auto cmd = exec_cmd(id, args, now);
+            const std::uint64_t ts = i * 10;
+            BOOST_REQUIRE_MESSAGE(sm.apply_at(cmd, ts, i) == mem.apply(cmd, i),
+                                  "reply differs at seed " << seed << " step " << i);
+            for (const auto& key : keys) {
+                seen[ts][key] = describe(mem.lookup(key));
+                BOOST_REQUIRE_EQUAL(describe(sm.lookup(key)), seen[ts][key]);
+            }
+        }
+        sm_type restored;
+        restored.restore_from_snapshot(sm.get_state(), 400);
+        BOOST_REQUIRE(restored.get_state() == sm.get_state());
+        for (const auto& [ts, at] : seen) {
+            for (const auto& [key, v] : at) {
                 BOOST_REQUIRE_EQUAL(describe(restored.read_at(key, ts)), v);
             }
         }

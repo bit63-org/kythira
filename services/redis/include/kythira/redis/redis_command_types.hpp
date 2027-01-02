@@ -41,6 +41,9 @@ inline constexpr std::uint32_t movablekeys = 1U << 10U;
 inline constexpr std::uint32_t allow_busy = 1U << 11U;
 inline constexpr std::uint32_t no_multi = 1U << 12U;
 inline constexpr std::uint32_t blocking = 1U << 13U;
+/// A Redis 8 module command (the JSON, probabilistic, vector set and time
+/// series types of task 49 on), as Redis's COMMAND INFO flags them.
+inline constexpr std::uint32_t module = 1U << 14U;
 }  // namespace redis_command_flag
 
 /// ACL categories, as `ACL CAT` names them (without the `@`).
@@ -65,6 +68,7 @@ inline constexpr std::uint32_t geo = 1U << 16U;
 inline constexpr std::uint32_t stream = 1U << 17U;
 inline constexpr std::uint32_t bitmap = 1U << 18U;
 inline constexpr std::uint32_t hyperloglog = 1U << 19U;
+inline constexpr std::uint32_t json = 1U << 20U;
 }  // namespace redis_acl_category
 
 /// How a command reaches data (the design's command tables).

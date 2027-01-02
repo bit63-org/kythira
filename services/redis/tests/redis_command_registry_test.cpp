@@ -124,8 +124,12 @@ BOOST_AUTO_TEST_CASE(metadata_is_consistent) {
             BOOST_CHECK(!(in_category(cat::fast) && in_category(cat::slow)));
             BOOST_CHECK(c.arity != 0);
             if (c.first_key > 0) {
-                // The first key is an argument the arity guarantees.
-                BOOST_CHECK_LT(c.first_key, c.arity > 0 ? c.arity : -c.arity);
+                // The first key is an argument the arity guarantees. A
+                // module command (JSON.*) declares arity -1, as RedisJSON
+                // does, and checks its own argument count.
+                if (!has_flag(flag::module)) {
+                    BOOST_CHECK_LT(c.first_key, c.arity > 0 ? c.arity : -c.arity);
+                }
                 // A negative last key counts from the end (-2: BLPOP's timeout).
                 BOOST_CHECK(c.last_key < 0 || c.last_key >= c.first_key);
                 BOOST_CHECK_GE(c.step, 1);

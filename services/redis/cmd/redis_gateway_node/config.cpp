@@ -660,6 +660,11 @@ auto from_env() -> node_options {
 #if defined(KYTHIRA_REDIS_GATEWAY_PUBSUB)
     g._pubsub = true;
 #endif
+    // JSON (task 49): the commands; the format gate (level 16) decides
+    // when the cluster may hold documents.
+#if defined(KYTHIRA_REDIS_GATEWAY_JSON)
+    g._json = true;
+#endif
     // Keyspace notifications (task 30): the default until the catalog
     // holds `notify-keyspace-events`, in Redis's flag letters.
     g._notify_keyspace_events = get_opt("KYTHIRA_REDIS_NOTIFY_KEYSPACE_EVENTS", "");

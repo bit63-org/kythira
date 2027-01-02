@@ -14,6 +14,7 @@
 #include <kythira/redis/redis_expiry_exec.hpp>
 #include <kythira/redis/redis_hash_exec.hpp>
 #include <kythira/redis/redis_install_exec.hpp>
+#include <kythira/redis/redis_json_exec.hpp>
 #include <kythira/redis/redis_keyspace_move.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
 #include <kythira/redis/redis_list_exec.hpp>
@@ -73,6 +74,9 @@ auto apply_redis_exec(Store& store, const redis_kv_exec_command& c, std::uint64_
     }
     if (!reply) {
         reply = apply_redis_sort_exec(store, c, t);
+    }
+    if (!reply) {
+        reply = apply_redis_json_exec(store, c, t);
     }
     if (!reply) {
         reply = apply_redis_install_exec(store, c, t);
